@@ -2,6 +2,27 @@ use super::*;
 use crate::world::{contact, walk};
 
 #[test]
+fn side_stairs_link_both_banks_to_each_deck() {
+    for span in layers::SPANS.into_iter().filter(|s| s.stairs() > 0) {
+        for sign in [-1., 1.] {
+            let u = sign * (span.opening + 1.5);
+            let start = span.point(u, span.top(u), 0.);
+            let length = span.half_width + span.stairs() as f32 * 0.5 + 1.;
+            let bottom = walk(start, length, 0., 0);
+            assert!(
+                bottom.dist(span.point(u, 0., length)) < 0.03 && bottom.y.abs() < 0.02,
+                "{start:?} → {bottom:?}"
+            );
+            let back = walk(bottom, -length, 0., 0);
+            assert!(
+                back.dist(start) < 0.03 && (back.y - start.y).abs() < 0.02,
+                "{bottom:?} → {back:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn crossings_preserve_the_approach_in_both_directions() {
     for span in layers::SPANS
         .into_iter()

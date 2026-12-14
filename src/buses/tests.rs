@@ -332,6 +332,73 @@ fn after_hours_and_last_run_leave_on_the_curb() {
 }
 
 #[test]
+fn works_round_trip_uses_both_curbs_and_recovers_a_rail_hold() {
+    let r = ROUTES.iter().find(|r| r.name == "Works 5").unwrap();
+    let mut g = game(1);
+    g.players[0].pos = r.stops[0].p;
+    assert!(ride(&mut g, 0, action('e')));
+    for call in &r.calls[0][1..=r.stops.len()] {
+        g.tick = call.start;
+        assert!(ride(&mut g, 0, Input::default()));
+        assert!(prompt(&g, 0).unwrap().contains(r.stops[call.k].name));
+        assert_eq!(g.changes[&key(0)], r.first as i32);
+    }
+    assert!(ride(&mut g, 0, action('e')));
+    assert_eq!(g.players[0].pos, r.stops[0].p);
+    assert!(g.players[0].msg.contains("Salt Exchange"));
+    for k in 1..r.stops.len() / 2 {
+        let a = &r.stops[k];
+        let b = &r.stops[r.stops.len() - k];
+        assert_eq!(a.name, b.name);
+        assert!(a.p.dist(b.p) > 6.);
+        assert_ne!(r.destination(k), r.destination(r.stops.len() - k));
+    }
+    // A protected connection must actually extend an open door, not
+    // just change the delay text for the following stop.
+    let pair = r
+        .calls
+        .iter()
+        .flatten()
+        .find(|c| {
+            !c.last
+                && c.delay == 0
+                && c.k != 0
+                && !r.turning((c.k + r.stops.len() - 1) % r.stops.len())
+                && c.close > c.start + DWELL
+        })
+        .unwrap();
+    let (x, walk) = interchange(r.stops[pair.k].p).unwrap();
+    let pulse = pair.close - walk - 30;
+    assert!(pulse.is_multiple_of(crate::transit::LEG));
+    assert!(from_ridge(pulse, x).unwrap().contains("bay"));
+    g.tick = pair.close - 1;
+    g.players[0].pos = r.stops[pair.k].p;
+    assert!(ride(&mut g, 0, action('e')));
+    assert!(g.changes.contains_key(&key(0)));
+    assert!(r.doors(pair.k, pair.close).is_none());
+}
+
+#[test]
+fn queue_survives_day_rollover_and_forced_recovery_releases_capacity() {
+    let mut g = game(2);
+    let e = action('e');
+    g.tick = DWELL;
+    assert!(ride(&mut g, 1, e));
+    g.tick = DAY - 1;
+    assert!(ride(&mut g, 0, e));
+    g.tick = DAY + 3 * LEG;
+    advance(&mut g);
+    assert!(ride(&mut g, 0, e));
+    assert!(!g.changes.contains_key(&key(0)));
+    assert!(ride(&mut g, 1, e));
+    let id = g.changes.remove(&key(1)).unwrap() as usize;
+    advance(&mut g);
+    assert_eq!(load(&g, id), 0);
+    assert!(ride(&mut g, 0, e));
+    assert_eq!(load(&g, id), 1);
+}
+
+#[test]
 fn following_cars_brake_without_stopping_other_decks() {
     let mut g = game(1);
     let r = &ROUTES[0];

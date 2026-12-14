@@ -262,6 +262,14 @@ impl Route {
         (offset(centre, yaw, lane, 0.), yaw)
     }
 
+    // Continue on the sidewalk past the alighting point. Use the same
+    // chainage and lane normals as the stop, not a chord across the block.
+    pub fn curb(&self, k: usize, metres: f32) -> (Pos, f32) {
+        let s = &self.stops[k];
+        let (body, yaw) = self.at(s.d + s.dir * metres, s.dir, 4.3);
+        (offset(body, yaw, 3.3, 3.75), yaw)
+    }
+
     pub fn next(&self, k: usize) -> usize {
         (k + 1) % self.stops.len()
     }

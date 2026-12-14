@@ -8,7 +8,7 @@ mod tests;
 mod traffic;
 mod view;
 use traffic::*;
-pub(super) use traffic::{govern, incident, override_light, vehicles};
+pub(super) use traffic::{govern_fleet, incident, override_light, vehicles};
 pub(super) use view::blocks;
 
 const DAY: u64 = 1440 * 450;
@@ -19,6 +19,7 @@ const RECEIPT: &str = "city/first-rise/flour-receipt";
 const WALK: &str = "service/street/walk";
 const PARK: &str = "service/street/park";
 const RACKS: [(f32, f32); 3] = [(9.4, 34.), (9.4, 61.), (34., 70.6)];
+const PICKUP: (f32, f32) = (6.9, 24.);
 const RANK: (f32, f32) = (6.9, 40.);
 const BENCH: (f32, f32) = (9.6, 48.);
 const PAPER: (f32, f32) = (9.4, 29.);
@@ -148,7 +149,9 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
     }
     let p = g.players[i].pos;
     Some(if riding(g, i) {
-        if get(g, TAXI) == 0 {
+        if get(g, TAXI) <= -80 {
+            "Taxi approaching First Rise · E cancel".into()
+        } else if get(g, TAXI) == 0 {
             "Hailed · E cancel".into()
         } else {
             "Taxi → Jade Arcade · E leave at last safe curb".into()
@@ -165,7 +168,7 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
         "E unlock your bike".into()
     } else if let Some(k) = dock(p) {
         format!("E rent bike $2 · {} available", bikes(g, k))
-    } else if near(p, RANK) {
+    } else if near(p, RANK) || pickup(g, p) {
         format!("E hail → Jade Arcade · ${FARE}")
     } else if near(p, BENCH) {
         "E sit".into()
@@ -286,16 +289,21 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
             g.changes.insert(stock(k), n - 1);
             set(g, &key, BIKE);
         }
-    } else if near(p, RANK) {
+    } else if near(p, RANK) || pickup(g, p) {
+        let remote = pickup(g, p);
+        let stop = if remote { PICKUP } else { RANK };
         if get(g, RIDER) != 0
-            || occupied(g, ground(4.7, 40.), 3.)
+            || occupied(g, ground(4.7, stop.1), 3.)
+            || (remote && (get(g, VAN) != 0 || occupied(g, ground(2.2, 11.), 4.)))
             || g.players[i].cash < FARE
             || get(g, INCIDENT) > 0
         {
             g.players[i].say(g.tick, "Rank busy or fare unavailable");
         } else {
             set(g, RIDER, i as i32 + 1);
-            g.players[i].pos = ground(RANK.0, RANK.1);
+            set(g, BAKERY, i32::from(remote));
+            set(g, TAXI, if remote { -160 } else { 0 });
+            g.players[i].pos = ground(stop.0, stop.1);
         }
     } else if near(p, BENCH) {
         if !(0..g.players.len()).any(|j| get(g, &mode(j)) == SEATED) {

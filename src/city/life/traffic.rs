@@ -23,7 +23,18 @@ const CAB_PATH: &[(f32, f32)] = &[
 const FLOUR: &[(f32, f32)] = &[(2.2, 11.), (2.2, 17.), (4.7, 24.)];
 const END: i32 = 320;
 // 0.2 m per tick: nose past the stop line through rear axle clear of Jade.
-const TURN: std::ops::RangeInclusive<i32> = 157..=235;
+const TURN: std::ops::RangeInclusive<i32> = 142..=235;
+pub(super) fn turn_clear(g: &Game) -> bool {
+    (142..=252).step_by(5).all(|n| {
+        let p = cab(n).pos;
+        !occupied(g, p, 3.6)
+            && !g
+                .players
+                .iter()
+                .enumerate()
+                .any(|(i, q)| !riding(g, i) && p.dist(q.pos) < 2. && (p.y - q.pos.y).abs() < 1.8)
+    })
+}
 const ARRIVE: i32 = 80;
 const UNLOAD: i32 = 260;
 pub(super) fn junction() -> Crossing {
@@ -85,7 +96,7 @@ pub(super) fn occupied(g: &Game, p: Pos, r: f32) -> bool {
 }
 fn active_cab(g: &Game) -> Option<Car> {
     if get(g, RIDER) > 0 {
-        Some(cab(get(g, TAXI)))
+        Some(moving_cab(g, get(g, TAXI)))
     } else {
         (!occupied(g, ground(4.7, 40.), 3.)).then(|| cab(0))
     }
@@ -102,6 +113,13 @@ pub(in crate::city) fn vehicles(g: &Game) -> [Option<(Car, usize)>; 5] {
     ]
 }
 pub(super) fn service_obstacle(g: &Game, p: Pos) -> bool {
+    if curb::dispatch::vehicles(g)
+        .into_iter()
+        .flatten()
+        .any(|(c, _)| p.dist(c.pos) < 2.8 && (p.y - c.pos.y).abs() < 2.)
+    {
+        return true;
+    }
     if p.x.abs() > 40. || !(8.0..83.).contains(&p.z) {
         return false;
     }
@@ -127,17 +145,35 @@ fn pose(path: &[(f32, f32)], s: f32) -> Car {
         ..Default::default()
     }
 }
+pub(super) fn pickup(g: &Game, p: Pos) -> bool {
+    near(p, PICKUP) && allocation(ground(4.7, 24.), env::minutes(g.tick)) == Some(Use::Parking)
+}
 pub(super) fn cab(n: i32) -> Car {
+    // Negative progress: deadhead, load at the bakery, then merge into
+    // the same northbound approach as the standing rank at tick 37.
+    if n <= -80 {
+        return pose(FLOUR, (n + 160) as f32 * 0.17);
+    }
     pose(CAB_PATH, n as f32 * 0.2)
 }
+fn moving_cab(g: &Game, n: i32) -> Car {
+    if (-79..37).contains(&n) && (n < 0 || get(g, BAKERY) != 0) {
+        pose(&[(4.7, 24.), (2.2, 31.), (2.2, 47.)], (n + 80) as f32 * 0.2)
+    } else {
+        cab(n)
+    }
+}
+pub(super) const BAKERY: &str = "service/street/cab-origin";
 pub(super) fn end_trip(g: &mut Game, i: usize, done: bool) {
+    let origin = if get(g, BAKERY) != 0 { PICKUP } else { RANK };
+    set(g, BAKERY, 0);
     let p = &mut g.players[i];
     if done {
         p.cash -= FARE;
         p.pos = ground(32., 72.4);
         p.say(g.tick, "Jade Arcade · $6");
     } else {
-        p.pos = ground(RANK.0, RANK.1);
+        p.pos = ground(origin.0, origin.1);
         p.say(g.tick, "Taxi cancelled");
     }
     set(g, STALL, 0);
@@ -158,25 +194,26 @@ pub(super) fn advance_cab(g: &mut Game, i: usize) {
     }
     let wait = get(g, STALL);
     set(g, STALL, wait + 1);
-    let mut c = cab(n + 1);
+    let mut c = moving_cab(g, n + 1);
     if occupied(g, c.pos, 3.1)
-        || (n < 46 && occupied(g, ground(2.2, 45.), 4.))
+        || ((0..46).contains(&n) && occupied(g, ground(2.2, 45.), 4.))
+        || (n <= -80 && occupied(g, ground(4.7, 24.), 3.5))
         || (get(g, INCIDENT) > 0 && c.pos.z < 60.)
     {
         return;
     }
     // Commit only with a clear receiving lane. Once past the stop line,
     // finish the turn even if the phase changes under the rear axle.
-    if n < *TURN.start()
-        && (68.0..70.).contains(&c.pos.z)
-        && (!north_green(g)
-            || occupied(g, ground(11., 77.8), 5.)
-            || occupied(g, ground(5., 76.), 4.5))
-    {
+    // Reserve from the stop bar, not three metres into the box. Check
+    // the swept path and a full car length beyond the exit, on this deck.
+    if n == *TURN.start() - 1 && (!north_green(g) || !turn_clear(g)) {
         return;
     }
     set(g, STALL, 0);
     set(g, TAXI, n + 1);
+    if n < -80 {
+        return;
+    }
     c.pos.y += 0.35;
     g.players[i].pos = c.pos;
     g.players[i].yaw = c.yaw;
@@ -426,8 +463,8 @@ fn circuits() -> &'static [Circuit] {
     })
 }
 
-// Existing non-van country traffic slots. Only rebase the opening allocation,
-// never a continuing save, player reservation or parked rental.
+// Old checkpoints predate the port assignment. Use only unclaimed traffic
+// handles, outside either end of every player's view, on the first eligible tick.
 pub(super) const PORT: [(usize, usize, usize); 6] = [
     (135, 0, 68),
     (117, 1, 12),
@@ -438,13 +475,14 @@ pub(super) const PORT: [(usize, usize, usize); 6] = [
 ];
 
 fn open_port(g: &mut Game) {
-    if g.tick != 1 || g.cars.len() != 141 || g.changes.contains_key("service/street/port") {
+    if g.cars.len() != 141 || g.changes.contains_key("service/street/port") {
         return;
     }
     for (id, route, start) in PORT {
         let c = &g.cars[id];
         if !c.traffic
-            || c.speed != 7.
+            || (g.tick == 1 && c.speed != 7.)
+            || c.pos.x > 4480. && circuits()[route].locate(c).is_some()
             || c.color != PAINT[id * 3 % 8]
             || g.players
                 .iter()
@@ -455,7 +493,8 @@ fn open_port(g: &mut Game) {
         let lane = &circuits()[route].lane;
         let p = lane[start];
         let q = lane[start + 1];
-        if occupied(g, p, 9.) || g.players.iter().any(|u| u.pos.dist(p) < 6.) {
+        let visible = if g.tick == 1 { 6. } else { 155. };
+        if occupied(g, p, 9.) || g.players.iter().any(|u| u.pos.dist(p) < visible) {
             continue;
         }
         let mut car = Car {
@@ -472,9 +511,75 @@ fn open_port(g: &mut Game) {
     }
 }
 
+// A privately owned bicycle, not a second copy of a rental. The signed
+// counter records direction, including when a shift crosses its end time.
+const COMMUTE: &str = "service/street/cyclist";
+const HELD: &str = "service/street/cyclist-wait";
+fn cycle_point(n: i32) -> Pos {
+    let distance = n.abs() as f32 * 0.2;
+    ground(
+        11.,
+        if n > 0 {
+            19. + distance
+        } else {
+            99. - distance
+        },
+    )
+}
+pub(super) fn cyclist(g: &Game) -> Option<(Pos, f32)> {
+    let n = get(g, COMMUTE);
+    (n != 0).then(|| (cycle_point(n), if n > 0 { 0. } else { PI }))
+}
+fn commute_cycle(g: &mut Game) {
+    let n = get(g, COMMUTE);
+    let next = if n == 0 {
+        if !g.tick.is_multiple_of(900) {
+            return;
+        }
+        match env::minutes(g.tick) {
+            420..=599 => 1,
+            960..=1110 => -1,
+            _ => return,
+        }
+    } else {
+        n + n.signum()
+    };
+    let wait = get(g, HELD);
+    if n.abs() >= 400 || wait >= 1200 {
+        if n.abs() == 400 {
+            let key = "service/street/cyclist-done";
+            let count = get(g, key).saturating_add(1);
+            set(g, key, count);
+        }
+        set(g, COMMUTE, 0);
+        set(g, HELD, 0);
+        return;
+    }
+    let p = cycle_point(next);
+    let at_line = next == 260 || next == -50;
+    // Reserve a full clearance interval before entering either way.
+    if at_line && (!walk_now(g) || get(g, WALK) < 140) {
+        request(g);
+        set(g, HELD, wait + 1);
+    } else if occupied(g, p, 2.6)
+        || service_obstacle(g, p)
+        || g.players
+            .iter()
+            .any(|q| q.pos.dist(p) < 1.3 && (p.y - q.pos.y).abs() < 1.5)
+    {
+        if n != 0 {
+            set(g, HELD, wait + 1);
+        }
+    } else {
+        set(g, HELD, 0);
+        set(g, COMMUTE, next);
+    }
+}
 pub(super) fn step(g: &mut Game) {
+    commute_cycle(g);
     open_port(g);
     if get(g, RIDER) == 0 {
+        set(g, BAKERY, 0);
         set(g, TAXI, 0);
         set(g, STALL, 0);
     }
@@ -494,6 +599,7 @@ pub(super) fn step(g: &mut Game) {
     // throughout its window. An active truck still reserves the curb.
     turnover(g);
     response::collect(g);
+    curb::dispatch::step(g);
 }
 fn ahead(c: &Car, p: Pos) -> Option<f32> {
     let dx = p.x - c.pos.x;
@@ -510,7 +616,34 @@ fn brake(cmd: &mut Input, c: &Car, space: f32) {
     cmd.forward = cmd.forward.min(((cap - c.speed) * 0.8).clamp(-1., 1.));
     cmd.handbrake |= cap == 0.;
 }
-pub(in crate::city) fn govern(g: &Game, id: usize, mut cmd: Input) -> Input {
+pub(super) fn bypass_clear(g: &Game, id: usize) -> bool {
+    // Include the blind spot behind the merge and the exit, not just
+    // the steering target. Never borrow an occupied taxi or loading bay.
+    let z = g.cars[id].pos.z;
+    (-1..=4).all(|i| {
+        let p = ground(4.65, z + i as f32 * 3.);
+        !service_obstacle(g, p)
+            && !g
+                .cars
+                .iter()
+                .enumerate()
+                .any(|(j, c)| j != id && p.dist(c.pos) < 2.4 && (c.pos.y - p.y).abs() < 2.)
+            && !g
+                .players
+                .iter()
+                .any(|q| q.pos.dist(p) < 1.8 && (q.pos.y - p.y).abs() < 2.)
+    })
+}
+#[cfg(test)]
+pub(in crate::city) fn govern(g: &Game, id: usize, cmd: Input) -> Input {
+    govern_fleet(g, id, cmd, &curb::dispatch::vehicles(g))
+}
+pub(in crate::city) fn govern_fleet(
+    g: &Game,
+    id: usize,
+    mut cmd: Input,
+    district: &[Option<(Car, usize)>],
+) -> Input {
     let c = &g.cars[id];
     if c.pos.x > 4480.
         && let Some(&(_, route, _)) = PORT.iter().find(|&&(slot, _, _)| slot == id)
@@ -524,6 +657,11 @@ pub(in crate::city) fn govern(g: &Game, id: usize, mut cmd: Input) -> Input {
     let mut gap = f32::INFINITY;
     for b in &g.cars {
         if let Some(d) = ahead(c, b.pos) {
+            gap = gap.min(d);
+        }
+    }
+    for (body, _) in district.iter().flatten() {
+        if let Some(d) = ahead(c, body.pos) {
             gap = gap.min(d);
         }
     }
@@ -543,8 +681,7 @@ pub(in crate::city) fn govern(g: &Game, id: usize, mut cmd: Input) -> Input {
             let dz = get(g, SITE) as f32 - c.pos.z;
             if (-4.0..24.).contains(&dz) {
                 // Temporary bypass on the clear curb shoulder, not across the centre line.
-                let shoulder = ground(4.65, c.pos.z + 6.);
-                let clear = !occupied(g, shoulder, 2.4) && !service_obstacle(g, shoulder);
+                let clear = bypass_clear(g, id);
                 if clear {
                     cmd.turn = ((4.65 - c.pos.x).atan2(6.) - c.yaw.sin()).clamp(-1., 1.);
                     brake(&mut cmd, c, 3.);

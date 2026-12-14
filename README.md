@@ -82,7 +82,7 @@ See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets
 
 ## Saves and self-hosting
 
-**Checkpoint v5 · network protocol v8.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
+**Checkpoint v6 · network protocol v8.** Upgrade client and host together. Back up before upgrading: v1–v5 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v6).
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 

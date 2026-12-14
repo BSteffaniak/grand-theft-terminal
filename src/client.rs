@@ -508,6 +508,17 @@ fn bearing(p: Pos, q: Pos) -> String {
     let yaw = (q.x - p.x).atan2(q.z - p.z);
     format!("{} {:.0}m", DIR[compass(yaw)], p.dist(q))
 }
+// Wrap passenger cues before clipping the action or the next stop in split view.
+fn rider_rows(text: &str, width: u16) -> (&str, &str) {
+    let Some((end, _)) = text
+        .char_indices()
+        .nth(usize::from(width.saturating_sub(1)))
+    else {
+        return (text, "");
+    };
+    let split = text[..end].rfind(' ').unwrap_or(end);
+    (&text[..split], text[split..].trim_start())
+}
 fn seat_text(s: &str, local: usize) -> String {
     if local == 0 {
         return s.into();
@@ -895,8 +906,12 @@ fn draw(
                     }
                 }
             }
+            let rider = atlas::onboard(g, id);
+            let instructions = instructions.filter(|_| rider.is_none());
             let prompt = seat_text(
-                &crate::buses::atlas::onboard(g, id).unwrap_or_else(|| crate::prompt(g, id)),
+                &rider
+                    .as_ref()
+                    .map_or_else(|| crate::prompt(g, id), |(_, text)| text.clone()),
                 local,
             );
             let reminder = if local == 0 {
@@ -912,6 +927,11 @@ fn draw(
             } else {
                 prompt
             };
+            let (prompt, overflow) = if rider.is_some() && instructions.is_none() {
+                rider_rows(&prompt, w)
+            } else {
+                (prompt.as_str(), "")
+            };
             if let Some(route) = &instructions {
                 let other = if v.stairs { "lift" } else { "stairs" };
                 let switch = if local == 0 { 3 } else { 8 };
@@ -922,7 +942,7 @@ fn draw(
                 };
                 bar(cx, w, h - 2, &format!("{route}{extra}"), GOLD, SLATE);
             } else {
-                bar(cx, w, h - 2, &prompt, PAPER, SLATE);
+                bar(cx, w, h - 2, prompt, PAPER, SLATE);
             }
             let notice = if g.tick < p.until && !p.msg.is_empty() {
                 seat_text(&p.msg, local)
@@ -937,8 +957,11 @@ fn draw(
                 } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
                     format!("{reminder}  ·  {prompt}")
                 } else {
-                    prompt
+                    prompt.into()
                 }
+            } else if !overflow.is_empty() && p.heat == 0 && (g.tick >= p.until || p.msg.is_empty())
+            {
+                overflow.into()
             } else if w as usize > header.chars().count() + status.len() + 5 {
                 notice
             } else {
@@ -1041,7 +1064,7 @@ fn draw(
                         "[ layer ] trip 8 access"
                     };
                     format!(
-                        "{} {keys}  {zoom}  {select}  b bay B bus F ferry T rail ◆ train * goal",
+                        "{} {keys}  {zoom}  {select}  b bay B bus F ferry P pier R relief T rail ◆ train * goal",
                         v.layer.name()
                     )
                 },
@@ -1077,11 +1100,7 @@ fn draw(
                 } else if let Some(a) = &guide {
                     a.hint.clone()
                 } else if v.layer != atlas::Layer::Survey {
-                    format!(
-                        "Feet {:+.1}m · ground {:+.1}m  · paving × yard ♣ park ≈ canal # pier ! works ╬ deck",
-                        p.pos.y,
-                        crate::world::height(p.pos.x, p.pos.z)
-                    )
+                    atlas::layer_readout(p.pos, scale)
                 } else {
                     format!(
                         "{route}  ·  {scale}m/col  {district}  ·  X{:+.0} Z{:+.0}  elev {:+.0}m",

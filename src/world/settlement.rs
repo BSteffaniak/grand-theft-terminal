@@ -325,6 +325,11 @@ impl Region {
                     h.sx -= 0.04 * ((h.seed >> 8) % 4) as f32;
                     h.sz -= 0.05 * ((h.seed >> 16) % 4) as f32;
                 }
+                // Set the pad datum at the outer landing, not the centre of
+                // the house. On a hillside a centre datum forces the entire
+                // rise under the house into a two-metre strip at the door.
+                let landing = h.point(h.layout().entry, 0., -h.d() * 0.5 - h.sz * 2.6);
+                h.c.y = terrain::grade(landing.x, landing.z);
             }
         }
         r

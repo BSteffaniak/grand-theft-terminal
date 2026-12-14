@@ -68,7 +68,7 @@ impl Span {
             ));
         }
         for v in [-self.half_width, self.half_width] {
-            if self.kind == Kind::Ridge && v < 0. && !ramp {
+            if self.stair_exit(u, v, 0.) || self.kind == Kind::Ridge && v < 0. && !ramp {
                 continue;
             }
             let h = self.guard();
@@ -124,10 +124,33 @@ impl Span {
             } else {
                 t
             };
+            // Keep the parapet openings exact even at the distant LOD.
+            let b = if self.stairs() != 0 && a < -t - 3. {
+                b.min(-t - 3.)
+            } else if self.stairs() != 0 && a >= t && a < t + 3. {
+                b.min(t + 3.)
+            } else {
+                b
+            };
             self.panel(out, a, b, detail);
             a = b;
         }
         for sign in [-1., 1.] {
+            for n in 0..self.stairs() {
+                let v = self.half_width + 0.5 * n as f32 + 0.25;
+                let u = sign * (t + 1.5);
+                let h = self.stair_height(n);
+                out.push(Block::new(self.point(u, h / 2., v), 0.5, h, 3., STONE));
+                for edge in [-1.45, 1.45] {
+                    out.push(Block::new(
+                        self.point(u + edge, h + 0.75, v),
+                        0.5,
+                        1.5,
+                        0.1,
+                        IRON,
+                    ));
+                }
+            }
             let joint = self.size(0.22, 0.04, self.half_width * 2.);
             out.push(Block::new(
                 self.point(sign * t, self.rise, 0.),
@@ -144,6 +167,49 @@ impl Span {
                     12.,
                     STONE,
                 ));
+            }
+        }
+        if detail && matches!(self.kind, Kind::Freight | Kind::Ridge) {
+            // Reflectors and lamps are mounted on existing parapets. Keep
+            // the lookout's open south edge and the underpass clear.
+            for v in [-self.half_width, self.half_width] {
+                for i in -6..=6 {
+                    let u = i as f32 * 18.;
+                    if self.kind == Kind::Ridge && v < 0. && u.abs() <= t {
+                        continue;
+                    }
+                    let y = self.top(u);
+                    out.push(Block::new(
+                        self.point(u, y + 1.42, v),
+                        1.6,
+                        0.14,
+                        0.24,
+                        0xf5c25b,
+                    ));
+                    if i % 2 == 0 {
+                        out.push(Block::new(
+                            self.point(u, y + 2.75, v),
+                            0.18,
+                            2.5,
+                            0.18,
+                            IRON,
+                        ));
+                        out.push(Block::new(
+                            self.point(u, y + 4., v),
+                            1.1,
+                            0.32,
+                            0.45,
+                            0xffde91,
+                        ));
+                    }
+                }
+            }
+            if self.kind == Kind::Freight {
+                for u in [-9., 9.] {
+                    for v in [-4., 4.] {
+                        out.push(Block::new(self.point(u, 4.9, v), 1.8, 0.16, 0.7, 0xffedbb));
+                    }
+                }
             }
         }
         // Through truss: both chords sit outside the two traffic lanes

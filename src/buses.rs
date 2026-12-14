@@ -11,6 +11,7 @@ mod shift;
 mod tests;
 mod transfers;
 mod view;
+pub(crate) use dispatch::from_ridge;
 use dispatch::*;
 use routes::{Pose, ROUTES, Route, offset};
 pub use view::blocks;
@@ -172,8 +173,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         ""
     };
     Some(format!(
-        "{status} {} → {next}{incident} · {}{shift}",
+        "{status} {} → {next}{incident} · bay {} · {}{shift}",
         r.name,
+        bay(r, k),
         times(r, k, g.tick)
     ))
 }
@@ -181,22 +183,29 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
 fn waiting(g: &Game, i: usize, r: &Route, k: usize) -> bool {
     read(g, i, "queue") == bay(r, k) as i32
         && g.players[i].car.is_none()
+        && !g.players[i].perched
+        && !g.players[i].gait.airborne
         && g.players[i].train.is_none()
         && !g.changes.contains_key(&key(i))
         && nearby(g.players[i].pos).is_some_and(|(line, s)| line.first == r.first && s == k)
 }
+fn queue_age(g: &Game, j: usize) -> u64 {
+    // New tickets carry the day too, so a rider waiting across the
+    // service reset never loses priority to someone who just arrived.
+    let day = g.changes.get(&field(j, "day")).copied();
+    let time = read(g, j, "time") as u64 % DAY;
+    match day {
+        Some(d) => g.tick.saturating_sub(d as u32 as u64 * DAY + time),
+        None => (g.tick % DAY + DAY - time) % DAY,
+    }
+}
 fn priority(g: &Game, i: usize, r: &Route, k: usize) -> bool {
-    let ticket = |j| {
-        (
-            (g.tick % DAY + DAY - read(g, j, "time") as u64 % DAY) % DAY,
-            std::cmp::Reverse(j),
-        )
-    };
+    let ticket = |j| (queue_age(g, j), std::cmp::Reverse(j));
     !(0..g.players.len())
         .any(|j| j != i && waiting(g, j, r, k) && (!waiting(g, i, r, k) || ticket(j) > ticket(i)))
 }
 fn cancel(g: &mut Game, i: usize) {
-    for f in ["queue", "time"] {
+    for f in ["queue", "time", "day"] {
         g.changes.remove(&field(i, f));
     }
 }
@@ -214,20 +223,8 @@ fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
         g.players[i].say(g.tick, text);
         return;
     }
-    // Ridge interchanges served by these routes (stations() is client-only).
-    if let Some((q, name)) = [
-        (Pos::new(0., 0., 0.), "Salt Exchange"),
-        (Pos::new(-480., 0., 0.), "Switchback"),
-        (Pos::new(480., 0., 0.), "High Lantern"),
-    ]
-    .into_iter()
-    .min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p)))
-        && q.dist(p) < 130.
-    {
-        g.players[i].say(
-            g.tick,
-            format!("Rail · {name} {:.0}m · E at platform", q.dist(p)),
-        );
+    if let Some((x, walk)) = interchange(p) {
+        g.players[i].say(g.tick, crate::transit::ridge_connection(g.tick, x, walk));
     }
 }
 
@@ -265,6 +262,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             if !waiting(g, i, r, k) {
                 g.changes.insert(field(i, "queue"), bay(r, k) as i32);
                 g.changes.insert(field(i, "time"), (g.tick % DAY) as i32);
+                g.changes.insert(field(i, "day"), (g.tick / DAY) as i32);
             }
             g.players[i].say(g.tick, "Queued · E at open door · walk away to cancel");
             return true;
@@ -285,6 +283,8 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             .insert(field(i, "x"), if seat % 2 == 0 { -52 } else { 52 });
         g.changes
             .insert(field(i, "z"), 310 - (seat / 2) as i32 * 130);
+        g.changes.remove(&field(i, "bell"));
+        g.players[i].drift = [0.; 2];
         g.changes.insert(key(i), id as i32);
         change_load(g, id, 1);
         g.players[i].say(g.tick, "Aboard · move in aisle · E request / leave at stop");
@@ -332,23 +332,27 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
 
 /// Host only, once after incrementing the clock, before player interaction.
 pub fn advance(g: &mut Game) {
-    // Old Jade saves predate the public load counter. Bootstrap from the
-    // authoritative seat records, never from an observer's partial snapshot.
+    // A job recovery can remove a private rider without going through leave().
+    // Reconcile public occupancy before rail transfers take a vacant seat.
+    // Never do this on an observer's partial snapshot.
+    let mut loads = vec![0; ROUTES.last().map_or(0, |r| r.first + r.fleet)];
     for i in 0..g.players.len() {
         if let Some(&id) = g.changes.get(&key(i))
-            && (0..2).contains(&id)
+            && let Some(count) = loads.get_mut(id as usize)
         {
-            let counter = format!("service/bus/{id}/load");
-            if !g.changes.contains_key(&counter) {
-                let n = (0..g.players.len())
-                    .filter(|&j| g.changes.get(&key(j)) == Some(&id))
-                    .count();
-                g.changes.insert(counter, n as i32);
-            }
+            *count += 1;
         }
         let q = read(g, i, "queue");
         if q != 0 && !nearby(g.players[i].pos).is_some_and(|(r, k)| waiting(g, i, r, k)) {
             cancel(g, i);
+        }
+    }
+    for (id, n) in loads.into_iter().enumerate() {
+        let key = format!("service/bus/{id}/load");
+        if n == 0 {
+            g.changes.remove(&key);
+        } else if g.changes.get(&key) != Some(&n) {
+            g.changes.insert(key, n);
         }
     }
     transfers::step(g);

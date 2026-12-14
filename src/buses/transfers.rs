@@ -27,6 +27,23 @@ fn record(g: &mut Game, start: u64, state: i32) {
 fn walk_time(r: &Route) -> u64 {
     (r.distance(0) * 30. / 1.65) as u64
 }
+const HOME: u64 = 160;
+fn walk_start(r: &Route, start: u64) -> u64 {
+    let walk = walk_time(r);
+    APPROACH
+        + if r.arrivals(0, start + APPROACH)[0] > walk {
+            0
+        } else {
+            walk
+        }
+}
+
+// Both the fallback and alighting path end at the same address, eight
+// metres beyond Lantern Court, at the same speed on the final approach.
+fn home(r: &Route, elapsed: u64) -> (Pos, f32, bool) {
+    let (p, yaw) = r.curb(1, elapsed.min(HOME) as f32 / 20.);
+    (p, yaw, elapsed < HOME)
+}
 
 pub(super) fn step(g: &mut Game) {
     let t = g.tick;
@@ -63,10 +80,7 @@ pub(super) fn step(g: &mut Game) {
             WAIT => {
                 if let Some((id, _)) = r.doors(0, t)
                     && load(g, id) < CAPACITY
-                    && !(0..g.players.len()).any(|i| {
-                        waiting(g, i, r, 0)
-                            && (t % DAY + DAY - read(g, i, "time") as u64 % DAY) % DAY >= wait
-                    })
+                    && !(0..g.players.len()).any(|i| waiting(g, i, r, 0) && queue_age(g, i) >= wait)
                 {
                     record(g, start, id as i32);
                 }
@@ -78,10 +92,10 @@ pub(super) fn step(g: &mut Game) {
                     record(g, start, ALIGHT - age as i32);
                 }
             }
-            n if n <= ALIGHT && age >= (ALIGHT - n) as u64 + 180 => {
+            n if n <= ALIGHT && age >= (ALIGHT - n) as u64 + HOME + 20 => {
                 g.changes.remove(&format!("{PREFIX}{start}"));
             }
-            WALK_HOME if age >= APPROACH + 2 * walk_time(r) + 600 => {
+            WALK_HOME if age >= walk_start(r, start) + walk_time(r) + HOME + 20 => {
                 g.changes.remove(&format!("{PREFIX}{start}"));
             }
             _ => {}
@@ -92,7 +106,6 @@ pub(super) fn step(g: &mut Game) {
 pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     let r = &ROUTES[0];
     let s = &r.stops[0];
-    let dest = &r.stops[1];
     let mut queue = 0;
     let mut entries: Vec<_> = roster(g).collect();
     entries.sort_unstable();
@@ -116,27 +129,18 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 )
             }
             WALK_HOME => {
-                let wait = age.saturating_sub(APPROACH);
-                let elapsed = if r.arrivals(0, start + APPROACH)[0] > walk_time(r) {
-                    wait
+                let elapsed = age.saturating_sub(walk_start(r, start));
+                let walk = walk_time(r);
+                if elapsed >= walk {
+                    home(r, elapsed - walk)
                 } else {
-                    wait.saturating_sub(walk_time(r))
-                };
-                let u = (elapsed as f32 / walk_time(r) as f32).min(1.);
-                (
-                    Pos::new(
-                        s.p.x + (dest.p.x - s.p.x) * u,
-                        0.,
-                        s.p.z + (dest.p.z - s.p.z) * u,
-                    ),
-                    s.yaw,
-                    u < 1.,
-                )
+                    let (p, yaw) = r.curb(0, r.distance(0) * elapsed as f32 / walk as f32);
+                    (p, yaw, true)
+                }
             }
             n if n <= ALIGHT => {
                 let arrival = (ALIGHT - n) as u64;
-                let d = (age.saturating_sub(arrival) as f32 / 20.).min(8.);
-                (offset(dest.p, dest.yaw, 0., d), dest.yaw, d < 8.)
+                home(r, age.saturating_sub(arrival))
             }
             n if n >= 0 => {
                 if let Some(c) = r.call(n as usize, g.tick) {

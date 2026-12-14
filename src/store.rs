@@ -18,7 +18,8 @@ const LEGACY: &[u8; 4] = b"GTT\x01";
 const V2: &[u8; 4] = b"GTT\x02";
 const V3: &[u8; 4] = b"GTT\x03";
 const V4: &[u8; 4] = b"GTT\x04";
-const MAGIC: &[u8; 4] = b"GTT\x05";
+const V5: &[u8; 4] = b"GTT\x05";
+const MAGIC: &[u8; 4] = b"GTT\x06";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -164,7 +165,10 @@ fn clearance(origin: Pos, yaw: f32) -> Option<Pos> {
         for u in [-w, 0., w] {
             for v in [-l, -0.55 * l, 0., 0.55 * l, l] {
                 let p = Pos::new(x + c * u + s * v, y + 0.6, z - s * u + c * v);
-                if world::solid(p) {
+                // A clear body probe can still hang over the edge of a deck.
+                // Follow the centre's layer across the whole footprint, allowing
+                // for the steepest approach (5 m rise over 18 m of run).
+                if world::solid(p) || (world::drive_height(p.x, p.z, y) - y).abs() > 0.85 {
                     return None;
                 }
             }
@@ -205,9 +209,12 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
     let fleet = std::cell::LazyCell::new(crate::city::cars);
     for (id, car) in game.cars.iter_mut().enumerate() {
         let clear = clearance(car.pos, car.yaw);
-        // V4 already has the current roads. Keep suspension, velocity, route
-        // progress and body pose on clear streets, including the upper deck.
-        if !reseed_routes && clear.is_some_and(|q| q.x == car.pos.x && q.z == car.pos.z) {
+        // V1 has already been rebased; V4 has suspension and route progress.
+        // Keep a supported pose (including normal suspension travel) but not
+        // a car floating above or buried in a regraded street at the same X/Z.
+        let supported =
+            |q: Pos| q.x == car.pos.x && q.z == car.pos.z && (q.y - car.pos.y).abs() <= 0.5;
+        if !reseed_routes && clear.is_some_and(supported) {
             if reserved[id] {
                 car.traffic = false;
             }
@@ -226,7 +233,8 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
             .map(|p| (p, car.yaw))
             .or_else(|| fleet.get(id).map(|seed| (seed.pos, seed.yaw)))
             .ok_or_else(|| invalid("no safe vehicle placement for old world"))?;
-        if safe.x != car.pos.x || safe.z != car.pos.z {
+        // A vertical displacement also invalidates the saved wheel contacts.
+        if !supported(safe) {
             *car = crate::model::Car {
                 pos: safe,
                 yaw,
@@ -238,7 +246,7 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
         }
     }
     let rehome = |p: &mut Pos| *p = world::relocate(*p, game.tick);
-    for p in &mut game.players {
+    for (seat, p) in game.players.iter_mut().enumerate() {
         if let Some(home) = &mut p.home {
             rehome(home);
         }
@@ -249,7 +257,10 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
             let car = &game.cars[id];
             p.pos = car.pos;
             p.yaw = car.yaw;
-        } else if p.train.is_none() {
+        } else if p.train.is_none()
+            && !game.changes.contains_key(&format!("places:{seat}:jade"))
+            && !game.changes.contains_key(&format!("service/ferry/{seat}"))
+        {
             rehome(&mut p.pos);
         }
     }
@@ -261,7 +272,11 @@ fn decode(bytes: &[u8]) -> io::Result<Game> {
     let old_map = bytes.starts_with(V2) || bytes.starts_with(V3);
     if bytes.len() < MAGIC.len() + 8
         || bytes.len() > MAX_BYTES
-        || !(legacy || old_map || bytes.starts_with(V4) || bytes.starts_with(MAGIC))
+        || !(legacy
+            || old_map
+            || bytes.starts_with(V4)
+            || bytes.starts_with(V5)
+            || bytes.starts_with(MAGIC))
     {
         return Err(invalid("invalid or incompatible GTT checkpoint"));
     }
@@ -349,13 +364,13 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     .map_err(io::Error::other)?;
     tx.execute(
         "INSERT OR IGNORE INTO gtt_before_migration(version,data)
-        SELECT CASE substr(data,1,4) WHEN ?1 THEN 1 WHEN ?2 THEN 2 WHEN ?3 THEN 3 ELSE 4 END,data
-        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) IN (?1,?2,?3,?4)",
+        SELECT CASE substr(data,1,4) WHEN ?1 THEN 1 WHEN ?2 THEN 2 WHEN ?3 THEN 3 WHEN ?4 THEN 4 ELSE 5 END,data
+        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) IN (?1,?2,?3,?4,?5)",
         [
             LEGACY.as_slice(),
             V2.as_slice(),
             V3.as_slice(),
-            V4.as_slice(),
+            V4.as_slice(), V5.as_slice(),
         ],
     )
     .map_err(io::Error::other)?;
@@ -363,14 +378,14 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let changed = tx
         .execute(
             "INSERT INTO gtt_checkpoint(slot,data) VALUES(1,?1)
-        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3,?4,?5,?6)",
+        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3,?4,?5,?6,?7)",
             rusqlite::params![
                 bytes,
                 MAGIC.as_slice(),
                 LEGACY.as_slice(),
                 V2.as_slice(),
                 V3.as_slice(),
-                V4.as_slice()
+                V4.as_slice(), V5.as_slice()
             ],
         )
         .map_err(io::Error::other)?;
@@ -392,7 +407,7 @@ pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
     if to.try_exists()? {
         let mut magic = [0; 4];
         File::open(to)?.read_exact(&mut magic)?;
-        if ![MAGIC, LEGACY, V2, V3, V4].contains(&&magic) {
+        if ![MAGIC, LEGACY, V2, V3, V4, V5].contains(&&magic) {
             return Err(invalid("not a GTT backup destination"));
         }
     }
@@ -853,7 +868,146 @@ mod tests {
     }
 
     #[test]
-    fn v5_retains_rider_offset_and_dynamics() {
+    fn legacy_clearance_rejects_a_body_straddling_the_freight_deck_edge() {
+        // The rail falls between the centre and first forward body probes.
+        // All probes miss the rail, but the front wheels have no deck.
+        let edge = Pos::new(4680., 5.8, 105.4);
+        let safe = clearance(edge, 0.).unwrap();
+        assert!(safe.dist(edge) > 0.);
+        assert_eq!(clearance(safe, 0.), Some(safe));
+    }
+
+    #[test]
+    fn v4_retains_supported_regional_layers_and_suspension() {
+        let mut old = sold();
+        let east = std::f32::consts::FRAC_PI_2;
+        // Both levels of Quay bypass, Stonecut bore and summit, Harbor deck.
+        old.cars = [
+            (Pos::new(4680., 0.03, 100.), 0.),
+            (Pos::new(4680., 5.78, 100.), east),
+            (Pos::new(4708., 0.02, 390.), east),
+            (Pos::new(4708., 7.18, 414.), east),
+            (Pos::new(4880., 6.01, 240.), 0.),
+        ]
+        .into_iter()
+        .map(|(pos, yaw)| Car {
+            pos,
+            yaw,
+            speed: 9.,
+            suspension: [0.02; 4],
+            ..Default::default()
+        })
+        .collect();
+        let mut bytes = V4.to_vec();
+        serde_json::to_writer(&mut bytes, &old).unwrap();
+        bytes.extend_from_slice(&checksum(&bytes));
+        let game = decode(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&game.cars).unwrap(),
+            serde_json::to_value(&old.cars).unwrap()
+        );
+    }
+
+    #[test]
+    fn v4_recovers_regraded_and_flooded_cars_with_their_drivers() {
+        let Temp(ref dir) = Temp::new();
+        let mut old = sold();
+        old.cars.clear();
+        for (id, pos) in [Pos::new(4680., 3., 100.), Pos::new(4750., 0., 240.)]
+            .into_iter()
+            .enumerate()
+        {
+            old.cars.push(Car {
+                pos,
+                color: 100 + id as u32,
+                speed: 12.,
+                vertical: -2.,
+                suspension: [0.1; 4],
+                traffic: true,
+                ..Default::default()
+            });
+            old.players.push(Player {
+                car: Some(id),
+                pos,
+                home: Some(world::spawn()),
+                ..Default::default()
+            });
+        }
+        let mut bytes = V4.to_vec();
+        serde_json::to_writer(&mut bytes, &old).unwrap();
+        bytes.extend_from_slice(&checksum(&bytes));
+        commit(dir, &bytes).unwrap();
+        let game = load(dir).unwrap().unwrap();
+        assert_eq!(read_checkpoint(dir).unwrap().unwrap(), bytes);
+        assert_eq!(game.players[0].owned, [0]);
+        assert_eq!(game.cars.len(), 2);
+        // A stale height below the span must not lift the driver onto the deck.
+        assert_eq!(game.cars[0].pos, Pos::new(4680., 0., 100.));
+        assert!(game.cars[1].pos.dist(old.cars[1].pos) > 0.);
+        for (id, car) in game.cars.iter().enumerate() {
+            assert_eq!(clearance(car.pos, car.yaw), Some(car.pos));
+            assert_eq!(car.color, old.cars[id].color);
+            assert!(!car.traffic);
+            assert_eq!((car.speed, car.vertical, car.suspension), (0., 0., [0.; 4]));
+            let driver = &game.players[id + 1];
+            assert_eq!(driver.car, Some(id));
+            assert_eq!((driver.pos, driver.yaw), (car.pos, car.yaw));
+            assert_eq!(driver.home, Some(world::spawn()));
+        }
+        save(dir, &game).unwrap();
+        assert_eq!(
+            encode(&load(dir).unwrap().unwrap()).unwrap(),
+            encode(&game).unwrap()
+        );
+    }
+
+    #[test]
+    fn v5_regrades_parked_cars_and_preserves_public_service_riders() {
+        let Temp(ref dir) = Temp::new();
+        let mut old = crate::fresh(2);
+        old.players[0].pos = Pos::new(25., 0., 87.6);
+        old.players[1].pos = crate::ferry::landing();
+        let board = crate::model::Input {
+            action: 'e',
+            ..Default::default()
+        };
+        crate::advance(&mut old, &[board, board]);
+        for _ in 0..400 {
+            crate::advance(&mut old, &[]);
+        }
+        assert!(
+            old.changes.contains_key("places:0:jade")
+                && old.changes.contains_key("service/ferry/1")
+        );
+        old.cars = vec![Car {
+            pos: Pos::new(4680., 8., 100.),
+            yaw: std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        }];
+        let mut bytes = V5.to_vec();
+        serde_json::to_writer(&mut bytes, &old).unwrap();
+        bytes.extend_from_slice(&checksum(&bytes));
+        commit(dir, &bytes).unwrap();
+        let upgraded = load(dir).unwrap().unwrap();
+        assert_eq!(upgraded.cars[0].pos.y, 5.8);
+        for i in 0..2 {
+            assert_eq!(old.players[i].pos, upgraded.players[i].pos);
+        }
+        assert_eq!(upgraded.changes, old.changes);
+        save(dir, &upgraded).unwrap();
+        let archive: Vec<u8> = rusqlite::Connection::open(dir.join(DB))
+            .unwrap()
+            .query_row(
+                "SELECT data FROM gtt_before_migration WHERE version=5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archive, bytes);
+    }
+
+    #[test]
+    fn v6_retains_rider_offset_and_dynamics() {
         let mut game = sold();
         game.cars[0] = Car {
             pitch: 0.25,
@@ -867,7 +1021,7 @@ mod tests {
             ..Car::default()
         };
         let bytes = encode(&game).unwrap();
-        assert!(bytes.starts_with(b"GTT\x05"));
+        assert!(bytes.starts_with(b"GTT\x06"));
         assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
         game.cars[0].suspension[3] = f32::INFINITY;
         assert!(encode(&game).is_err());

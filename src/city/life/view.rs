@@ -267,25 +267,24 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             if g.tick % 30 < 15 { GOLD } else { IRON },
         );
     }
-    if (420..600).contains(&env::minutes(g.tick)) {
-        let n = g.tick % 450;
-        if n < 210 {
-            let p = ground(11., 19. + n as f32 * 0.2);
-            bike(out, p, 0.);
-            draw_person(
-                out,
-                p,
-                Walker {
-                    x: p.x,
-                    z: p.z,
-                    yaw: 0.,
-                    walking: false,
-                },
-                68,
-                g.tick,
-                true,
-                true,
-            );
-        }
+    if pickup(g, ground(PICKUP.0, PICKUP.1)) {
+        add(PICKUP.0, PICKUP.1, 1.7, 0.18, 0.6, 0.57, GOLD);
+    }
+    if let Some((p, yaw)) = cyclist(g) {
+        bike(out, p, yaw);
+        draw_person(
+            out,
+            p,
+            Walker {
+                x: p.x,
+                z: p.z,
+                yaw,
+                walking: false,
+            },
+            68,
+            g.tick,
+            true,
+            true,
+        );
     }
 }

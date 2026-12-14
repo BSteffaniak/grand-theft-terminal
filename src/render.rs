@@ -651,6 +651,24 @@ mod tests {
         }
         // The country control crosses a real road. Neither a warm curb nor
         // a tactile pad may leak out of the city tile cache.
+        let mut rural_samples = 0;
+        for x in -1200..-1160 {
+            for z in 1480..1520 {
+                let (x, z) = (x as f32, z as f32);
+                let face = world::urban::ground(x, z);
+                if matches!(
+                    face.usage,
+                    world::urban::Use::Road | world::urban::Use::Shoulder
+                ) {
+                    assert_eq!(
+                        horizon::material(x, z, world::height(x, z), 0.),
+                        face.material.color(x, z)
+                    );
+                    rural_samples += 1;
+                }
+            }
+        }
+        assert!(rural_samples > 0);
         let tile = ground(-30, 37);
         let mut shoulder = false;
         for tri in tile.triangles() {

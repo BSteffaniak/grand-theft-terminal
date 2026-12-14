@@ -1225,6 +1225,63 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_split_during_two_moving_services() -> io::Result<()> {
+        let root = env::temp_dir().join(format!(
+            "gtt-services-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let secret = identity(&root.join("split.id"))?;
+        let other = identity(&root.join("observer.id"))?;
+        server_config(&root)?;
+        let cert = fs::read(root.join("server.der"))?;
+        let mut game = crate::fresh(0);
+        assert_eq!(assign(&mut game, &digest(&secret), 2, 3), Some(vec![0, 1]));
+        game.players[0].pos = Pos::new(25., crate::world::height(25., 87.6), 87.6);
+        game.players[1].pos = crate::ferry::landing();
+        let board = Input {
+            action: 'e',
+            ..Default::default()
+        };
+        crate::advance(&mut game, &[board, board]);
+        for _ in 0..330 {
+            crate::advance(&mut game, &[]);
+        }
+        let tickets = ["places:0:jade", "service/ferry/1"].map(|key| game.changes[key]);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let dir = root.clone();
+        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 3));
+        let result = (|| -> io::Result<_> {
+            let join = |n, id| Remote::join(&addr, n, "test".into(), cert.clone(), id);
+            let (split, before, _) = join(2, secret)?;
+            drop(split);
+            let (_observer, public, _) = join(1, other)?;
+            let (_replacement, after, seats) = join(2, secret)?;
+            Ok((before, public, after, seats))
+        })();
+        fs::write(root.join("STOP"), [])?;
+        host.join().unwrap()?;
+        let (before, public, after, seats) = result?;
+        assert_eq!(seats, [0, 1]);
+        assert!(!public.changes.contains_key("places:0:jade"));
+        for view in [&before, &public, &after] {
+            assert_eq!(view.changes["service/bus/0/load"], 1);
+            assert_eq!(view.changes["service/ferry/1"], tickets[1]);
+        }
+        assert_eq!(after.players.len(), 3);
+        assert_eq!(after.changes["places:0:jade"], tickets[0]);
+        for seat in seats {
+            assert_ne!(after.players[seat].pos, before.players[seat].pos);
+        }
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn pinned_loopback_split_and_restart() -> io::Result<()> {
         let root = env::temp_dir().join(format!(
             "gtt-net-{}-{}",

@@ -3,6 +3,8 @@
 use super::{Pos, smooth};
 use crate::model::Block;
 
+mod bank;
+
 const LEVEL: f32 = -0.32;
 const AXIS: f32 = 240.;
 // Head creek, mill canal, turning basin and open estuary. The former mill
@@ -47,7 +49,9 @@ pub(super) fn bed(x: f32, z: f32, natural: f32) -> f32 {
     let bench = smooth((x - 4400.) / 60.) * smooth((z - 40.) / 12.) * smooth((500. - z) / 60.);
     let d = inset(x, z).max(0.);
     // Four metres of wading shelf before the dredged channel.
-    natural * (1. - bench) - 0.15 * d.min(4.) - 3.4 * smooth((d - 4.) / 4.)
+    let shelf = bank::shelf(x);
+    let drop = shelf * d.min(4.);
+    natural * (1. - bench) - drop - (4. - 4. * shelf) * smooth((d - 4.) / 4.)
 }
 
 pub(super) fn deep(x: f32, z: f32) -> bool {
@@ -65,7 +69,7 @@ const PIERS: [(f32, f32, f32, f32); 3] = [
     (4940., 290., 8., 26.),
 ];
 
-pub(super) fn pier(x: f32, z: f32) -> bool {
+fn pier(x: f32, z: f32) -> bool {
     x >= 4734.
         && (262.0..=290.).contains(&z)
         && PIERS
@@ -73,7 +77,19 @@ pub(super) fn pier(x: f32, z: f32) -> bool {
             .any(|&(cx, bank, w, d)| (x - cx).abs() <= w * 0.5 && (bank - d..=bank).contains(&z))
 }
 
+pub(super) fn landing(x: f32, z: f32) -> Option<f32> {
+    if pier(x, z) {
+        Some(0.)
+    } else {
+        bank::tread(x, z)
+    }
+}
+
 pub(in crate::world) fn stranded(p: Pos) -> Option<Pos> {
+    // An idle pre-fence checkpoint must not leave a walker locked inside.
+    if p.y == 0. && (4700.4..=4766.6).contains(&p.x) && (135.4..=194.6).contains(&p.z) {
+        return Some(Pos::new(p.x, 0., 196.));
+    }
     if p.y > 0. || pier(p.x, p.z) {
         return None;
     }
@@ -95,7 +111,7 @@ pub(in crate::world) fn rescue(p: Pos) -> Option<Pos> {
     let sign = if p.z < AXIS { -1. } else { 1. };
     // Stay on the shelf, away from the warehouse and quay fittings.
     let z = AXIS + sign * (width(x)? - 1.);
-    let y = if pier(x, z) { 0. } else { super::height(x, z) };
+    let y = landing(x, z).unwrap_or_else(|| super::height(x, z));
     Some(Pos::new(x, y, z))
 }
 
@@ -245,7 +261,13 @@ struct Fixture {
     h: f32,
     color: u32,
 }
-const QUAY: [Fixture; 6] = [
+const QUAY: [Fixture; 10] = [
+    // Closed customs fence. Public circulation passes south of the cranes
+    // or along the separate 4772 ferry walk, never across the gantry rails.
+    Fixture::fence(4701., 165., 0.4, 58.),
+    Fixture::fence(4766., 165., 0.4, 58.),
+    Fixture::fence(4733.5, 194., 65., 0.4),
+    Fixture::fence(4733.5, 136., 65., 0.4),
     Fixture {
         x: 4730.,
         z: 164.,
@@ -305,15 +327,25 @@ pub(super) fn fixture(x: f32, z: f32, pad: f32) -> Option<f32> {
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    bank::emit(eye, out);
     for (a, b, w) in REACHES {
         if (eye.x - eye.x.clamp(a, b)).hypot(eye.z - AXIS) > 1250. {
             continue;
         }
         let mut x = a;
         while x < b {
-            let end = (x + 16.).min(b);
+            // Split exactly at the two bridge fascias, not on a tile midpoint.
+            let mut end = (x + 16.).min(b);
+            let mut shade = false;
+            for span in [SPANS[1], SPANS[2]] {
+                for edge in [span.x - span.half_width, span.x + span.half_width] {
+                    if edge > x {
+                        end = end.min(edge);
+                    }
+                }
+                shade |= x >= span.x - span.half_width && x < span.x + span.half_width;
+            }
             let mid = (x + end) * 0.5;
-            let shade = (mid - 4544.).abs() <= 8. || (mid - 4880.).abs() <= 8.;
             out.push(Block::new(
                 Pos::new(mid, LEVEL - 0.05, AXIS),
                 end - x,
@@ -332,7 +364,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
                         0xb6ab91,
                     ));
                     out.push(Block::new(
-                        Pos::new(mid, -0.29, edge - sign * 2.),
+                        Pos::new(mid, LEVEL + 0.01, edge - sign * 4.),
                         end - x,
                         0.04,
                         0.28,
@@ -370,6 +402,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         return;
     }
     draw_roads(eye, out);
+    bank::yard(out);
     for f in &QUAY {
         out.push(Block::new(
             Pos::new(f.x, f.h * 0.5, f.z),

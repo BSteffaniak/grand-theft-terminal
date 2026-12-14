@@ -612,7 +612,12 @@ pub(super) fn map(
         for q in buses::atlas::vehicles(g) {
             mark(q, 'B', GOLD);
         }
-        mark(ferry::landing(), 'P', COAST);
+        for (name, gate) in piers(g.tick) {
+            mark(gate, if name == "West Pier" { 'R' } else { 'P' }, COAST);
+        }
+        if diverted(g.tick) {
+            mark(ferry::landing(), '!', ROSE);
+        }
         for q in ferry::fleet(g.tick) {
             mark(q, 'F', RIDGE);
         }
@@ -706,6 +711,52 @@ impl Plate {
     }
 }
 
+pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
+    if scale > 10 {
+        return "Zoom to 10m/col or closer for layer detail".into();
+    }
+    let ground = world::height(p.x, p.z);
+    let deck = world::drive_height(p.x, p.z, f32::MAX);
+    if deck > ground + 0.2 {
+        let position = if (p.y - deck).abs() < 0.2 {
+            "On deck"
+        } else if p.y < deck {
+            "Below deck"
+        } else {
+            "Above deck"
+        };
+        format!(
+            "{position} · feet {:+.1}m · ╬ deck {deck:+.1}m · ground {ground:+.1}m",
+            p.y
+        )
+    } else {
+        let use_name = match urban::ground(p.x, p.z).usage {
+            Use::BackCourt | Use::Garden => "× private yard",
+            Use::Park => "♣ park",
+            Use::Quay => "# quay",
+            Use::Works => "! works",
+            Use::ChannelBed if surface(p.x, p.z, Layer::Ground).is_some_and(|i| i.ch == '#') => {
+                "# pier"
+            }
+            Use::ChannelBed => "≈ canal",
+            Use::RailCut => "rail cut",
+            Use::Road => "road",
+            Use::Crossing => "░ crossing",
+            Use::Sidewalk
+            | Use::Forecourt
+            | Use::Passage
+            | Use::Approach
+            | Use::Drop
+            | Use::Campus => "· paving",
+            _ => "Ground",
+        };
+        format!(
+            "{use_name} · feet {:+.1}m · ground {ground:+.1}m · × yard ♣ park ≈ canal # pier ! works ∩ mouth",
+            p.y
+        )
+    }
+}
+
 fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
     let y = world::height(x, z);
     let deck = world::drive_height(x, z, f32::MAX);
@@ -795,6 +846,78 @@ fn crossing_open(g: &Game) -> bool {
     g.changes
         .get("service/street/walk")
         .is_some_and(|t| (46..=255).contains(t))
+        && !g
+            .changes
+            .get("service/street/cab")
+            .is_some_and(|t| (142..=235).contains(t))
+}
+
+// Read the published berth from the fleet at the call boundary, not from a
+// moving boat. Like ferry::prompt, switch to the upcoming call at ramp close.
+fn diverted(tick: u64) -> bool {
+    let start = tick - tick % ferry::LEG;
+    let call = if tick - start < 8 * 30 {
+        start
+    } else {
+        start + ferry::LEG
+    };
+    !ferry::fleet(call).any(|p| (p.x - ferry::landing().x).abs() < 0.1)
+}
+
+fn piers(tick: u64) -> [(&'static str, Pos); 3] {
+    [
+        if diverted(tick) {
+            ("West Pier", Pos::new(4736., 0., 263.))
+        } else {
+            ("Basin Steps", ferry::landing())
+        },
+        ("Crane Quay", ferry::crane_quay()),
+        ("Estuary", Pos::new(4940., 0., 265.)),
+    ]
+}
+
+// At a leg boundary every launch is moored. Follow the same launch one
+// leg ahead for its destination, including advertised relief sailings.
+fn ferry_board(g: &Game, id: usize) -> (Option<Pos>, String) {
+    let p = g.players[id].pos;
+    let (name, gate) = piers(g.tick)
+        .into_iter()
+        .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+        .unwrap();
+    let mut board = ferry::prompt(g, id).unwrap_or_else(|| format!("Ferry · {name}"));
+    let next = g.tick - g.tick % ferry::LEG + ferry::LEG;
+    for t in [next, next + ferry::LEG] {
+        let (pier, stop) = piers(t)
+            .into_iter()
+            .min_by(|a, b| a.1.dist(gate).total_cmp(&b.1.dist(gate)))
+            .unwrap();
+        let Some(boat) = ferry::fleet(t).position(|q| (q.x - stop.x).abs() < 0.1) else {
+            continue;
+        };
+        let arrival = t + ferry::LEG;
+        let Some(dest) = ferry::fleet(arrival).nth(boat) else {
+            continue;
+        };
+        if let Some((to, _)) = piers(arrival)
+            .into_iter()
+            .find(|(_, q)| (q.x - dest.x).abs() < 0.1)
+        {
+            board += &format!(" · {pier} {}s → {to}", (t - g.tick).div_ceil(30));
+        }
+    }
+    (Some(gate), board)
+}
+
+pub(super) fn onboard(g: &Game, id: usize) -> Option<(Guide, String)> {
+    if let Some(board) = buses::atlas::onboard(g, id) {
+        Some((Guide::Bus, board))
+    } else if g.players[id].train.is_some() {
+        Some((Guide::Rail, transit::prompt(g, id)?))
+    } else if g.changes.contains_key(&format!("service/ferry/{id}")) {
+        Some((Guide::Ferry, ferry::prompt(g, id)?))
+    } else {
+        None
+    }
 }
 
 fn incident(g: &Game) -> Option<Pos> {
@@ -807,7 +930,7 @@ fn incident(g: &Game) -> Option<Pos> {
 
 // The boarding zone extends 12 m on either side of the centre line. Infer
 // orientation from adjacent stations, including the two lines at Switchback.
-fn platform(p: Pos) -> (&'static str, Pos) {
+fn platform(p: Pos) -> (&'static str, Pos, Pos) {
     let stations: Vec<_> = transit::stations().collect();
     stations
         .iter()
@@ -825,11 +948,56 @@ fn platform(p: Pos) -> (&'static str, Pos) {
                     exit.z += side * 8.;
                 }
                 exit.y = world::height(exit.x, exit.z);
-                (name, exit)
+                (name, exit, q)
             })
         })
         .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
         .expect("rail stations")
+}
+
+// Ask the fleet for actual calls at the next two slot boundaries. The
+// direction comes from the next station, not the train's yaw on a curve.
+fn rail_board(g: &Game, id: usize) -> (Option<Pos>, String) {
+    let (name, gate, station) = platform(g.players[id].pos);
+    let mut board = transit::prompt(g, id).unwrap_or_else(|| format!("Rail · {name}"));
+    let first = g.tick - g.tick % transit::LEG + transit::LEG;
+    let vertical = gate.x != station.x;
+    let mut announced = false;
+    for t in [first, first + transit::LEG] {
+        for train in 0..transit::TRAIN_COUNT {
+            let here = transit::train_pos(t, train);
+            if here.dist(station) > 8. {
+                continue;
+            }
+            let next = transit::train_pos(t + transit::LEG, train);
+            let along = if vertical {
+                next.z - here.z
+            } else {
+                next.x - here.x
+            };
+            let side = if vertical {
+                station.x - gate.x
+            } else {
+                gate.z - station.z
+            };
+            if along.abs() < 100. || (here.dist(station) > 0.5 && along * side < 0.) {
+                continue;
+            }
+            let dir = match (vertical, along > 0.) {
+                (true, true) => "North",
+                (true, false) => "South",
+                (false, true) => "East",
+                (false, false) => "West",
+            };
+            if !announced {
+                board += &format!(" · {dir} arrivals");
+                announced = true;
+            }
+            board += &format!(" {}s", (t - g.tick).div_ceil(30));
+            break;
+        }
+    }
+    (Some(gate), board)
 }
 
 // Replay short segments with the same support and obstruction tests as input.
@@ -977,67 +1145,78 @@ pub(super) fn journey(
 ) -> Option<Journey> {
     let p = g.players[id].pos;
     let closed = incident(g);
-    let (target, mut board) = match v.guide {
-        Guide::Off => return None,
-        Guide::Bus => (
-            Some(buses::atlas::stop(p)),
-            buses::atlas::onboard(g, id).unwrap_or_else(|| buses::board(g.tick, p)),
-        ),
-        Guide::Rail => {
-            let (name, q) = platform(p);
-            (
-                Some(q),
-                transit::prompt(g, id).unwrap_or_else(|| {
-                    format!("Rail · {name} platform · opposite side for reverse service")
-                }),
-            )
-        }
-        Guide::Ferry => (
-            Some(ferry::landing()),
-            ferry::prompt(g, id).unwrap_or_else(|| "Ferry · pier entrance".into()),
-        ),
-        Guide::Walk => (
-            site.map(|s| s.1),
-            site.map_or("Select site or job", |s| s.0).into(),
-        ),
-        Guide::Changes => {
-            let mut text = if closed.is_some() {
-                "Meridian incident · use west side".to_string()
-            } else {
-                "Meridian clear".into()
-            };
-            text += if crossing_open(g) {
-                " · Jade WALK"
-            } else {
-                " · Jade wait"
-            };
-            for cue in [
-                crate::city::street_prompt(g, id),
-                crate::districts::prompt(g, id),
-                ferry::prompt(g, id),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                text += &format!(" · {cue}");
+    let riding = onboard(g, id);
+    let ride_panel = riding
+        .as_ref()
+        .filter(|(mode, _)| v.guide == Guide::Off || v.guide == *mode);
+    let (target, mut board) = if let Some((_, text)) = ride_panel {
+        (None, text.clone())
+    } else {
+        match v.guide {
+            Guide::Off => return None,
+            Guide::Bus => (Some(buses::atlas::stop(p)), buses::board(g.tick, p)),
+            Guide::Rail => rail_board(g, id),
+            Guide::Ferry => ferry_board(g, id),
+            Guide::Walk => (
+                site.map(|s| s.1),
+                site.map_or("Select site or job", |s| s.0).into(),
+            ),
+            Guide::Changes => {
+                let mut text = if closed.is_some() {
+                    "Meridian incident · use west side".to_string()
+                } else {
+                    "Meridian clear".into()
+                };
+                text += if crossing_open(g) {
+                    " · Jade WALK"
+                } else {
+                    " · Jade wait"
+                };
+                if diverted(g.tick) {
+                    text += " · Basin Steps closed → West Pier";
+                }
+                for cue in [
+                    crate::city::street_prompt(g, id),
+                    crate::districts::prompt(g, id),
+                    ferry::prompt(g, id),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    text += &format!(" · {cue}");
+                }
+                (closed, text)
             }
-            (closed, text)
         }
     };
     let mut path = vec![];
     let mode = if v.stairs { "Walk" } else { "Step-free" };
-    let hint = if let Some(q) = target {
+    let hint = if let Some((mode, _)) = ride_panel {
+        match mode {
+            Guide::Bus => buses::prompt(g, id).unwrap_or_default(),
+            Guide::Ferry => "Leave at an open ramp · stay aboard for the next pier".into(),
+            _ => "Exit at open doors · R / ] for transfers".into(),
+        }
+    } else if let Some(q) = target {
         let bearing = super::bearing(p, q);
         if v.guide == Guide::Changes {
             format!("Incident {bearing}")
-        } else if buses::atlas::onboard(g, id).is_some()
-            || g.players[id].train.is_some()
-            || g.changes.contains_key(&format!("service/ferry/{id}"))
-        {
+        } else if riding.is_some() {
             "Alight before walking".into()
         } else {
             path = route(p, q, g.tick, !v.stairs, closed);
-            if path.is_empty() {
+            if path.is_empty()
+                && let Some(exit) = urban::street_exit(p)
+                && !closed.is_some_and(|c| exit.iter().any(|a| a.dist(c) < 4.))
+            {
+                path = exit;
+                let (next, metres) = directions(p, &path);
+                format!(
+                    "Street exit {} · {:.0}m · onward unverified",
+                    super::bearing(p, next),
+                    metres
+                )
+            } else if path.is_empty() {
                 format!("{mode} unverified · bearing {bearing}")
             } else {
                 let (next, metres) = directions(p, &path);
@@ -1067,7 +1246,7 @@ pub(super) fn journey(
     Some(Journey {
         target,
         path,
-        hint,
+        hint: super::seat_text(&hint, local),
         lines,
     })
 }
@@ -1080,6 +1259,121 @@ mod tests {
     fn upper_deck_and_canal_are_different_plates() {
         assert_eq!(surface(4544., 240., Layer::Deck).unwrap().ch, '╬');
         assert_ne!(surface(4544., 240., Layer::Ground).map(|i| i.ch), Some('╬'));
+    }
+
+    #[test]
+    fn feet_distinguish_both_sides_of_the_same_span() {
+        let mut p = Pos::new(4544., 0., 240.);
+        p.y = world::height(p.x, p.z);
+        assert!(layer_readout(p, 2).starts_with("Below deck"));
+        p.y = world::drive_height(p.x, p.z, f32::MAX);
+        assert!(layer_readout(p, 2).starts_with("On deck"));
+        assert!(layer_readout(p, 20).starts_with("Zoom"));
+    }
+
+    fn interact() -> crate::model::Input {
+        crate::model::Input {
+            action: 'e',
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn opposite_ridge_platforms_predict_the_next_two_real_calls() {
+        let mut g = crate::fresh(2);
+        g.tick = 0;
+        for (id, side, direction) in [(0, 1., "East"), (1, -1., "West")] {
+            g.players[id].pos = Pos::new(0., 0., side * 6.);
+            let (target, board) = rail_board(&g, id);
+            assert!(
+                board.contains(&format!("{direction} arrivals 60s 120s")),
+                "{board}"
+            );
+            g.players[id].pos = target.unwrap();
+            assert!(transit::prompt(&g, id).unwrap().contains("E board"));
+            assert!(transit::ride(&mut g, id, interact()));
+            let trip = journey(&g, id, id, Default::default(), None, 48, 17).unwrap();
+            assert!(
+                trip.lines
+                    .join(" ")
+                    .contains(if id == 0 { "E exit" } else { "Enter exit" })
+            );
+            assert!(trip.target.is_none() && trip.path.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_riders_keep_their_own_bell_and_alight_prompts_after_reload() {
+        let mut g = crate::fresh(2);
+        g.tick = 0;
+        let bay = buses::atlas::stops(0).next().unwrap().0;
+        for id in 0..2 {
+            g.players[id].pos = bay;
+            assert!(buses::ride(&mut g, id, interact()));
+            assert!(onboard(&g, id).is_some());
+        }
+        g.tick = 151;
+        assert!(buses::ride(&mut g, 1, interact()));
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let board = |g: &Game, id| {
+            let j = journey(g, id, id, Default::default(), None, 42, 14).unwrap();
+            assert!(j.path.is_empty() && j.target.is_none());
+            let text = j.lines.join(" ");
+            let (a, b) = super::super::rider_rows(&text, 42);
+            assert!(a.chars().count() < 42 && !b.is_empty());
+            assert_eq!(format!("{a} {b}"), text);
+            text
+        };
+        assert!(board(&loaded, 0).contains("E request"));
+        let requested = board(&loaded, 1);
+        assert!(requested.contains("Requested") && requested.contains("Enter at stop"));
+        assert!(requested.contains("/12") && requested.contains('+'));
+        loaded.tick = 930;
+        assert!(board(&loaded, 1).contains("Enter leave"));
+        assert!(buses::ride(&mut loaded, 1, interact()));
+        assert!(onboard(&loaded, 1).is_none());
+        assert!(onboard(&loaded, 0).is_some());
+    }
+
+    #[test]
+    fn ferry_diversion_and_restoration_track_real_gates_after_reload() {
+        let mut g = crate::fresh(1);
+        g.tick = 6 * ferry::LEG + 240;
+        g.players[0].pos = ferry::landing();
+        let (target, board) = ferry_board(&g, 0);
+        assert!(
+            board.contains("West Pier") && board.contains("Basin Steps"),
+            "{board}"
+        );
+        let west = target.unwrap();
+        assert!(west.x < ferry::landing().x);
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        loaded.tick = 7 * ferry::LEG;
+        assert_eq!(ferry_board(&loaded, 0).0, Some(west));
+        loaded.players[0].pos = west;
+        assert!(ferry::prompt(&loaded, 0).unwrap().contains("E board"));
+        assert!(ferry::ride(&mut loaded, 0, interact()));
+        assert_eq!(onboard(&loaded, 0).unwrap().0, Guide::Ferry);
+        loaded.tick = 8 * ferry::LEG;
+        assert!(ferry::ride(&mut loaded, 0, interact()));
+        assert_eq!(ferry_board(&loaded, 0).0, Some(ferry::crane_quay()));
+        loaded.players[0].pos = ferry::landing();
+        assert_eq!(ferry_board(&loaded, 0).0, Some(ferry::landing()));
+    }
+
+    #[test]
+    fn turning_taxi_suppresses_walk_on_both_street_and_map() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = Pos::new(6.6, 0., 72.);
+        g.changes.insert("service/street/walk".into(), 120);
+        for (turn, open) in [(141, true), (142, false), (235, false), (236, true)] {
+            g.changes.insert("service/street/cab".into(), turn);
+            assert_eq!(crossing_open(&g), open);
+            assert_eq!(
+                crate::city::street_prompt(&g, 0).unwrap().contains("WALK"),
+                open
+            );
+        }
     }
 
     #[test]

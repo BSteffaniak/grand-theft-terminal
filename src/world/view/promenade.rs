@@ -1,0 +1,109 @@
+//! Close finishes for the First Rise fixtures in city/life/view.rs. Keep the
+//! interactive bodies, occupancy, bay colours and payment state in that pass.
+#[cfg(test)]
+mod tests;
+use super::*;
+
+const IRON: u32 = 0x344851;
+const LIGHT: u32 = 0xffde91;
+const SLOT: u32 = 0x172635;
+
+pub(super) fn armrests(anchor: Pos, range: f32, out: &mut Vec<Block>) {
+    if range >= 24. {
+        return;
+    }
+    // The seat faces -X. Leave the centre open for sitting and standing up.
+    for dz in [-1., 1.] {
+        let z = anchor.z + dz;
+        out.push(Block::new(
+            Pos::new(anchor.x - 0.44, anchor.y + 0.69, z),
+            0.58,
+            0.07,
+            0.08,
+            IRON,
+        ));
+        out.push(Block::new(
+            Pos::new(anchor.x - 0.63, anchor.y + 0.57, z),
+            0.07,
+            0.21,
+            0.08,
+            IRON,
+        ));
+    }
+}
+
+pub(super) fn bin(top: Pos, out: &mut Vec<Block>) {
+    out.push(Block::new(top, 1., 0.07, 1., IRON).shaped(Shape::Drum));
+    let opening = Pos::new(top.x, top.y + 0.04, top.z);
+    out.push(Block::new(opening, 0.62, 0.02, 0.62, SLOT).shaped(Shape::Drum));
+}
+
+pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
+    // Reject other districts before sampling pavement or the clock.
+    if (eye.x - 8.).abs() > 52. || (eye.z - 47.).abs() > 60. {
+        return;
+    }
+    let near =
+        |x: f32, z: f32, radius: f32| (eye.x - x).powi(2) + (eye.z - z).powi(2) < radius * radius;
+    let mut add = |x, y, z, w, h, d, color| {
+        out.push(Block::new(Pos::new(x, y, z), w, h, d, color));
+    };
+    let dark = crate::env::light(tick) < 0.5;
+    for z in [26., 44., 62.] {
+        // The city's coloured housings aren't point lights. Place one lens
+        // below each hood, within render.rs's 5 m vertical light cutoff.
+        if dark && near(-6.3, z, 36.) {
+            add(-6.3, height(-6.65, z) + 4.89, z, 0.62, 0.08, 0.26, LIGHT);
+        }
+        if !near(-5.8, z, 18.) {
+            continue;
+        }
+        let y = height(-5.8, z);
+        for offset in [-0.2, 0., 0.2] {
+            add(-5.8, y + 0.045, z + offset, 0.29, 0.012, 0.09, SLOT);
+        }
+        // Narrow asphalt repair from the gutter to the existing access cover.
+        add(-3.34, y + 0.01, z, 4.56, 0.02, 0.48, 0x55585a);
+    }
+    // Slotted cabinet door, drip cap and hydrant bonnet. The tap stays
+    // behind the edge of the red bay; no new uprights in the walking line.
+    if near(-6.7, 54., 22.) {
+        let y = height(-6.7, 54.);
+        add(-6.7, y + 1.22, 54., 0.49, 0.06, 0.88, IRON);
+        for h in [0.26, 0.34, 0.42] {
+            add(-6.48, y + h, 54., 0.035, 0.04, 0.56, SLOT);
+        }
+    }
+    if near(6.65, 56., 22.) {
+        let y = height(6.65, 56.);
+        add(6.65, y + 0.78, 56., 0.34, 0.09, 0.34, BRASS);
+        add(6.65, y + 0.85, 56., 0.12, 0.08, 0.12, IRON);
+        for x in [6.42, 6.88] {
+            add(x, y + 0.52, 56., 0.07, 0.2, 0.2, BRASS);
+        }
+    }
+    if near(-6.7, 33., 18.) {
+        let y = height(-6.7, 33.);
+        // Leave the paid/unpaid housing visible around the coin slot.
+        add(-6.55, y + 1.48, 33., 0.025, 0.04, 0.14, SLOT);
+        add(-6.7, y + 0.1, 33., 0.23, 0.2, 0.23, IRON);
+    }
+    if near(9.4, 29., 22.) {
+        let y = height(9.4, 29.);
+        add(9.38, y + 1.15, 29., 0.6, 0.08, 0.78, 0xbd4938);
+        add(9.155, y + 0.54, 29., 0.04, 0.08, 0.51, SLOT);
+        for h in [0.82, 0.91] {
+            add(9.137, y + h, 29., 0.016, 0.033, 0.39, IRON);
+        }
+    }
+    // Locking heads and a shared foot rail read even when all bikes are out.
+    for (x, z) in [(9.4, 34.), (9.4, 61.), (34., 70.6)] {
+        if near(x, z, 20.) {
+            let y = height(x, z);
+            add(x, y + 0.045, z, 0.17, 0.09, 1.65, IRON);
+            for dz in [-0.73, 0., 0.73] {
+                add(x, y + 0.72, z + dz, 0.18, 0.1, 0.16, BRASS);
+            }
+        }
+    }
+}

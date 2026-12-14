@@ -173,6 +173,27 @@ impl Route {
         self.calls.push(runs);
     }
 
+    // Protect a real Ridge arrival when a walking connection would miss
+    // the doors by at most three seconds. One pulse per direction per LEG.
+    // Never stack extensions beyond the next terminal's recovery budget.
+    fn connection_hold(&self, k: usize, close: u64, late: u64) -> u64 {
+        let Some((_, walk)) = interchange(self.stops[k].p) else {
+            return 0;
+        };
+        let pulse = crate::transit::LEG;
+        // Budget a second at the ramp including the interaction tick.
+        let ready = walk + (close.saturating_sub(walk + 29)).div_ceil(pulse) * pulse;
+        let extra = ready + 30 - close;
+        // Night 4 has a single vehicle and twice the terminal recovery.
+        // Protect up to six seconds on the last connection of the day.
+        let budget = if self.circular { 360 } else { 180 };
+        if extra <= budget / 2 && late + extra <= budget {
+            extra
+        } else {
+            0
+        }
+    }
+
     pub fn schedule(&mut self) {
         if self.quay() {
             return self.shuttle();
@@ -207,15 +228,8 @@ impl Route {
                     cycle * vehicle as u64 / self.fleet as u64
                 };
             let mut late = 0;
-            let mut trip = 0;
             while start < finish {
                 let terminal = k == 0 || (!night && k == legs.len() / 2);
-                // A busy connection holds the doors for an extra three seconds.
-                let hold = if !jade && !terminal && (trip + vehicle + k) % 5 == 0 {
-                    90
-                } else {
-                    0
-                };
                 let recovery: u64 = if jade {
                     0
                 } else if night && terminal {
@@ -226,7 +240,16 @@ impl Route {
                     0
                 };
                 let layover = recovery.saturating_sub(late);
-                let close = start + DWELL + layover + hold;
+                let scheduled = start + DWELL + layover;
+                let residual = late.saturating_sub(recovery);
+                // Keep the Jade legacy clock and don't sacrifice the last run.
+                let hold = if jade {
+                    0
+                } else {
+                    self.connection_hold(k, scheduled, residual)
+                        .min(finish.saturating_sub(scheduled + legs[k] + 1))
+                };
+                let close = scheduled + hold;
                 let end = close + legs[k] - DWELL;
                 let last = end + DWELL >= finish;
                 runs.push(Call {
@@ -243,10 +266,9 @@ impl Route {
                     break;
                 }
                 self.boards[k].push(start);
-                late = late.saturating_sub(recovery) + hold;
+                late = residual + hold;
                 start = end;
                 k = self.next(k);
-                trip += usize::from(k == 0);
             }
             self.calls.push(runs);
         }
@@ -280,6 +302,51 @@ impl Route {
     }
 }
 
+// Walk the two curb axes from the farther Ridge platform (±6m),
+// allowing ten ticks per metre at normal player speed.
+pub(super) fn interchange(p: Pos) -> Option<(f32, u64)> {
+    [0., -480., 480.].into_iter().find_map(|x| {
+        let walk = (p.x - x).abs() + p.z.abs() + 6.;
+        (walk <= 210.).then_some((x, (walk * 10.).ceil() as u64))
+    })
+}
+
+// At the station compare boardable trips *after* the walk, not the
+// closest flag or the next departure from a platform we cannot reach.
+pub(crate) fn from_ridge(tick: u64, x: f32) -> Option<String> {
+    if !matches!(x, -480. | 0. | 480.) {
+        return None;
+    }
+    let mut best = None;
+    for r in ROUTES.iter() {
+        for (k, stop) in r.stops.iter().enumerate() {
+            let Some((station, walk)) = interchange(stop.p) else {
+                continue;
+            };
+            if station != x {
+                continue;
+            }
+            let ready = tick + walk;
+            let arrival = ready + r.arrivals(k, ready)[0];
+            if best.is_none_or(|(time, _, _, _)| arrival < time) {
+                best = Some((arrival, r, k, walk));
+            }
+        }
+    }
+    let (arrival, r, k, walk) = best?;
+    let p = r.stops[k].p;
+    let north = if p.z >= 0. { "N" } else { "S" };
+    let east = if p.x >= x { "E" } else { "W" };
+    Some(format!(
+        "{} → {} · bay {} ~{}m {north}{east} · board in {}s",
+        r.name,
+        r.destination(k),
+        bay(r, k),
+        walk.div_ceil(10),
+        (arrival - tick).div_ceil(30)
+    ))
+}
+
 pub(super) fn nearest(p: Pos) -> (&'static Route, usize) {
     ROUTES
         .iter()
@@ -311,12 +378,26 @@ pub(super) fn times(r: &Route, k: usize, tick: u64) -> String {
     let alternative = if a > 3600 && !r.circular && tick % DAY + a >= NIGHT - 9000 {
         let night = ROUTES.iter().find(|line| line.circular).unwrap();
         let p = r.stops[k].p;
-        let s = night
+        let (j, s) = night
             .stops
             .iter()
-            .min_by(|a, b| a.p.dist(p).total_cmp(&b.p.dist(p)))
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.p.dist(p).total_cmp(&b.p.dist(p)))
             .unwrap();
-        format!(" · walk {:.0}m to Night 4 {}", p.dist(s.p), s.name)
+        let walk = ((p.x - s.p.x).abs() + (p.z - s.p.z).abs()) * 10.;
+        let ready = tick + walk.ceil() as u64;
+        let board = ready + night.arrivals(j, ready)[0];
+        if board < tick + a {
+            format!(
+                " · walk ~{:.0}m to Night 4 {} bay {} · {}s",
+                walk / 10.,
+                s.name,
+                bay(night, j),
+                (board - tick).div_ceil(30)
+            )
+        } else {
+            " · Night 4 missed · walk or bike".into()
+        }
     } else {
         String::new()
     };

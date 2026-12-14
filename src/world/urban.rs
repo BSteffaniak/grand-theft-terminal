@@ -5,8 +5,25 @@ use std::{collections::BTreeMap, sync::LazyLock};
 #[cfg(test)]
 mod audit;
 mod faces;
+mod links;
 pub(crate) mod streets;
 mod walks;
+
+/// Same surveyed door and full-width route used by the regional walk audit.
+#[cfg(any(test, feature = "client"))]
+pub(crate) fn street_exit(p: Pos) -> Option<Vec<Pos>> {
+    let plot = LAND
+        .index
+        .get(&bin(p.x, p.z))?
+        .iter()
+        .map(|&i| &LAND.plots[i])
+        .find(|plot| {
+            let h = plot.house;
+            let door = h.point(plot.entry, h.c.y, -h.d() * 0.5);
+            p.dist(door) < 0.002 && (p.y - door.y).abs() < 0.002
+        })?;
+    walks::connection(plot)
+}
 
 /// Ground-level feet, including both endpoints. No snap to a different deck.
 /// Marked crossings are legal links; callers still handle signals and traffic.
@@ -170,7 +187,6 @@ impl Plot {
             let z = door.z - cos * run;
             let gap = road_distance(x, z) - 6.;
             if gap <= 0.
-                || terrain::park(x, z)
                 || crate::transit::trench(x, z)
                 || settlement::close(x, z)
                     .iter()
@@ -357,6 +373,21 @@ pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
     use Finish::*;
     use Use::*;
     if terrain::park(x, z) {
+        // Narrow gravel easements for existing doors facing the common.
+        if let Some(ids) = LAND.index.get(&bin(x, z)) {
+            for &id in ids {
+                let plot = &LAND.plots[id];
+                let (u, v) = plot.house.metric(Pos::new(x, 0., z));
+                let front = -v - plot.house.d() * 0.5;
+                if (u - plot.entry).abs() <= 1.6 && (-0.002..=plot.run).contains(&front) {
+                    return Ground {
+                        usage: Use::Approach,
+                        material: Gravel,
+                        owner: Some(plot.house.seed),
+                    };
+                }
+            }
+        }
         return Ground::new(Park, Grass);
     }
     // Read the terrain owner's reservation and graded bed, not another copy
@@ -368,6 +399,13 @@ pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
         if (140.0..=200.).contains(&z) && (4700.0..=4800.).contains(&x) {
             return Ground::new(Quay, Yard);
         }
+    }
+    if links::path(x, z)
+        && !settlement::close(x, z)
+            .iter()
+            .any(|h| h.contains(Pos::new(x, 0., z), 0.))
+    {
+        return Ground::new(Passage, Stone);
     }
     // Common between the four protected station-row back courts.
     if (x - 40.).abs() < 3.5 && (z - 40.).abs() < 23. {
@@ -419,6 +457,13 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     // Carry the same widened landing across the drainage strip on a
     // culvert. Do not change the carriageway, curb, or cycle reservation.
     let (_, margin) = &mut section.strips[4];
+    if margin.usage == Use::Cycle && links::path(x, z) {
+        *margin = Ground::new(Use::Crossing, Finish::Tactile);
+    }
+    if matches!(margin.usage, Use::Ditch | Use::TreePit | Use::Service) && links::path(x, z) {
+        *margin = Ground::new(Use::Passage, Finish::Stone);
+    }
+
     if margin.usage == Use::Ditch
         && !terrain::park(x, z)
         && let Some(ids) = LAND.index.get(&bin(x, z))

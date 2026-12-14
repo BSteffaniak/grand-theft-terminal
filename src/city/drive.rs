@@ -747,6 +747,7 @@ fn substeps(c: &Car) -> usize {
 
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
     let service = life::vehicles(g);
+    let district = life::curb::dispatch::vehicles(g);
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
         let c = &g.cars[id];
@@ -768,7 +769,7 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
                 ..Default::default()
             }
         } else {
-            life::govern(g, id, pilot(c, g.tick))
+            life::govern_fleet(g, id, pilot(c, g.tick), &district)
         };
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
@@ -785,8 +786,13 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
             }
             // Guided services hold their reservation. Resolve wheel traffic
             // against their actual oriented bodies, including across a reload.
-            if car.pos.x.abs() < 42. && (5.0..85.).contains(&car.pos.z) {
-                for (body, class) in service.iter().flatten() {
+            if car.pos.x.abs() < 42. && (5.0..85.).contains(&car.pos.z)
+                || district
+                    .iter()
+                    .flatten()
+                    .any(|(body, _)| car.pos.dist(body.pos) < 7.)
+            {
+                for (body, class) in service.iter().chain(&district).flatten() {
                     if let Some(h) = contact(&car, s, body, spec(*class)) {
                         let closing = velocity(&car, h, 0.);
                         if closing < -7. {

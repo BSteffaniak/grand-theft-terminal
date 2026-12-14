@@ -121,9 +121,41 @@ impl Span {
     pub fn guard(self) -> f32 {
         if self.kind == Kind::Legacy { 1. } else { 1.5 }
     }
+    // A three-metre side exit at either end of the clear span. Keep the
+    // treads entirely over dry land, outside the cut and both towpaths.
+    pub fn stairs(self) -> usize {
+        match self.kind {
+            Kind::Arch => 18,
+            Kind::Rail => 4,
+            _ => 0,
+        }
+    }
+    pub fn stair_height(self, n: usize) -> f32 {
+        self.top(self.opening + 1.5) * (self.stairs() - n) as f32 / self.stairs() as f32
+    }
+    pub fn stair_exit(self, u: f32, v: f32, pad: f32) -> bool {
+        self.stairs() != 0 && v > 0. && (u.abs() - self.opening - 1.5).abs() < 1.4 - pad
+    }
     pub(super) fn section(self, x: f32, z: f32, pad: f32) -> Option<Section> {
         let (a, b) = (x - self.x, z - self.z);
         let (u, v) = if self.along_x() { (a, b) } else { (b, a) };
+        let run = v - self.half_width;
+        if run > 0.
+            && run < self.stairs() as f32 * 0.5
+            && (u.abs() - self.opening - 1.5).abs() <= 1.5 + pad
+        {
+            return Some(Section {
+                top: self.stair_height((run * 2.) as usize),
+                soffit: 0.,
+                fill: true,
+                rail: if self.stair_exit(u, v, pad) {
+                    0.
+                } else {
+                    self.guard()
+                },
+                foot_only: true,
+            });
+        }
         if u.abs() > self.end() || v.abs() > self.half_width + 0.1 + pad {
             return None;
         }
@@ -131,7 +163,7 @@ impl Span {
         let pier = self.kind == Kind::Freight && (u.abs() - 18.).abs() <= 0.8 + pad;
         let fill =
             u.abs() + pad >= self.opening || pier || matches!(self.kind, Kind::Rail | Kind::Ridge);
-        let side = v.abs() >= self.half_width - 0.1 - pad;
+        let side = v.abs() >= self.half_width - 0.1 - pad && !self.stair_exit(u, v, pad);
         let divider = self.kind == Kind::Harbor && (v - 5.).abs() <= 0.15 + pad;
         // The masonry soffit is built in two-metre voussoirs. Clearance
         // follows the actual underside of the outermost overlapping block.
@@ -168,7 +200,7 @@ fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
     if x.abs() <= 30. {
         return LEGACY.section(x, z, pad);
     }
-    if x < 2565. || (2571.0..4400.).contains(&x) {
+    if x < 2565. || (2573.0..4400.).contains(&x) {
         return None;
     }
     if x >= 4560.
@@ -235,8 +267,8 @@ pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
             return None;
         }
     }
-    if port::pier(p.x, p.z) {
-        return Some(0.);
+    if let Some(y) = port::landing(p.x, p.z) {
+        return Some(y);
     }
     if crate::transit::trench(p.x, p.z) || (!airborne && port::deep(p.x, p.z)) {
         return None;

@@ -256,14 +256,14 @@ pub(super) fn route(from: Pos, to: Pos) -> Option<Vec<Pos>> {
     Some(path)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "client"))]
 fn verge(p: Pos) -> bool {
     matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder)
 }
 
 // Require an actual turn and at least three metres of onward travel on
 // the same verge. A single sidewalk-coloured pixel is not a destination.
-#[cfg(test)]
+#[cfg(any(test, feature = "client"))]
 fn onward(p: Pos) -> Option<Vec<Pos>> {
     if !verge(p) {
         return None;
@@ -286,12 +286,43 @@ fn onward(p: Pos) -> Option<Vec<Pos>> {
     None
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "client"))]
 pub(super) fn connection(plot: &Plot) -> Option<Vec<Pos>> {
     let h = plot.house;
     let door = h.point(plot.entry, h.c.y, -h.d() * 0.5);
     if !supported(door) {
         return None;
+    }
+    // Where the nearest street is across an open cut, follow the public
+    // collector to the next junction instead. Check each segment with the
+    // normal full-width movement sweep, including the turn onto the verge.
+    if !h.modern() && door.z == 18. && matches!(door.x, -376. | -136. | -56. | 584.) {
+        let (turn, end) = match door.x {
+            -376. => (-477., 13.),
+            584. => (565., 92.),
+            _ => (-8., 13.),
+        };
+        let mut path = vec![door];
+        for (x, z) in [(door.x, 13.), (turn, 13.), (turn, end)] {
+            let start = *path.last()?;
+            let next = surface_point(x, z);
+            let n = (start.dist(next) * 2.).ceil() as usize;
+            for i in 1..=n {
+                let t = i as f32 / n as f32;
+                let p = surface_point(start.x + (x - start.x) * t, start.z + (z - start.z) * t);
+                let Some(seg) = line(*path.last()?, p) else {
+                    break;
+                };
+                path.extend(seg.into_iter().skip(1));
+                if let Some(rest) = onward(p) {
+                    path.extend(rest.into_iter().skip(1));
+                    return Some(path);
+                }
+            }
+            if path.last()?.dist(next) > EPS {
+                break;
+            }
+        }
     }
     // Most lots face the road. Prefer the exact survey normal, particularly
     // on rotated narrow thresholds, before searching for a detour.

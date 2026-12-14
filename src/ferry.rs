@@ -171,6 +171,51 @@ fn ridge_connection(tick: u64) -> String {
     "East Ridge 269m via east end · check platform".into()
 }
 
+// When a berth closes, compare waiting for it to reopen with walking to
+// the spare pier. A sailing whose ramp shuts during the walk is unusable.
+fn next_sailing(stop: Stop, tick: u64) -> String {
+    let slot = tick / LEG;
+    let mut best = None;
+    for pier in [Steps, Works, Mouth, Relief] {
+        let walk = if stop == pier {
+            0
+        } else if matches!((stop, pier), (Steps, Relief) | (Relief, Steps)) {
+            440
+        } else {
+            continue;
+        };
+        let ready = tick + walk;
+        for n in slot + 1..=slot + 8 {
+            let at = ready.max(n * LEG);
+            if at >= n * LEG + DWELL {
+                continue;
+            }
+            if let Some(id) = alongside(pier, at) {
+                if best.is_none_or(|(time, _, _)| at < time) {
+                    best = Some((at, pier, id));
+                }
+                break;
+            }
+        }
+    }
+    let (at, pier, id) = best.expect("every pier served at least once per eight calls");
+    let via = if pier == stop {
+        String::new()
+    } else {
+        format!(
+            " · walk 44m {} via promenade",
+            if pier == Relief { "west" } else { "east" }
+        )
+    };
+    format!(
+        "{} · ferry {} → {} in {}s{via}",
+        pier.name(),
+        id + 1,
+        call(id, at / LEG + 1).name(),
+        (at - tick).div_ceil(30)
+    )
+}
+
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let slot = g.tick / LEG;
     let elapsed = g.tick % LEG;
@@ -189,18 +234,16 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     }
     let stop = nearby(g, i)?;
     if let Some(id) = alongside(stop, g.tick) {
-        let action = if vacant(g, id).is_some() {
-            "E board"
-        } else {
-            "Full"
-        };
         let transfer = if stop == Works {
             format!(" · {}", crate::buses::quay_connection(g, stop.gate()))
         } else {
             String::new()
         };
+        if vacant(g, id).is_none() {
+            return Some(format!("Full · {}{transfer}", next_sailing(stop, g.tick)));
+        }
         return Some(format!(
-            "{action} ferry {} → {} · closes {}s{transfer}",
+            "E board ferry {} → {} · closes {}s{transfer}",
             id + 1,
             call(id, slot + 1).name(),
             (DWELL - elapsed).div_ceil(30)
@@ -213,13 +256,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
             (LEG - elapsed).div_ceil(30),
             crate::buses::quay_connection(g, stop.gate())
         ),
-        Steps if next % 8 == 7 => "Closed · West Pier 44m west via promenade".into(),
-        Relief if next % 8 != 7 => "Relief only · Basin Steps 44m east via promenade".into(),
-        _ => format!(
-            "{} · ferry in {}s",
-            stop.name(),
-            (LEG - elapsed).div_ceil(30)
-        ),
+        Steps if next % 8 == 7 => format!("Closed · {}", next_sailing(stop, g.tick)),
+        Relief if next % 8 != 7 => format!("Relief only · {}", next_sailing(stop, g.tick)),
+        _ => next_sailing(stop, g.tick),
     })
 }
 
@@ -232,6 +271,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             let transfer = (stop == Works).then(|| crate::buses::quay_connection(g, stop.gate()));
             let p = &mut g.players[i];
             p.pos = stop.gate();
+            p.drift = [0.; 2];
             if let Some(bus) = transfer {
                 p.say(g.tick, format!("{bus} · {}", ridge_connection(g.tick)));
             } else {
@@ -258,9 +298,13 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             return false;
         };
         let Some(n) = vacant(g, id) else {
-            g.players[i].say(g.tick, "Ferry full · next sailing in 40s");
+            g.players[i].say(
+                g.tick,
+                format!("Ferry full · {}", next_sailing(stop, g.tick)),
+            );
             return true;
         };
+        g.players[i].drift = [0.; 2];
         g.changes.insert(key(i), n as i32);
         g.players[i].say(g.tick, "Harbor loop · E to leave at a landing");
         crate::jobs::ferry_call(g, i, true, stop.gate());

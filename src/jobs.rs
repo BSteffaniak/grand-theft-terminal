@@ -2,6 +2,7 @@
 use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
+mod common;
 mod rounds;
 pub(crate) use rounds::ferry_call;
 
@@ -22,6 +23,9 @@ const MENU: &[&str] = &[
     rounds::NIGHT,
     rounds::ROOF,
     rounds::HARBOR,
+    rounds::PARCEL,
+    common::COURT,
+    common::RACE,
     "Duel",
 ];
 
@@ -240,6 +244,7 @@ fn delivery(g: &Game, i: usize, ignore: Option<usize>) -> Option<(Pos, f32)> {
             .enumerate()
             .all(|(k, c)| Some(k) == ignore || !near(c.pos, a, 5.5))
             && g.players.iter().all(|q| !near(q.pos, a, 2.9))
+            && !crate::city::curb::reserved(g, a)
             && reachable(p.pos, a)
             && clear_footprint(a, yaw))
         .then_some((a, yaw));
@@ -256,6 +261,7 @@ fn delivery(g: &Game, i: usize, ignore: Option<usize>) -> Option<(Pos, f32)> {
                 .any(|(k, c)| Some(k) != ignore && near(c.pos, a, 5.5))
                 && !g.players.iter().any(|q| near(q.pos, a, 2.9))
                 && !crate::city::curb::restricted(a, g.tick)
+                && !crate::city::curb::reserved(g, a)
                 && reachable(p.pos, a)
                 && clear_footprint(a, yaw)
             {
@@ -444,7 +450,8 @@ fn cycle(g: &mut Game, i: usize) {
     p.goal = match p.job.as_str() {
         "Rail mail" => Some(street((p.pos.x / 480.).round().clamp(-10., 10.) * 480., 8.)),
         "Lantern Drive" => Some(lantern(0)),
-        rounds::MARKET | rounds::NIGHT => Some(crate::buses::lantern()),
+        rounds::MARKET | rounds::NIGHT | rounds::PARCEL => Some(crate::buses::lantern()),
+        common::COURT | common::RACE => Some(common::start()),
         rounds::ROOF => Some(crate::places::market_roof()),
         rounds::HARBOR => Some(crate::ferry::landing()),
         "Crew" | "Duel" | "Boost" => None,
@@ -783,6 +790,7 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
         *life = (*life - 1).max(0);
     }
     rounds::advance(g, i);
+    common::advance(g, i);
     let p = &mut g.players[i];
     let seconds = limit(&p.job);
     if seconds > 0 && t.saturating_sub(p.job_start) >= seconds * HZ {
@@ -817,6 +825,7 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
     }
     match action_key {
         'e' => enter_exit(g, i),
+        'f' if common::active(&p.job) => common::interact(g, i),
         'f' if rounds::active(&p.job) => rounds::interact(g, i),
         'f' => action(g, i),
         'b' => garage(g, i, true),
@@ -831,6 +840,9 @@ pub fn prompt(g: &Game, i: usize) -> String {
         return String::new();
     };
     if let Some(a) = p.goal {
+        if common::active(&p.job) {
+            return common::prompt(g, i, a);
+        }
         if rounds::active(&p.job) {
             return rounds::prompt(g, i, a);
         }
@@ -886,7 +898,7 @@ pub fn prompt(g: &Game, i: usize) -> String {
         }
         .into();
     }
-    "J jobs • B car $350 • K garage • H flat $750".into()
+    "J jobs/drive relief at Salt Exchange North • B car $350 • K garage • H flat $750".into()
 }
 
 fn pop(job: &str) -> bool {
@@ -992,6 +1004,7 @@ fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(p) = g.players.get(seat) else { return };
+    common::blocks(g, seat, out);
     let pilot = if p.job == "Lantern Drive" {
         Some(0)
     } else {
@@ -1000,7 +1013,10 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let road_heading = |a: Pos| closest_road(a).heading();
     let heading = pilot.map_or_else(
         || {
-            if rounds::active(&p.job) || matches!(p.job.as_str(), "Rail mail" | "Express") {
+            if rounds::active(&p.job)
+                || common::active(&p.job)
+                || matches!(p.job.as_str(), "Rail mail" | "Express")
+            {
                 0.
             } else {
                 p.goal.map_or(0., road_heading)
@@ -1119,6 +1135,37 @@ mod tests {
             }],
             ..Game::default()
         }
+    }
+
+    #[test]
+    fn relief_controls_own_j_and_skip_cannot_earn_or_cycle_jobs() {
+        use crate::{advance, fresh, model::Input};
+        let mut g = fresh(1);
+        g.players[0].pos = street(25., 87.6);
+        g.tick = 600;
+        let cash = g.players[0].cash;
+        let key = |action| Input {
+            action,
+            ..Default::default()
+        };
+        advance(&mut g, &[key('j')]);
+        assert!(g.players[0].job.is_empty());
+        assert!(crate::prompt(&g, 0).contains("E board before moving"));
+        advance(
+            &mut g,
+            &[Input {
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        assert_eq!(g.players[0].cash, cash);
+        assert!(!crate::prompt(&g, 0).contains("E board before moving"));
+        advance(&mut g, &[key('j')]);
+        advance(&mut g, &[key('e')]);
+        assert!(crate::prompt(&g, 0).contains("Doors open"));
+        advance(&mut g, &[key('j')]);
+        assert!(g.players[0].job.is_empty());
+        assert_eq!(g.players[0].cash, cash);
     }
 
     #[test]

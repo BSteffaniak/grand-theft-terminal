@@ -10,6 +10,7 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     crate::buses::blocks(g, seat, &mut out);
     crate::ferry::blocks(g, seat, &mut out);
     crate::districts::blocks(g, seat, &mut out);
+    crate::people::blocks(g, seat, &mut out);
     transit::blocks(g, seat, &mut out);
     city::blocks(g, seat, &mut out);
     jobs::blocks(g, seat, &mut out);

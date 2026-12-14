@@ -2,6 +2,10 @@
 use super::{Game, HZ, Player, Pos, cancel, pay, stage};
 use crate::{buses, env::minutes, ferry, places};
 
+pub(super) const PARCEL: &str = "Noon parcel";
+const LOAD: &str = "Pack parcel";
+const SEALED: &str = "Sealed parcel";
+const RECEIVED: &str = "service/rooftop-market/parcel";
 pub(super) const MARKET: &str = "Market setup";
 pub(super) const NIGHT: &str = "Night food";
 pub(super) const HARBOR: &str = "Harbor post";
@@ -28,6 +32,11 @@ fn order(job: &str) -> Option<Order> {
             receipt: places::STALL,
             open: 350,
             close: 540,
+        }),
+        PARCEL | LOAD | SEALED => Some(Order {
+            receipt: RECEIVED,
+            open: 690,
+            close: 750,
         }),
         NIGHT | FOOD => Some(Order {
             receipt: RESTOCK,
@@ -71,7 +80,7 @@ pub(crate) fn ferry_call(g: &mut Game, i: usize, boarding: bool, gate: Pos) {
     }
 }
 
-fn at(p: &Player, a: Pos) -> bool {
+pub(super) fn at(p: &Player, a: Pos) -> bool {
     p.car.is_none()
         && p.train.is_none()
         && !p.gait.airborne
@@ -101,7 +110,7 @@ pub(super) fn advance(g: &mut Game, i: usize) {
     {
         return start_walk(g, i);
     }
-    if !matches!(p.job.as_str(), CRATES | FOOD | SETUP) {
+    if !matches!(p.job.as_str(), CRATES | FOOD | SETUP | LOAD | SEALED) {
         return;
     }
     let t = g.tick;
@@ -109,6 +118,8 @@ pub(super) fn advance(g: &mut Game, i: usize) {
         let p = &mut g.players[i];
         stage(p, RETURN, buses::lantern(), t);
         p.say(t, "Order closed • F return crate to Lantern • no pay");
+    } else if p.job == LOAD && !at(p, buses::lantern()) {
+        stage(&mut g.players[i], PARCEL, buses::lantern(), t);
     } else if p.job == SETUP && !at(p, places::market_roof()) {
         stage(&mut g.players[i], CRATES, places::market_roof(), t);
     }
@@ -148,6 +159,19 @@ pub(super) fn interact(g: &mut Game, i: usize) {
         SIGN => {
             g.changes.insert(format!("jobs:{i}:harbor"), day);
             pay(g, i, 145);
+        }
+        PARCEL => {
+            p.job_start = t;
+            stage(p, LOAD, buses::lantern(), t);
+            p.say(t, "Stay at Lantern 3s • F seal parcel");
+        }
+        LOAD if t.saturating_sub(p.job_start) >= WORK => {
+            stage(p, SEALED, places::market_entrance(), t);
+            p.say(t, "F deliver at market street entrance before 12:30");
+        }
+        SEALED => {
+            g.changes.insert(RECEIVED.into(), day);
+            pay(g, i, 175);
         }
         MARKET | NIGHT => {
             p.job_start = t;
@@ -214,6 +238,12 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         SIGN => "Sign at Crane Quay",
         QUAY => "Basin Steps ferry",
         RETURN => "Lantern return • unpaid",
+        PARCEL => "Load at Lantern",
+        LOAD if g.tick.saturating_sub(p.job_start) < WORK => {
+            return "Stay at Lantern 3s • F seal".into();
+        }
+        LOAD => "Seal parcel",
+        SEALED => "Market street entrance",
         MARKET => "Lantern crates",
         NIGHT => "Lantern rolls",
         CRATES => "Market roof • west stairs",
@@ -267,6 +297,45 @@ mod tests {
             ],
             ..Game::default()
         }
+    }
+
+    #[test]
+    fn noon_parcel_requires_uninterrupted_loading_and_one_shared_receipt() {
+        let mut g = game(689);
+        for i in 0..2 {
+            select(&mut g, i, PARCEL);
+            act(&mut g, i, 'f');
+            assert_eq!(g.players[i].job, PARCEL);
+        }
+        g.tick += 450;
+        act(&mut g, 0, 'f');
+        g.players[0].pos.x += 4.;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].job, PARCEL);
+        g.players[0].pos = buses::lantern();
+        for i in 0..2 {
+            act(&mut g, i, 'f');
+        }
+        g.tick += WORK - 1;
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, LOAD);
+        g.tick += 1;
+        for i in 0..2 {
+            act(&mut g, i, 'f');
+            assert_eq!(g.players[i].job, SEALED);
+            g.players[i].pos = places::market_entrance();
+        }
+        let mut late = g.clone();
+        late.tick = (750 - 350) * 450;
+        act(&mut late, 0, 'f');
+        assert_eq!(late.players[0].job, RETURN);
+        assert_eq!(late.players[0].cash, 0);
+        act(&mut g, 0, 'f');
+        act(&mut g, 1, 'f');
+        assert_eq!(g.players[0].cash, 175);
+        assert_eq!(g.players[1].cash, 0);
+        assert_eq!(g.players[1].job, RETURN);
+        assert!(claimed(&g, RECEIVED));
     }
 
     #[test]

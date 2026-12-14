@@ -125,6 +125,33 @@ fn no_boarding_from_water_above_gate_or_after_departure() {
 }
 
 #[test]
+fn full_before_maintenance_compares_walk_with_wait() {
+    let mut g = game(Steps, SEATS + 1);
+    g.tick = 6 * LEG + 90;
+    for i in 0..SEATS {
+        assert!(ride(&mut g, i, e()));
+    }
+    let text = prompt(&g, SEATS).unwrap();
+    assert!(
+        text.contains("Full") && text.contains("West Pier") && text.contains("37s"),
+        "{text}"
+    );
+    assert!(ride(&mut g, SEATS, e()));
+    assert!(g.players[SEATS].msg.contains("West Pier"));
+    // The same detour is useless if the spare pier will close before
+    // we get there. Wait for the normal sailing instead.
+    g.tick = 7 * LEG - 1;
+    let text = prompt(&g, SEATS).unwrap();
+    assert!(
+        text.contains("Basin Steps") && text.contains("41s"),
+        "{text}"
+    );
+    g.tick = 8 * LEG;
+    assert!(ride(&mut g, SEATS, e()));
+    assert!(ticket(&g, SEATS).is_some());
+}
+
+#[test]
 fn full_launch_reload_and_maintenance() {
     let mut g = game(Mouth, SEATS + 1);
     g.tick = 6 * LEG;

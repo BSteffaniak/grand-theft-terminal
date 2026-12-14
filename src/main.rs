@@ -110,7 +110,12 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                     cmd.handbrake,
                     g.tick,
                 );
+                let destination = p.pos;
+                if people::blocked(g, origin, destination) {
+                    g.players[i].pos = origin;
+                }
                 on_foot = true;
+                let p = &mut g.players[i];
                 p.step_gait(origin, cmd.run);
                 if p.gait.airborne || p.perched {
                     action = '\0';
@@ -120,7 +125,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                     if let Some(board) = transit::prompt(g, i) {
                         g.players[i].say(g.tick, board);
                         action = '\0';
-                    } else if world::interact(g, i) {
+                    } else if people::interact(g, i) || world::interact(g, i) {
                         action = '\0';
                     }
                 }
@@ -166,7 +171,9 @@ fn prompt(g: &Game, i: usize) -> String {
         return offer;
     }
     if p.car.is_none()
-        && let Some(text) = transit::prompt(g, i).or_else(|| world::prompt(g, i))
+        && let Some(text) = transit::prompt(g, i)
+            .or_else(|| people::prompt(g, i))
+            .or_else(|| world::prompt(g, i))
     {
         return text;
     }

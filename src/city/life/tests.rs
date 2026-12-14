@@ -33,6 +33,72 @@ fn run(g: &mut Game, n: usize) {
     }
 }
 #[test]
+fn bakery_hail_waits_at_curb_and_rejoins_the_rank_route() {
+    let mut g = at(PICKUP);
+    assert!(!pickup(&g, g.players[0].pos), "loading window");
+    g.tick = 1000 * 450;
+    assert!(press(&mut g));
+    assert_eq!(get(&g, TAXI), -160);
+    for _ in 0..60 {
+        g.tick += 1;
+        street_ride(&mut g, 0, Input::default());
+        assert!(near(g.players[0].pos, PICKUP));
+    }
+    assert!(press(&mut g));
+    assert_eq!(g.players[0].cash, 30);
+    assert!(press(&mut g));
+    let mut last = vehicles(&g)[0].as_ref().unwrap().0.pos;
+    for _ in 0..1200 {
+        g.tick += 1;
+        street_ride(&mut g, 0, Input::default());
+        if !riding(&g, 0) {
+            break;
+        }
+        let p = vehicles(&g)[0].as_ref().unwrap().0.pos;
+        assert!(p.dist(last) < 0.26);
+        last = p;
+    }
+    assert!(near(g.players[0].pos, (32., 72.4)));
+    assert_eq!(g.players[0].cash, 24);
+}
+
+#[test]
+fn turn_and_bypass_reserve_only_their_own_deck() {
+    let mut g = at(BENCH);
+    g.cars.push(cab(246));
+    assert!(!turn_clear(&g));
+    g.cars[0].pos.y += 6.;
+    assert!(turn_clear(&g));
+    g.cars = vec![parked(2.2, 47.), parked(4.65, 44.)];
+    assert!(!bypass_clear(&g, 0));
+    g.cars[1].pos.y += 6.;
+    assert!(bypass_clear(&g, 0));
+}
+
+#[test]
+fn shift_cyclist_requests_clearance_and_counts_only_finished_rides() {
+    for minute in [420, 960] {
+        let mut g = at(BENCH);
+        g.tick = (minute - 350) * 450 - 1;
+        run(&mut g, 1);
+        assert!(cyclist(&g).is_some());
+        let mut held = false;
+        for _ in 0..600 {
+            run(&mut g, 1);
+            held |= get(&g, WALK) > 255;
+            if let Some((p, _)) = cyclist(&g)
+                && (73.0..87.).contains(&p.z)
+            {
+                assert!(walk_now(&g));
+            }
+        }
+        assert!(held);
+        assert_eq!(get(&g, "service/street/cyclist-done"), 1);
+        assert!(cyclist(&g).is_none());
+    }
+}
+
+#[test]
 fn scheduled_services_can_complete_with_opening_fleet() {
     let mut g = at(RANK);
     g.cars = cars();
@@ -317,6 +383,32 @@ fn port_return_loops_keep_contact_and_clear_their_turns() {
     }
     eprintln!("port 4500 ticks: metres {distance:?}, peak support error {gap:?}");
     assert!(distance.into_iter().all(|d| d > 650.));
+}
+
+#[test]
+fn continuing_world_dispatches_once_without_taking_owned_or_visible_cars() {
+    let mut g = crate::fresh(2);
+    g.tick = 81_000;
+    g.players[0].owned.push(135);
+    g.players[1].pos = g.cars[117].pos;
+    let before = g.cars.clone();
+    for (id, _, _) in traffic::PORT {
+        g.cars[id].speed = 5.;
+    }
+    traffic::step(&mut g);
+    for id in [135, 117] {
+        assert_eq!(g.cars[id].pos, before[id].pos);
+    }
+    assert_eq!(get(&g, "service/street/port"), 1);
+    let dispatched = traffic::PORT
+        .into_iter()
+        .filter(|&(id, _, _)| g.cars[id].pos != before[id].pos)
+        .count();
+    assert!(dispatched > 0);
+    g.players[1].pos = crate::world::spawn();
+    g.tick += 1;
+    traffic::step(&mut g);
+    assert_eq!(g.cars[117].pos, before[117].pos);
 }
 
 #[test]

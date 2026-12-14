@@ -9,8 +9,11 @@ pub(super) const FAR: f64 = 8500.;
 
 /// Broad changes in vegetation and exposed stone, not per-triangle speckle.
 pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
-    if world::downtown(x, z)
-        && let Some(finish) = world::finish(x, z, world::road_distance(x, z))
+    // The detailed mesh ends at a tile boundary, not at the city limit.
+    // Keep surveyed rural shoulders and hillside roads on the first rings.
+    let d = world::road_distance(x, z);
+    if (d <= 12. || world::downtown(x, z))
+        && let Some(finish) = world::finish(x, z, d)
     {
         return finish.color(x, z);
     }
@@ -106,8 +109,15 @@ fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
                 }
             }
         } else {
-            for i in -18..=18 {
-                sample(radius as f32 * i as f32 / 18., None);
+            // Keep the first bands finer than a carriageway, then taper.
+            // The merge below supports unequal counts without split seams.
+            let half = match radius {
+                ..=300 => 48,
+                301..=500 => 32,
+                _ => 18,
+            };
+            for i in -half..=half {
+                sample(radius as f32 * i as f32 / half as f32, None);
             }
             // Merge sorted edge parameters. No T-junctions at the transition
             // from the fine boundary to the first coarse band.

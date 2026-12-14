@@ -318,7 +318,7 @@ fn regional_accessible_walks() {
     for plot in &LAND.plots {
         let h = plot.house;
         let door = approach(plot, 0., 0.);
-        let Some(mut path) = walks::connection(plot) else {
+        let Some(mut path) = street_exit(door) else {
             failed += 1;
             eprintln!(
                 "no verified connection {:08x} {} door={door:?} face={:?} run={:.1}",
@@ -367,8 +367,8 @@ fn regional_accessible_walks() {
     assert!(counts.contains_key(&Use::Shoulder));
     let verified = counts.values().sum::<usize>();
     assert_eq!(verified + failed, total);
-    assert!(
-        verified >= 1420,
-        "regressed below wave 2: {verified}/{total}"
+    assert_eq!(
+        verified, total,
+        "every surveyed door must reach a public verge"
     );
 }

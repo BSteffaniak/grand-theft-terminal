@@ -102,7 +102,11 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         for i in -6..6 {
             let u = i as f32 * 8. + 4.;
             let z = BORE + side * 7.98;
-            slab(u, 3.7, z, 3., 0.32, 0.06, 0xffebaa);
+            slab(u, 3.7, z, 3., 0.32, 0.06, 0xffedbb);
+            // Lit ribs and a continuous low guide distinguish the wall from
+            // a second carriageway even when viewed straight down the bore.
+            slab(u, 2.35, z - side * 0.08, 0.45, 4.7, 0.15, 0xb6aa91);
+            slab(u, 0.62, z - side * 0.18, 8., 0.15, 0.12, 0xffb435);
             slab(u, 1., z, 2., 0.22, 0.06, 0x6ddbd0);
             slab(u, 0.035, BORE + side * 2.5, 3., 0.02, 4.7, 0x777468);
         }

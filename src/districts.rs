@@ -7,6 +7,7 @@ use crate::{
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::LazyLock;
+mod approaches;
 mod life;
 #[cfg(test)]
 mod tests;
@@ -132,13 +133,20 @@ fn verge(kind: Kind, name: &'static str, x: f32, z: f32, paint: u32) -> Option<S
                 continue;
             }
             let angle = (a.x - b.x).atan2(a.z - b.z) + FRAC_PI_2;
-            for yaw in [angle, angle + PI] {
+            // Set back the six-metre court beyond the widest street
+            // section. Try a deeper alignment when the road bends inward.
+            for (setback, yaw) in [
+                (19., angle),
+                (19., angle + PI),
+                (22., angle),
+                (22., angle + PI),
+            ] {
                 candidates.push((
-                    dist,
+                    dist + setback - 19.,
                     Site {
                         kind,
                         name,
-                        door: Pos::new(a.x + 13.5 * yaw.sin(), 0., a.z + 13.5 * yaw.cos()),
+                        door: Pos::new(a.x + setback * yaw.sin(), 0., a.z + setback * yaw.cos()),
                         yaw,
                         paint,
                     },
@@ -147,21 +155,32 @@ fn verge(kind: Kind, name: &'static str, x: f32, z: f32, paint: u32) -> Option<S
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, mut site) in candidates {
+    let mut field_edge = None;
+    for (distance, mut site) in candidates {
+        // Don't displace a neighborhood court to a different district or
+        // scan the entire quarter looking for a drop on a rural lane.
+        if field_edge.is_some() && distance > 65. {
+            break;
+        }
         site.door = site.point(0., 0.);
         if (-9..=9).all(|i| {
             (0..=6).all(|d| {
                 let p = site.point(i as f32, d as f32);
                 (p.y - site.door.y).abs() < 1.
-                    && world::road_distance(p.x, p.z) > 6.5
+                    && world::road_distance(p.x, p.z) > 12.
                     && !world::solid(p)
                     && !transit::trench(p.x, p.z)
             })
         }) {
-            return Some(site);
+            match approaches::walk_in(site) {
+                Some(true) => return Some(site),
+                Some(false) if field_edge.is_none() => field_edge = Some(site),
+                _ => (),
+            }
         }
     }
-    None
+    // A rural court can be reached along the field, not across a ditch.
+    field_edge
 }
 
 pub fn advance(g: &mut Game) {
@@ -224,6 +243,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         return;
     };
     let eye = player.pos;
+    approaches::country(eye, out);
     for &site in SITES.iter() {
         let distance = site.distance(eye);
         if distance > 140. || (eye.y - site.door.y).abs() > 85. {

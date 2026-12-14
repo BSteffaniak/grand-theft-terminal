@@ -2,6 +2,9 @@
 use crate::model::{Block, Gait, Player, Pos, Shape};
 use std::f32::consts::{PI, TAU};
 
+mod street;
+pub(crate) use street::{blocked, blocks, interact, prompt};
+
 const PLAYER: u32 = 1_000_000;
 const SKIN: [u32; 7] = [
     0x784534, 0xcc8862, 0xe8b186, 0x995d40, 0xf0c6a4, 0x58342b, 0xb97550,

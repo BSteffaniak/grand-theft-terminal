@@ -41,11 +41,11 @@ The host checks between ticks, closes admission and sockets, joins workers, chec
 
 The simulation targets 30 Hz even when empty. New seats and any tick that changes a cash balance require a successful checkpoint **before** publishing that tick; a save error stops hosting. Otherwise the host saves about every five seconds. An abrupt stop can roll back intervening non-cash changes. Synchronous saves and encoding can stall simulation.
 
-## Upgrading a world to checkpoint v5
+## Upgrading a world to checkpoint v6
 
-Stop the old host first. Use `gtt backup before-interiors.gtt --world .gtt/server` with a fresh filename and keep the old binary. Test with `gtt restore before-interiors.gtt --world .gtt/restored` before upgrading the live directory. Restore writes v5 and leaves its input file alone. For rollback use the old binary and the original backup in a separate directory; restore the matching TLS files separately.
+Stop the old host first. Use `gtt backup before-interiors.gtt --world .gtt/server` with a fresh filename and keep the old binary. Test with `gtt restore before-interiors.gtt --world .gtt/restored` before upgrading the live directory. Restore writes v6 and leaves its input file alone. For rollback use the old binary and the original backup in a separate directory; restore the matching TLS files separately.
 
-Reading v1–v4 does not rewrite the database. The first successful replacement archives the original checkpoint bytes in `world.sqlite3` (`gtt_before_migration`, one row per old version) in the same transaction. Backups taken before replacement still contain the old bytes, not the archive table. Unknown versions are refused.
+Reading v1–v5 does not rewrite the database. The first successful replacement archives the original checkpoint bytes in `world.sqlite3` (`gtt_before_migration`, one row per old version) in the same transaction. Backups taken before replacement still contain the old bytes, not the archive table. Unknown versions are refused.
 
 Migration retains balances, fleet indices, ownership, job progress, seat verifiers and existing change keys. Historic stops including the opening apartment keep their supported coordinates. Walkers, homes and goals use the saved tick to check stairs, lifts, roofs and floors. A blocked anchor can move to a clear same-level lobby, otherwise to nearby open ground or finally the starting apartment. Old saves have coordinates, not stable parcel IDs: removed rooms cannot be reconstructed, and keys for retired addresses may be inactive. Cars blocked by new sites are moved with their drivers; train riders stay attached. The earlier v1 terrain/train conversion and v2–v3 traffic reseeding still apply.
 

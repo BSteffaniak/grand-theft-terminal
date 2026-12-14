@@ -4,6 +4,7 @@ use crate::model::Shape;
 mod architecture;
 #[cfg(feature = "client")]
 mod distant;
+mod promenade;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
@@ -83,6 +84,12 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 if range > 75. {
                     return;
                 }
+                // The narrow seat's cushion and legs already come from city::life.
+                // Keep the street collision anchor, but not a second solid seat.
+                if kind == 0 && w < 1. {
+                    promenade::armrests(Pos::new(x, y, z), range, out);
+                    return;
+                }
                 let post = Block::new(Pos::new(x, y + dy / 2., z), w, dy, d, color);
                 out.push(match kind {
                     4 => post.shaped(Shape::Column),
@@ -94,25 +101,20 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                         Block::new(Pos::new(x - 0.7, y + 4., z), 1.8, 0.25, 0.6, 0xffde91)
                             .shaped(Shape::Dome),
                     ),
-                    0 if w > 1. => out.push(Block::new(
+                    0 => out.push(Block::new(
                         Pos::new(x, y + dy - 0.04, z),
                         w + 0.04,
                         0.08,
                         d + 0.04,
                         0xe9cfac,
                     )),
-                    0 => out.push(Block::new(
-                        Pos::new(x + 0.3, y + 0.9, z),
-                        0.12,
-                        0.6,
-                        3.,
-                        color,
-                    )),
+                    1 if range < 24. => promenade::bin(Pos::new(x, y + dy, z), out),
                     _ => (),
                 }
             });
         }
     }
+    promenade::emit(eye, g.tick, out);
     bridge_view(eye, out);
 }
 

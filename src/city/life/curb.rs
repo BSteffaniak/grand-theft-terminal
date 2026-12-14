@@ -1,6 +1,15 @@
 //! Surveyed curb windows, open-sided motor courts and water points. The
 //! authority and both renderers use the same ground positions and clock.
 use super::*;
+pub(crate) fn reserved(g: &Game, p: Pos) -> bool {
+    dispatch::vehicles(g)
+        .into_iter()
+        .flatten()
+        .any(|(car, _)| car.pos.dist(p) < 5.5 && (car.pos.y - p.y).abs() < 2.)
+        || dispatch::reserved(g, p)
+}
+
+pub(in crate::city) mod dispatch;
 use crate::world::urban::{self, Use as Land};
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -160,6 +169,7 @@ pub(super) fn use_site(g: &mut Game, i: usize) {
     p.say(g.tick, "Fresh water · refreshed");
 }
 pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
+    dispatch::draw(g, eye, out);
     for &s in nearby(&SITES, eye).filter(|s| eye.dist(s.kiosk) < 100.) {
         let mut part = |p, x, y, z, w, h, d, c| {
             out.push(Block::part(

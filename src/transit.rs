@@ -1,5 +1,7 @@
 //! All three services share the host clock, boarding rules and carriage geometry.
 mod alignment;
+mod connections;
+pub(crate) use connections::ridge_connection;
 mod line;
 mod track;
 use alignment::{FLOOR, HEAD};
@@ -231,7 +233,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 r.next(),
                 (r.departure() - r.elapsed).div_ceil(HZ),
                 r.delay(),
-                r.line.transfer(r.x)
+                r.onward(g.tick)
             )
         } else {
             format!(
@@ -251,7 +253,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         r.next(),
         remaining.div_ceil(HZ),
         r.delay(),
-        r.line.transfer(r.x),
+        r.onward(g.tick),
         r.line.label()
     ))
 }
@@ -270,10 +272,8 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             p.train = None;
             let side = 6. * r.dir;
             p.pos = r.line.world(r.x, r.line.ground(r.x, side), side);
-            p.say(
-                g.tick,
-                format!("{}{}", r.line.name(r.x), r.line.transfer(r.x)),
-            );
+            p.drift = [0.; 2];
+            p.say(g.tick, format!("{}{}", r.line.name(r.x), r.onward(g.tick)));
             return true;
         }
         // The snapshot stores world coordinates. Recover carriage-local coordinates

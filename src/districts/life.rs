@@ -256,9 +256,13 @@ impl Program {
             (Workshop, _) => {
                 ["fenced plot", "scaffold", "fit-out", "workshop open"][self.stage as usize]
             }
+            (Italy, Dinner) => "family bakery · courtyard supper",
+            (Marble, Lunch) => "shaded terrace · cafe lunch",
+            (Campus, Study) => "library · reading room open",
+            (Divide, Load) => "mountain lodge · luggage drop",
+            (Garden, Load) => "garden market · produce delivery",
             (_, Pickup) => "school release",
             (_, Games) => "weekend game",
-            (_, Study) => "evening study",
             (_, Class) => "class change",
             (_, Clean) => "cleaning crew",
             (_, Shift) => "office change",
@@ -311,7 +315,16 @@ impl Program {
         let remaining = end.saturating_sub(self.time.now + slot * 22);
         let i = slot as f32;
         let side = if slot.is_multiple_of(2) { 1. } else { -1. };
-        let x = side * (6.8 - (slot / 2) as f32 * 1.05);
+        let eating =
+            matches!(a, Dinner | Lunch) && matches!(self.site.kind, Lantern | Marble | Italy);
+        // Two places per cafe table. Family benches and the tea bar instead
+        // use the full length of each board, including the fifth place.
+        let x = side
+            * if eating && self.site.kind == Marble {
+                6.45 - (slot / 4) as f32 * 1.6 + if slot % 4 < 2 { 0.36 } else { -0.36 }
+            } else {
+                6.8 - (slot / 2) as f32 * 1.05
+            };
         // At a front boundary interpolate toward the newly reserved dry spot
         // rather than jumping the whole party when the first raindrop falls.
         let p = self.site.door;
@@ -336,7 +349,11 @@ impl Program {
         } else {
             0.
         };
-        let d = 4.6 - (2.65 * wet + (1. - wet) * 2.5 * pass);
+        let d = if a == Study {
+            1.84
+        } else {
+            4.6 - (2.65 * wet + (1. - wet) * 2.5 * pass)
+        };
         let start_d = if matches!(self.site.kind, Marble | Italy | Garden) {
             5.8
         } else {
@@ -351,7 +368,6 @@ impl Program {
         };
         let progress = elapsed.min(remaining) as f32 / 20.;
         let (u, v, yaw, mut moving) = path(&route, progress, remaining < elapsed);
-        let eating = matches!(a, Dinner | Lunch) && matches!(self.site.kind, Marble | Italy);
         let mut pos = self.site.point(u, v);
         let mut yaw = self.site.yaw + yaw;
         if pass > 0. && wet == 0. {
@@ -360,7 +376,9 @@ impl Program {
             moving = true;
         }
         if !moving {
-            yaw = if eating {
+            yaw = if a == Study {
+                self.site.yaw
+            } else if eating {
                 self.site.yaw + PI
             } else {
                 self.site.yaw - side * FRAC_PI_2
@@ -375,7 +393,7 @@ impl Program {
                 moving = stride > 0.;
             }
         }
-        moving |= wet > 0. && wet < 1.;
+        moving |= a != Study && wet > 0. && wet < 1.;
         // A batch has a distinct address within the day; do not alias the
         // next hour's visitors to the same seat IDs. Stay below avatar IDs.
         let id = 400_000 + self.site.kind as u32 * 15_000 + (start / 450) * 10 + slot;
@@ -393,7 +411,7 @@ impl Program {
             performs: busker && !moving,
             sweeping: matches!(a, Sweep | Clean) && dwell > 0,
             sheltered: v <= 2.5 && u.abs() > 2.,
-            seated: eating && !moving && wet == 0.,
+            seated: !moving && (a == Study || (eating && wet == 0.)),
         }
     }
     // The indoor half is not part of the public forecourt count. Continue

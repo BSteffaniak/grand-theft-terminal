@@ -136,6 +136,171 @@ fn regional_frontage_ledger() {
         }
     }
     eprintln!("doors / field gaps / non-straight approaches / repeated runs: {report:?}");
+    // Sample both backs of the verge along every surveyed route, not only
+    // runs that already have a tenant. Report each gap once per contiguous
+    // run, with an owner and a reproducible location for the next sweep.
+    let mut walked = 0;
+    for (road, points) in world::road_routes() {
+        for side in [-1., 1.] {
+            let mut previous = None::<(Pos, Use)>;
+            let mut gap = false;
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let len = a.dist(b);
+                if len < 0.01 {
+                    continue;
+                }
+                let p = ground(
+                    a.x + side * 14. * (b.z - a.z) / len,
+                    a.z - side * 14. * (b.x - a.x) / len,
+                );
+                let use_now = urban::ground(p.x, p.z).usage;
+                let vacant =
+                    world::downtown(p.x, p.z) && matches!(use_now, Use::Field | Use::Vacant);
+                if vacant && !gap {
+                    eprintln!("{}: {road} review {use_now:?} at {p:?}", world::quarter(p));
+                }
+                gap = vacant;
+                if let Some((last, before)) = previous
+                    && last.dist(p) < 5.
+                    && matches!(
+                        (before, use_now),
+                        (Use::Field, Use::Forecourt | Use::Works | Use::Building)
+                            | (Use::Forecourt | Use::Works | Use::Building, Use::Field)
+                    )
+                {
+                    eprintln!(
+                        "{}: {road} abrupt {before:?}/{use_now:?} at {p:?}",
+                        world::quarter(p)
+                    );
+                }
+                previous = Some((p, use_now));
+                walked += 1;
+            }
+        }
+    }
+    assert!(walked > 0);
+    eprintln!("{walked} approach samples");
+}
+
+#[test]
+fn street_service_changes_in_the_composed_scene() {
+    // Site-local sizes distinguish the service even in a frame containing
+    // unrelated vehicles, people, interiors and neighboring sites.
+    for (kind, open, closed, x, d, size) in [
+        (Rise, 1110, 740, 4.85, 0.84, Pos::new(4.24, 0.16, 0.97)),
+        (Lantern, 1110, 940, 4.85, 5.38, Pos::new(5.13, 0.1, 0.84)),
+        (Guild, 603, 650, 4.85, 1.44, Pos::new(0.74, 0.76, 0.71)),
+        (Marble, 730, 1110, 4.85, 5.38, Pos::new(1.17, 0.1, 0.82)),
+        (Italy, 1110, 730, 4.85, 5.38, Pos::new(5.1, 0.1, 0.82)),
+        (Exchange, 1230, 1300, 4.85, 0.09, Pos::new(4.8, 1.61, 0.08)),
+        (Campus, 1150, 544, 4.85, 0.92, Pos::new(4.8, 0.14, 0.78)),
+        (Works, 355, 380, -4.85, 0.78, Pos::new(4.51, 1.58, 0.98)),
+        (Garden, 430, 905, 4.85, 0.92, Pos::new(0.86, 0.58, 0.7)),
+        (Divide, 550, 730, 4.85, 0.8, Pos::new(2.23, 0.51, 0.79)),
+    ] {
+        let s = site(kind);
+        let mut g = scene(kind, at(0, 365));
+        advance(&mut g);
+        g.changes.insert(places::STOCK.into(), 5);
+        let saved = g.changes.clone();
+        for (minute, expected) in [(open, true), (closed, false)] {
+            // A quarter cycle shows the moving clapper off its rest line.
+            g.tick = at(0, minute);
+            if kind == Guild {
+                g.tick = g.tick / 60 * 60 + 15;
+            }
+            let target = s.point(if kind == Guild { x + 0.31 } else { x }, d);
+            let frame = crate::scene::blocks(&g, 0);
+            let visible = frame.iter().any(|b| {
+                b.size == size
+                    && b.pos.dist(target) < 0.03
+                    && (kind != Works || b.color == 0xecc376)
+            });
+            assert_eq!(visible, expected, "{kind:?} {minute}");
+            assert_eq!(saved, g.changes);
+        }
+    }
+}
+
+#[test]
+fn reading_places_and_dinner_are_reserved_and_released() {
+    for (kind, minute, expected) in [
+        (Campus, 1143, 3),
+        (Lantern, 1023, 10),
+        (Marble, 693, 8),
+        (Italy, 1033, 9),
+    ] {
+        let mut g = scene(kind, at(0, 365));
+        advance(&mut g);
+        let s = site(kind);
+        let mut checked = false;
+        for m in minute..minute + 80 {
+            g.tick = at(0, m);
+            let party = visits(&Program::new(&g, s));
+            if party.len() != expected || !party.iter().all(|v| v.seated) {
+                continue;
+            }
+            let frame = crate::scene::blocks(&g, 0);
+            for (index, v) in party.iter().enumerate() {
+                assert!(party[..index].iter().all(|other| other.p.dist(v.p) > 0.65));
+                assert!(
+                    frame
+                        .iter()
+                        .any(|b| b.color == 0x894e35 && b.pos.dist(v.p) < 0.01)
+                );
+            }
+            checked = true;
+            break;
+        }
+        assert!(checked, "{kind:?}");
+        g.tick = at(0, 1400);
+        assert!(!draw(&g, 0).iter().any(|b| b.color == 0x894e35));
+    }
+}
+
+#[test]
+fn terrace_guests_walk_from_the_clear_aisle_to_service() {
+    for (kind, minute) in [(Marble, 690), (Italy, 1030), (Garden, 900)] {
+        let s = site(kind);
+        let mut g = scene(kind, at(0, minute));
+        let mut last = s.point(0., 5.8);
+        for step in 0..=300 {
+            g.tick = at(0, minute) + step;
+            let first = visits(&Program::new(&g, s))[0];
+            let next = first.p;
+            let reached = world::walk(last, next.x - last.x, next.z - last.z, g.tick);
+            assert!(
+                reached.dist(next) < 0.02,
+                "{kind:?}: {step} {last:?} {next:?}"
+            );
+            assert!(world::road_distance(next.x, next.z) > 12.);
+            last = reached;
+        }
+        g.players[0].pos = last;
+        assert!(prompt(&g, 0).is_some());
+    }
+}
+
+#[test]
+fn forecourt_inlays_leave_a_walkable_throat() {
+    let mut pairs = 0;
+    for &s in SITES.iter() {
+        let mut marks = Vec::new();
+        approaches::apron(s, &mut marks);
+        assert_eq!(marks.len() % 2, 0);
+        let mut last = s.point(0., 0.75);
+        for pair in marks.as_chunks::<2>().0 {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(a.pos.dist(b.pos) - a.size.x >= 1.8);
+            let next = ground((a.pos.x + b.pos.x) * 0.5, (a.pos.z + b.pos.z) * 0.5);
+            let reached = world::walk(last, next.x - last.x, next.z - last.z, 0);
+            assert!(reached.dist(next) < 0.04, "{:?} {next:?}", s.kind);
+            last = reached;
+            pairs += 1;
+        }
+    }
+    assert!(pairs > 0);
 }
 
 #[test]
