@@ -1,0 +1,788 @@
+//! North-up survey. Static plates include a panning margin; live marks never enter the cache.
+use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, style};
+use crate::{transit, world};
+use bmux_tui::style::Color::{self, Rgb};
+use std::cell::RefCell;
+
+pub(super) const SCALES: [u16; 7] = [2, 5, 10, 20, 40, 80, 160];
+const ROAD: Color = Rgb(255, 207, 130);
+const RIDGE: Color = Rgb(114, 219, 255);
+const COAST: Color = Rgb(253, 143, 189);
+const ROOF: Color = Rgb(238, 179, 142);
+const LINES: [char; 16] = [
+    '·', '│', '─', '└', '│', '│', '┌', '├', '─', '┘', '─', '┴', '┐', '┤', '┬', '┼',
+];
+const ARROWS: [char; 8] = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
+type XY = (i32, i32);
+#[derive(Clone, Copy)]
+struct Ink {
+    ch: char,
+    fg: Color,
+    bg: Color,
+}
+impl Ink {
+    fn paint(self, cx: &mut PaintCx<'_, '_>, x: u16, y: u16) {
+        cx.replace_cell(
+            x.into(),
+            y.into(),
+            self.ch.encode_utf8(&mut [0; 4]),
+            style(self.fg, self.bg),
+        );
+    }
+}
+#[derive(Clone, Copy)]
+struct Tile {
+    ink: Ink,
+    links: u8,
+    fixed: bool,
+}
+struct Label {
+    at: XY,
+    text: &'static str,
+    color: Color,
+    rank: u8,
+}
+// Retain immutable chunk bounds once, not a second copy of the road network.
+struct Chunk {
+    points: &'static [Pos],
+    x0: f32,
+    z0: f32,
+    x1: f32,
+    z1: f32,
+}
+struct Route {
+    name: &'static str,
+    parts: Vec<Chunk>,
+}
+static ROUTES: std::sync::LazyLock<Vec<Route>> = std::sync::LazyLock::new(|| {
+    world::road_routes()
+        .map(|(name, points)| {
+            let parts = (0..points.len())
+                .step_by(128)
+                .map(|i| {
+                    let points = &points[i..points.len().min(i + 129)];
+                    let p = points[0];
+                    let mut c = Chunk {
+                        points,
+                        x0: p.x,
+                        x1: p.x,
+                        z0: p.z,
+                        z1: p.z,
+                    };
+                    for p in points {
+                        c.x0 = c.x0.min(p.x);
+                        c.x1 = c.x1.max(p.x);
+                        c.z0 = c.z0.min(p.z);
+                        c.z1 = c.z1.max(p.z);
+                    }
+                    c
+                })
+                .collect();
+            Route { name, parts }
+        })
+        .collect()
+});
+struct Plate {
+    left: i32,
+    top: i32,
+    w: i32,
+    h: i32,
+    scale: i32,
+    tiles: Vec<Tile>,
+    labels: Vec<Label>,
+}
+thread_local! {static CACHE:RefCell<[Option<Plate>;2]>=const {RefCell::new([None,None])};}
+
+fn project(p: Pos, s: i32) -> XY {
+    (
+        (p.x / s as f32).round() as i32,
+        (-p.z / (2 * s) as f32).round() as i32,
+    )
+}
+fn relief(x: f32, z: f32, h: f32, dx: f32, dz: f32) -> Ink {
+    if x.abs() > 5000. || z.abs() > 4000. {
+        return Ink {
+            ch: ' ',
+            fg: INK,
+            bg: INK,
+        };
+    }
+    let urban = world::downtown(x, z);
+    let steep = dx.hypot(dz) > 0.095;
+    let woods = !urban
+        && PARKS
+            .iter()
+            .any(|&(w, s, e, n)| x > w && x < e && z > s && z < n);
+    let (base, symbol, fg) = if urban {
+        ([36., 55., 67.], ' ', PAPER)
+    } else if steep {
+        ([107., 87., 72.], '∧', Rgb(221, 192, 151))
+    } else if woods {
+        ([26., 76., 62.], '♠', Rgb(78, 149, 102))
+    } else if h < 0. {
+        ([35., 75., 79.], ' ', MINT)
+    } else {
+        ([53., 85., 66.], ' ', PAPER)
+    };
+    // Low north-west sun; tint high slopes toward ochre. Keep terrain darker than routes.
+    let light = ((dx + dz) * 150.).clamp(-35., 38.);
+    let altitude = (h / 290.).clamp(-0.55, 1.);
+    let channel =
+        |i: usize| (base[i] + light + altitude * [48., 24., 8.][i]).clamp(12., 156.) as u8;
+    let texture = ((x as i32).wrapping_mul(31) ^ (z as i32).wrapping_mul(17)).rem_euclid(7);
+    Ink {
+        ch: if texture < 2 { symbol } else { ' ' },
+        fg,
+        bg: Rgb(channel(0), channel(1), channel(2)),
+    }
+}
+// The survey's named park boundaries, not a pseudo-random biome layer.
+const PARKS: &[(f32, f32, f32, f32)] = &include!("../../data/terrain-parks.in");
+impl Plate {
+    fn at(&mut self, (x, y): XY) -> Option<&mut Tile> {
+        if !(0..self.w).contains(&x) || !(0..self.h).contains(&y) {
+            return None;
+        }
+        self.tiles.get_mut((y * self.w + x) as usize)
+    }
+    fn xy(&self, p: Pos) -> XY {
+        let (x, y) = project(p, self.scale);
+        (x - self.left, y - self.top)
+    }
+    fn contains(&self, left: i32, top: i32, w: i32, h: i32, s: i32) -> bool {
+        self.scale == s
+            && left >= self.left
+            && top >= self.top
+            && left + w <= self.left + self.w
+            && top + h <= self.top + self.h
+            && self.w <= w + 48
+            && self.h <= h + 24
+    }
+    fn new(left: i32, top: i32, w: i32, h: i32, scale: i32) -> Self {
+        let (left, top, w, h) = (left - 8, top - 4, w + 16, h + 8);
+        let mut plate = Self {
+            left,
+            top,
+            w,
+            h,
+            scale,
+            tiles: Vec::with_capacity((w * h) as usize),
+            labels: Vec::new(),
+        };
+        let s = scale as f32;
+        // One height evaluation per cell plus one row/column for the gradient.
+        let mut prev = vec![0.; w as usize];
+        for row in -1..h {
+            let z = -((top + row) * 2 * scale) as f32;
+            let mut west = world::height(((left - 1) * scale) as f32, z);
+            for (col, north) in prev.iter_mut().enumerate() {
+                let x = ((left + col as i32) * scale) as f32;
+                let height = if x.abs() <= 5000. && z.abs() <= 4000. {
+                    world::height(x, z)
+                } else {
+                    0.
+                };
+                if row >= 0 {
+                    let ink = relief(
+                        x,
+                        z,
+                        height,
+                        (height - west) / s,
+                        (height - *north) / (2. * s),
+                    );
+                    plate.tiles.push(Tile {
+                        ink,
+                        links: 0,
+                        fixed: false,
+                    });
+                }
+                west = height;
+                *north = height;
+            }
+        }
+        let x0 = (left * scale) as f32;
+        let z1 = -(top * 2 * scale) as f32;
+        let x1 = x0 + w as f32 * s;
+        let z0 = z1 - h as f32 * s * 2.;
+        if scale <= 5 {
+            // Sample the same grove candidates as world::street, then check
+            // collision so a cleared verge is never labelled as a tree.
+            for i in ((x0 / 80.).floor() as i32).max(-62)..=((x1 / 80.).floor() as i32).min(61) {
+                for j in ((z0 / 80.).floor() as i32).max(-50)..=((z1 / 80.).floor() as i32).min(49)
+                {
+                    let (x, z) = (i as f32 * 80., j as f32 * 80.);
+                    if world::downtown(x + 40., z + 40.) {
+                        continue;
+                    }
+                    let seed =
+                        (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x7f4a7c15);
+                    for k in 0..3 {
+                        let bits = seed.rotate_left(10 * k);
+                        let u = x + 18. + (bits % 44) as f32;
+                        let v = z + 18. + ((bits >> 8) % 44) as f32;
+                        if v.abs() < 22.
+                            || (v + 960.).abs() < 21.
+                            || (u + 480.).abs() < 20.
+                            || world::road_distance(u, v) <= 14.
+                        {
+                            continue;
+                        }
+                        let q = Pos::new(u, world::height(u, v) + 1., v);
+                        if world::solid(q) && world::purpose(q).is_none() {
+                            let at = plate.xy(q);
+                            if let Some(t) = plate.at(at) {
+                                t.ink = Ink {
+                                    ch: '♠',
+                                    fg: Rgb(113, 184, 114),
+                                    bg: Rgb(26, 76, 62),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if scale <= 20 {
+            world::buildings(
+                x0 - 15.,
+                z0 - 15.,
+                x1 + 15.,
+                z1 + 15.,
+                |p, floors, purpose| {
+                    let (x, y) = plate.xy(p);
+                    let tone = if floors >= 7 {
+                        Rgb(200, 144, 120)
+                    } else {
+                        Rgb(148, 107, 95)
+                    };
+                    let Some((center, yaw)) = world::building_pose(p) else {
+                        return;
+                    };
+                    // 15 m half-diagonal. Inverse-project cell centres, not
+                    // the axis-aligned bounds of the rotated house.
+                    let rx = (15. / s).ceil() as i32;
+                    let ry = (7.5 / s).ceil() as i32;
+                    for j in -ry..=ry {
+                        for i in -rx..=rx {
+                            let offset = Pos::new(
+                                (left + x + i) as f32 * s - center.x,
+                                0.,
+                                -(top + y + j) as f32 * 2. * s - center.z,
+                            )
+                            .unrotated(yaw, 0., 0.);
+                            if (i != 0 || j != 0) && (offset.x.abs() > 12. || offset.z.abs() > 9.) {
+                                continue;
+                            }
+                            if let Some(t) = plate.at((x + i, y + j)) {
+                                t.ink = Ink {
+                                    ch: if i == 0 && j == 0 { '▪' } else { '░' },
+                                    fg: ROOF,
+                                    bg: tone,
+                                };
+                            }
+                        }
+                    }
+                    if scale <= 5 && !purpose.is_empty() {
+                        plate.labels.push(Label {
+                            at: (x, y),
+                            text: purpose,
+                            color: ROOF,
+                            rank: 2,
+                        });
+                    }
+                },
+            );
+        }
+        // Only the downtown grid survives. Query the actual centreline before
+        // plotting it, so removed streets never cross a park or the countryside.
+        if scale <= 20 {
+            for y in 0..h {
+                for x in 0..w {
+                    let (wx, wz) = ((left + x) * scale, -(top + y) * 2 * scale);
+                    let (a, b) = (wx as f32, wz as f32);
+                    if (wx % 80 != 0 && wz % 80 != 0)
+                        || !world::downtown(a, b)
+                        || world::road_distance(a, b) > 0.5
+                    {
+                        continue;
+                    }
+                    let t = plate.at((x, y)).unwrap();
+                    t.links = match (wx % 80 == 0, wz % 80 == 0) {
+                        (true, true) => 15,
+                        (true, false) => 5,
+                        _ => 10,
+                    };
+                    t.ink = Ink {
+                        ch: LINES[t.links as usize],
+                        fg: Rgb(151, 169, 178),
+                        bg: Rgb(50, 62, 72),
+                    };
+                }
+            }
+        }
+        // Only project chunks whose bounds overlap this plate. The short
+        // overlap at a chunk boundary preserves the connecting segment.
+        for route in ROUTES.iter() {
+            let name = route.name;
+            let mut anchor = None;
+            let mut best = i32::MAX;
+            for part in &route.parts {
+                if part.x1 < x0 - s
+                    || part.x0 > x1 + s
+                    || part.z1 < z0 - 2. * s
+                    || part.z0 > z1 + 2. * s
+                {
+                    continue;
+                }
+                let mut last = None;
+                for &p in part.points {
+                    let pt = plate.xy(p);
+                    if last == Some(pt) {
+                        continue;
+                    }
+                    if let Some(a) = last {
+                        plate.segment(a, pt);
+                    }
+                    last = Some(pt);
+                    let d = (pt.0 - w / 2).abs() + 2 * (pt.1 - h / 2).abs();
+                    if d < best && plate.at(pt).is_some() {
+                        anchor = Some(pt);
+                        best = d;
+                    }
+                }
+            }
+            if let Some(at) = anchor {
+                plate.labels.push(Label {
+                    at,
+                    text: name,
+                    color: ROAD,
+                    rank: 1,
+                });
+            }
+        }
+        // Stations are ordered by line and track position. Never connect a
+        // terminal to the first station on the next service.
+        let mut previous: Option<Pos> = None;
+        let mut stops = Vec::new();
+        for (p, name) in transit::stations() {
+            let at = plate.xy(p);
+            let color = if p.z == 0. {
+                RIDGE
+            } else if p.z == -960. {
+                COAST
+            } else {
+                MINT
+            };
+            if let Some(q) = previous
+                && (q.x == p.x || q.z == p.z)
+                && (p.dist(q) - 480.).abs() < 0.1
+            {
+                let (a, b) = plate.xy(q);
+                let (u, v) = at;
+                for y in b.min(v).max(0)..=b.max(v).min(h - 1) {
+                    for x in a.min(u).max(0)..=a.max(u).min(w - 1) {
+                        let t = plate.at((x, y)).unwrap();
+                        t.ink = Ink {
+                            ch: if a == u { '║' } else { '═' },
+                            fg: color,
+                            bg: INK,
+                        };
+                        t.fixed = true;
+                    }
+                }
+            }
+            previous = Some(p);
+            stops.push((at, name, color));
+        }
+        for (at, name, color) in stops {
+            if let Some(t) = plate.at(at) {
+                t.ink = Ink {
+                    ch: 'T',
+                    fg: INK,
+                    bg: color,
+                };
+                t.fixed = true;
+                plate.labels.push(Label {
+                    at,
+                    text: name,
+                    color,
+                    rank: 0,
+                });
+            }
+        }
+        plate
+            .labels
+            .sort_by_key(|l| (l.rank, (l.at.0 - w / 2).abs() + 2 * (l.at.1 - h / 2).abs()));
+        plate
+    }
+    // Walk projected chords with a four-connected supercover. Joining only
+    // projected samples would miss cells on diagonal and sub-3m zooms.
+    fn segment(&mut self, mut a: XY, b: XY) {
+        if a.0.max(b.0) < 0 || a.1.max(b.1) < 0 || a.0.min(b.0) >= self.w || a.1.min(b.1) >= self.h
+        {
+            return;
+        }
+        let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+        let mut error = dx - dy;
+        while a != b {
+            let horizontal = a.1 == b.1 || (a.0 != b.0 && error >= 0);
+            let (next, out, back) = if horizontal {
+                error -= dy;
+                if b.0 > a.0 {
+                    ((a.0 + 1, a.1), 2, 8)
+                } else {
+                    ((a.0 - 1, a.1), 8, 2)
+                }
+            } else {
+                error += dx;
+                if b.1 > a.1 {
+                    ((a.0, a.1 + 1), 4, 1)
+                } else {
+                    ((a.0, a.1 - 1), 1, 4)
+                }
+            };
+            for (pt, bit) in [(a, out), (next, back)] {
+                if let Some(t) = self.at(pt) {
+                    t.links |= bit;
+                    t.fixed = true;
+                    t.ink = Ink {
+                        ch: LINES[t.links as usize],
+                        fg: ROAD,
+                        bg: Rgb(95, 66, 48),
+                    };
+                }
+            }
+            a = next;
+        }
+    }
+}
+
+pub(super) fn draw(
+    cx: &mut PaintCx<'_, '_>,
+    r: Rect,
+    g: &Game,
+    id: usize,
+    local: usize,
+    scale: u16,
+) {
+    let p = &g.players[id];
+    // Keep one bounded static plate per local seat even on very large displays.
+    let r = if r.width > 320 || r.height > 128 {
+        cx.fill(
+            bmux_tui::paint::LocalRect::new(r.x.into(), r.y.into(), r.width, r.height),
+            " ",
+            style(PAPER, INK),
+        );
+        let (w, h) = (r.width.min(320), r.height.min(128));
+        Rect::new(r.x + (r.width - w) / 2, r.y + (r.height - h) / 2, w, h)
+    } else {
+        r
+    };
+    let (w, h, s) = (i32::from(r.width), i32::from(r.height), i32::from(scale));
+    let (x, y) = project(p.pos, s);
+    let (left, top) = (x - w / 2, y - h / 2);
+    CACHE.with_borrow_mut(|cache| {
+        let entry = &mut cache[local];
+        if !entry
+            .as_ref()
+            .is_some_and(|p| p.contains(left, top, w, h, s))
+        {
+            *entry = Some(Plate::new(left, top, w, h, s));
+        }
+        let plate = entry.as_ref().unwrap();
+        let (ox, oy) = (left - plate.left, top - plate.top);
+        for j in 0..h {
+            for i in 0..w {
+                plate.tiles[((j + oy) * plate.w + i + ox) as usize]
+                    .ink
+                    .paint(cx, r.x + i as u16, r.y + j as u16);
+            }
+        }
+        // At region scale the rail markers would crowd the labels. At street
+        // scale restrict live rolling stock to the existing rail ink.
+        if s <= 10 && w >= 32 {
+            for train in 0..transit::TRAIN_COUNT {
+                let q = transit::train_pos(g.tick, train);
+                let (u, v) = project(q, s);
+                let (i, j) = (u - left, v - top);
+                if !(0..w).contains(&i) || !(0..h).contains(&j) {
+                    continue;
+                }
+                // Never overwrite a station or its name with a platform-side train.
+                let track = plate.tiles[((j + oy) * plate.w + i + ox) as usize].ink;
+                if matches!(track.ch, '═' | '║') {
+                    Ink {
+                        ch: '◆',
+                        fg: INK,
+                        bg: track.fg,
+                    }
+                    .paint(cx, r.x + i as u16, r.y + j as u16);
+                }
+            }
+        }
+        if w >= 32 && h >= 8 {
+            let mut taken = Vec::<(i32, i32, i32)>::new();
+            let budget = ((w * h) / 100).clamp(3, 48) as usize;
+            for l in &plate.labels {
+                let (x, y) = (l.at.0 - ox, l.at.1 - oy);
+                if x < 0 || x >= w || y < 0 || y >= h {
+                    continue;
+                }
+                let n = l.text.chars().count() as i32;
+                for (start, row) in [
+                    (x - n / 2, y - 1),
+                    (x - n / 2, y + 1),
+                    (x + 2, y),
+                    (x - n - 1, y),
+                ] {
+                    let end = start + n;
+                    if start < 1
+                        || end >= w
+                        || row < 0
+                        || row >= h
+                        || (row == h / 2 && start <= w / 2 && end >= w / 2)
+                        || taken.iter().any(|&(a, b, j)| {
+                            (j - row).abs() <= 1 && start <= b + 2 && end >= a - 2
+                        })
+                    {
+                        continue;
+                    }
+                    let offset = ((row + oy) * plate.w + ox) as usize;
+                    if plate.tiles[offset + start as usize..offset + end as usize]
+                        .iter()
+                        .any(|t| t.fixed)
+                    {
+                        continue;
+                    }
+                    for (i, ch) in l.text.chars().enumerate() {
+                        Ink {
+                            ch,
+                            fg: l.color,
+                            bg: INK,
+                        }
+                        .paint(
+                            cx,
+                            r.x + start as u16 + i as u16,
+                            r.y + row as u16,
+                        );
+                    }
+                    taken.push((start, end, row));
+                    break;
+                }
+                if taken.len() >= budget {
+                    break;
+                }
+            }
+        }
+    });
+    let mut mark = |q: Pos, ch: char, color: Color| {
+        let (x, y) = project(q, s);
+        let (i, j) = (x - left, y - top);
+        if (0..w).contains(&i) && (0..h).contains(&j) {
+            Ink {
+                ch,
+                fg: INK,
+                bg: color,
+            }
+            .paint(cx, r.x + i as u16, r.y + j as u16);
+        }
+    };
+    for (i, q) in g.players.iter().enumerate() {
+        if i != id {
+            mark(q.pos, '+', ROSE);
+        }
+    }
+    if let Some(q) = p.home {
+        mark(q, 'H', MINT);
+    }
+    if let Some(q) = p.goal {
+        let (qx, qy) = project(q, s);
+        let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
+        let factor = ((w / 2 - 1) as f32 / dx.abs())
+            .min((h / 2 - 1) as f32 / dy.abs())
+            .min(1.);
+        if factor < 1. {
+            mark(
+                Pos::new(
+                    (x as f32 + dx * factor) * s as f32,
+                    0.,
+                    -(y as f32 + dy * factor) * (2 * s) as f32,
+                ),
+                '*',
+                GOLD,
+            );
+        } else {
+            mark(q, '*', GOLD);
+        }
+    }
+    mark(p.pos, ARROWS[compass(p.yaw)], PAPER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+    fn rotated_house() -> (Pos, f32) {
+        let mut found = None;
+        world::buildings(-2000., -1600., 2000., 1600., |p, _, _| {
+            if found.is_none()
+                && let Some((center, yaw)) = world::building_pose(p)
+                && yaw.sin().abs() > 0.65
+                && yaw.cos().abs() > 0.3
+            {
+                found = Some((center, yaw));
+            }
+        });
+        found.expect("a surveyed diagonal frontage")
+    }
+
+    fn capture(g: &Game, r: Rect, zoom: usize) -> String {
+        let mut buffer = Buffer::empty(r);
+        let mut frame = Frame::new(&mut buffer);
+        let view = super::super::View {
+            panel: super::super::Panel::Map,
+            atlas_zoom: zoom,
+            ..Default::default()
+        };
+        super::super::draw(&mut PaintCx::new(&mut frame), r, g, 0, 0, view, true);
+        let mut text = String::new();
+        for y in 0..r.height {
+            for x in 0..r.width {
+                text.push_str(buffer.get(Point::new(x, y)).unwrap().symbol.as_str());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn rotated_floor_and_survey_agree() {
+        use super::super::{DIR, Floor, navigation};
+        let (center, yaw) = rotated_house();
+        let mut g = crate::fresh(1);
+        g.players[0].pos = center;
+        g.players[0].yaw = yaw;
+        let f = Floor::at(center).unwrap();
+        let exit = navigation(&g, 0, Some(f), false).unwrap().1.unwrap();
+        let d = Pos::new(exit.x - center.x, 0., exit.z - center.z).unrotated(yaw, 0., 0.);
+        assert!(d.x.abs() < 0.001 && (d.z + 12.).abs() < 0.001);
+        let text = capture(&g, Rect::new(0, 0, 81, 28), 0);
+        assert!(
+            text.contains(&format!("{} up", DIR[compass(yaw)])),
+            "{text}"
+        );
+        assert_eq!(text.lines().nth(13).unwrap().chars().nth(40), Some('↑'));
+        let plan = text.lines().skip(1).take(25).collect::<String>();
+        assert!(
+            plan.contains('L') && plan.contains('S') && plan.contains('X'),
+            "{text}"
+        );
+        let (x, y) = project(center, 2);
+        let mut plate = Plate::new(x - 10, y - 6, 21, 13, 2);
+        let mut different = false;
+        for j in -4..=4 {
+            for i in -8..=8 {
+                let q = Pos::new(((x + i) * 2) as f32, center.y, (-(y + j) * 4) as f32);
+                let inside = world::building_pose(q).is_some_and(|(c, _)| c == center);
+                let delta = Pos::new(q.x - center.x, 0., q.z - center.z);
+                if delta.dist(Pos::default()) > 15. {
+                    continue;
+                }
+                different |= inside != (delta.x.abs() <= 12. && delta.z.abs() <= 9.);
+                let at = plate.xy(q);
+                assert_eq!(plate.at(at).unwrap().ink.fg == ROOF, inside, "{q:?}");
+            }
+        }
+        assert!(different);
+    }
+    #[test]
+    #[ignore = "writes BMUX map captures under target/"]
+    fn write_atlas_captures() -> std::io::Result<()> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&dir)?;
+        let mut g = crate::fresh(1);
+        let (center, yaw) = rotated_house();
+        for (name, p, heading, zoom) in [
+            ("overview", Pos::default(), 0., 5),
+            ("close", Pos::new(24., 0., 14.), std::f32::consts::PI, 0),
+            ("rotated", center, yaw, 1),
+            ("interior", center, yaw, 0),
+        ] {
+            g.players[0].pos = p;
+            g.players[0].yaw = heading;
+            let text = capture(&g, Rect::new(0, 0, 144, 56), zoom);
+            let path = dir.join(format!("atlas-{name}.txt"));
+            std::fs::write(&path, text)?;
+            println!("{}", path.display());
+        }
+        Ok(())
+    }
+    #[test]
+    fn capture_survey() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = Pos::new(24., 0., 14.);
+        g.players[0].goal = Some(Pos::new(350., 0., 20.));
+        let r = Rect::new(0, 0, 100, 30);
+        for scale in [2, 10, 40, 160] {
+            let mut buffer = Buffer::empty(r);
+            let start = std::time::Instant::now();
+            {
+                let mut frame = Frame::new(&mut buffer);
+                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale);
+            }
+            let cold = start.elapsed();
+            let mut text = String::new();
+            for y in 0..r.height {
+                for x in 0..r.width {
+                    text.push_str(buffer.get(Point::new(x, y)).unwrap().symbol.as_str());
+                }
+                text.push('\n');
+            }
+            assert!(text.contains('*') && text.contains('↓') && text.contains('T'));
+            if scale == 2 {
+                assert!(
+                    text.contains("Salt Exchange") && text.contains("First Rise Bakery"),
+                    "{text}"
+                );
+            }
+            if scale == 10 {
+                assert!(text.contains("Lantern Drive"), "{text}");
+            }
+            let start = std::time::Instant::now();
+            {
+                let mut frame = Frame::new(&mut buffer);
+                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale);
+            }
+            println!(
+                "{scale}m/col · build+paint {cold:?} · cached paint {:?}\n{text}",
+                start.elapsed()
+            );
+        }
+    }
+    #[test]
+    fn road_links_follow_the_survey_not_an_infinite_grid() {
+        let mut plate = Plate::new(-100, -80, 200, 160, 10);
+        for (_, route) in world::road_routes() {
+            for &p in route {
+                let at = plate.xy(p);
+                if let Some(t) = plate.at(at) {
+                    assert!(t.fixed, "missing surveyed road at {p:?}");
+                }
+            }
+        }
+        for y in 0..plate.h {
+            for x in 0..plate.w {
+                let (wx, wz) = (
+                    ((x + plate.left) * plate.scale) as f32,
+                    (-(y + plate.top) * 2 * plate.scale) as f32,
+                );
+                let t = plate.at((x, y)).unwrap();
+                if !world::downtown(wx, wz) && t.links != 0 {
+                    assert!(t.fixed, "fabricated grid at {wx},{wz}");
+                }
+            }
+        }
+        assert!(plate.contains(-98, -79, 200, 160, 10));
+        assert!(!plate.contains(-98, -79, 200, 160, 20));
+    }
+}

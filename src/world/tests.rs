@@ -200,22 +200,24 @@ fn no_terrace_steps_or_inaccessible_approaches() {
     assert!(nonflat > 80);
     for (i, j) in [(-18, -16), (2, 4), (10, 8), (27, 18), (40, -30)] {
         houses(i, j, |h| {
-            let Pos { x, y, z } = h.c;
-            let start = Pos::new(x, height(x, z - 13.), z - 13.);
-            let at = walk(start, 0., 8., 0);
+            let y = h.c.y;
+            let mut start = h.at(0., y, -13.);
+            start.y = height(start.x, start.z);
+            let (s, c) = h.yaw.sin_cos();
+            let at = walk(start, s * 8., c * 8., 0);
             assert!(inside(at) && (at.y - y).abs() < 0.001, "{at:?} {h:?}");
-            let end = walk(at, 0., -8., 0);
+            let end = walk(at, -s * 8., -c * 8., 0);
             assert!(end.dist(start) < 0.02 && (end.y - start.y).abs() < 0.02);
         });
     }
 }
 #[test]
-fn park_retires_real_parcels_but_keeps_perimeter_and_job_axes() {
+fn park_retires_parcels_and_old_perimeter_streets() {
     // Switchback common includes a formerly guaranteed southwest lot.
     assert!(house(-2, 4, 0).is_none());
     assert!(roof(Pos::new(-136., 0., 347.)).is_none());
     assert!(road_distance(-80., 400.) > 40.);
-    assert_eq!(road_distance(-80., 480.), 0.);
+    assert!(road_distance(-80., 480.) > 40., "retired perimeter road");
     assert_eq!(surface(-80., 400.), (0.51, 1.05));
     let mut trees = 0;
     for i in -3..1 {
@@ -228,7 +230,9 @@ fn park_retires_real_parcels_but_keeps_perimeter_and_job_axes() {
             for (u, v) in [(0., 0.), (10., 0.), (-10., 24.), (0., 28.), (0., -22.)] {
                 let x = i as f32 * 80. + u;
                 let z = j as f32 * 80. + v;
-                assert!(!solid(Pos::new(x, height(x, z) + 0.5, z)));
+                if terrain::park(x, z) && nearby(Pos::new(x, 0., z)).is_none() {
+                    assert!(!solid(Pos::new(x, height(x, z) + 0.5, z)), "{x},{z}");
+                }
             }
         }
     }
@@ -256,6 +260,37 @@ fn routes_are_separate_and_keep_station_frontages() {
     }
     for x in [-1896., -456., 984., 1944.] {
         assert!(roof(Pos::new(x, 0., -933.)).is_some());
+    }
+}
+#[test]
+fn cliff_benches_have_walkable_frontages_and_clear_rear_drops() {
+    let mut names = std::collections::BTreeSet::new();
+    for &(x, z, _, _, _, _) in terrain::SCARPS {
+        let h = nearby(Pos::new(x, 0., z)).unwrap();
+        assert!(names.insert(h.purpose(0)));
+        let mut p = h.at(0., 0., -34.);
+        assert!(road_distance(p.x, p.z) < 2.);
+        p.y = height(p.x, p.z);
+        let (s, c) = h.yaw.sin_cos();
+        let inside_point = walk(p, s * 29., c * 29., 0);
+        assert!(inside(inside_point), "{}: {inside_point:?}", h.purpose(0));
+        let mut session = game(inside_point);
+        session.players[0].cash = 50;
+        session.players[0].hp = 70;
+        assert!(interact(&mut session, 0));
+        if matches!(h.purpose(0), "Cloudline Inn" | "Gorge Rescue Lodge") {
+            assert_eq!(session.players[0].hp, 100);
+            let paid = session.players[0].cash;
+            assert!(paid < 50);
+            assert!(interact(&mut session, 0));
+            assert_eq!(session.players[0].cash, paid);
+        } else {
+            assert!(session.players[0].msg.contains("Local:"));
+        }
+        let back = h.at(0., 0., 110.);
+        assert!(h.c.y - height(back.x, back.z) > 100.);
+        let exit = walk(inside_point, -s * 29., -c * 29., 0);
+        assert!(exit.dist(p) < 0.1);
     }
 }
 #[test]

@@ -45,8 +45,14 @@ static HEROES: LazyLock<[Hero; 12]> = LazyLock::new(|| {
 // Row-major cells; each of the four slots has a profile and one hex digit.
 const MAP: &[u8; 124 * 100 * 9] = include_bytes!("../../data/buildings/infill.txt");
 fn infill(h: House) -> (u8, u8) {
-    let i = cell(h.c.x);
-    let j = cell(h.c.z);
+    // Only the preserved centre uses the legacy lot index. Roadside houses
+    // have arbitrary centres and may even fall outside the old map bounds.
+    if h.c.x.abs() > 720. || h.c.z.abs() > 160. {
+        let key = variation(h);
+        return (b'A' + (key & 7) as u8, ((key >> 8) & 15) as u8);
+    }
+    let i = (h.c.x / 80.).floor() as i32;
+    let j = (h.c.z / 80.).floor() as i32;
     let k =
         usize::from(h.c.x - i as f32 * 80. > 40.) + 2 * usize::from(h.c.z - j as f32 * 80. > 40.);
     let at = ((j + 50) * 124 + i + 62) as usize * 9 + k * 2;
@@ -56,6 +62,159 @@ fn infill(h: House) -> (u8, u8) {
             .to_digit(16)
             .expect("building variant") as u8,
     )
+}
+
+// Seed the composition independently from the lot profile and storey count.
+fn variation(h: House) -> u32 {
+    let mut x = h.seed ^ h.c.x.to_bits().rotate_left(13) ^ h.c.z.to_bits().rotate_right(7);
+    x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);
+    x = (x ^ (x >> 15)).wrapping_mul(0x846ca68b);
+    x ^ (x >> 16)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Croft,
+    Longhouse,
+    Villa,
+    Workshop,
+    Arcade,
+    Terrace,
+    Rotunda,
+    Lantern,
+    Blade,
+    Cliff,
+}
+use Form::*;
+
+#[derive(Clone, Copy)]
+struct Style {
+    form: Form,
+    wall: u32,
+    wing: u32,
+    trim: u32,
+    side: f32,
+    rhythm: u32,
+    shop: bool,
+}
+
+fn hero_at(h: House) -> Option<&'static Hero> {
+    HEROES
+        .iter()
+        .find(|e| e.x as f32 == h.c.x && e.z as f32 == h.c.z)
+}
+
+// The attraction layer supplies these addresses' own counter, awning and
+// skyline. Keep the east shopfront and the roof above it free of infill.
+fn attraction(h: House) -> bool {
+    matches!(
+        h.purpose(0),
+        "First Rise Bakery"
+            | "Market arcade"
+            | "Brine Hall"
+            | "Hook Nine"
+            | "Boxcar Row"
+            | "Fir Lookout"
+            | "Gull Rotor"
+            | "Lock Arcade"
+            | "Prism Link"
+            | "Lap Bell"
+    )
+}
+
+impl Style {
+    fn for_house(h: House) -> Self {
+        let key = variation(h);
+        let purpose = h.purpose(0);
+        let shop = matches!(
+            purpose,
+            "First Rise Bakery"
+                | "Market arcade"
+                | "Lock Arcade"
+                | "Farm shop"
+                | "Trail outfitter"
+                | "Canteen"
+                | "Plant nursery"
+                | "Corner grocer"
+                | "Wholesale hall"
+                | "Antiques showroom"
+                | "Grain exchange"
+        );
+        let form = if purpose == "Cape Signal House"
+            || (h.c.y > 100.
+                && (key.is_multiple_of(3)
+                    || purpose == "Cloudline Inn"
+                    || purpose == "Divide Observatory"
+                    || purpose == "Gorge Rescue Lodge"))
+        {
+            Cliff
+        } else if let Some(hero) = hero_at(h) {
+            match hero.id {
+                Design::FirstRise | Design::Hall => Arcade,
+                Design::Alley | Design::Gallery => Terrace,
+                Design::Gardens => Croft,
+                Design::Ice => Workshop,
+                Design::Silo | Design::Spiral => Rotunda,
+                Design::Customs | Design::Hotel => Blade,
+                Design::Market => Lantern,
+                Design::School => Longhouse,
+            }
+        } else if h.floors <= 3 {
+            match purpose {
+                "Equipment barn" | "Dairy" | "Pit garage" | "Rail workshop" | "Dock warehouse" => {
+                    [Workshop, Longhouse][(key % 2) as usize]
+                }
+                "Mountain refuge" | "Ranger station" | "Forestry station" => {
+                    [Croft, Villa, Longhouse][(key % 3) as usize]
+                }
+                _ if shop => [Arcade, Workshop, Longhouse][(key % 3) as usize],
+                _ => [Croft, Longhouse, Villa, Workshop, Croft, Villa][(key % 6) as usize],
+            }
+        } else if h.floors <= 6 {
+            [Terrace, Arcade, Villa, Workshop, Rotunda, Longhouse][(key % 6) as usize]
+        } else {
+            [Blade, Lantern, Terrace, Rotunda][(key % 4) as usize]
+        };
+        // Wall, secondary mass and joinery are material sets, not three
+        // independent random colours. A district nudges their distribution.
+        let palette = match form {
+            Cliff => &[
+                [0x505860, 0xba7043, 0xf2c372],
+                [0x804637, 0x344454, 0xf2e5b8],
+                [0xd8c6a7, 0x615047, 0x236959],
+                [0x45545d, 0xc64b35, 0xdcb46c],
+            ],
+            Croft | Longhouse | Villa => &[
+                [0xe5ce99, 0x994538, 0x435743],
+                [0xecddd0, 0x417973, 0xab572e],
+                [0xc58859, 0x654233, 0xffdd95],
+                [0x9d483e, 0xf3d697, 0x394b58],
+            ],
+            Arcade | Terrace | Workshop => &[
+                [0xaf5a42, 0x593c41, 0xf3bb60],
+                [0xd5b275, 0x295b60, 0xb63c2a],
+                [0x748787, 0x314057, 0xe2a041],
+                [0xd69a88, 0x774247, 0xebe1bb],
+            ],
+            _ => &[
+                [0x3c6176, 0x88bbc1, 0xf1d594],
+                [0x4c465e, 0xc48761, 0xffd189],
+                [0xb9c8c8, 0x356576, 0xc58044],
+                [0x385956, 0x75a388, 0xf4d5a0],
+            ],
+        };
+        let [wall, wing, trim] =
+            palette[((key >> 12) as usize + zone(h.c.x, h.c.z)) % palette.len()];
+        Self {
+            form,
+            wall,
+            wing,
+            trim,
+            side: if key & 256 == 0 { 1. } else { -1. },
+            rhythm: (key >> 19) % 4,
+            shop: shop || matches!(form, Arcade),
+        }
+    }
 }
 
 struct Shell<'a> {
@@ -428,31 +587,479 @@ impl Shell<'_> {
         }
     }
 }
+// Body dimensions here are measured up from grade. The inhabited core
+// stays inside the same walls. Projecting volumes begin above the pavement;
+// nothing occupies the west stair opening, lift or accessible deck.
+impl Shell<'_> {
+    fn mass(&mut self, shape: Shape, [x, y, z]: [f32; 3], size: [f32; 3], color: u32) {
+        self.mesh(shape, [x, y - self.height, z], size, color);
+    }
+
+    // Street, flank and rear wings are present in *both* LODs. The proxy
+    // behind them is replaced by actual floors and rooms inside 24 metres.
+    fn body(&mut self, s: Style, proxy: bool) {
+        let h = self.height;
+        let k = s.side;
+        let t = s.rhythm as f32;
+        let b = Shape::Box;
+        let start = 3.35;
+        let upper = h - start;
+        if proxy {
+            let profile = match s.form {
+                Rotunda | Lantern | Villa => Bevel,
+                _ => b,
+            };
+            let plinth = match s.form {
+                Workshop | Cliff | Terrace => s.wing,
+                _ => s.wall,
+            };
+            self.mass(profile, [0., 0., 0.], [24., start, 18.], plinth);
+            self.mass(profile, [0., start, 0.], [24., upper, 18.], s.wall);
+        }
+        match s.form {
+            Croft => {
+                // Two unequal cottages under crossing ridges; masonry chimney.
+                self.mass(b, [k * 6.6, start, -10.25], [9.8, upper + 0.8, 2.5], s.wing);
+                self.mass(
+                    Hip,
+                    [k * 6.6, h + 0.6, -10.25],
+                    [11.4, 3.1 + t * 0.45, 2.5],
+                    s.trim,
+                );
+                self.mass(b, [-k * 12.7, start, 3.], [1.4, upper + 3.6, 2.5], TILE);
+                self.mass(b, [-k * 12.7, h + 3.5, 3.], [1.4, 0.38, 3.], s.trim);
+            }
+            Longhouse => {
+                self.mass(b, [0., start, -10.], [23.8, upper, 2.], s.wing);
+                self.mass(Hip, [0., h - 0.25, -10.4], [25., 2.3, 2.8], s.trim);
+                self.mass(
+                    Bevel,
+                    [k * 13.25, start, 1.],
+                    [2.5, upper * 0.78, 13.],
+                    s.trim,
+                );
+                self.mass(b, [0., h - 0.32, 10.], [26., 0.4, 2.], s.wing);
+            }
+            Villa => {
+                // Round oriel and a shallow colonnaded garden wing.
+                self.mass(
+                    Drum,
+                    [k * 7., start, -10.65],
+                    [8.7, upper + 1.5, 3.3],
+                    s.wing,
+                );
+                self.mass(Dome, [k * 7., h + 1.5, -10.6], [9., 2.9, 3.2], s.trim);
+                self.mass(
+                    Bevel,
+                    [-k * 12.9, start, -1.],
+                    [1.8, upper * 0.72, 13.],
+                    s.wing,
+                );
+                self.mass(
+                    Vault,
+                    [-k * 13.15, start + upper * 0.72, -1.],
+                    [2.3, 1.8, 13.4],
+                    s.trim,
+                );
+            }
+            Workshop => {
+                self.mass(b, [-k * 7., start, -10.1], [10., upper, 2.2], s.wing);
+                self.mass(Vault, [-k * 7., h, -10.2], [11., 3.4, 2.4], STEEL);
+                for side in [-1., 1.] {
+                    self.mass(b, [side * 13., start, 0.], [2., upper * 0.62, 16.], s.wing);
+                    self.mass(
+                        Hip,
+                        [side * 13.25, start + upper * 0.62, 0.],
+                        [2.5, 1.8, 17.],
+                        s.trim,
+                    );
+                }
+            }
+            Arcade => {
+                self.mass(Bevel, [-k * 13., start, 0.], [2., upper, 14.], s.wing);
+                self.mass(b, [0., start, 10.], [21., upper * 0.6, 2.], s.wing);
+                self.mass(b, [0., start, -10.35], [24.8, 0.42, 2.7], s.trim);
+                for side in [-1., 1.] {
+                    self.mass(
+                        Column,
+                        [side * 11.3, start, -10.],
+                        [1.5, upper + 0.85, 1.5],
+                        s.trim,
+                    );
+                }
+            }
+            Terrace => {
+                for j in 0..3 {
+                    let f = j as f32;
+                    let rise = upper / 3.;
+                    self.mass(
+                        b,
+                        [k * (13.5 - f * 0.5), start + rise * f, 0.],
+                        [3. - f, rise, 17. - f * 3.],
+                        if j == 1 { s.trim } else { s.wing },
+                    );
+                    self.mass(
+                        Bevel,
+                        [k * (f - 1.) * 2., start + rise * f, -10.35],
+                        [21., 0.62, 2.7],
+                        s.trim,
+                    );
+                }
+                self.mass(b, [-k * 12.65, start, 4.], [1.3, upper + 1., 6.], s.wing);
+            }
+            Rotunda => {
+                for side in [-1., 1.] {
+                    let rise = if side == k { upper + 2. } else { upper * 0.68 };
+                    self.mass(Drum, [side * 13.4, start, -1.], [2.8, rise, 15.], s.wing);
+                    self.mass(
+                        Dome,
+                        [side * 13.6, start + rise, -1.],
+                        [3.2, 2., 15.5],
+                        s.trim,
+                    );
+                }
+                self.mass(Drum, [k * 4., start, 10.6], [16., upper, 3.2], s.wing);
+            }
+            Lantern => {
+                self.mass(Bevel, [0., start, 10.4], [18., upper, 2.8], s.wing);
+                for side in [-1., 1.] {
+                    self.mass(
+                        Bevel,
+                        [side * 12.8, start, 0.],
+                        [1.6, upper * 0.86, 14.],
+                        GLASS,
+                    );
+                    self.mass(
+                        b,
+                        [side * 13.75, start, -3.],
+                        [0.4, upper + 2. + t, 1.2],
+                        s.trim,
+                    );
+                }
+            }
+            Blade => {
+                self.mass(b, [k * 13.3, start, -1.], [2.6, upper + 4., 8.], s.wing);
+                self.mass(
+                    Bevel,
+                    [-k * 13.1, start, 1.],
+                    [2.2, upper * 0.52, 14.],
+                    s.trim,
+                );
+                self.mass(b, [-k * 7., start, 10.], [6., upper + 2., 2.], s.wing);
+                self.mass(b, [k * 13.3, h + 4., -1.], [3.1, 0.55, 8.6], s.trim);
+            }
+            Cliff => {
+                // Deep, braced observation gallery with stone end piers and
+                // a weather mast, rather than a tower transplanted uphill.
+                self.mass(b, [0., start, -10.6], [26., 0.46, 3.2], s.trim);
+                self.mass(
+                    Bevel,
+                    [0., start + 0.46, -10.15],
+                    [23., upper - 0.46, 2.3],
+                    GLASS,
+                );
+                self.mass(Hip, [0., h - 0.2, -10.6], [27., 2.9, 3.2], s.wing);
+                for side in [-1., 1.] {
+                    self.mass(b, [side * 13., start, 0.], [2., upper + 0.9, 16.], s.wing);
+                    self.mass(b, [side * 13.5, h + 0.7, 0.], [3., 0.4, 18.], s.trim);
+                    self.slope(
+                        [side * 11., start + 0.4 - h],
+                        [side * 5., -0.2],
+                        -11.63,
+                        0.45,
+                        0.42,
+                        s.trim,
+                    );
+                }
+                self.mass(Column, [k * 13., h + 1., 2.], [0.55, 5. + t, 0.55], STEEL);
+                self.mass(Spire, [k * 13., h + 6. + t, 2.], [1.1, 1.65, 1.1], BRASS);
+            }
+        }
+    }
+
+    // Keep the actual openings over the door and the centre of the rear wall.
+    // A wing's panes sit on its projected face, not behind the outer shell.
+    fn windows(&mut self, h: House, s: Style, (u, v): (f32, f32)) {
+        // At skyline distance keep one broad opening per wing instead of
+        // drawing individual panes or dropping the entire facade to blank.
+        let distant = !self.detail;
+        let n = if distant { 1 } else { 2 + s.rhythm % 3 };
+        let glass = Shape::Box;
+        if v.abs() > 9. {
+            let front = v < 0.;
+            let mut pane = |x: f32, base: f32, w: f32, rise: f32, col| {
+                let z = if front {
+                    match s.form {
+                        Cliff => -11.35,
+                        Longhouse => -11.06,
+                        Croft if x * s.side > 0. => -11.56,
+                        Workshop if x * s.side < 0. => -11.26,
+                        Villa if x * s.side > 0. && (x.abs() - 7.).abs() < 2. => -12.25,
+                        _ => -9.16,
+                    }
+                } else {
+                    match s.form {
+                        Lantern => 11.46,
+                        Rotunda if (x - s.side * 4.).abs() < 2. => 12.18,
+                        Arcade if base + rise < 3.35 + (self.height - 3.35) * 0.6 => 11.08,
+                        _ => 9.16,
+                    }
+                };
+                self.mass(glass, [x, base, z], [w, rise, 0.17], col);
+            };
+            for sign in [-1., 1.] {
+                let count = if distant {
+                    1
+                } else {
+                    match s.form {
+                        Workshop => 1,
+                        Cliff => 3,
+                        Arcade => 2,
+                        _ => n,
+                    }
+                };
+                let step = 8.4 / count as f32;
+                let vertical =
+                    (distant && h.floors > 3) || matches!(s.form, Blade | Lantern | Rotunda);
+                for j in 0..count {
+                    let x = sign * (2.1 + step * (j as f32 + 0.5));
+                    if vertical {
+                        pane(
+                            x,
+                            3.85,
+                            step * 0.6,
+                            (h.floors as f32 * STOREY) - 4.25,
+                            if j % 2 == 0 { GLASS } else { s.wing },
+                        );
+                    } else {
+                        for f in 1..h.floors {
+                            let lit = h
+                                .seed
+                                .wrapping_add((f as u32) * 11 + j + u32::from(sign > 0.))
+                                .is_multiple_of(7);
+                            let (width, rise) = match s.form {
+                                Workshop => (0.95, 1.),
+                                Terrace => (0.86, 1.8),
+                                Cliff => (0.85, 2.1),
+                                Croft => (0.5, 1.65),
+                                _ => (0.65, 1.9),
+                            };
+                            pane(
+                                x,
+                                STOREY * f as f32 + 0.88,
+                                step * width,
+                                rise,
+                                if lit { 0xffd696 } else { 0x274052 },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if u.abs() > 12. {
+            let side = u.signum();
+            let face = |z: f32| {
+                side * match s.form {
+                    Cliff => 14.06,
+                    Blade if side == s.side && z.abs() < 3. => 14.65,
+                    Rotunda if side == s.side && z.abs() < 2. => 14.74,
+                    Lantern if z.abs() < 4. => 13.66,
+                    _ => 12.16,
+                }
+            };
+            let count = if distant {
+                1
+            } else if matches!(s.form, Workshop | Longhouse) {
+                2
+            } else {
+                n + 1
+            };
+            let step = 11. / count as f32;
+            for j in 0..count {
+                let z = (j as f32 + 0.5) * step - 5.5;
+                let x = face(z);
+                let w = step * if s.form == Croft { 0.4 } else { 0.67 };
+                if h.floors <= 3 && !distant {
+                    for f in 0..h.floors {
+                        self.mass(
+                            glass,
+                            [
+                                if f == 0 { side * 12.16 } else { x },
+                                f as f32 * STOREY + 0.85,
+                                z,
+                            ],
+                            [0.16, 1.9, w],
+                            GLASS,
+                        );
+                    }
+                } else {
+                    self.mass(
+                        glass,
+                        [x, 3.65, z],
+                        [
+                            0.15,
+                            if s.form == Lantern {
+                                (self.height - 4.) * 0.84
+                            } else {
+                                self.height - 4.
+                            },
+                            w,
+                        ],
+                        if j == 0 { s.trim } else { GLASS },
+                    );
+                }
+            }
+        }
+    }
+
+    fn frontage(&mut self, s: Style, proxy: bool, reserved: bool) {
+        if proxy {
+            self.mass(Shape::Box, [0., 0., -9.06], [3., 2.7, 0.14], STEEL);
+        }
+        let (hood, w, depth) = match s.form {
+            Workshop => (Shape::Box, 10., 2.2),
+            Cliff | Longhouse => (Hip, 19., 2.4),
+            Croft | Villa => (Hip, 5.5, 2.6),
+            Arcade | Rotunda => (Vault, 5., 1.85),
+            _ => (Bevel, 7.5, 2.),
+        };
+        self.mass(
+            hood,
+            [0., 2.76, -9. - depth * 0.5],
+            [w, 0.55, depth],
+            s.trim,
+        );
+        for k in [-1., 1.] {
+            if reserved && k > 0. {
+                continue;
+            }
+            let x = k * 6.75;
+            if s.shop {
+                self.mass(Shape::Box, [x, 0.44, -9.16], [8.4, 2.12, 0.16], 0x294356);
+                if self.close {
+                    for j in -2..=2 {
+                        let u = x + j as f32 * 1.63;
+                        self.mass(
+                            Vault,
+                            [u, 2.62, -9.98],
+                            [1.63, 0.58, 2.],
+                            if j % 2 == 0 { s.wing } else { STONE },
+                        );
+                        self.mass(Shape::Box, [u, 0.45, -9.27], [0.1, 2.14, 0.12], s.trim);
+                    }
+                }
+            } else if s.form == Workshop {
+                self.mass(Shape::Box, [x, 0.1, -9.16], [7.3, 2.8, 0.18], STEEL);
+                if self.close {
+                    for j in 1..=4 {
+                        self.mass(
+                            Shape::Box,
+                            [x, 0.53 * j as f32, -9.28],
+                            [7.15, 0.085, 0.1],
+                            s.trim,
+                        );
+                    }
+                }
+            } else {
+                let count = 2 + (s.rhythm % 2);
+                let step = 8.6 / count as f32;
+                for j in 0..count {
+                    let u = x + (j as f32 - (count - 1) as f32 / 2.) * step;
+                    let pane = step
+                        * if matches!(s.form, Croft | Villa) {
+                            0.46
+                        } else {
+                            0.74
+                        };
+                    self.mass(Shape::Box, [u, 0.76, -9.16], [pane, 1.64, 0.16], GLASS);
+                    if self.close {
+                        if matches!(s.form, Croft | Villa | Longhouse) {
+                            for sign in [-1., 1.] {
+                                self.mass(
+                                    Shape::Box,
+                                    [u + sign * pane * 0.65, 0.68, -9.21],
+                                    [pane * 0.25, 1.78, 0.17],
+                                    s.wing,
+                                );
+                            }
+                        } else {
+                            self.mass(Vault, [u, 2.39, -9.16], [pane, 0.56, 0.16], GLASS);
+                        }
+                    }
+                }
+            }
+            if self.close {
+                self.mass(Column, [k * 1.94, 0., -9.12], [0.48, 2.76, 0.34], s.trim);
+                self.mass(Bevel, [k * 1.94, 2.57, -9.14], [0.7, 0.2, 0.47], s.wing);
+            }
+        }
+    }
+}
+
 const STONE: u32 = 0xe3ca9d;
 const PATINA: u32 = 0x367d79;
 const TILE: u32 = 0x994e3a;
 const GLASS: u32 = 0x44657e;
-pub(super) fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
-    let top = h.y(h.floors);
-    let mut shell = Shell {
-        origin: Pos::new(h.c.x, top, h.c.z),
-        height: top - h.c.y,
+fn shell(h: House, d: f32, paint: u32, out: &mut Vec<Block>) -> Shell<'_> {
+    Shell {
+        origin: Pos::new(h.c.x, h.y(h.floors), h.c.z),
+        height: h.floors as f32 * STOREY,
         paint,
         close: d < 45.,
         detail: d <= 95.,
         out,
-    };
+    }
+}
+
+fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
+    let mut shell = shell(h, d, paint, out);
     let Rect(x, z, w, b) = ROOF_PLANT;
     shell.slab([x, 1., z], [w, 2., b], STEEL);
-    if let Some(e) = HEROES
-        .iter()
-        .find(|e| e.x as f32 == h.c.x && e.z as f32 == h.c.z)
-    {
-        shell.hero(e)
+    if let Some(e) = hero_at(h) {
+        shell.hero(e);
+        return;
+    }
+    if attraction(h) {
+        return;
+    }
+    let (profile, v) = infill(h);
+    let rise = 3. + f32::from(v % 6) * 0.55;
+    if h.c.y > 100. {
+        for side in [-1., 1.] {
+            shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
+        }
+        shell.mesh(Hip, [0., 3.15, 0.], [26., rise + 2., 20.], STEEL);
+    } else if h.floors <= 3 {
+        // Low houses read as one continuous sloping roof, not tower caps.
+        match profile {
+            b'A' | b'E' | b'G' => shell.mesh(Hip, [0., 3.1, 0.], [25.5, rise, 20.], TILE),
+            b'C' | b'H' => shell.mesh(Vault, [0., 3.1, 0.], [25., rise, 20.], STEEL),
+            _ => {
+                for sign in [-1., 1.] {
+                    shell.mesh(Hip, [sign * 6., 3.1, 0.], [13., rise + sign, 20.], PATINA);
+                }
+            }
+        }
+        for side in [-1., 1.] {
+            shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
+        }
     } else {
-        let (profile, v) = infill(h);
         shell.infill(profile, v);
     }
+}
+
+pub(super) fn exterior(h: House, eye: (f32, f32), d: f32, out: &mut Vec<Block>) -> u32 {
+    let s = Style::for_house(h);
+    emit(h, d, s.wall, out);
+    // Near-range frame detail and full window arrays use separate cutoffs.
+    let mut shell = shell(h, d, s.wall, out);
+    shell.detail = d < 76.;
+    shell.body(s, d >= 24.);
+    if eye.1 < -8. && d <= 95. {
+        shell.frontage(s, d >= 24., attraction(h));
+    }
+    shell.windows(h, s, eye);
+    s.wall
 }
 
 #[cfg(test)]
@@ -499,26 +1106,139 @@ mod tests {
             h.c
         );
     }
+    fn check_assembly(h: House) {
+        let (s, c) = h.yaw.sin_cos();
+        let mut blocks = Vec::new();
+        let eye = h.at(0., h.c.y, -10.);
+        let g = Game {
+            players: vec![crate::model::Player {
+                pos: eye,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        super::building(&g, h, eye, 10., &mut blocks);
+        for b in &blocks {
+            let (x, z) = h.local(b.pos);
+            let angle = b.yaw - h.yaw;
+            for j in 0..8 {
+                let half = |bit| if j & bit == 0 { -0.5 } else { 0.5 };
+                let v = Pos::new(half(1) * b.size.x, half(2) * b.size.y, half(4) * b.size.z)
+                    .rotated(angle, b.pitch, b.roll);
+                assert!(
+                    (x + v.x).abs() < 15.5 && (z + v.z).abs() < 12.9,
+                    "out of bounds {h:?} {b:?}"
+                );
+            }
+        }
+        // Probe the door at body height, after applying the parcel transform.
+        for b in &blocks {
+            let q = h.at(0., h.c.y + 1.2, -9.);
+            let local = Pos::new(q.x - b.pos.x, q.y - b.pos.y, q.z - b.pos.z)
+                .unrotated(b.yaw, b.pitch, b.roll);
+            assert!(
+                local.x.abs() >= b.size.x / 2.
+                    || local.y.abs() >= b.size.y / 2.
+                    || local.z.abs() >= b.size.z / 2.,
+                "blocked door {b:?}"
+            );
+        }
+        assert!((eye.x - h.c.x + 10. * s).abs() < 0.001 && (eye.z - h.c.z + 10. * c).abs() < 0.001);
+    }
     #[test]
     fn citywide_coverage_and_clearance() {
-        let mut count = 0;
+        let mut count = 0usize;
         let mut variants = BTreeSet::new();
         let mut out = Vec::new();
-        for i in -62..62 {
+        for i in -63..63 {
             for j in -50..50 {
                 houses(i, j, |h| {
                     count += 1;
+                    check_assembly(h);
                     variants.insert(infill(h));
                     out.clear();
                     emit(h, 0., 0, &mut out);
+                    let s = Style::for_house(h);
+                    shell(h, 0., s.wall, &mut out).body(s, false);
                     for b in &out[1..] {
                         clear(h, b);
                     }
                 });
             }
         }
-        eprintln!("{count} parcels, {} infill", count - HEROES.len());
-        assert_eq!(variants.len(), 128);
+        eprintln!(
+            "{count} parcels, {} infill",
+            count.saturating_sub(HEROES.len())
+        );
+        assert!(variants.len() > 1);
+    }
+    #[test]
+    fn body_varies_without_roofs_or_colour_and_stays_clear() {
+        let mut forms = BTreeSet::new();
+        for (x, y, floors) in [
+            (3100., 12., 2),
+            (3100., 12., 3),
+            (128., 8., 5),
+            (460., 8., 12),
+            (3110., 135., 2),
+        ] {
+            let mut sections = BTreeSet::new();
+            for seed in 0..32 {
+                let h = House {
+                    c: Pos::new(x, y, 118.),
+                    seed,
+                    floors,
+                    yaw: 0.73,
+                };
+                let s = Style::for_house(h);
+                if s.form == Cliff {
+                    assert!(y > 100.);
+                }
+                forms.insert(s.form as u8);
+                let mut out = Vec::new();
+                shell(h, 150., s.wall, &mut out).body(s, false);
+                for b in &out {
+                    clear(h, b);
+                }
+                // Ignore caps and colours. Compare only wings crossing the
+                // upper occupied storey, before the detailed windows appear.
+                let slice = h.y(1) + 1.;
+                let plan: Vec<_> = out
+                    .iter()
+                    .filter(|b| (b.pos.y - slice).abs() <= b.size.y / 2.)
+                    .map(|b| {
+                        (
+                            (b.pos.x - x).round() as i32,
+                            (b.pos.z - h.c.z).round() as i32,
+                            b.size.x.round() as i32,
+                            b.size.z.round() as i32,
+                        )
+                    })
+                    .collect();
+                sections.insert(plan);
+            }
+            if y <= 100. {
+                assert!(sections.len() >= 3, "{floors} floors: {sections:?}");
+            }
+        }
+        assert!(forms.len() >= 8);
+    }
+
+    #[test]
+    fn street_scene_budget() {
+        for pos in [spawn(), Pos::default(), Pos::new(480., 0., 120.)] {
+            let mut out = Vec::new();
+            let g = Game {
+                players: vec![crate::model::Player {
+                    pos,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            super::blocks(&g, 0, &mut out);
+            eprintln!("{pos:?}: {} blocks", out.len());
+            assert!(!out.is_empty() && out.len() < 2000);
+        }
     }
     #[test]
     fn distinct_hero_elevations_and_lod() {

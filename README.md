@@ -31,9 +31,15 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 
 In solo local play, C simulates an hour of waiting. Use forward/back in a panel to scroll the phone or change map scale. M shows the floor plan indoors; zoom out for the rail network. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
+### Beyond downtown
+
+Press **M** and use **W/S** to change scale. Outdoors the survey shows relief, roads, trains and, at close range, buildings and their uses. Indoors it aligns the floor plan to the building. For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass and Cloud Road to **Cloudline Inn (−4487, 3371)**. Walk in from the road and press **E** in the front room for a hot meal. See [the other cliff stops](TERRAIN.md).
+
+Checkpoint v3 migrates older saves and archives the previous checkpoint on replacement. Back up first; people in removed buildings can be relocated. Multiplayer requires protocol v4 on both ends.
+
 ### Try the hills
 
-Take a car to **X−480 Z80** and follow the gold dots on the map north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. The four wheels sample grip and height separately. Walls, guardrails and open rail cuts still block travel.
+Take a car to **X−480 Z80** and head north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. The four wheels sample grip and height separately. Walls, guardrails and open rail cuts still block travel.
 
 Press **5** to look around, scroll to zoom and **Esc** to release. On foot A/D now strafe; while driving they steer independently of the camera. Ordinary terminals report absolute positions, so try **Z** for continuous turning at a screen edge. See [mouse modes](src/client/MOUSE.md). For true relative motion on supported desktops, run `cargo run --release --locked --features native -- play --native` and click inside the [native BMUX window](NATIVE.md).
 
@@ -73,10 +79,10 @@ cargo run --locked --release -- bench 7200 4
 cargo run --locked --release -- bench 7200 100 --spread
 ```
 
-For a visual check, `cargo test --release --locked postcards -- --ignored` exports four 200×64-cell views to `target/postcards.ppm`. Each cell contributes two vertical samples, as in terminal solid mode.
+For a visual check, `cargo test --release --locked postcards -- --ignored` exports eight 200×64-cell views to `target/postcards.ppm`. Each cell contributes two vertical samples, as in terminal solid mode.
 
 The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). The city uses repeated grid parcels, deterministic interiors and local geometry queries. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). The old town retains its street grid. Elsewhere, surveyed roads determine parcels and frontage. Building uses and furnishings vary, but the stairs, lifts and main circulation still share a common plan. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

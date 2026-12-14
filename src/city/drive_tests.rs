@@ -445,3 +445,82 @@ fn parking_tap_and_slalom_recover_across_classes() {
         }
     }
 }
+
+#[test]
+fn route_fleet_has_real_support_and_moves() {
+    let fleet = cars();
+    let mut moving = 0;
+    let mut rentals = 0;
+    let mut worst = 0f32;
+    let mut sectors = [false; 4];
+    for (id, seed) in fleet.iter().enumerate() {
+        if world::downtown(seed.pos.x, seed.pos.z) {
+            continue;
+        }
+        assert!(
+            world::road_distance(seed.pos.x, seed.pos.z) <= 6.01,
+            "{seed:?}"
+        );
+        assert!(!blocked(point(seed, 0., 0.6, 0.)));
+        if !seed.traffic {
+            rentals += 1;
+            continue;
+        }
+        moving += 1;
+        sectors[usize::from(seed.pos.x > 0.) + 2 * usize::from(seed.pos.z > 0.)] = true;
+        let mut c = seed.clone();
+        // A returning car can finish near its starting point.
+        let mut travelled = 0.;
+        for t in 0..600 {
+            let prev = c.pos;
+            let cmd = pilot(&c, t);
+            let w = supports(&c, spec(id), |p| patch(p, t));
+            integrate(&mut c, spec(id), cmd, w, DT);
+            travelled += prev.dist(c.pos);
+            let offset = world::road_distance(c.pos.x, c.pos.z);
+            assert!(offset < 9., "id={id} t={t} offset={offset} {c:?}");
+            worst = worst.max(offset);
+        }
+        assert!(travelled > 85., "{id}: {travelled} m, {seed:?} -> {c:?}");
+    }
+    eprintln!(
+        "routes: {} lanes, {moving} moving, {rentals} parked, max offset {worst}",
+        lanes().loops.len()
+    );
+    assert!(sectors.into_iter().all(|populated| populated));
+    assert!(moving >= 20 && rentals >= 20 && worst < 9.);
+}
+#[test]
+fn open_route_returns_without_cross_map_chord() {
+    let mut map = Lanes::default();
+    let road: Vec<_> = (0..=100)
+        .map(|i| Pos::new(1200., 0., 200. + 2. * i as f32))
+        .collect();
+    map.add(&road);
+    let lane = &map.loops[0];
+    let mut c = Car {
+        pos: lane[80],
+        speed: 8.,
+        ..Default::default()
+    };
+    for _ in 0..480 {
+        let (route, i) = map.nearest(&c).unwrap();
+        let cmd = follow(&c, route, i);
+        frame(&mut c, 0, cmd, 1.);
+        assert!((c.pos.x - 1200.).abs() < 9. && c.pos.z < 401., "{c:?}");
+    }
+    assert!(c.yaw.cos() < -0.95 && c.pos.z < 340., "{c:?}");
+}
+#[test]
+fn no_grid_furniture_or_walkers_in_backcountry() {
+    let g = Game {
+        players: vec![Player {
+            pos: ground(2480., -1680.),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut out = vec![];
+    blocks(&g, 0, &mut out);
+    assert!(out.is_empty());
+}

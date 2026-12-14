@@ -1,9 +1,8 @@
 // Protected open land: west, south, east, north edges in metres.
-// The four boundary streets stay. Inside, only the surveyed curves remain.
-// Keep these street-aligned, with disjoint interiors; leave the station
-// frontages and the +/-160 m circulating taxi strip clear.
+// These are settlement exclusions only, not roads. The common includes a
+// 40 m verge so its footpath and former curb approaches stay clear.
 [
-    (-240., 240., 80., 480.),       // Switchback common
+    (-280., 200., 120., 520.),       // Switchback common
     (320., 480., 720., 720.),       // Lantern saddle
     (80., -640., 400., -320.),      // Winter gardens
     (480., -800., 800., -560.),     // Lower orchard

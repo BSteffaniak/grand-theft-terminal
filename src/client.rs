@@ -1,5 +1,6 @@
 //! Input and simulation stay on the caller's clock. Only immutable snapshots cross
 //! to the BMUX presenter; a blocked terminal can never accumulate a frame queue.
+mod atlas;
 mod mouse;
 #[cfg(feature = "native")]
 #[path = "native_ui.rs"]
@@ -42,7 +43,7 @@ struct View {
     glyph: bool,
     first: bool,
     panel: Panel,
-    wide: bool,
+    atlas_zoom: usize,
     contrast: bool,
     calm: bool,
     stairs: bool,
@@ -101,6 +102,7 @@ impl Controls {
             panel
         };
         self.view.scroll = 0;
+        self.view.atlas_zoom = 0;
         self.held.fill(0);
         self.tapped.fill(false);
         self.actions.clear();
@@ -132,7 +134,13 @@ impl Controls {
                     self.sprint = shift;
                 }
             } else if self.view.panel == Panel::Map && i < 2 {
-                self.view.wide = i == 1;
+                if phase == Phase::Press {
+                    self.view.atlas_zoom = if i == 0 {
+                        self.view.atlas_zoom.saturating_sub(1)
+                    } else {
+                        (self.view.atlas_zoom + 1).min(atlas::SCALES.len())
+                    };
+                }
             } else if self.view.panel == Panel::Phone && i < 2 {
                 self.view.scroll = if i == 0 {
                     self.view.scroll.saturating_sub(1)
@@ -513,25 +521,17 @@ fn seat_text(s: &str, local: usize) -> String {
 #[derive(Clone, Copy)]
 struct Floor {
     center: Pos,
+    yaw: f32,
     level: i32,
     roof: bool,
 }
 impl Floor {
     fn at(p: Pos) -> Option<Self> {
         let top = crate::world::roof(p)?;
-        let axis = |v: f32, offset: f32| {
-            (v / 80.).floor() * 80.
-                + if v.rem_euclid(80.) < 40. {
-                    offset
-                } else {
-                    80. - offset
-                }
-        };
-        let (x, z) = (axis(p.x, 24.), axis(p.z, 27.));
-        let ground = crate::world::height(x, z);
+        let (Pos { x, y: ground, z }, yaw) = crate::world::building_pose(p)?;
+        let floors = ((top - ground) / 3.6).round() as i32;
         let roof = p.y >= top - 0.001;
-        let level = (((p.y - ground) / 3.6).round() as i32)
-            .clamp(0, ((top - ground) / 3.6).round() as i32 - 1);
+        let level = (((p.y - ground) / 3.6).round() as i32).clamp(0, floors - 1);
         Some(Self {
             center: Pos::new(
                 x,
@@ -542,6 +542,7 @@ impl Floor {
                 },
                 z,
             ),
+            yaw,
             level: level + 1,
             roof,
         })
@@ -554,7 +555,16 @@ impl Floor {
         }
     }
     fn point(self, x: f32, z: f32) -> Pos {
-        Pos::new(self.center.x + x, self.center.y, self.center.z + z)
+        let d = Pos::new(x, 0., z).rotated(self.yaw, 0., 0.);
+        Pos::new(self.center.x + d.x, self.center.y, self.center.z + d.z)
+    }
+    fn local(self, p: Pos) -> Pos {
+        Pos::new(
+            p.x - self.center.x,
+            p.y - self.center.y,
+            p.z - self.center.z,
+        )
+        .unrotated(self.yaw, 0., 0.)
     }
 }
 #[derive(Clone, Copy)]
@@ -594,7 +604,7 @@ fn navigation(g: &Game, id: usize, floor: Option<Floor>, stairs: bool) -> Option
             None
         };
     };
-    let (x, z) = (pos.x - f.center.x, pos.z - f.center.z);
+    let Pos { x, z, .. } = f.local(pos);
     let go = |name, x, z| Some(Cue(name, Some(f.point(x, z))));
     let hint = || crate::world::prompt(g, id).unwrap_or_default();
     if x < -8. && z > -5. {
@@ -699,8 +709,8 @@ fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, 
     let sz = ((r.height - 1) as f32 / 18.).min(sx);
     let project = |q: Pos| {
         (
-            (r.width as f32 / 2. - 0.5 + (q.x - f.center.x) * sx).round() as i32,
-            (r.height as f32 / 2. - 0.5 - (q.z - f.center.z) * sz).round() as i32,
+            (r.width as f32 / 2. - 0.5 + q.x * sx).round() as i32,
+            (r.height as f32 / 2. - 0.5 - q.z * sz).round() as i32,
         )
     };
     cx.fill(
@@ -721,23 +731,21 @@ fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, 
     let mut blocks = Vec::new();
     crate::world::blocks(g, id, &mut blocks);
     for b in blocks {
-        if (b.pos.x - f.center.x).abs() > 12.1
-            || (b.pos.z - f.center.z).abs() > 9.1
+        let pos = f.local(b.pos);
+        if pos.x.abs() > 12.1
+            || pos.z.abs() > 9.1
             || b.pos.y - b.size.y / 2. > f.center.y + 1.7
             || b.pos.y + b.size.y / 2. < f.center.y + 0.4
         {
             continue;
         }
-        let (left, bottom) = project(Pos::new(
-            b.pos.x - b.size.x / 2.,
-            0.,
-            b.pos.z - b.size.z / 2.,
-        ));
-        let (right, top) = project(Pos::new(
-            b.pos.x + b.size.x / 2.,
-            0.,
-            b.pos.z + b.size.z / 2.,
-        ));
+        // Wall meshes share the building yaw. Keep any additional rotation
+        // of individual fittings when computing their plan bounds.
+        let (sin, cos) = (b.yaw - f.yaw).sin_cos();
+        let rx = (cos.abs() * b.size.x + sin.abs() * b.size.z) * 0.5;
+        let rz = (sin.abs() * b.size.x + cos.abs() * b.size.z) * 0.5;
+        let (left, bottom) = project(Pos::new(pos.x - rx, 0., pos.z - rz));
+        let (right, top) = project(Pos::new(pos.x + rx, 0., pos.z + rz));
         for y in top..=bottom {
             for x in left..=right {
                 put(x, y, if b.size.y >= 2. { "#" } else { "·" }, BLUE, SLATE);
@@ -745,7 +753,7 @@ fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, 
         }
     }
     let mut mark = |q, s, fg| {
-        let (x, y) = project(q);
+        let (x, y) = project(f.local(q));
         put(x, y, s, INK, fg);
     };
     mark(f.point(-10., 5.), "S", MINT);
@@ -756,21 +764,21 @@ fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, 
         mark(f.point(0., -9.), "X", MINT);
     }
     for (i, q) in g.players.iter().enumerate() {
-        if i != id
-            && (q.pos.y - f.center.y).abs() < 1.8
-            && (q.pos.x - f.center.x).abs() < 12.
-            && (q.pos.z - f.center.z).abs() < 9.
-        {
+        let offset = f.local(q.pos);
+        if i != id && offset.y.abs() < 1.8 && offset.x.abs() < 12. && offset.z.abs() < 9. {
             mark(q.pos, "+", ROSE);
         }
     }
-    if let Some(Cue(_, Some(mut q))) = cue {
-        q.z = q.z.max(f.center.z - 9.);
-        mark(q, "*", GOLD);
+    if let Some(Cue(_, Some(q))) = cue {
+        let offset = f.local(q);
+        // Keep the exit symbol visible when the next waypoint is outside.
+        if offset.z > -9. {
+            mark(q, "*", GOLD);
+        }
     }
     mark(
         p.pos,
-        ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"][compass(p.yaw)],
+        ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"][compass(p.yaw - f.yaw)],
         PAPER,
     );
 }
@@ -808,6 +816,7 @@ fn draw(
         "CLEAR"
     };
     let district = crate::world::district(p.pos);
+    let place = crate::world::purpose(p.pos).unwrap_or(district);
     let heading = DIR[compass(p.yaw)];
     let mode = if let Some(c) = p.car.and_then(|i| g.cars.get(i)) {
         format!("{:.0} km/h", c.speed.abs() * 3.6)
@@ -821,20 +830,14 @@ fn draw(
     let mut header = format!(
         "P{}  {}  {}  {}  {}  {}",
         id + 1,
-        district,
+        place,
         heading,
         crate::env::clock(g.tick),
         weather,
         mode
     );
     if header.chars().count() + 2 > w as usize {
-        header = format!(
-            "P{} {} {} {}",
-            id + 1,
-            heading,
-            crate::env::clock(g.tick),
-            mode
-        );
+        header = format!("P{} {} {} {}", id + 1, heading, mode, place);
     }
     let mouse_key = if local == 0 { "5" } else { "0" };
     if v.mouse != mouse::Mode::Off {
@@ -866,7 +869,7 @@ fn draw(
                 if let Some(f) = floor {
                     floor_plan(cx, scene, g, id, f, cue);
                 } else {
-                    map(cx, scene, g, id, 2.);
+                    atlas::draw(cx, scene, g, id, local, 2);
                 }
             } else {
                 crate::render::draw_look(cx, scene, g, id, v.glyph || v.contrast, v.first, v.look);
@@ -874,7 +877,7 @@ fn draw(
                     if let Some(f) = floor {
                         floor_plan(cx, Rect::new(1, h - 10, 19, 7), g, id, f, cue);
                     } else {
-                        map(cx, Rect::new(1, h - 10, 15, 7), g, id, 10.);
+                        atlas::draw(cx, Rect::new(1, h - 10, 15, 7), g, id, local, 10);
                     }
                 }
             }
@@ -935,12 +938,18 @@ fn draw(
         }
         Panel::Phone => phone(cx, area, g, id, local, accent, v),
         Panel::Map => {
-            let scale = if v.wide { 80. } else { 10. };
-            let plan = floor.filter(|_| !v.wide);
+            let plan = floor.filter(|_| v.atlas_zoom == 0);
+            // The first level is the room plan indoors. Outside use the extra
+            // step for a full-region overview on compact split screens.
+            let scale = if floor.is_some() {
+                atlas::SCALES[v.atlas_zoom.saturating_sub(1)]
+            } else {
+                atlas::SCALES.get(v.atlas_zoom).copied().unwrap_or(240)
+            };
             if let Some(f) = plan {
                 floor_plan(cx, Rect::new(0, 1, w, h - 3), g, id, f, cue);
             } else {
-                map(cx, Rect::new(0, 1, w, h - 3), g, id, scale);
+                atlas::draw(cx, Rect::new(0, 1, w, h - 3), g, id, local, scale);
             }
             let zoom = if local == 0 {
                 "W/S zoom"
@@ -951,10 +960,15 @@ fn draw(
                 cx,
                 w,
                 h - 2,
-                &if plan.is_some() {
-                    format!("N up  {zoom}  S stairs  L lift  X exit  * next")
+                &if let Some(f) = plan {
+                    format!(
+                        "{} up  {zoom}  S stairs  L lift  X exit  * next",
+                        DIR[compass(f.yaw)]
+                    )
                 } else {
-                    format!("N up  {zoom}  T rail  * goal  H home  + crew  Esc back")
+                    format!(
+                        "N↑ {zoom}  T stop  ◆ train  * goal  H home  + crew  ▪ building  ♠ woods  ∧ steep  ═ rail  ─ road  Esc back"
+                    )
                 },
                 PAPER,
                 SLATE,
@@ -963,7 +977,13 @@ fn draw(
                 .goal
                 .or(p.home)
                 .map(|q| format!("{} {}", crate::world::district(q), bearing(p.pos, q)))
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    crate::transit::stations()
+                        .min_by(|a, b| a.0.dist(p.pos).total_cmp(&b.0.dist(p.pos)))
+                        .map_or(String::new(), |(q, name)| {
+                            format!("T {name} {}", bearing(p.pos, q))
+                        })
+                });
             bar(
                 cx,
                 w,
@@ -975,7 +995,12 @@ fn draw(
                         instructions.unwrap_or_default()
                     )
                 } else {
-                    format!("X{:+.0} Z{:+.0}  {}m/col  {route}", p.pos.x, p.pos.z, scale)
+                    format!(
+                        "{scale}m/col  {route}  ·  X{:+.0} Z{:+.0}  elev {:+.0}m  ·  {district}",
+                        p.pos.x,
+                        p.pos.z,
+                        crate::world::height(p.pos.x, p.pos.z)
+                    )
                 },
                 GOLD,
                 INK,
@@ -1144,86 +1169,6 @@ fn phone(
         "Up/Dn scroll · Esc back"
     };
     bar(cx, w, h - 1, back, PAPER, SLATE);
-}
-
-// North is +Z. Snap the map centre to the sampling lattice so roads stay
-// connected around the origin and on both sides of negative coordinates.
-fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
-    let p = &g.players[id];
-    let x0 = (p.pos.x / scale).round() as i32 - i32::from(r.width / 2);
-    let z0 = (p.pos.z / (scale * 2.)).round() as i32 + i32::from(r.height / 2);
-    for y in 0..r.height {
-        for x in 0..r.width {
-            let wx = (x0 + i32::from(x)) * scale as i32;
-            let wz = (z0 - i32::from(y)) * 2 * scale as i32;
-            let (s, fg, bg) = if wx == -480 && (-928..=1472).contains(&wz) {
-                ("║", MINT, SLATE)
-            } else if wz == -960 && wx.abs() <= 1920 {
-                ("═", MINT, SLATE)
-            } else if wz == 0 && wx.abs() <= 4800 {
-                if wx % 480 == 0 {
-                    ("T", INK, BLUE)
-                } else {
-                    ("═", BLUE, SLATE)
-                }
-            } else if scale >= 80. {
-                ("·", SLATE, INK)
-            } else if (wx % 80 == 0 || wz % 80 == 0)
-                && crate::world::road_distance(wx as f32, wz as f32) > 7.
-            {
-                ("·", MINT, INK)
-            } else {
-                match (wx % 80 == 0, wz % 80 == 0) {
-                    (true, true) => ("┼", BLUE, SLATE),
-                    (true, false) => ("│", BLUE, SLATE),
-                    (false, true) => ("─", BLUE, SLATE),
-                    _ => (" ", PAPER, INK),
-                }
-            };
-            cx.replace_cell((r.x + x).into(), (r.y + y).into(), s, style(fg, bg));
-        }
-    }
-    let mut mark = |q: Pos, s: &str, color: Color| {
-        let x = (q.x / scale).round() as i32 - x0;
-        let y = z0 - (q.z / (scale * 2.)).round() as i32;
-        if (0..r.width as i32).contains(&x) && (0..r.height as i32).contains(&y) {
-            cx.replace_cell(
-                i32::from(r.x) + x,
-                i64::from(r.y) + i64::from(y),
-                s,
-                style(INK, color),
-            );
-        }
-    };
-    for (name, points) in crate::world::road_routes() {
-        if name != "Lantern Drive" {
-            for &pt in points {
-                mark(pt, "·", MINT);
-            }
-        }
-    }
-    for pt in crate::world::lantern_route() {
-        mark(pt, "·", GOLD);
-    }
-    for (stop, _) in crate::transit::stations() {
-        mark(stop, "T", BLUE);
-    }
-    for (i, q) in g.players.iter().enumerate() {
-        if i != id {
-            mark(q.pos, "+", ROSE);
-        }
-    }
-    if let Some(home) = p.home {
-        mark(home, "H", MINT);
-    }
-    if let Some(goal) = p.goal {
-        mark(goal, "*", GOLD);
-    }
-    mark(
-        p.pos,
-        ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"][compass(p.yaw)],
-        PAPER,
-    );
 }
 
 #[cfg(test)]

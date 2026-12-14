@@ -34,6 +34,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+mod horizon;
 mod paving;
 pub(crate) mod pose;
 use pose::camera;
@@ -41,23 +42,33 @@ use pose::camera;
 fn street(x: f32) -> f32 {
     (x - (x / 80.).round() * 80.).abs()
 }
+fn marks(tile: i32, along_x: bool) -> Vec<f32> {
+    let mut v = Vec::new();
+    // Match tile edges exactly while resolving the crown and foundation cuts.
+    for i in 0..=20 {
+        v.push((tile * 40 + i * 2) as f32);
+    }
+    // Only downtown axes need crosswalk and lane-line subdivisions. Every
+    // neighbour on this axis uses the same sequence, even at the city edge.
+    let mid = (tile * 40 + 20) as f32;
+    if !(if along_x {
+        world::downtown(mid, 0.)
+    } else {
+        world::downtown(0., mid)
+    }) {
+        return v;
+    }
+    let axis = (tile + tile.rem_euclid(2)) * 40;
+    for d in [0.15, 1., 3., 4.5, 5.65, 7., 9., 11.5, 13., 17.] {
+        v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
+    }
+    v.sort_by(f32::total_cmp);
+    v
+}
 fn ground(x: i32, z: i32) -> Mesh {
     let mut mesh = Mesh::new();
-    let marks = |tile: i32| {
-        let mut v = Vec::new();
-        // Match tile edges exactly while resolving the crown and foundation cuts.
-        for i in 0..=20 {
-            v.push((tile * 40 + i * 2) as f32);
-        }
-        let axis = (tile + tile.rem_euclid(2)) * 40;
-        for d in [0.15, 1., 3., 4.5, 5.65, 7., 9., 11.5, 13., 17.] {
-            v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
-        }
-        v.sort_by(f32::total_cmp);
-        v
-    };
-    let xs = marks(x);
-    let zs = marks(z);
+    let xs = marks(x, true);
+    let zs = marks(z, false);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
     let mut offsets = Vec::with_capacity(xs.len() * zs.len());
     let white = rgb(0xffffff).rgb().unwrap();
@@ -75,9 +86,15 @@ fn ground(x: i32, z: i32) -> Mesh {
             if crate::transit::trench(a, b) {
                 continue;
             }
-            let dx = street(a);
-            let dz = street(b);
             let d = world::road_distance(a, b);
+            let first = j as u32 * stride + i as u32;
+            let next = first + stride;
+            let ids = [first, first + 1, next + 1, next];
+            if !world::downtown(a, b) {
+                paving::country(&mut mesh, &offsets, ids, a, b, d);
+                continue;
+            }
+            let (dx, dz) = (street(a), street(b));
             let (grip, _) = world::surface(a, b);
             let along = if dx < dz { b } else { a };
             let across = if dx < dz { a } else { -b };
@@ -116,16 +133,9 @@ fn ground(x: i32, z: i32) -> Mesh {
                 let elevation = world::height(a, b);
                 mix(0x497960, 0xa0ad6f, ((elevation + 12.) / 104.).clamp(0., 1.))
             };
-            let first = j as u32 * stride + i as u32;
-            let next = first + stride;
             if d <= 14.
-                && (grid > 6. || !world::grid_junction(a, b))
-                && paving::curve(
-                    &mut mesh,
-                    &offsets,
-                    [first, first + 1, next + 1, next],
-                    color,
-                )
+                && (grid > 6. || d < grid - 0.01)
+                && paving::curve(&mut mesh, &offsets, ids, color, true)
             {
                 continue;
             }
@@ -143,6 +153,7 @@ struct Pass {
     cube: Mesh,
     wheel: Mesh,
     glow: Mesh,
+    horizon: horizon::Horizon,
     tiles: BTreeMap<(i32, i32), Mesh>,
     bands: Vec<u8>,
     hold: ColorHold,
@@ -163,6 +174,7 @@ impl Default for Pass {
             glow: cube.clone().with_material(Material::DEFAULT.emissive(0.83)),
             cube,
             wheel: pose::wheel(),
+            horizon: horizon::Horizon::default(),
             tiles: BTreeMap::new(),
             bands: Vec::new(),
             hold: ColorHold::new(4),
@@ -257,6 +269,7 @@ pub fn draw_look(
         look,
         p.car.and_then(|id| game.cars.get(id)),
     );
+    let camera = camera.clip(camera.near, horizon::FAR);
     let Some(view) = View::new(&camera, area.size(), 2.) else {
         return;
     };
@@ -300,10 +313,8 @@ pub fn draw_look(
             .rgb()
             .unwrap(),
         },
-        fog: Fog::Linear {
-            start: if rain { 7. } else { 18. },
-            end: if rain { 102. } else { 155. },
-        },
+        // Apply layered aerial perspective once at cell conversion, after local lighting.
+        fog: Fog::None,
     };
     PASSES.with_borrow_mut(|passes| {
         if passes.len() <= seat {
@@ -343,6 +354,13 @@ pub fn draw_look(
                 );
             }
         }
+        pass.horizon.draw(
+            (tx, tz),
+            &mut pass.raster,
+            &mut pass.frame,
+            &view,
+            &environment,
+        );
         pass.lights.clear();
         for b in blocks {
             let pos = point(b.pos);
@@ -458,8 +476,24 @@ impl Weather {
         }
     }
 
+    // Two saturating terms preserve contrast even on the farthest ridge.
+    fn haze(&self, color: u32, depth: f32) -> u32 {
+        let d = (depth - 12.).max(0.);
+        let near = if self.storm {
+            0.58 * d / (d + 105.)
+        } else {
+            0.22 * d / (d + 135.)
+        };
+        let far = if self.storm {
+            0.82 * d / (d + 900.)
+        } else {
+            0.80 * d / (d + 2450.)
+        };
+        let air = mix(self.horizon, self.zenith, 0.32);
+        mix(mix(color, air, near), self.horizon, far)
+    }
+
     // World-space rays keep the sun and broad cloud banks fixed during a pan.
-    // Smooth lobes rather than per-pixel noise keep still views cheap to diff.
     fn sky(&self, ray: Vec3) -> u32 {
         let ray = ray.scale(1. / ray.length());
         let h = ray.y as f32;
@@ -495,7 +529,7 @@ fn banded(c: u32, mask: u32) -> Color {
 
 // Compare relative depths, not RGB: a painted stripe isn't a silhouette.
 fn edge(frame: &FrameBuffer, x: u16, y: u16) -> Option<&'static str> {
-    let depth = |a, b| frame.depth(a, b).unwrap_or(160.);
+    let depth = |a, b| frame.depth(a, b).unwrap_or(horizon::FAR * 2.);
     let a = depth(x, y);
     let b = depth(x, y + 1);
     let jump = |u: f64, v: f64| (u - v) / u.max(v);
@@ -549,15 +583,21 @@ impl Pass {
             let y = 2 * row;
             for x in 0..area.width {
                 let pixel = |py: u16| {
-                    if self.frame.depth(x, py).is_none() {
+                    if let Some(depth) = self.frame.depth(x, py) {
+                        let c = self.frame.pixel(x, py).unwrap();
+                        if depth <= 12. {
+                            return c;
+                        }
+                        let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        rgb(weather.haze(color, depth as f32)).rgb().unwrap()
+                    } else {
                         let ray = lens
                             .basis
                             .forward
                             .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
                             .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy);
-                        return rgb(weather.sky(ray)).rgb().unwrap();
+                        rgb(weather.sky(ray)).rgb().unwrap()
                     }
-                    self.frame.pixel(x, py).unwrap()
                 };
                 let [upper, lower] = self.hold.hold(x, row, [pixel(y), pixel(y + 1)]);
                 let [mut a, mut b] = [upper, lower]
@@ -651,6 +691,68 @@ mod tests {
     }
 
     #[test]
+    fn horizon_peaks_reach_the_bmux_depth_buffer() {
+        let area = Rect::new(0, 0, 120, 40);
+        let mut g = crate::fresh(1);
+        g.tick = 170100;
+        for (x, z, height) in [(0., 240., 0.), (0., 80., 35.)] {
+            let p = &mut g.players[0];
+            p.pos = Pos::new(x, world::height(x, z) + height, z);
+            p.yaw = 0.;
+            let mut buffer = Buffer::empty(area);
+            draw_look(
+                &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                area,
+                &g,
+                0,
+                false,
+                true,
+                Look {
+                    pitch: 0.10,
+                    ..Look::default()
+                },
+            );
+            PASSES.with_borrow(|passes| {
+                let frame = &passes[0].frame;
+                let mut far = 0;
+                let mut peak = 40;
+                for y in 0..40 {
+                    for x in 0..120 {
+                        if frame.depth(x, y).is_some_and(|d| d > 500.) {
+                            far += 1;
+                            peak = peak.min(y);
+                        }
+                    }
+                }
+                println!(
+                    "elevation +{height}m: {far} distant samples above horizon, peak {}px above",
+                    40 - peak
+                );
+                assert!(far > 10 && peak < 37);
+            });
+        }
+    }
+
+    #[test]
+    fn retired_intersection_has_no_paint() {
+        // Find a former 80 m junction away from *any* surveyed road.
+        let tx = (10..55)
+            .find(|&i| world::road_distance((i * 80) as f32, 800.) > 75.)
+            .unwrap()
+            * 2;
+        let tile = ground(tx, 20);
+        assert!(!tile.triangles().is_empty());
+        for tri in tile.triangles() {
+            let c = tri.color.unwrap();
+            let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+            assert!(!matches!(
+                color,
+                0xffcb69 | 0xcccabf | 0xc6c4b6 | 0x464e59 | 0xffbf54 | 0xdcd6bf | 0xaaa398
+            ));
+        }
+    }
+
+    #[test]
     fn terrain_tiles_share_the_survey_at_their_seam() {
         let left = ground(-6, 5);
         let right = ground(-5, 5);
@@ -665,14 +767,15 @@ mod tests {
         assert!(edge.len() > 20);
         // Survey vertices precede the paint cuts. Each additional edge point
         // must lie on the identical shared segment, even at a T-junction.
-        let (survey, cuts) = edge.split_at(31);
+        let count = marks(5, false).len();
+        let (survey, cuts) = edge.split_at(count);
         let other = seam(&right);
-        assert_eq!(survey, &other[..31]);
+        assert_eq!(survey, &other[..count]);
         for p in survey {
             assert_eq!(p.y, f64::from(world::height(p.x as f32, -p.z as f32)));
         }
         assert!(!cuts.is_empty());
-        for p in cuts.iter().chain(&other[31..]) {
+        for p in cuts.iter().chain(&other[count..]) {
             assert!(survey.windows(2).any(|pair| {
                 let [a, b] = [pair[0], pair[1]];
                 let t = (p.z - a.z) / (b.z - a.z);
@@ -840,6 +943,7 @@ mod tests {
         }
         println!("median us: scene size views solid(draw/cells) ascii(draw/cells)");
         for (name, tick) in [
+            ("ridge", 170100),
             ("indoor", 0),
             ("street", 170100),
             ("night", 437400),
@@ -852,7 +956,9 @@ mod tests {
                     let mut game = crate::fresh(seats);
                     if name != "indoor" {
                         for (i, p) in game.players.iter_mut().enumerate() {
-                            p.pos = Pos::new(3. - 6. * i as f32, 0., 42.);
+                            let x = 3. - 6. * i as f32;
+                            let z = if name == "ridge" { 240. } else { 42. };
+                            p.pos = Pos::new(x, world::height(x, z), z);
                             p.yaw = 0.12 + i as f32 * 3.;
                             assert_eq!(env::rain_at(tick, p.pos.x, p.pos.z), name == "rain");
                             assert_eq!(env::light(tick) < 0.2, name == "night");

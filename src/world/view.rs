@@ -5,11 +5,6 @@ mod architecture;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
-const WALL: [u32; 10] = [
-    0x876957, 0x58767c, 0xad745a, 0xc08162, 0x7999ae, 0x79927a, 0xc7b095, 0x998477, 0x59768d,
-    0x8b8899,
-];
-
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let eye = g.players[seat].pos;
     let radius = if inside(eye) { 110. } else { 160. };
@@ -20,84 +15,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 if d > radius {
                     return;
                 }
-                let district = zone(h.c.x, h.c.z);
-                let paint = match (h.seed >> 8) % 4 {
-                    0 => [
-                        0xb26a47, 0x4e9095, 0xebbb76, 0xd99564, 0x577794, 0x708053, 0xd9926b,
-                        0xbb8a79, 0x476684, 0xb06455,
-                    ][district],
-                    1 => [
-                        0x605963, 0x45707e, 0x967a72, 0x9c5153, 0x826798, 0x406e67, 0x69a4ae,
-                        0x7c7483, 0x33828f, 0x715a74,
-                    ][district],
-                    _ => WALL[district] + (h.seed % 4) * 0x090909,
-                };
-                architecture::emit(h, d, paint, out);
-                if d <= 95. && eye.z < h.c.z {
-                    entry(h, d, out);
-                }
-                if d < 46. && (eye.x - h.c.x).abs() > 12. {
-                    side_windows(h, eye, out);
-                }
-                if d < 24. {
-                    interior(g, eye, h, paint, out);
-                    return;
-                }
-                let total = h.floors as f32 * STOREY;
-                let Pos { x, y, z } = h.c;
-                out.push(
-                    Block::new(Pos::new(x, y + total / 2., z), 24., total, 18., paint)
-                        .shaped(Shape::Bevel),
-                );
-                if d > 95. {
-                    return;
-                }
-                out.push(
-                    Block::new(Pos::new(x, y + total, z), 24.5, 0.5, 18.5, STEEL)
-                        .shaped(Shape::Bevel),
-                );
-
-                if eye.z < z {
-                    out.push(Block::new(
-                        Pos::new(x, y + 1.35, z - 9.),
-                        3.,
-                        2.7,
-                        0.18,
-                        STEEL,
-                    ));
-                }
-                for f in 0..h.floors {
-                    let y = h.y(f) + 1.8;
-                    let glass = if h.seed.wrapping_add(f as u32).is_multiple_of(5) {
-                        0xffd785
-                    } else {
-                        0x344b61
-                    };
-                    if d >= 46. && (eye.x - x).abs() > 12. {
-                        out.push(
-                            Block::new(
-                                Pos::new(x + 12. * (eye.x - x).signum(), y, z),
-                                0.1,
-                                1.55,
-                                11.5,
-                                glass,
-                            )
-                            .shaped(Shape::Bevel),
-                        );
-                    }
-                    if (eye.z - z).abs() > 9. && (f != 0 || eye.z > z) {
-                        out.push(
-                            Block::new(
-                                Pos::new(x, y, z + 9. * (eye.z - z).signum()),
-                                16.,
-                                1.55,
-                                0.1,
-                                glass,
-                            )
-                            .shaped(Shape::Bevel),
-                        );
-                    }
-                }
+                building(g, h, eye, d, out);
             });
             street(i, j, |Rect(x, z, w, d), dy, color| {
                 let y = height(x, z);
@@ -135,91 +53,6 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     }
     if eye.dist(Pos::new(0., 0., 120.)) < 115. {
         bridge(out);
-    }
-}
-
-// Break up the long flank into arched light wells. One tall pane per
-// opening keeps the close-up cost independent of the number of storeys.
-fn side_windows(h: House, eye: Pos, out: &mut Vec<Block>) {
-    let side = (eye.x - h.c.x).signum();
-    let x = h.c.x + side * 12.11;
-    let height = h.floors as f32 * STOREY;
-    let bays = 3 + (h.seed % 3);
-    let step = 11.8 / bays as f32;
-    let arch = step * 0.35;
-    for i in 0..bays {
-        let z = h.c.z + (i as f32 + 0.5) * step - 5.9;
-        let sill = h.c.y + 1.;
-        let spring = h.c.y + height - arch - 0.6;
-        let glass = if i == 1 { 0x677e8d } else { 0x344b61 };
-        out.push(Block::new(
-            Pos::new(x, (sill + spring) / 2., z),
-            0.12,
-            spring - sill,
-            step * 0.72,
-            glass,
-        ));
-        out.push(
-            Block::part(
-                Pos::new(x, spring + arch / 2., z),
-                Pos::default(),
-                Pos::new(step * 0.72, arch, 0.12),
-                glass,
-                std::f32::consts::FRAC_PI_2,
-                0.,
-                0.,
-            )
-            .shaped(Shape::Vault),
-        );
-    }
-    for f in 1..h.floors {
-        out.push(Block::new(
-            Pos::new(x, h.y(f), h.c.z),
-            0.32,
-            0.35,
-            12.2,
-            STEEL,
-        ));
-    }
-}
-
-// The pilasters sit flush against the solid returns beside the sliding door.
-fn entry(h: House, d: f32, out: &mut Vec<Block>) {
-    let Pos { x, y, z } = h.c;
-    let canopy = match h.seed % 3 {
-        0 => Shape::Vault,
-        1 => Shape::Hip,
-        _ => Shape::Dome,
-    };
-    out.push(Block::new(Pos::new(x, y + 3.12, z - 9.65), 5.8, 0.82, 1.85, BRASS).shaped(canopy));
-    if d > 42. {
-        return;
-    }
-    for s in [-1., 1.] {
-        let jamb = x + s * 1.94;
-        out.push(
-            Block::new(Pos::new(jamb, y + 1.35, z - 9.1), 0.47, 2.7, 0.32, 0xdec9a9)
-                .shaped(Shape::Column),
-        );
-        out.push(
-            Block::new(Pos::new(jamb, y + 2.61, z - 9.13), 0.71, 0.21, 0.5, STEEL)
-                .shaped(Shape::Bevel),
-        );
-        // Recessed street-level arcade on either side of the entrance.
-        for u in [4.6, 8.3] {
-            let cx = x + s * u;
-            out.push(Block::new(
-                Pos::new(cx, y + 1.19, z - 9.1),
-                2.75,
-                1.45,
-                0.14,
-                0x304554,
-            ));
-            out.push(
-                Block::new(Pos::new(cx, y + 2.28, z - 9.1), 2.75, 0.75, 0.14, 0x486579)
-                    .shaped(Shape::Vault),
-            );
-        }
     }
 }
 
@@ -377,6 +210,26 @@ fn bridge_profiles_follow_contact_and_leave_the_underpass_open() {
     }
 }
 
+// Work in one unrotated frame for rooms, lights, bays and roofs, then
+// turn the complete assembly toward the surveyed street exactly once.
+fn building(g: &Game, h: House, eye: Pos, d: f32, out: &mut Vec<Block>) {
+    let start = out.len();
+    let paint = architecture::exterior(h, h.local(eye), d, out);
+    if d < 24. {
+        interior(g, eye, h, paint, out);
+        interiors::details(h, h.floor(eye.y), out);
+    }
+    if h.yaw != 0. {
+        let (s, c) = h.yaw.sin_cos();
+        for b in &mut out[start..] {
+            let (x, z) = (b.pos.x - h.c.x, b.pos.z - h.c.z);
+            b.pos.x = h.c.x + x * c + z * s;
+            b.pos.z = h.c.z + z * c - x * s;
+            b.yaw += h.yaw;
+        }
+    }
+}
+
 fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
     // Coordinates relative to the centre of this building; Y is the bottom.
     let mut add = |x: f32, y: f32, z: f32, w: f32, dy: f32, d: f32, c: u32| {
@@ -408,9 +261,6 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
         let near = (f - f0).abs() <= 1;
         if !near {
             add(0., y, 0., 24., STOREY, 18., paint);
-            for s in [-1., 1.] {
-                add(0., y + 1., s * 9., 20., 1.5, 0.12, STEEL)
-            }
             continue;
         }
         let floor = if f == 0 { 0xbba694 } else { 0x8e6a54 };
@@ -438,9 +288,8 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             // Sliding leaves withdraw behind the frame when anyone approaches.
             let open = |z: f32| {
                 g.players.iter().any(|p| {
-                    (p.pos.y - y).abs() < 1.
-                        && (p.pos.x - h.c.x).abs() < 2.4
-                        && (p.pos.z - h.c.z - z).abs() < 2.5
+                    let (u, v) = h.local(p.pos);
+                    (p.pos.y - y).abs() < 1. && u.abs() < 2.4 && (v - z).abs() < 2.5
                 })
             };
             if f == 0 && s < 0. && !open(z) {

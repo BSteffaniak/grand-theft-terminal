@@ -1,0 +1,8 @@
+// X,Z on the upper bench, direction toward the ravine (non-unit),
+// half width along rim, depth. Faces start 22 m behind a building centre.
+[
+    (-4487.,3371.,-117.,153.,310.,164.), // Cloud Road, seaward cliffs
+    (2301.,3325.,-153.,-117.,305.,178.), // High Divide, east fork
+    (-3852.,-3102.,127.,146.,285.,154.), // Lighthouse Pass
+    (-44.,-3510.,-120.,152.,375.,182.),  // South Divide, gorge
+]

@@ -36,8 +36,8 @@ pub fn cars() -> Vec<Car> {
         put(n, 6., -FRAC_PI_2, false);
         put(6., n, 0., false);
     }
-    // Station districts have paired circulating taxis and curbside rentals.
-    for i in -10..=10 {
+    // Keep the starter cars and downtown taxis on the surviving streets.
+    for i in -1..=1 {
         let x = i as f32 * 480.;
         put(x - 26., -6., FRAC_PI_2, false);
         put(x - 6., 38., PI, false);
@@ -54,11 +54,7 @@ pub fn cars() -> Vec<Car> {
     ] {
         put(x, z, yaw, true);
     }
-    for i in 0..24 {
-        let x = ((i * 37) % 119 - 59) as f32 * 80.;
-        let z = (i % 16 * 6 - 45) as f32 * 80.;
-        put(x + 6., z + 34., 0., false);
-    }
+    drive::seed_routes(&mut fleet);
     for (i, c) in fleet.iter_mut().enumerate() {
         drive::settle(c, i);
     }
@@ -114,7 +110,7 @@ pub fn tick(g: &mut Game, inputs: &[Input]) {
 }
 
 fn signals(out: &mut Vec<Block>, t: u64, x: f32, z: f32) {
-    if !world::grid_junction(x, z) {
+    if !world::downtown(x, z) || !world::grid_junction(x, z) {
         return;
     }
     for (dx, dz) in [(1., 1.), (-1., -1.), (1., -1.), (-1., 1.)] {
@@ -340,9 +336,8 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             if (eye.x - x).hypot(eye.z - z) < 100. {
                 signals(out, g.tick, x, z);
             }
-            if !(-62..62).contains(&i)
-                || !(-49..49).contains(&j)
-                || (eye.x - x - 40.).hypot(eye.z - z - 40.) > 145.
+            // Only generate sidewalk trips for intact downtown blocks.
+            if !world::downtown(x + 40., z + 40.) || (eye.x - x - 40.).hypot(eye.z - z - 40.) > 145.
             {
                 continue;
             }

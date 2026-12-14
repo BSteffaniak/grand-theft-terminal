@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u8 = 3;
+// Map coordinates, traffic routes and interior collision must match the host.
+const VERSION: u8 = 4;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 

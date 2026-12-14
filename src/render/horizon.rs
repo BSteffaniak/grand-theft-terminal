@@ -1,0 +1,211 @@
+//! Survey-backed terrain beyond the detailed street tiles. Square rings share
+//! vertices across changes in resolution, including the exact paving perimeter.
+use super::{
+    Environment, FrameBuffer, Instance, Mesh, Pos, Rasterizer, View, marks, mix, point, rgb,
+    smooth, world,
+};
+
+pub(super) const FAR: f64 = 8500.;
+
+/// Broad changes in vegetation and exposed stone, not per-triangle speckle.
+pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
+    let moisture =
+        0.5 + 0.26 * (x * 0.021 + z * 0.009).sin() + 0.20 * (z * 0.033 - x * 0.007).cos();
+    let meadow = mix(0x879557, 0x426c4e, moisture);
+    let forest = mix(meadow, 0x315b50, smooth((y + moisture * 55. - 30.) / 110.));
+    let alpine = mix(forest, 0x9d996d, smooth((y - 180.) / 220.));
+    let stone = mix(0x736f68, 0xa09688, moisture);
+    let rock = mix(
+        alpine,
+        stone,
+        smooth((slope - 0.24) / 0.46).max(smooth((y - 330.) / 200.)),
+    );
+    mix(
+        rock,
+        0xeeeef2,
+        smooth((y - 495. + moisture * 64. - slope * 130.) / 100.),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Horizon {
+    center: Option<(i32, i32)>,
+    sides: [Mesh; 4],
+}
+
+impl Horizon {
+    pub(super) fn draw(
+        &mut self,
+        center: (i32, i32),
+        raster: &mut Rasterizer,
+        frame: &mut FrameBuffer,
+        view: &View,
+        env: &Environment,
+    ) {
+        if self.center != Some(center) {
+            let (x, z) = center;
+            self.sides = std::array::from_fn(|side| side_mesh(x, z, side));
+            self.center = Some(center);
+        }
+        for mesh in &self.sides {
+            if let Some((a, b)) = mesh.bounds()
+                && view.box_visible(a, b)
+            {
+                raster.draw(frame, view, env, mesh, &Instance::IDENTITY);
+            }
+        }
+    }
+}
+
+fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
+    let mut mesh = Mesh::new();
+    let cx = (tx * 40 + 20) as f32;
+    let cz = (tz * 40 + 20) as f32;
+    let white = rgb(0xffffff).rgb().unwrap();
+    let mut inner: Vec<(f32, u32)> = Vec::new();
+    let mut outer = Vec::new();
+    let mut radius = 180;
+    loop {
+        // Each edge runs clockwise in X/Z; its endpoints are the exact corners
+        // used by the two adjacent sides. Only the first ring is nonuniform.
+        let mut sample = |u: f32, surveyed: Option<f32>| {
+            let r = radius as f32;
+            let (x, z) = match side {
+                0 => (cx + u, cz + r),
+                1 => (cx + r, cz - u),
+                2 => (cx - u, cz - r),
+                _ => (cx - r, cz + u),
+            };
+            // Preserve the original f32 coordinate: subtracting the ring
+            // origin and adding it back can move a lane edge by a few ulps.
+            let (x, z) = match surveyed {
+                Some(v) if side.is_multiple_of(2) => (v, z),
+                Some(v) => (x, v),
+                None => (x, z),
+            };
+            let y = world::height(x, z);
+            let id = mesh.push_vertex(point(Pos::new(x, y, z)), white);
+            outer.push((u / r, id));
+        };
+        if radius == 180 {
+            let axis = if side.is_multiple_of(2) { tx } else { tz };
+            let origin = (axis * 40 + 20) as f32;
+            let reverse = side == 1 || side == 2;
+            for i in -4..=4 {
+                let mut coords = marks(axis + if reverse { -i } else { i }, side.is_multiple_of(2));
+                if reverse {
+                    coords.reverse();
+                }
+                for &v in coords.iter().skip(usize::from(i != -4)) {
+                    sample(if reverse { origin - v } else { v - origin }, Some(v));
+                }
+            }
+        } else {
+            for i in -18..=18 {
+                sample(radius as f32 * i as f32 / 18., None);
+            }
+            // Merge sorted edge parameters. No T-junctions at the transition
+            // from the fine boundary to the first coarse band.
+            let (mut a, mut b) = (0, 0);
+            while a + 1 < inner.len() || b + 1 < outer.len() {
+                let i = inner[a].1;
+                let j = outer[b].1;
+                let ids = if b + 1 == outer.len()
+                    || (a + 1 < inner.len() && inner[a + 1].0 <= outer[b + 1].0)
+                {
+                    a += 1;
+                    [i, inner[a].1, j]
+                } else {
+                    b += 1;
+                    [i, outer[b].1, j]
+                };
+                let [p, q, r] = ids.map(|k| mesh.vertices()[k as usize].position);
+                let n = (q - p).cross(r - p);
+                let slope = n.x.hypot(n.z) / n.y.abs().max(1e-6);
+                let m = (p + q + r).scale(1. / 3.);
+                let color = material(m.x as f32, -m.z as f32, m.y as f32, slope as f32);
+                mesh.push_triangle(ids, rgb(color).rgb());
+            }
+        }
+        if radius >= FAR as i32 {
+            break;
+        }
+        std::mem::swap(&mut inner, &mut outer);
+        outer.clear();
+        radius += (radius / 11).clamp(12, 480);
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizon_joins_detailed_tiles_and_neighbouring_sides() {
+        let north = side_mesh(0, 0, 0);
+        let east = side_mesh(0, 0, 1);
+        let edge = |mesh: &Mesh| {
+            mesh.vertices()
+                .iter()
+                .map(|v| v.position)
+                .filter(|p| p.x == -p.z)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edge(&north), edge(&east));
+        assert!(edge(&north).len() > 30);
+        let tile = super::super::ground(0, 4);
+        for v in tile
+            .vertices()
+            .iter()
+            .take(marks(0, true).len() * marks(4, false).len())
+        {
+            if v.position.z == -200. {
+                assert!(north.vertices().iter().any(|w| w.position == v.position));
+            }
+        }
+        for tri in north.triangles() {
+            let [a, b, c] = tri.indices.map(|i| north.vertices()[i as usize].position);
+            assert!((b - a).cross(c - a).y > 0.);
+        }
+    }
+
+    #[test]
+    #[ignore = "release terrain-only timings"]
+    fn horizon_cost() {
+        use bmux_tui::geometry::Size;
+        use bmux_tui_components::world::{Camera, Vec3};
+        use std::time::Instant;
+        let cells = Size::new(120, 40);
+        let env = Environment::default();
+        let mut raster = Rasterizer::default();
+        let mut frame = FrameBuffer::for_cells(cells);
+        let mut horizon = Horizon::default();
+        let mut warm = Vec::new();
+        let mut cold = Vec::new();
+        for i in 0..13 {
+            let eye = point(Pos::new(i as f32 * 40., 35., 80.));
+            let camera = Camera::new(eye, eye.add_scaled(Vec3::Z, -1.)).clip(0.08, FAR);
+            let view = View::new(&camera, cells, 2.).unwrap();
+            for j in 0..8 {
+                raster.begin(&mut frame, &view, &env);
+                let start = Instant::now();
+                horizon.draw((i, 2), &mut raster, &mut frame, &view, &env);
+                let elapsed = start.elapsed().as_micros();
+                std::hint::black_box(&frame);
+                if j == 0 {
+                    cold.push(elapsed);
+                } else {
+                    warm.push(elapsed);
+                }
+            }
+        }
+        cold.sort_unstable();
+        warm.sort_unstable();
+        println!(
+            "120x40 horizon median: cached {} us, rebuild+draw {} us",
+            warm[warm.len() / 2],
+            cold[cold.len() / 2]
+        );
+    }
+}

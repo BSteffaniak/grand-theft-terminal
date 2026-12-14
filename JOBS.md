@@ -2,9 +2,11 @@
 
 **J** cycles offers and replaces the current job. **X** leaves a job or duel without clearing heat. **F** handles a nearby objective, otherwise your active arcade ability. Yellow gates are goals; green marks home. Leave the train to interact. Timers run even while riding or idle.
 
+Downtown jobs use intersections and turn back at the edge of the street grid. Outside downtown, look for the nearest surveyed road. Local jobs follow its bends and reverse direction if a leg won't fit before the end. Yellow gates face along the road. Flat purchases also use the surveyed roadside. Rail mail and Lantern Drive keep their fixed station and landmark stops.
+
 | Offer | How to play | Base reward |
 | --- | --- | --- |
-| Ice run | Pick up at a junction, deliver one block away in 55s. | $145 under 25s, otherwise $100 |
+| Ice run | Pick up at a junction or roadside gate, then deliver about 80 m away in 55s. | $145 under 25s, otherwise $100 |
 | Taxi | Bring a car, collect a fare and finish within 45s. | $180 plus $2 per remaining whole-clock second |
 | Circuit | Start in a car with F. Drive through three gates in 40s total. | $320 under 25s, otherwise $235 |
 | Boost | F in an unowned ride starts a 30s getaway and raises heat. | $380 |

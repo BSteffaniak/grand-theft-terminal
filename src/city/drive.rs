@@ -302,11 +302,249 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     c.spin = (c.spin + dt * spin / (4. * R)).rem_euclid(TAU);
 }
 
+// Build directed lanes once from the same chords used by the ground mesh.
+// A pose and heading identify a lane after reload; no mutable cursor per car.
+#[derive(Default)]
+struct Lanes {
+    loops: Vec<Vec<Pos>>,
+    bins: std::collections::HashMap<(i32, i32), Vec<(usize, usize)>>,
+}
+fn bin(p: Pos) -> (i32, i32) {
+    ((p.x / 24.).floor() as i32, (p.z / 24.).floor() as i32)
+}
+fn offset(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
+    let len = a.dist(b).max(0.001);
+    let (s, k) = ((b.x - a.x) / len, (b.z - a.z) / len);
+    Pos::new(p.x + k * side + s * along, 0., p.z - s * side + k * along)
+}
+fn clear_of_rails(p: Pos) -> bool {
+    p.z.abs() > 12. && (p.z + 960.).abs() > 12. && (p.x + 480.).abs() > 12.
+}
+impl Lanes {
+    fn add(&mut self, road: &[Pos]) {
+        if road.len() < 3 {
+            return;
+        }
+        let last = road.len() - 1;
+        let closed = road[0].dist(road[last]) < 0.1;
+        let mut distance = vec![0.];
+        for pair in road.windows(2) {
+            distance.push(distance.last().unwrap() + pair[0].dist(pair[1]));
+        }
+        let length = distance[last];
+        if length < 110. {
+            return;
+        }
+        let first = distance.partition_point(|&d| d < 12.);
+        let end_index = distance
+            .partition_point(|&d| d <= length - 12.)
+            .saturating_sub(1);
+        let mut lane = Vec::new();
+        for reverse in [false, true] {
+            for n in 0..=last {
+                let i = if reverse { last - n } else { n };
+                let end = distance[i].min(length - distance[i]);
+                if !closed && end < 12. {
+                    continue;
+                }
+                let (a, b) = (road[i.saturating_sub(1)], road[(i + 1).min(last)]);
+                let (a, b) = if reverse { (b, a) } else { (a, b) };
+                let radius = if closed {
+                    2.2
+                } else {
+                    2.2 + 3.6 * ((40. - end) / 28.).clamp(0., 1.)
+                };
+                lane.push(offset(road[i], a, b, radius, 0.));
+                // Wrap open roads onto their opposite lane with a low speed
+                // semicircle, never a straight chord between distant ends.
+                let terminal = if reverse { first } else { end_index };
+                if !closed && i == terminal {
+                    for step in 1..12 {
+                        let theta = PI * step as f32 / 12.;
+                        lane.push(offset(
+                            road[i],
+                            a,
+                            b,
+                            radius * theta.cos(),
+                            radius * theta.sin(),
+                        ));
+                    }
+                }
+            }
+            if closed {
+                self.index(std::mem::take(&mut lane));
+            }
+        }
+        if !closed {
+            self.index(lane);
+        }
+    }
+    fn index(&mut self, lane: Vec<Pos>) {
+        if lane.len() < 4 {
+            return;
+        }
+        for (i, &p) in lane.iter().enumerate() {
+            self.bins
+                .entry(bin(p))
+                .or_default()
+                .push((self.loops.len(), i));
+        }
+        self.loops.push(lane);
+    }
+    fn nearest(&self, c: &Car) -> Option<(&[Pos], usize)> {
+        let (x, z) = bin(c.pos);
+        let (s, k) = c.yaw.sin_cos();
+        let mut best = 18. * 18.;
+        let mut result = None;
+        for i in x - 1..=x + 1 {
+            for j in z - 1..=z + 1 {
+                let Some(points) = self.bins.get(&(i, j)) else {
+                    continue;
+                };
+                for &(route, n) in points {
+                    let lane = &self.loops[route];
+                    let p = lane[n];
+                    let dx = p.x - c.pos.x;
+                    let dz = p.z - c.pos.z;
+                    let distance = dx * dx + dz * dz;
+                    if distance >= best {
+                        continue;
+                    }
+                    let q = lane[(n + 1) % lane.len()];
+                    let dot = ((q.x - p.x) * s + (q.z - p.z) * k) / p.dist(q).max(0.001);
+                    let cost = distance + 18. * (1. - dot);
+                    if cost < best {
+                        best = cost;
+                        result = Some((lane.as_slice(), n));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+fn lanes() -> &'static Lanes {
+    static MAP: std::sync::OnceLock<Lanes> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut lanes = Lanes::default();
+        for (_, road) in world::road_routes() {
+            for stretch in road.split(|&p| !clear_of_rails(p) || world::downtown(p.x, p.z)) {
+                lanes.add(stretch);
+            }
+        }
+        lanes
+    })
+}
+pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
+    let routes = &lanes().loops;
+    if routes.is_empty() {
+        return;
+    }
+    // Spread pairs over the entire network, even when it has more stretches
+    // than the snapshot budget. Repeated laps stagger seeds on short lists.
+    const PAIRS: usize = 57;
+    for slot in 0..2 * PAIRS {
+        let route = if routes.len() > PAIRS {
+            slot / 2 * routes.len() / PAIRS
+        } else {
+            slot / 2 % routes.len()
+        };
+        let lane = &routes[route];
+        let lap = slot / 2 / routes.len();
+        // The van needs a wider turning circle than the end bays. Assign
+        // it the parked position of each pair before creating any handles.
+        let first = slot % 2 == 0;
+        let traffic = if first {
+            fleet.len() % 3 != 1
+        } else {
+            fleet.last().is_some_and(|c| !c.traffic) && fleet.len() % 3 != 1
+        };
+        let start = (route * 173
+            + lap * lane.len() / PAIRS.div_ceil(routes.len())
+            + if traffic { 0 } else { lane.len() / 3 })
+            % lane.len();
+        for attempt in 0..48 {
+            let i = (start + attempt * 7) % lane.len();
+            let a = lane[i];
+            let b = lane[(i + 1) % lane.len()];
+            if a.dist(b) < 0.01 {
+                continue;
+            }
+            let p = if traffic { a } else { offset(a, a, b, 3.3, 0.) };
+            let d = world::road_distance(p.x, p.z);
+            if !clear_of_rails(p)
+                || world::downtown(p.x, p.z)
+                || d > 6.
+                || (!traffic && d < 4.9)
+                || (traffic && d > 3.)
+                || fleet.iter().any(|c| c.pos.dist(p) < 12.)
+            {
+                continue;
+            }
+            let car = Car {
+                pos: ground(p.x, p.z),
+                yaw: (b.x - a.x).atan2(b.z - a.z),
+                speed: if traffic { 7. } else { 0. },
+                traffic,
+                color: PAINT[fleet.len() * 3 % 8],
+                ..Default::default()
+            };
+            if [-1., 0., 1.].iter().any(|&x| {
+                [-2.5, 0., 2.5]
+                    .iter()
+                    .any(|&z| blocked(point(&car, x, 0.6, z)))
+            }) {
+                continue;
+            }
+            fleet.push(car);
+            break;
+        }
+    }
+}
+fn follow(c: &Car, lane: &[Pos], i: usize) -> Input {
+    let mut length = 0.;
+    let mut aim = None;
+    let mut angle = 0f32;
+    for n in 0..lane.len() {
+        let a = lane[(i + n) % lane.len()];
+        let b = lane[(i + n + 1) % lane.len()];
+        length += a.dist(b);
+        if length >= 5. && aim.is_none() {
+            aim = Some(b);
+        }
+        if a.dist(b) > 0.01 {
+            let yaw = (b.x - a.x).atan2(b.z - a.z);
+            angle = angle.max(((yaw - c.yaw + PI).rem_euclid(TAU) - PI).abs());
+        }
+        if length > 18. {
+            break;
+        }
+    }
+    let p = aim.unwrap_or(lane[i]);
+    let angle_to = (p.x - c.pos.x).atan2(p.z - c.pos.z);
+    let turn = ((angle_to - c.yaw + PI).rem_euclid(TAU) - PI) * 3.4;
+    let target = if angle > 0.65 { 3.1 } else { 12. - angle * 11. };
+    Input {
+        turn: turn.clamp(-1., 1.),
+        forward: ((target - c.speed) * 0.8).clamp(-1., 1.),
+        ..Default::default()
+    }
+}
+
 // Pure pursuit around the block containing the lane. Both near and distant
 // traffic use the same controls; only contact resolution changes with range.
 fn pilot(c: &Car, t: u64) -> Input {
     let x = c.pos.x;
     let z = c.pos.z;
+    if !world::downtown(x, z) {
+        return lanes().nearest(c).map_or(
+            Input {
+                handbrake: true,
+                ..Default::default()
+            },
+            |(lane, i)| follow(c, lane, i),
+        );
+    }
     let dx = x.rem_euclid(80.) - 40.;
     let dz = z.rem_euclid(80.) - 40.;
     let (s, k) = if dx.abs() > dz.abs() {
@@ -321,7 +559,9 @@ fn pilot(c: &Car, t: u64) -> Input {
     let angle = (advance * s + right * k).atan2(advance * k - right * s);
     let turn = ((angle - c.yaw + PI).rem_euclid(TAU) - PI) * 2.4;
     // Leave a margin for finite braking response and a wet approach.
-    let stop = d >= 8. && light(t, grid(x + s * d), grid(z + k * d), k != 0.) != Light::Green;
+    let stop = d >= 8.
+        && world::grid_junction(grid(x + s * d), grid(z + k * d))
+        && light(t, grid(x + s * d), grid(z + k * d), k != 0.) != Light::Green;
     let mut target = if d < 16. || turn.abs() > 0.35 {
         4.3f32
     } else {

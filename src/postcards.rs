@@ -10,14 +10,18 @@ use bmux_tui::{
 #[ignore = "writes daytime PPM contact sheet to target/postcards.ppm"]
 fn postcards() {
     let area = Rect::new(0, 0, 200, 64);
-    let mut image = b"P6\n400 256\n255\n".to_vec();
-    image.resize(image.len() + 400 * 256 * 3, 0);
-    let base = image.len() - 400 * 256 * 3;
+    let mut image = b"P6\n400 512\n255\n".to_vec();
+    image.resize(image.len() + 400 * 512 * 3, 0);
+    let base = image.len() - 400 * 512 * 3;
     for (i, (x, z, yaw, height, pitch)) in [
         (2., 67., 0.63, 0., 0.16),
         (0., 80., 0.3, 23., -0.08),
         (2., 132., 0., 0., 0.04),
         (123., 356., 0.8, 0., 0.03),
+        (-4466., 3344., -0.653, 0., 0.12),
+        (2301., 3325., -2.224, 16., -0.24),
+        (-44., -3510., -0.668, 1., -0.15),
+        (24., 21., 0.55, 0., -0.12),
     ]
     .into_iter()
     .enumerate()
@@ -27,7 +31,7 @@ fn postcards() {
         let p = &mut g.players[0];
         p.pos = Pos::new(x, world::height(x, z) + height, z);
         p.yaw = yaw;
-        if i >= 2 {
+        if (2..4).contains(&i) {
             p.car = Some(2);
             g.cars[2].pos = p.pos;
             g.cars[2].yaw = yaw;
@@ -39,7 +43,7 @@ fn postcards() {
             &g,
             0,
             false,
-            i < 2,
+            !(2..4).contains(&i),
             Look {
                 pitch,
                 ..Default::default()
