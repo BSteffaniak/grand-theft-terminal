@@ -33,7 +33,7 @@ pub(super) fn green(t: u64, north: bool) -> bool {
 
 pub(super) fn reserved(g: &Game) -> bool {
     let get = |key: &str| g.changes.get(key).copied().unwrap_or_default();
-    get("service/street/walk") > 0 || (157..=235).contains(&get("service/street/cab"))
+    get("service/street/walk") > 0 || crate::city::jade_reserved(g)
 }
 
 fn movement(id: usize) -> String {

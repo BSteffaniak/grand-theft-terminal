@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 #[cfg(test)]
 mod audit;
 mod faces;
+pub(super) mod furniture;
 mod links;
 pub(crate) mod streets;
 mod walks;

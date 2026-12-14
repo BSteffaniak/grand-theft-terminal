@@ -506,3 +506,42 @@ fn collection_waits_for_clear_bay_and_rolls_over() {
     run(&mut g, 140);
     assert_eq!(get(&g, "service/street/emptied"), 2);
 }
+
+#[test]
+fn jade_night_return_uses_opposite_curb_and_chooses_a_stop() {
+    for long in [false, true] {
+        let mut g = at(ARCADE);
+        g.players[0].hp = 100;
+        g.tick = 1000 * 450;
+        let hail = Input {
+            action: 'e',
+            forward: if long { 1. } else { 0. },
+            ..Input::default()
+        };
+        let stop = if long { SOUTH_END } else { RETURN_BAY };
+        g.cars.push(parked(-4.7, stop.1));
+        crate::advance(&mut g, &[hail]);
+        assert!(!riding(&g, 0));
+        g.cars.clear();
+        crate::advance(&mut g, &[hail]);
+        assert!(riding(&g, 0));
+        let mut committed = false;
+        for _ in 0..1200 {
+            let prev = vehicles(&g)[0].as_ref().unwrap().0.pos;
+            crate::advance(&mut g, &[]);
+            if !riding(&g, 0) {
+                break;
+            }
+            committed |= jade_reserved(&g);
+            let next = vehicles(&g)[0].as_ref().unwrap().0.pos;
+            assert!(prev.dist(next) < 0.21);
+        }
+        assert!(
+            committed && near(g.players[0].pos, stop),
+            "{:?}",
+            g.players[0].pos
+        );
+        assert_eq!(g.players[0].cash, 24);
+        assert!(!world::inside(g.players[0].pos));
+    }
+}

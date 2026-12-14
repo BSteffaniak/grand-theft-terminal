@@ -116,6 +116,57 @@ fn movement_hint(r: &Route, c: Call, tick: u64) -> &'static str {
     }
 }
 
+// A Works departure near closing can turn in before the advertised
+// terminal. Check the same vehicle's calls, including its final drop-off.
+// At most one cycle per vehicle after a binary search; never scan a day.
+fn through(r: &Route, k: usize, ready: u64, skip: Option<usize>) -> Option<(u64, u64)> {
+    let half = r.stops.len() / 2;
+    let legs = half - k % half;
+    r.calls
+        .iter()
+        .enumerate()
+        .filter_map(|(vehicle, calls)| {
+            let i = calls.partition_point(|c| c.close <= ready);
+            let first = calls.get(i)?;
+            let mut index = i + (k + r.stops.len() - first.k) % r.stops.len();
+            if skip == Some(r.first + vehicle) && index == i {
+                index += r.stops.len();
+            }
+            let arrival = calls.get(index + legs)?;
+            Some((calls[index].start.max(ready), arrival.start))
+        })
+        .min()
+}
+
+fn works_hint(g: &Game, r: &Route, k: usize) -> String {
+    let works = &ROUTES[1];
+    let (j, walk, flag) = if r.first == works.first {
+        (k, 0, String::new())
+    } else if r.first == 0 && matches!(k, 0 | 1 | 3) {
+        let j = if k == 3 { 2 } else { k };
+        let p = r.stops[k].p;
+        let q = works.stops[j].p;
+        let metres = ((q.x - p.x).abs() + (q.z - p.z).abs()).ceil() as u64;
+        let dir = if q.x > p.x { "E" } else { "W" };
+        let flag = format!("{}m {dir} to Works 5 bay {} · ", metres, bay(works, j));
+        (j, metres * 10, flag)
+    } else {
+        return String::new();
+    };
+    let now = g.tick % DAY;
+    let full = works
+        .doors(j, now)
+        .filter(|(id, c)| now + walk < c.close && load(g, *id) >= CAPACITY)
+        .map(|(id, _)| id);
+    let end = works.destination(j);
+    let Some((board, arrival)) = through(works, j, now + walk, full) else {
+        return format!(" · No through run to {end} today · walk or bike");
+    };
+    let wait = (board - now).div_ceil(30);
+    let eta = (arrival - now).div_ceil(30);
+    format!(" · {flag}through to {end} · board {wait}s / arrive {eta}s")
+}
+
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let player = g.players.get(i)?;
     if let Some(text) = shift::prompt(g, i) {
@@ -127,6 +178,19 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         if g.tick % DAY < c.close {
             if r.quay() && c.k == 0 {
                 return Some(format!("E leave · {}", crate::ferry::connection(g)));
+            }
+            if r.first == ROUTES[1].first && !c.last {
+                let runs = &r.calls[id as usize - r.first];
+                let here = runs.partition_point(|call| call.start < c.start);
+                let half = r.stops.len() / 2;
+                let target = (here + half - c.k % half).min(runs.len() - 1);
+                let end = runs[target];
+                return Some(format!(
+                    "E leave · {} · stay for {} in {}s",
+                    r.stops[c.k].name,
+                    r.stops[end.k].name,
+                    (end.start - g.tick % DAY).div_ceil(30)
+                ));
             }
             return Some(format!("E leave · {}", r.stops[c.k].name));
         }
@@ -173,9 +237,10 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         ""
     };
     Some(format!(
-        "{status} {} → {next}{incident} · bay {} · {}{shift}",
+        "{status} {} → {next}{incident} · bay {}{} · {}{shift}",
         r.name,
         bay(r, k),
+        works_hint(g, r, k),
         times(r, k, g.tick)
     ))
 }

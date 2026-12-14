@@ -180,7 +180,7 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             );
         }
     }
-    for (x, z) in [METER, RANK, CALL] {
+    for (x, z) in [METER, RANK, ARCADE, CALL] {
         add(x, z, 0.73, 0.09, 1.46, 0.09, IRON);
     }
     add(
@@ -196,6 +196,7 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             IRON
         },
     );
+    add(ARCADE.0, ARCADE.1, 1.7, 0.57, 0.6, 0.18, GOLD);
     add(RANK.0, RANK.1, 1.7, 0.18, 0.6, 0.57, GOLD);
     add(
         CALL.0,

@@ -27,7 +27,11 @@ fn record(g: &mut Game, start: u64, state: i32) {
 fn walk_time(r: &Route) -> u64 {
     (r.distance(0) * 30. / 1.65) as u64
 }
-const HOME: u64 = 160;
+// Jade eastbound on foot, across to the gap between the Station Row
+// frontages, then turn into Gallery tenement's centre door at (-56, 18).
+// Both arrival modes use the same clock and finish two metres indoors.
+const HOME: u64 = 2880;
+const ENTRY: u64 = HOME - 120;
 fn walk_start(r: &Route, start: u64) -> u64 {
     let walk = walk_time(r);
     APPROACH
@@ -38,11 +42,32 @@ fn walk_start(r: &Route, start: u64) -> u64 {
         }
 }
 
-// Both the fallback and alighting path end at the same address, eight
-// metres beyond Lantern Court, at the same speed on the final approach.
 fn home(r: &Route, elapsed: u64) -> (Pos, f32, bool) {
-    let (p, yaw) = r.curb(1, elapsed.min(HOME) as f32 / 20.);
-    (p, yaw, elapsed < HOME)
+    let start = r.stops[1].p;
+    let east = std::f32::consts::FRAC_PI_2;
+    let (x, z, yaw) = if elapsed < 1000 {
+        let u = elapsed as f32 / 1000.;
+        (start.x + (-80. - start.x) * u, start.z, east)
+    } else if elapsed < 2320 {
+        let u = (elapsed - 1000) as f32 / 1320.;
+        (-80., start.z + (14. - start.z) * u, std::f32::consts::PI)
+    } else if elapsed < ENTRY {
+        let u = (elapsed - 2320) as f32 / (ENTRY - 2320) as f32;
+        (-80. + 24. * u, 14., east)
+    } else {
+        (-56., 14. + (elapsed.min(HOME) - ENTRY) as f32 / 20., 0.)
+    };
+    (Pos::new(x, 0., z), yaw, elapsed < HOME)
+}
+
+// Age, not viewport or current service availability, determines the
+// handoff at Lantern. Reopening a save cannot restart the final walk.
+fn lantern_age(r: &Route, start: u64, state: i32) -> u64 {
+    if state == WALK_HOME {
+        walk_start(r, start) + walk_time(r)
+    } else {
+        (ALIGHT - state) as u64
+    }
 }
 
 pub(super) fn step(g: &mut Game) {
@@ -92,10 +117,7 @@ pub(super) fn step(g: &mut Game) {
                     record(g, start, ALIGHT - age as i32);
                 }
             }
-            n if n <= ALIGHT && age >= (ALIGHT - n) as u64 + HOME + 20 => {
-                g.changes.remove(&format!("{PREFIX}{start}"));
-            }
-            WALK_HOME if age >= walk_start(r, start) + walk_time(r) + HOME + 20 => {
+            n if n <= WALK_HOME && age >= lantern_age(r, start, n) + HOME + 20 => {
                 g.changes.remove(&format!("{PREFIX}{start}"));
             }
             _ => {}
@@ -116,8 +138,11 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             WALK => {
                 let u = (age as f32 / APPROACH as f32).min(1.);
                 // Salt Exchange east sidewalk, then the Jade curb.
-                let z = (10. + u * 94.).min(s.p.z);
-                let x = 7.6 + (10. + u * 94. - z).max(0.).min(s.p.x - 7.6);
+                // End the approach at the actual flag even if the survey
+                // shifted the boarding point to clear a foundation.
+                let along = u * (s.p.z - 10. + s.p.x - 7.6);
+                let z = (10. + along).min(s.p.z);
+                let x = 7.6 + (10. + along - z).max(0.);
                 (Pos::new(x, 0., z), if z < s.p.z { 0. } else { 1.57 }, true)
             }
             WAIT => {
@@ -128,19 +153,16 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                     false,
                 )
             }
-            WALK_HOME => {
-                let elapsed = age.saturating_sub(walk_start(r, start));
-                let walk = walk_time(r);
-                if elapsed >= walk {
-                    home(r, elapsed - walk)
+            n if n <= WALK_HOME => {
+                let arrival = lantern_age(r, start, n);
+                if age >= arrival {
+                    home(r, age - arrival)
                 } else {
+                    let walk = walk_time(r);
+                    let elapsed = age.saturating_sub(arrival.saturating_sub(walk));
                     let (p, yaw) = r.curb(0, r.distance(0) * elapsed as f32 / walk as f32);
                     (p, yaw, true)
                 }
-            }
-            n if n <= ALIGHT => {
-                let arrival = (ALIGHT - n) as u64;
-                home(r, age.saturating_sub(arrival))
             }
             n if n >= 0 => {
                 if let Some(c) = r.call(n as usize, g.tick) {
@@ -170,6 +192,22 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
 }
 
 #[test]
+fn gallery_entry_uses_the_walkable_door_not_the_wall() {
+    let r = &ROUTES[0];
+    let (mut p, _, _) = home(r, ENTRY);
+    p.y = world::height(p.x, p.z);
+    assert!(!world::inside(p));
+    let wall = world::walk(Pos::new(p.x + 5., p.y, p.z), 0., 6., ENTRY);
+    assert!(!world::inside(wall));
+    for t in ENTRY + 1..=HOME {
+        let (target, _, _) = home(r, t);
+        p = world::walk(p, 0., target.z - p.z, t);
+        assert!((target.z - p.z).abs() < 0.01, "blocked at {t}");
+    }
+    assert!(world::inside(p));
+}
+
+#[test]
 fn day_replay_rail_to_jade_and_missed_connection() {
     fn replay(render: bool) -> (usize, usize, u64) {
         let mut g = Game {
@@ -179,6 +217,7 @@ fn day_replay_rail_to_jade_and_missed_connection() {
         let mut boarded = 0;
         let mut walked = 0;
         let mut hash = 0u64;
+        let mut indoors = [false; 2];
         let mut previous = std::collections::BTreeMap::new();
         for tick in 1..=DAY {
             g.tick = tick;
@@ -190,6 +229,18 @@ fn day_replay_rail_to_jade_and_missed_connection() {
             }
             for (start, state) in roster(&g) {
                 assert!(tick - start < 12000, "stuck trip {start}");
+                if state <= WALK_HOME {
+                    let r = &ROUTES[0];
+                    let lantern = start + lantern_age(r, start, state);
+                    if tick == lantern + HOME {
+                        let (mut p, _, moving) = home(r, tick - lantern);
+                        p.y = world::height(p.x, p.z);
+                        assert!(!moving && world::inside(p));
+                        #[cfg(feature = "client")]
+                        assert_eq!(world::purpose(p), Some("Gallery tenement"));
+                        indoors[usize::from(state == WALK_HOME)] = true;
+                    }
+                }
                 if previous.insert(start, state) != Some(state) {
                     boarded += usize::from(state >= 0);
                     walked += usize::from(state == WALK_HOME);
@@ -197,6 +248,7 @@ fn day_replay_rail_to_jade_and_missed_connection() {
                 }
             }
         }
+        assert_eq!(indoors, [true, true]);
         assert!(boarded > 0 && walked > 0);
         (boarded, walked, hash)
     }

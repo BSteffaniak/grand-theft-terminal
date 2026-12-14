@@ -125,6 +125,49 @@ fn no_boarding_from_water_above_gate_or_after_departure() {
 }
 
 #[test]
+fn diversion_walk_to_west_pier_and_ride_to_quay() {
+    let mut g = game(Steps, 1);
+    g.tick = 6 * LEG + DWELL;
+    let text = prompt(&g, 0).unwrap();
+    assert!(text.contains("West Pier") && text.contains("82m"), "{text}");
+    assert!(!ride(&mut g, 0, e()));
+    for target in [
+        Pos::new(landing().x, 0., PROMENADE_Z),
+        Pos::new(Relief.gate().x, 0., PROMENADE_Z),
+        Relief.gate(),
+    ] {
+        while g.players[0].pos.dist(target) > 0.01 {
+            g.tick += 1;
+            let p = g.players[0].pos;
+            assert!(g.tick < 7 * LEG, "blocked at {p:?}");
+            g.players[0].pos = world::walk(
+                p,
+                (target.x - p.x).clamp(-0.1, 0.1),
+                (target.z - p.z).clamp(-0.1, 0.1),
+                g.tick,
+            );
+        }
+    }
+    assert!(!ride(&mut g, 0, e()));
+    g.tick = 7 * LEG;
+    assert!(ride(&mut g, 0, e()));
+    assert!(prompt(&g, 0).unwrap().contains("stay aboard"));
+    g.tick += DWELL;
+    assert!(ride(&mut g, 0, e()));
+    assert!(ticket(&g, 0).is_some());
+    g.tick = 8 * LEG;
+    let text = prompt(&g, 0).unwrap();
+    assert!(
+        text.contains("Quay 6") && text.contains("East Ridge"),
+        "{text}"
+    );
+    assert!(ride(&mut g, 0, e()));
+    assert_eq!(g.players[0].pos, crane_quay());
+    assert!(alongside(Steps, g.tick).is_some());
+    assert!(alongside(Relief, g.tick).is_none());
+}
+
+#[test]
 fn full_before_maintenance_compares_walk_with_wait() {
     let mut g = game(Steps, SEATS + 1);
     g.tick = 6 * LEG + 90;
@@ -140,6 +183,9 @@ fn full_before_maintenance_compares_walk_with_wait() {
     assert!(g.players[SEATS].msg.contains("West Pier"));
     // The same detour is useless if the spare pier will close before
     // we get there. Wait for the normal sailing instead.
+    // 600 ticks would suffice for the chord, not the dry route.
+    g.tick = 7 * LEG + DWELL - 600;
+    assert!(!prompt(&g, SEATS).unwrap().contains("West Pier"));
     g.tick = 7 * LEG - 1;
     let text = prompt(&g, SEATS).unwrap();
     assert!(
@@ -182,10 +228,16 @@ fn full_launch_reload_and_maintenance() {
 
 #[test]
 fn crane_quay_to_east_ridge_and_back() {
-    let mut g = game(Works, 1);
+    let mut g = game(Steps, 1);
+    g.tick = LEG;
+    assert!(ride(&mut g, 0, e()));
+    g.tick = 2 * LEG;
+    assert!(ride(&mut g, 0, e()));
+    assert!(prompt(&g, 0).unwrap().contains("train 100s"));
     assert!(ridge_connection(0).contains("train 120s"));
-    assert!(ridge_connection(911).contains("train 150s"));
-    let mut p = Works.gate();
+    assert!(ridge_connection(911).contains("train 90s"));
+    assert!(ridge_connection(1250).contains("train 139s"));
+    let mut p = g.players[0].pos;
     // Detour around the east end of the freight viaduct's solid approach.
     for (x, z) in [
         (4772., 120.),
@@ -213,6 +265,20 @@ fn crane_quay_to_east_ridge_and_back() {
             );
         }
         assert!(p.dist(target) < 0.01, "{p:?} to {target:?}");
+        if z == 6. {
+            // Take the advertised terminal call, not just a nearby waypoint.
+            g.players[0].pos = p;
+            assert!(g.tick < 3 * crate::transit::LEG);
+            g.tick = 3 * crate::transit::LEG;
+            assert!(crate::transit::ride(&mut g, 0, e()));
+            assert!(g.players[0].train.is_some());
+            g.tick += 1;
+            assert!(crate::transit::ride(&mut g, 0, e()));
+            assert!(g.players[0].train.is_none());
+            g.tick = 3 * crate::transit::LEG + 11 * 30;
+            g.players[0].pos = p;
+            assert!(!crate::transit::ride(&mut g, 0, e()));
+        }
     }
     g.players[0].pos = p;
     assert_eq!(nearby(&g, 0), Some(Works));
@@ -240,6 +306,32 @@ fn ramp_tracks_deck_and_retracts() {
 }
 
 #[test]
+fn tide_and_fleet_supercycle() {
+    // 270 legs per tide, 24 per labelled maintenance rotation. Test the
+    // full product in time, including every opening and retraction edge.
+    for t in 0..8 * TIDE {
+        let [a, b, c] = [0, 1, 2].map(|id| boat(id, t));
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            assert!((0.009..=0.151).contains(&p.y));
+            assert!(
+                (p.x - q.x).abs() > 9.2 || (p.z - q.z).abs() > 4.,
+                "{t}: {p:?} {q:?}"
+            );
+        }
+        if t % LEG < DWELL {
+            for (id, p) in [a, b, c].into_iter().enumerate() {
+                let stop = call(id, t / LEG);
+                assert_eq!(alongside(stop, t), Some(id));
+                assert_eq!(p.x, stop.edge().x);
+                let run = (p.z - stop.edge().z).abs() - 2.;
+                assert_eq!(run, stop.ramp());
+                assert!(p.y * 12. <= run);
+            }
+        }
+    }
+}
+
+#[test]
 fn clearance_and_step_free_landings() {
     for stop in [Steps, Works, Mouth, Relief] {
         let mut p = stop.gate();
@@ -256,19 +348,11 @@ fn clearance_and_step_free_landings() {
         .filter(|b| (b.pos.x - 4880.).abs() < 12. && (b.pos.z - 240.).abs() < 100. && b.pos.y > 0.)
         .collect();
     assert!(!bridge.is_empty());
-    for t in 0..9 * LEG {
+    // Horizontal paths repeat every eight calls. Sweep those paths with
+    // the worst vertical envelope rather than just the tide at this tick.
+    for t in (0..8 * LEG).step_by(10) {
         for id in 0..3 {
             let p = boat(id, t);
-            for j in 0..id {
-                let q = boat(j, t);
-                assert!(
-                    (p.x - q.x).abs() > 9.2 || (p.z - q.z).abs() > 4.,
-                    "{t}: {p:?} {q:?}"
-                );
-            }
-            if t % 10 != 0 {
-                continue;
-            }
             for x in [p.x - 4.6, p.x, p.x + 4.6] {
                 for z in [p.z - 2., p.z + 2.] {
                     assert!(world::height(x, z) < -1., "{t}: {x} {z}");

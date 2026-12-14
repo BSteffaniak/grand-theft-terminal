@@ -532,6 +532,79 @@ fn obstructed_drop_retries_on_ground_only() {
 }
 
 #[test]
+fn terrace_lunch_with_normal_strafe_and_rest() {
+    use crate::model::Input;
+    let s = site(Marble);
+    let mut g = crate::fresh(1);
+    g.tick = at(1, 750);
+    g.players[0].hp = 61;
+    g.players[0].pos = s.point(-2.25, 4.55);
+    g.players[0].yaw = s.yaw;
+    for _ in 0..66 {
+        crate::advance(&mut g, &[Input::default()]);
+    }
+    assert!(prompt(&g, 0).unwrap().contains("mint"));
+    for _ in 0..44 {
+        crate::advance(
+            &mut g,
+            &[Input {
+                strafe: 1.,
+                ..Default::default()
+            }],
+        );
+    }
+    assert!(g.players[0].pos.dist(s.point(2.25, 4.55)) < 0.9);
+    for _ in 0..162 {
+        crate::advance(&mut g, &[Input::default()]);
+    }
+    assert_eq!(g.players[0].hp, 61 + 9 * 2 + 15); // nine regen ticks, one lunch
+    assert!(prompt(&g, 0).unwrap().contains("done today"));
+}
+
+#[test]
+fn court_closed_occupied_released_and_paid_once() {
+    let s = site(Garden);
+    let mut g = scene(Garden, at(5, 800));
+    let start = s.point(-6.9, 3.1);
+    let goal = s.point(6.9, 3.1);
+    g.players[0].pos = start;
+    g.players.push(Player {
+        pos: start,
+        ..Default::default()
+    });
+    let wait = |g: &mut Game, ticks| {
+        for _ in 0..ticks {
+            g.tick += 1;
+            advance(g);
+        }
+    };
+    wait(&mut g, 66);
+    assert!(!prompt(&g, 0).unwrap().contains("mint"));
+    g.tick = at(5, 860);
+    wait(&mut g, 66);
+    assert!(prompt(&g, 1).unwrap().contains("occupied"));
+    g.players[0].pos = s.point(0., 30.);
+    wait(&mut g, 72);
+    assert!(prompt(&g, 1).unwrap().contains("mint"));
+    g.players[1].pos = goal;
+    wait(&mut g, 36);
+    assert_eq!((g.players[0].cash, g.players[1].cash), (0, 5));
+    g.players[1].pos = start;
+    wait(&mut g, 66);
+    g.players[1].pos = goal;
+    wait(&mut g, 36);
+    assert_eq!(g.players[1].cash, 5);
+    g.players[0].pos = start;
+    g.tick = at(5, 1020) - 180;
+    wait(&mut g, 66);
+    assert!(prompt(&g, 0).unwrap().contains("mint"));
+    wait(&mut g, 120);
+    g.players[0].pos = goal;
+    wait(&mut g, 36);
+    assert_eq!(g.players[0].cash, 0);
+}
+
+#[test]
 fn unloading_and_build_receipts_survive_replay() {
     let mut g = scene(Lantern, at(0, 1110));
     assert_eq!(Program::new(&g, site(Lantern)).activity(), Closed);

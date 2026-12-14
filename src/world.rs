@@ -39,6 +39,7 @@ mod survey;
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     view::blocks(g, seat, out);
     terrain::emit(g.players[seat].pos, out);
+    urban::furniture::emit(g.players[seat].pos, out);
 }
 #[cfg(feature = "client")]
 pub(crate) use view::skyline;
@@ -409,7 +410,7 @@ fn contact(p: Pos, t: u64) -> Option<f32> {
     if let Some(h) = nearby(p) {
         return support(h, p, t);
     }
-    let mut hit = false;
+    let mut hit = urban::furniture::top(p).is_some();
     street(cell(p.x), cell(p.z), |r, _, _| hit |= r.hits(p.x, p.z));
     (!hit).then_some(ground)
 }

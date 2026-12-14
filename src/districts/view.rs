@@ -77,6 +77,49 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
             0.4,
         ));
     }
+    if r < 27. && v.seated {
+        let reading = program.activity() == Study;
+        let tint = if reading { LINEN } else { 0xffce83 };
+        // Books stay tilted toward the reader; diners lift their mugs in turn.
+        let sip = if reading {
+            0.
+        } else {
+            0.24 * phase.sin().max(0.)
+        };
+        out.push(Block::part(
+            v.p,
+            Pos::new(0.1, 0.94 + sip, 0.46 - sip),
+            if reading {
+                Pos::new(0.39, 0.06, 0.27)
+            } else {
+                Pos::new(0.14, 0.18, 0.14)
+            },
+            tint,
+            v.yaw,
+            if reading { 0.42 } else { 0. },
+            0.,
+        ));
+    }
+    if r < 32. && program.activity() == Shift {
+        let dock = program.site.kind == Works;
+        out.push(Block::part(
+            v.p,
+            if dock {
+                Pos::new(0., 1.8, 0.04)
+            } else {
+                Pos::new(0.34, 0.67, 0.)
+            },
+            if dock {
+                Pos::new(0.35, 0.14, 0.4)
+            } else {
+                Pos::new(0.14, 0.31, 0.43)
+            },
+            if dock { 0xffb22f } else { 0x523935 },
+            v.yaw,
+            0.,
+            0.,
+        ));
+    }
     if v.sweeping {
         let sweep = 0.32 * phase.sin();
         out.push(Block::part(

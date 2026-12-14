@@ -7,6 +7,7 @@ use crate::{
 use std::{fs, path::PathBuf, time::SystemTime};
 
 mod citylife;
+mod day;
 mod release;
 
 struct SaveDir(PathBuf);

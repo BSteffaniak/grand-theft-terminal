@@ -216,6 +216,9 @@ impl Program {
     pub fn activity(&self) -> Activity {
         self.window.activity
     }
+    pub fn ticks_left(&self) -> u32 {
+        self.window.end.saturating_sub(self.time.now)
+    }
     pub fn raining(&self) -> bool {
         let p = self.site.door;
         env::rain_at(self.tick, p.x, p.z)
@@ -385,6 +388,24 @@ impl Program {
             };
             if busker {
                 yaw = self.site.yaw + FRAC_PI_2;
+            }
+            if matches!(a, Bell | Shift | Class | Pickup) {
+                // Outbound and inbound lines trade sides on separate paths.
+                // Meet back at the reserved spot before filing through the door.
+                let period = if a == Bell { 420 } else { 600 };
+                let t = (dwell % period) as f32 * TAU / period as f32;
+                let reach = if a == Bell { 7. } else { 3.5 };
+                let dx = -side * reach * (1. - t.cos()) * 0.5;
+                let lane = side * 0.72 * t.sin();
+                let dry = 1. - wet;
+                pos = self.site.point(u + dx * dry, v + lane * dry);
+                if dry > 0. && dwell > 0 {
+                    let reverse = if remaining < elapsed { PI } else { 0. };
+                    yaw = self.site.yaw
+                        + (-side * reach * t.sin()).atan2(-side * 1.44 * t.cos())
+                        + reverse;
+                    moving = true;
+                }
             }
             if a == Games {
                 let phase = (self.tick % 180) as f32 * TAU / 180. + i;

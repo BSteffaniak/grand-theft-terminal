@@ -33,6 +33,9 @@ fn outdoor(q: Pos, feet: f32, tick: u64) -> Option<f32> {
             }
         }
     }
+    if let Some(y) = urban::furniture::top(q) {
+        top = top.max(y);
+    }
     street(cell(q.x), cell(q.z), |r, dy, _| {
         if r.hits(q.x, q.z) {
             let back = dy < 1. && r.2 < 1. && q.x > r.0 + 0.24 - R;

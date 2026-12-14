@@ -1,0 +1,301 @@
+//! One public walk-up place beside (not in) each scheduled NPC party.
+//! Stop at the amber tray to take a turn, then carry it across the aisle.
+//! Only the authority samples feet. A private receipt limits repeat payouts.
+use super::*;
+use life::Activity::*;
+
+const STEP: u64 = 6;
+const CLAIM: i32 = 10; // two seconds at five samples per second
+const AMBER: u32 = 0xffb332;
+const MINT: u32 = 0x46f2c3;
+
+struct Turn {
+    name: &'static str,
+    finish: &'static str,
+    seconds: i32,
+    pay: i32,
+    meal: bool,
+}
+
+fn turn(p: &Program) -> Option<Turn> {
+    let (name, finish, seconds, pay) = match (p.site.kind, p.activity()) {
+        (Rise, Trade) => ("paper round", "stock rack", 3, 4),
+        (Lantern, Trade) => ("tea wholesale", "stack tea", 4, 6),
+        (Lantern, Lunch | Dinner) => ("tea tray", "share tea", 4, 0),
+        (Marble, Lunch) => ("cafe tray", "take lunch", 5, 0),
+        (Italy, Dinner) => ("family table", "share supper", 5, 0),
+        (Guild, Bell) => ("bell procession", "ring response", 2, 3),
+        (Guild, Fair) => ("busker fair", "play chorus", 5, 7),
+        (Exchange, Shift) => ("office mail", "sort letters", 3, 5),
+        (Campus, Study) => ("library book", "read", 8, 0),
+        (Campus | School, Class) => ("class change", "return books", 3, 3),
+        (Works, Shift) => ("gate ledger", "log handoff", 4, 6),
+        (Garden | School, Pickup) => ("school crossing", "marshal line", 4, 4),
+        (Campus | Garden | School, Games) => ("shuttle run", "tag goal", 1, 5),
+        (Divide, Load) => ("lodge porter", "drop luggage", 3, 6),
+        (Workshop, Trade) => ("repair counter", "sort tools", 4, 5),
+        (_, Sweep | Clean) => ("cleanup", "bag litter", 4, 6),
+        _ => return None,
+    };
+    Some(Turn {
+        name,
+        finish,
+        seconds,
+        pay,
+        meal: matches!(p.activity(), Lunch | Dinner),
+    })
+}
+
+fn mark(p: &Program, end: bool) -> Pos {
+    let (x, d) = match p.activity() {
+        Games => (6.9, 3.1),
+        Study => (3.3, 1.85),
+        Lunch | Dinner => (2.25, 4.55),
+        _ => (3.2, 3.65),
+    };
+    // The newspaper rack is on the west half of the apron.
+    p.site
+        .point(if end == (p.site.kind == Rise) { -x } else { x }, d)
+}
+
+fn eligible(g: &Game, i: usize, s: Site) -> bool {
+    let Some(a) = g.players.get(i) else {
+        return false;
+    };
+    s.nearby(a.pos)
+        && a.car.is_none()
+        && a.train.is_none()
+        && !a.perched
+        && !a.gait.airborne
+        && a.job.is_empty()
+        && (a.pos.y - world::height(a.pos.x, a.pos.z)).abs() < 0.6
+        && !world::inside(a.pos)
+        && !g.changes.contains_key(&format!("places:{i}:jade"))
+        && !g.changes.contains_key(&format!("service/ferry/{i}"))
+}
+
+fn stopped(g: &Game, i: usize, target: Pos) -> bool {
+    let a = &g.players[i];
+    !a.moving && a.pos.dist(target) < 0.94 && (a.pos.y - target.y).abs() < 0.65
+}
+
+fn receipt(p: &Program, i: usize) -> String {
+    format!(
+        "places:{i}:court:{}:{}",
+        p.site.kind as u32,
+        p.activity() as u32
+    )
+}
+
+struct Keys {
+    owner: String,
+    progress: String,
+    until: String,
+}
+impl Keys {
+    fn new(s: Site) -> Self {
+        let prefix = format!("service/district/court/{}", s.kind as u32);
+        Self {
+            owner: format!("{prefix}/seat"),
+            progress: format!("{prefix}/step"),
+            until: format!("{prefix}/end"),
+        }
+    }
+    fn clear(&self, g: &mut Game) {
+        g.changes.remove(&self.owner);
+        g.changes.remove(&self.progress);
+        g.changes.remove(&self.until);
+    }
+    fn owner(&self, g: &Game) -> Option<usize> {
+        g.changes.get(&self.owner).map(|&n| n as usize)
+    }
+    fn progress(&self, g: &Game) -> i32 {
+        g.changes.get(&self.progress).copied().unwrap_or(0)
+    }
+}
+
+pub(super) fn advance(g: &mut Game) {
+    if g.tick == 0 || !g.tick.is_multiple_of(STEP) {
+        return;
+    }
+    static KEYS: LazyLock<Vec<Keys>> =
+        LazyLock::new(|| SITES.iter().copied().map(Keys::new).collect());
+    for (&s, keys) in SITES.iter().zip(KEYS.iter()) {
+        let owner = keys.owner(g);
+        if owner.is_none() && !g.players.iter().any(|a| s.nearby(a.pos) && !a.moving) {
+            continue;
+        }
+        let p = Program::new(g, s);
+        let Some(task) = turn(&p) else {
+            if owner.is_some() {
+                keys.clear(g);
+            }
+            continue;
+        };
+        // No offer spans midnight. Bound the reservation by both real time
+        // and the *original* service end, even for adjacent programs.
+        let now = p.time.now as i32;
+        let Some(i) = owner else {
+            if p.ticks_left() < ((task.seconds + 4) * 30) as u32 {
+                continue;
+            }
+            let start = mark(&p, false);
+            if let Some(i) = (0..g.players.len()).find(|&i| {
+                stopped(g, i, start)
+                    && eligible(g, i, s)
+                    && g.changes.get(&receipt(&p, i)) != Some(&p.time.day)
+            }) {
+                g.changes.insert(keys.owner.clone(), i as i32);
+                g.changes.insert(keys.progress.clone(), 1);
+                let budget = if p.activity() == Games { 270 } else { 900 };
+                let limit = now + p.ticks_left().min(budget) as i32;
+                g.changes.insert(keys.until.clone(), limit);
+            }
+            continue;
+        };
+        let limit = g.changes.get(&keys.until).copied().unwrap_or(0);
+        if now >= limit || !eligible(g, i, s) {
+            if now >= limit
+                && let Some(a) = g.players.get_mut(i)
+            {
+                a.say(g.tick, "Turn expired · place released");
+            }
+            keys.clear(g);
+            continue;
+        }
+        let progress = keys.progress(g);
+        let carrying = progress >= CLAIM;
+        if !stopped(g, i, mark(&p, carrying)) {
+            if !carrying {
+                keys.clear(g);
+            } else if progress > CLAIM {
+                g.changes.insert(keys.progress.clone(), CLAIM);
+            }
+            continue;
+        }
+        let next = progress + 1;
+        if next == CLAIM {
+            let msg = format!("{} · stand on mint · {}s", task.finish, task.seconds);
+            g.players[i].say(g.tick, msg);
+        }
+        if next < CLAIM + task.seconds * 5 {
+            g.changes.insert(keys.progress.clone(), next);
+            continue;
+        }
+        keys.clear(g);
+        if g.changes.insert(receipt(&p, i), p.time.day) == Some(p.time.day) {
+            continue;
+        }
+        let a = &mut g.players[i];
+        a.cash = a.cash.saturating_add(task.pay);
+        a.score = a.score.saturating_add(1);
+        let reward = if task.meal {
+            a.hp = (a.hp + 15).min(100);
+            "+15 HP (max 100)".to_owned()
+        } else if task.pay != 0 {
+            format!("+${}", task.pay)
+        } else {
+            "reading complete".to_owned()
+        };
+        a.say(g.tick, format!("{} · {reward} · +1 point", task.name));
+    }
+}
+
+pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
+    let task = turn(p)?;
+    if !eligible(g, i, p.site) {
+        return None;
+    }
+    let keys = Keys::new(p.site);
+    let n = keys.progress(g);
+    let text = match keys.owner(g) {
+        Some(owner) if owner != i => "occupied".into(),
+        Some(_) if n >= CLAIM => format!(
+            "{} · mint {}% · {:.1}m · {}s left",
+            task.finish,
+            (n - CLAIM) * 20 / task.seconds,
+            g.players[i].pos.dist(mark(p, true)),
+            (g.changes.get(&keys.until).copied().unwrap_or(0) - p.time.now as i32 + 29).max(0) / 30
+        ),
+        Some(_) => format!("stay on amber {}%", n * 10),
+        None if g.changes.get(&receipt(p, i)) == Some(&p.time.day) => "done today".into(),
+        None if p.ticks_left() < ((task.seconds + 4) * 30) as u32 => "closing".into(),
+        None if p.activity() == Games => format!(
+            "amber 2s → run to mint · 9s total · {:.1}m",
+            g.players[i].pos.dist(mark(p, false))
+        ),
+        None => format!(
+            "stand on amber 2s · {:.1}m",
+            g.players[i].pos.dist(mark(p, false))
+        ),
+    };
+    Some(format!("{} · {text}", task.name))
+}
+
+pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
+    let Some(task) = turn(p) else { return };
+    let keys = Keys::new(p.site);
+    let owner = keys.owner(g);
+    let n = keys.progress(g);
+    let busy = owner.is_some_and(|i| i != seat);
+    if owner.is_none() && g.changes.get(&receipt(p, seat)) == Some(&p.time.day) {
+        return;
+    }
+    let end = n >= CLAIM;
+    let base = mark(p, end);
+    let color = if busy {
+        0xb75949
+    } else if end {
+        MINT
+    } else {
+        AMBER
+    };
+    let mut put = |pos, y, size, tint| {
+        out.push(Block::part(
+            pos,
+            Pos::new(0., y, 0.),
+            size,
+            tint,
+            p.site.yaw,
+            0.,
+            0.,
+        ));
+    };
+    put(base, 0.035, Pos::new(1.35, 0.05, 1.35), color);
+    let fill = if end {
+        (n - CLAIM) as f32 / (task.seconds * 5) as f32
+    } else {
+        n as f32 / CLAIM as f32
+    };
+    put(
+        base,
+        0.07,
+        Pos::new(1.16 - fill, 0.03, 1.16 - fill),
+        0x29373b,
+    );
+    // Transfer the visible goods from the stand into the carrier's hands.
+    let goods = if end {
+        let Some(a) = owner.and_then(|i| g.players.get(i)) else {
+            return;
+        };
+        let (s, c) = a.yaw.sin_cos();
+        Pos::new(a.pos.x + s * 0.43, a.pos.y + 0.98, a.pos.z + c * 0.43)
+    } else {
+        base
+    };
+    let (size, tint) = match p.activity() {
+        Games => (Pos::new(0.26, 0.26, 0.26), 0xf58b39),
+        Study | Class | Bell => (Pos::new(0.36, 0.08, 0.25), 0xf1e5c9),
+        Lunch | Dinner => (Pos::new(0.42, 0.08, 0.34), 0xd5aa65),
+        _ => (Pos::new(0.41, 0.29, 0.32), p.site.paint),
+    };
+    put(goods, if end { 0. } else { 0.25 }, size, tint);
+    if task.meal {
+        put(
+            goods,
+            if end { 0.14 } else { 0.39 },
+            Pos::new(0.16, 0.2, 0.16),
+            0xffefe2,
+        );
+    }
+}

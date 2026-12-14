@@ -21,6 +21,22 @@ const PARK: &str = "service/street/park";
 const RACKS: [(f32, f32); 3] = [(9.4, 34.), (9.4, 61.), (34., 70.6)];
 const PICKUP: (f32, f32) = (6.9, 24.);
 const RANK: (f32, f32) = (6.9, 40.);
+// Opposite curb for westbound departures; leave the Jade bus bay clear.
+const ARCADE: (f32, f32) = (40., 87.4);
+const SOUTH: &str = "service/street/cab-south";
+const RETURN_BAY: (f32, f32) = (-6.9, 53.);
+const SOUTH_END: (f32, f32) = (-6.9, 15.);
+fn south_stop(g: &Game) -> (f32, f32) {
+    if get(g, SOUTH) == 2 {
+        SOUTH_END
+    } else {
+        RETURN_BAY
+    }
+}
+pub(crate) fn jade_reserved(g: &Game) -> bool {
+    let n = get(g, TAXI);
+    TURN.contains(&n) || (get(g, SOUTH) != 0 && (236..=270).contains(&n))
+}
 const BENCH: (f32, f32) = (9.6, 48.);
 const PAPER: (f32, f32) = (9.4, 29.);
 const CALL: (f32, f32) = (6.6, 72.);
@@ -102,7 +118,9 @@ impl Bay {
         (self.from..self.to).contains(&m)
     }
 }
-const BAYS: [Bay; 9] = [
+const BAYS: [Bay; 11] = [
+    Bay::new(-4.7, 53., 0, 1440, Use::Taxi),
+    Bay::new(-4.7, 15., 0, 1440, Use::Taxi),
     Bay::new(4.7, 24., 350, 420, Use::Loading),
     Bay::new(4.7, 24., 420, 1440, Use::Parking),
     Bay::new(4.7, 24., 0, 350, Use::Bins),
@@ -135,7 +153,9 @@ fn allocation(p: Pos, m: u32) -> Option<Use> {
         .map(|b| b.role)
 }
 pub(super) fn reserved(p: Pos) -> bool {
-    allocation(p, 350).is_some() || p.dist(Pos::new(32., 0., 75.3)) < 4.
+    allocation(p, 350).is_some()
+        || p.dist(ground(40., 84.7)) < 4.
+        || p.dist(Pos::new(32., 0., 75.3)) < 4.
 }
 
 const BIKE: i32 = 1;
@@ -149,7 +169,14 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
     }
     let p = g.players[i].pos;
     Some(if riding(g, i) {
-        if get(g, TAXI) <= -80 {
+        if get(g, SOUTH) != 0 {
+            let name = if get(g, SOUTH) == 2 {
+                "First Rise West"
+            } else {
+                "Meridian West"
+            };
+            format!("Taxi → {name} · E cancel")
+        } else if get(g, TAXI) <= -80 {
             "Taxi approaching First Rise · E cancel".into()
         } else if get(g, TAXI) == 0 {
             "Hailed · E cancel".into()
@@ -168,6 +195,8 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
         "E unlock your bike".into()
     } else if let Some(k) = dock(p) {
         format!("E rent bike $2 · {} available", bikes(g, k))
+    } else if near(p, ARCADE) {
+        format!("E Meridian West · hold W + E First Rise West · ${FARE}")
     } else if near(p, RANK) || pickup(g, p) {
         format!("E hail → Jade Arcade · ${FARE}")
     } else if near(p, BENCH) {
@@ -289,6 +318,22 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
             g.changes.insert(stock(k), n - 1);
             set(g, &key, BIKE);
         }
+    } else if near(p, ARCADE) {
+        let long = input.forward > 0.;
+        let z = if long { SOUTH_END.1 } else { RETURN_BAY.1 };
+        if get(g, RIDER) != 0
+            || occupied(g, ground(40., 84.7), 3.5)
+            || occupied(g, ground(-4.7, z), 3.5)
+            || get(g, INCIDENT) > 0
+            || g.players[i].cash < FARE
+        {
+            g.players[i].say(g.tick, "Rank busy or fare unavailable");
+        } else {
+            set(g, RIDER, i as i32 + 1);
+            set(g, SOUTH, if long { 2 } else { 1 });
+            set(g, TAXI, 0);
+            g.players[i].pos = ground(ARCADE.0, ARCADE.1);
+        }
     } else if near(p, RANK) || pickup(g, p) {
         let remote = pickup(g, p);
         let stop = if remote { PICKUP } else { RANK };
@@ -360,6 +405,9 @@ pub(super) fn advance(g: &mut Game) {
     if get(g, RIDER) as usize > g.players.len() {
         set(g, RIDER, 0);
         set(g, TAXI, 0);
+    }
+    if get(g, RIDER) == 0 {
+        set(g, SOUTH, 0);
     }
     traffic::step(g);
 }

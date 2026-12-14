@@ -332,6 +332,77 @@ fn after_hours_and_last_run_leave_on_the_curb() {
 }
 
 #[test]
+fn works_through_after_closed_doors_keeps_one_seat_to_northlight() {
+    let r = &ROUTES[1];
+    let mut g = game(1);
+    assert!(prompt(&g, 0).unwrap().contains("Works 5 bay"));
+    g.players[0].pos = r.stops[0].p;
+    let first = r.calls[0][0];
+    assert_eq!(through(r, 0, 0, None), Some((0, r.calls[0][4].start)));
+    g.tick = first.close;
+    assert!(ride(&mut g, 0, action('e')));
+    assert!(waiting(&g, 0, r, 0));
+    let (board, arrival) = through(r, 0, g.tick, None).unwrap();
+    assert!(board > g.tick);
+    assert!(
+        prompt(&g, 0)
+            .unwrap()
+            .contains("through to Northlight Works")
+    );
+    let (id, _) = r.doors(0, board).unwrap();
+    assert_ne!(id, r.first);
+    let mut stops = Vec::new();
+    while g.tick < arrival {
+        g.tick += 1;
+        advance(&mut g);
+        if g.tick < board {
+            assert!(!g.changes.contains_key(&key(0)));
+            continue;
+        }
+        let input = if g.tick == board {
+            action('e')
+        } else {
+            Input::default()
+        };
+        assert!(ride(&mut g, 0, input));
+        assert_eq!(g.changes[&key(0)], id as i32);
+        let c = r.call(id, g.tick).unwrap();
+        if c.start == g.tick {
+            stops.push(r.stops[c.k].name);
+            if g.tick < arrival {
+                assert!(prompt(&g, 0).unwrap().contains("stay for Northlight Works"));
+            }
+        }
+    }
+    assert_eq!(
+        stops,
+        [
+            "Salt Exchange North",
+            "Lantern Court",
+            "Switchback North",
+            "Lock Approach",
+            "Northlight Works"
+        ]
+    );
+    assert!(ride(&mut g, 0, action('e')));
+    assert_eq!(g.players[0].pos, r.stops[4].p);
+    assert_eq!(load(&g, id), 0);
+    // A local call can still be boardable after the last through run.
+    // Never promise Northlight if this vehicle will go out of service.
+    for calls in &r.calls {
+        for c in calls.iter().rev().take(4).filter(|c| !c.last) {
+            let half = r.stops.len() / 2;
+            let left = half - c.k % half;
+            if through(r, c.k, c.start, None).is_some_and(|(start, _)| start == c.start) {
+                let i = calls.partition_point(|call| call.start < c.start);
+                assert!(i + left < calls.len());
+            }
+        }
+    }
+    assert!(through(r, 0, DAY - 1, None).is_none());
+}
+
+#[test]
 fn works_round_trip_uses_both_curbs_and_recovers_a_rail_hold() {
     let r = ROUTES.iter().find(|r| r.name == "Works 5").unwrap();
     let mut g = game(1);

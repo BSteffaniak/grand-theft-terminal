@@ -846,10 +846,7 @@ fn crossing_open(g: &Game) -> bool {
     g.changes
         .get("service/street/walk")
         .is_some_and(|t| (46..=255).contains(t))
-        && !g
-            .changes
-            .get("service/street/cab")
-            .is_some_and(|t| (142..=235).contains(t))
+        && !crate::city::jade_reserved(g)
 }
 
 // Read the published berth from the fleet at the call boundary, not from a

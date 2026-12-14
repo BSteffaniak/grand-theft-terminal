@@ -1,0 +1,589 @@
+//! Junction overlay on drive's two-way survey lanes. A directed arm is one
+//! side of a junction; its inbound and outbound lanes have opposite offsets.
+//! Reconstruct the movement from fleet handle + pose, including after reload.
+use super::*;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+struct Street<'a> {
+    points: &'a [Pos],
+    metres: Vec<f32>,
+}
+
+impl Street<'_> {
+    fn at(&self, s: f32) -> Pos {
+        let i = self
+            .metres
+            .partition_point(|&m| m < s)
+            .clamp(1, self.points.len() - 1);
+        let t = (s - self.metres[i - 1]) / (self.metres[i] - self.metres[i - 1]);
+        mix(self.points[i - 1], self.points[i], t)
+    }
+}
+fn mix(a: Pos, b: Pos, t: f32) -> Pos {
+    Pos::new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+    )
+}
+
+// Never infer a connection from two near endpoints or matching tile IDs.
+fn intersection(a: Pos, b: Pos, c: Pos, d: Pos) -> Option<(Pos, f32, f32)> {
+    let (x, z) = (b.x - a.x, b.z - a.z);
+    let (u, v) = (d.x - c.x, d.z - c.z);
+    let det = x * v - z * u;
+    if det.abs() <= 0.72 * a.dist(b) * c.dist(d) {
+        return None;
+    }
+    let (dx, dz) = (c.x - a.x, c.z - a.z);
+    let t = (dx * v - dz * u) / det;
+    let q = (dx * z - dz * x) / det;
+    if !(0.0..=1.).contains(&t) || !(0.0..=1.).contains(&q) {
+        return None;
+    }
+    let p = mix(a, b, t);
+    ((p.y - mix(c, d, q).y).abs() <= 0.65).then_some((p, t, q))
+}
+
+struct Arm {
+    road: usize,
+    at: f32,
+    sign: f32,
+    // (next junction, inbound arm there), along this uninterrupted survey.
+    next: Option<(usize, usize)>,
+    exits: Vec<Movement>,
+}
+impl Arm {
+    fn lane(&self, roads: &[Street<'_>], d: f32, offset: f32) -> Pos {
+        let r = &roads[self.road];
+        let s = self.at + d * self.sign;
+        let a = r.at(s - self.sign);
+        let b = r.at(s + self.sign);
+        let p = drive::offset(r.at(s), a, b, offset, 0.);
+        ground(p.x, p.z)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Right,
+    Left,
+    Through,
+}
+
+struct Movement {
+    to: usize,
+    class: Turn,
+    path: Vec<Pos>,
+}
+impl Movement {
+    fn build(roads: &[Street<'_>], from: &Arm, exit: &Arm, to: usize) -> Self {
+        let turn = from.road != exit.road;
+        let start = from.lane(roads, 10., 0.);
+        let end = exit.lane(roads, 10., 0.);
+        let p = roads[from.road].at(from.at);
+        let right = (p.z - start.z) * (end.x - p.x) > (p.x - start.x) * (end.z - p.z);
+        // Fan out into the curb pocket for right turns, the median pocket
+        // for left turns. Stay on our half even at the narrowest point.
+        let pocket = if !turn {
+            2.2
+        } else if right {
+            3.45
+        } else {
+            1.45
+        };
+        let mut path = Vec::with_capacity(32);
+        for d in (5..=16).rev() {
+            let side = 2.2 + (pocket - 2.2) * ((32. - 2. * d as f32) / 16.).min(1.);
+            path.push(from.lane(roads, 2. * d as f32, -side));
+        }
+        // Cubic with tangent-aligned ends. Both turning and through traffic
+        // feed the *same* receiving lane, not separate crossing circuits.
+        let a = path[11];
+        let b = from.lane(roads, 5., -pocket);
+        let c = exit.lane(roads, 5., 2.2);
+        let d = exit.lane(roads, 10., 2.2);
+        for k in 1..=12 {
+            let t = k as f32 / 12.;
+            let mid = mix(b, c, t);
+            let q = mix(mix(mix(a, b, t), mid, t), mix(mid, mix(c, d, t), t), t);
+            path.push(ground(q.x, q.z));
+        }
+        for k in 6..=11 {
+            path.push(exit.lane(roads, 2. * k as f32, 2.2));
+        }
+        let class = if !turn {
+            Turn::Through
+        } else if right {
+            Turn::Right
+        } else {
+            Turn::Left
+        };
+        Self { to, class, path }
+    }
+}
+struct Junction {
+    center: Pos,
+    signal: Option<Crossing>,
+    arms: Vec<Arm>,
+}
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<Junction>,
+    nearby: HashMap<(i32, i32), Vec<usize>>,
+    // Directed running lanes between exit tapers and downstream pockets.
+    links: HashMap<(i32, i32), Vec<(Pos, Pos)>>,
+}
+fn bin(p: Pos) -> (i32, i32) {
+    ((p.x / 36.).floor() as i32, (p.z / 36.).floor() as i32)
+}
+fn graph() -> &'static Graph {
+    static GRAPH: OnceLock<Graph> = OnceLock::new();
+    GRAPH.get_or_init(|| Graph::build(world::road_routes().map(|(_, r)| r)))
+}
+impl Graph {
+    fn build<'a>(survey: impl Iterator<Item = &'a [Pos]>) -> Self {
+        let mut graph = Self::default();
+        let mut roads = Vec::new();
+        // Same cuts and minimum length as drive::lanes. Ordinary survey Y
+        // is zero: drape on the bare street, never on an overhead span.
+        for road in survey {
+            for points in road.split(|p| {
+                p.z.abs() <= 12. || (p.z + 960.).abs() <= 12. || (p.x + 480.).abs() <= 12.
+            }) {
+                let mut metres = vec![0.];
+                for w in points.windows(2) {
+                    metres.push(metres.last().unwrap() + w[0].dist(w[1]));
+                }
+                if *metres.last().unwrap() >= 110. {
+                    roads.push(Street { points, metres });
+                }
+            }
+        }
+        // Chords are <=5 m. Index their bounding cells, not all road pairs.
+        let mut cells: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
+        let mut order = vec![Vec::new(); roads.len()];
+        for (r, road) in roads.iter().enumerate() {
+            for (i, w) in road.points.windows(2).enumerate() {
+                let (a, b) = (w[0], w[1]);
+                let (x, z) = bin(a);
+                let (u, v) = bin(b);
+                for col in x.min(u)..=x.max(u) {
+                    for row in z.min(v)..=z.max(v) {
+                        let cell = cells.entry((col, row)).or_default();
+                        for &(s, k) in cell.iter() {
+                            if s == r {
+                                continue;
+                            }
+                            let other = &roads[s];
+                            let (c, d) = (other.points[k], other.points[k + 1]);
+                            let Some((p, t, q)) = intersection(a, b, c, d) else {
+                                continue;
+                            };
+                            if graph.nodes.iter().any(|j| j.center.dist(p) < 36.) {
+                                continue;
+                            }
+                            let mut arms = Vec::new();
+                            for (id, at) in [
+                                (r, road.metres[i] + t * a.dist(b)),
+                                (s, other.metres[k] + q * c.dist(d)),
+                            ] {
+                                let length = *roads[id].metres.last().unwrap();
+                                for (sign, room) in [(-1., at), (1., length - at)] {
+                                    if room >= 40. {
+                                        arms.push(Arm {
+                                            road: id,
+                                            at,
+                                            sign,
+                                            next: None,
+                                            exits: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
+                            if arms.len() < 3 {
+                                continue;
+                            }
+                            let center = ground(p.x, p.z);
+                            let signal = streets()
+                                .crossings
+                                .iter()
+                                .find(|j| j.center.dist(p) < 1.)
+                                .copied();
+                            let id = graph.nodes.len();
+                            for (n, arm) in arms.iter().enumerate() {
+                                order[arm.road].push((arm.at, id, n));
+                            }
+                            let (x, z) = bin(p);
+                            for i in x - 1..=x + 1 {
+                                for j in z - 1..=z + 1 {
+                                    graph.nearby.entry((i, j)).or_default().push(id);
+                                }
+                            }
+                            graph.nodes.push(Junction {
+                                center,
+                                signal,
+                                arms,
+                            });
+                        }
+                        cell.push((r, i));
+                    }
+                }
+            }
+        }
+        for list in &mut order {
+            // At a shared station the minus arm precedes the plus arm.
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in list.windows(2) {
+                let [(_, a, i), (_, b, j)] = [pair[0], pair[1]];
+                if a != b && graph.nodes[a].arms[i].sign > 0. && graph.nodes[b].arms[j].sign < 0. {
+                    graph.nodes[a].arms[i].next = Some((b, j));
+                    graph.nodes[b].arms[j].next = Some((a, i));
+                }
+            }
+        }
+        for j in &graph.nodes {
+            for arm in &j.arms {
+                let Some((next, inbound)) = arm.next else {
+                    continue;
+                };
+                let arrival = &graph.nodes[next].arms[inbound];
+                let length = (arrival.at - arm.at).abs();
+                let mut s = 16.;
+                while s < length - 26. {
+                    let p = arm.lane(&roads, s, 2.2);
+                    let aim = arm.lane(&roads, s + 6., 2.2);
+                    graph.links.entry(bin(p)).or_default().push((p, aim));
+                    s += 3.;
+                }
+            }
+        }
+        for j in &mut graph.nodes {
+            for i in 0..j.arms.len() {
+                j.arms[i].exits = j
+                    .arms
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, _)| *n != i)
+                    .map(|(n, exit)| Movement::build(&roads, &j.arms[i], exit, n))
+                    .collect();
+            }
+        }
+        graph
+    }
+}
+
+impl Junction {
+    fn route(&self, from: usize, id: usize) -> &Movement {
+        // Stable route classes: prefer a right, left or through movement.
+        // Prefer continuing streets over turnarounds. A survey endpoint
+        // without an opposite arm cannot supply a phantom straight exit.
+        let preferred = [Turn::Right, Turn::Left, Turn::Through][id % 3];
+        self.arms[from]
+            .exits
+            .iter()
+            .min_by_key(|m| {
+                (
+                    self.arms[m.to].next.is_none(),
+                    m.class != preferred,
+                    m.class == Turn::Through,
+                    m.to,
+                )
+            })
+            .unwrap()
+    }
+
+    fn green(&self, g: &Game, yaw: f32) -> bool {
+        self.signal.is_none_or(|j| {
+            let align = j.headings.map(|h| (h - yaw).cos().abs());
+            let axis = usize::from(align[1] > align[0]);
+            override_light(g, j.center, j.light(g.tick, axis)) == Light::Green
+        })
+    }
+
+    fn reserved(
+        &self,
+        g: &Game,
+        id: usize,
+        m: &Movement,
+        district: &[Option<(Car, usize)>],
+    ) -> bool {
+        let p = self.center;
+        let radius = g.cars[id].pos.dist(p);
+        // A committed body owns the box up to the tail clearance. Also
+        // reserve a car length beyond the merge before crossing the line.
+        let blocks = |b: &Car| {
+            (b.pos.y - p.y).abs() < 1.8
+                && (b.pos.dist(p) < 9. || m.path[22..28].iter().any(|&q| b.pos.dist(q) < 2.8))
+        };
+        for (other, b) in g.cars.iter().enumerate() {
+            if other == id
+                || (b.pos.x - p.x).abs() > 23.
+                || (b.pos.z - p.z).abs() > 23.
+                || (b.pos.y - p.y).abs() > 1.8
+            {
+                continue;
+            }
+            if blocks(b) {
+                return true;
+            }
+            // Nearest eligible nose wins, with a stable tie break. A red
+            // approach cannot keep the green approach waiting forever.
+            let r = b.pos.dist(p);
+            if b.traffic && r < 18. && (r, other) < (radius, id) && self.green(g, b.yaw) {
+                let (s, c) = b.yaw.sin_cos();
+                if (p.x - b.pos.x) * s + (p.z - b.pos.z) * c > 0.87 * r {
+                    return true;
+                }
+            }
+        }
+        district.iter().flatten().any(|(b, _)| blocks(b))
+            || (jade(p) && vehicles(g).iter().flatten().any(|(b, _)| blocks(b)))
+            || g.players
+                .iter()
+                .any(|u| u.car.is_none() && (u.pos.y - p.y).abs() < 1.8 && u.pos.dist(p) < 7.)
+    }
+}
+
+impl Graph {
+    fn running(&self, c: &Car) -> Option<Pos> {
+        let mut best = 6.;
+        let mut result = None;
+        let (s, k) = c.yaw.sin_cos();
+        let (x, z) = bin(Pos::new(c.pos.x - 3., 0., c.pos.z - 3.));
+        let (u, v) = bin(Pos::new(c.pos.x + 3., 0., c.pos.z + 3.));
+        for i in x..=u {
+            for j in z..=v {
+                let Some(samples) = self.links.get(&(i, j)) else {
+                    continue;
+                };
+                for &(p, aim) in samples {
+                    let d = (p.x - c.pos.x).powi(2) + (p.z - c.pos.z).powi(2);
+                    if d < best
+                        && (p.y - c.pos.y).abs() < 0.95
+                        && (aim.x - p.x) * s + (aim.z - p.z) * k > 5.
+                    {
+                        result = Some(aim);
+                        best = d;
+                    }
+                }
+            }
+        }
+        result
+    }
+    fn locate(&self, id: usize, c: &Car) -> Option<(&Junction, &Movement, usize)> {
+        let (s, k) = c.yaw.sin_cos();
+        let mut best = 7.;
+        let mut result = None;
+        for &node in self.nearby.get(&bin(c.pos))? {
+            let j = &self.nodes[node];
+            if c.pos.dist(j.center) > 33. {
+                continue;
+            }
+            for from in 0..j.arms.len() {
+                let m = j.route(from, id);
+                for (i, w) in m.path.windows(2).take(27).enumerate() {
+                    let dx = w[0].x - c.pos.x;
+                    let dz = w[0].z - c.pos.z;
+                    let d = dx * dx + dz * dz;
+                    if d >= best || (w[0].y - c.pos.y).abs() > 0.95 {
+                        continue;
+                    }
+                    let dot = ((w[1].x - w[0].x) * s + (w[1].z - w[0].z) * k)
+                        / w[0].dist(w[1]).max(0.001);
+                    let score = d + 9. * (1. - dot);
+                    if dot > 0.65 && score < best {
+                        best = score;
+                        result = Some((j, m, i));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Car, usize)>]) {
+    let c = &g.cars[id];
+    let map = graph();
+    let Some((j, m, i)) = map.locate(id, c) else {
+        if let Some(aim) = map.running(c) {
+            let angle = (aim.x - c.pos.x).atan2(aim.z - c.pos.z) - c.yaw;
+            cmd.turn = (angle.sin() * 3.4).clamp(-1., 1.);
+        }
+        return;
+    };
+    let mut n = i;
+    let look = if m.class != Turn::Through { 3.6 } else { 5. };
+    while n + 1 < m.path.len() && c.pos.dist(m.path[n]) < look {
+        n += 1;
+    }
+    let aim = m.path[n];
+    let angle = (aim.x - c.pos.x).atan2(aim.z - c.pos.z) - c.yaw;
+    cmd.turn = (angle.sin() * 3.6).clamp(-1., 1.);
+    let d = c.pos.dist(j.center);
+    if m.class != Turn::Through {
+        let cap = (3.6_f32.powi(2) + 5. * (d - 11.).max(0.)).sqrt();
+        cmd.forward = cmd.forward.min(((cap - c.speed) * 0.8).clamp(-1., 1.));
+    }
+    // Do not recheck the light halfway through a turn. Keep the pilot's
+    // upstream speed limits and the fleet governor's obstacle brakes.
+    if i <= 12 && d >= 9. && (!j.green(g, c.yaw) || j.reserved(g, id, m, district)) {
+        brake(cmd, c, d - 11.);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn north(z: f32) -> Car {
+        Car {
+            pos: ground(2.2, z),
+            traffic: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn citywide_turn_coverage_and_clearance() {
+        let map = graph();
+        let mut turns = 0;
+        let mut connected = 0;
+        let mut worst = 0f32;
+        let mut remote = 0;
+        for j in &map.nodes {
+            if j.center.dist(ground(0., 0.)) > 500. {
+                remote += 1;
+            }
+            for arm in &j.arms {
+                connected += usize::from(arm.next.is_some());
+                for movement in &arm.exits {
+                    assert_ne!(movement.path[0], movement.path[11]);
+                    turns += 1;
+                    for p in &movement.path {
+                        worst = worst.max(world::road_distance(p.x, p.z));
+                    }
+                }
+            }
+        }
+        println!(
+            "{} junctions ({remote} beyond 500m), {connected} directed links, {turns} movements, max road offset {worst:.2}m",
+            map.nodes.len()
+        );
+        assert!(remote > 0 && connected > 2 && worst < 5.5);
+    }
+
+    #[test]
+    fn connected_streets_on_live_wheels() {
+        let map = graph();
+        let mut g = Game {
+            cars: vec![north(51.)],
+            ..Default::default()
+        };
+        g.cars[0].speed = 6.;
+        drive::settle(&mut g.cars[0], 0);
+        let (j, m, _) = map.locate(0, &g.cars[0]).unwrap();
+        assert!(jade(j.center));
+        let (next, inbound) = j.arms[m.to].next.unwrap();
+        let library = &map.nodes[next];
+        assert!(library.center.dist(ground(84., 80.)) < 1.);
+        assert_eq!(m.class, Turn::Right);
+        assert_eq!(library.route(inbound, 0).class, Turn::Left);
+        let mut pocket = false;
+        let mut merged = false;
+        let mut linked = false;
+        for tick in 1..=1800 {
+            g.tick = tick;
+            let prev = g.cars[0].pos;
+            drive::step(&mut g, &[], &[]);
+            let c = &g.cars[0];
+            let p = c.pos;
+            assert!(
+                p.dist(prev) < 0.8 && world::road_distance(p.x, p.z) < 5.5,
+                "tick {tick}: {c:?}"
+            );
+            pocket |= (62.0..71.).contains(&p.z) && p.x > 2.8;
+            merged |= (15.0..30.).contains(&p.x) && (p.z - 77.8).abs() < 1. && c.yaw.sin() > 0.9;
+            linked |= (32.0..48.).contains(&p.x) && map.running(c).is_some();
+            if p.z > 94. && (p.x - 88.).abs() < 5. && c.yaw.cos() > 0.85 {
+                assert!(pocket && merged && linked);
+                return;
+            }
+        }
+        panic!(
+            "Meridian -> Jade -> Library Hill failed: {:?}, {pocket} {merged} {linked}",
+            g.cars[0]
+        );
+    }
+
+    #[test]
+    fn reject_wrong_way_gaps_and_stacked_crossings() {
+        let map = graph();
+        let mut c = north(54.);
+        assert!(map.locate(0, &c).is_some());
+        c.yaw = PI;
+        assert!(map.locate(0, &c).is_none());
+        c.yaw = 0.;
+        c.pos.y += 5.;
+        assert!(map.locate(0, &c).is_none());
+        let a = Pos::new(-2., 0., 80.);
+        let b = Pos::new(2., 0., 80.);
+        let vertical = |y, z| Pos::new(0., y, z);
+        assert!(intersection(a, b, vertical(0., 78.), vertical(0., 82.)).is_some());
+        assert!(intersection(a, b, vertical(0., 78.), vertical(0., 79.99)).is_none());
+        assert!(intersection(a, b, vertical(5., 78.), vertical(5., 82.)).is_none());
+        for (id, j) in map.nodes.iter().enumerate() {
+            for (i, arm) in j.arms.iter().enumerate() {
+                assert!(arm.exits.iter().all(|m| m.to != i));
+                if let Some((n, k)) = arm.next {
+                    let reverse = &map.nodes[n].arms[k];
+                    assert_eq!(reverse.next, Some((id, i)));
+                    assert_eq!(arm.road, reverse.road);
+                    assert_eq!(arm.sign, -reverse.sign);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_receiving_lane_reserves_the_turn_until_clear() {
+        let mut g = Game {
+            cars: vec![north(70.)],
+            ..Default::default()
+        };
+        for tick in 0..600 {
+            g.tick = tick;
+            if north_green(&g) {
+                break;
+            }
+        }
+        assert!(north_green(&g));
+        let (_, m, _) = graph().locate(0, &g.cars[0]).unwrap();
+        g.cars.push(Car {
+            pos: m.path[25],
+            ..Default::default()
+        });
+        let mut input = Input::default();
+        guide(&g, 0, &mut input, &[]);
+        assert!(input.handbrake);
+        g.cars[1].pos.y += 5.;
+        let mut clear = Input::default();
+        guide(&g, 0, &mut clear, &[]);
+        assert!(!clear.handbrake);
+
+        // Opposite approaches aiming for the same eastbound lane. Equal
+        // arrival distance: the lower handle owns the conflict area.
+        g.cars[1] = Car {
+            pos: ground(-2.2, 90.),
+            yaw: PI,
+            traffic: true,
+            ..Default::default()
+        };
+        let mut winner = Input::default();
+        let mut waiting = Input::default();
+        guide(&g, 0, &mut winner, &[]);
+        guide(&g, 1, &mut waiting, &[]);
+        assert!(!winner.handbrake && waiting.handbrake);
+    }
+}

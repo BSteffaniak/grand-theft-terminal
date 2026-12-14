@@ -8,6 +8,7 @@ use crate::{
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::LazyLock;
 mod approaches;
+mod errands;
 mod life;
 #[cfg(test)]
 mod tests;
@@ -185,6 +186,7 @@ fn verge(kind: Kind, name: &'static str, x: f32, z: f32, paint: u32) -> Option<S
 
 pub fn advance(g: &mut Game) {
     life::dispatch(g);
+    errands::advance(g);
 }
 
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
@@ -205,6 +207,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     } else {
         program.cue()
     };
+    if let Some(task) = errands::hint(g, i, &program) {
+        return Some(format!("{task} · {} · {cue}", site.name));
+    }
     Some(format!(
         "{} · {} · {} outside{}",
         site.name, cue, group, weather
@@ -252,6 +257,9 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         let program = Program::new(g, site);
         if site.door.dist(eye) < 115. {
             view::street(&program, eye, out);
+            if distance < 40. {
+                errands::draw(g, seat, &program, out);
+            }
         }
         if distance < 76. {
             program.visitors(|visit| view::actor(&program, visit, eye, out));

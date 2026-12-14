@@ -7,6 +7,7 @@ mod tests;
 
 pub(crate) const LEG: u64 = 40 * 30;
 const DWELL: u64 = 8 * 30;
+const TIDE: u64 = 324_000;
 const SEATS: usize = 6;
 const COLORS: [u32; 3] = [0xe06039, 0x138d8b, 0xd59b29];
 
@@ -78,7 +79,7 @@ fn call(id: usize, slot: u64) -> Stop {
 
 fn deck(tick: u64) -> f32 {
     // Small residual tide about the controlled basin datum (-0.32 m).
-    0.08 + 0.07 * (std::f32::consts::TAU * (tick % 324000) as f32 / 324000.).sin()
+    0.08 + 0.07 * (std::f32::consts::TAU * (tick % TIDE) as f32 / TIDE as f32).sin()
 }
 
 #[cfg(feature = "client")]
@@ -156,9 +157,14 @@ pub(crate) fn connection(g: &Game) -> String {
 // next actual terminal arrival after walking, not a guessed train phase.
 fn ridge_connection(tick: u64) -> String {
     use crate::transit::{LEG as RAIL, TRAIN_COUNT, ridge_event};
-    let ready = tick + 2690;
-    let arrival = ready.div_ceil(RAIL) * RAIL;
-    for t in [arrival, arrival + RAIL] {
+    let ready = tick + 2690 + 1; // walk, then interact
+    // Arriving just after the train needn't cost a whole headway. Count
+    // only the guaranteed seven open seconds, never a possible signal hold.
+    let arrival = ready / RAIL * RAIL;
+    for t in [arrival, arrival + RAIL, arrival + 2 * RAIL] {
+        if ready >= t + 7 * 30 {
+            continue;
+        }
         if (0..TRAIN_COUNT).any(|id| {
             ridge_event(t - RAIL, id).is_some_and(|(_, _, x, end)| x == 4800. && end == t)
         }) {
@@ -171,6 +177,15 @@ fn ridge_connection(tick: u64) -> String {
     "East Ridge 269m via east end · check platform".into()
 }
 
+// The 44m chord between the finger tips is open water. Walk both
+// fingers and cross on the dry promenade, two metres behind the coping.
+const PROMENADE_Z: f32 = 282.;
+fn diversion_walk() -> u64 {
+    let a = Steps.gate();
+    let b = Relief.gate();
+    (PROMENADE_Z - a.z + (a.x - b.x).abs() + PROMENADE_Z - b.z).ceil() as u64
+}
+
 // When a berth closes, compare waiting for it to reopen with walking to
 // the spare pier. A sailing whose ramp shuts during the walk is unusable.
 fn next_sailing(stop: Stop, tick: u64) -> String {
@@ -180,7 +195,7 @@ fn next_sailing(stop: Stop, tick: u64) -> String {
         let walk = if stop == pier {
             0
         } else if matches!((stop, pier), (Steps, Relief) | (Relief, Steps)) {
-            440
+            diversion_walk() * 10 + 1 // E on the tick after reaching the gate
         } else {
             continue;
         };
@@ -203,7 +218,8 @@ fn next_sailing(stop: Stop, tick: u64) -> String {
         String::new()
     } else {
         format!(
-            " · walk 44m {} via promenade",
+            " · {}m: inland, {} on promenade, down pier",
+            diversion_walk(),
             if pier == Relief { "west" } else { "east" }
         )
     };
@@ -216,13 +232,22 @@ fn next_sailing(stop: Stop, tick: u64) -> String {
     )
 }
 
+fn onward(g: &Game) -> String {
+    format!(
+        "{} · {}",
+        crate::buses::quay_connection(g, Works.gate()),
+        ridge_connection(g.tick)
+    )
+}
+
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let slot = g.tick / LEG;
     let elapsed = g.tick % LEG;
     if let Some(n) = ticket(g, i) {
         let id = n / SEATS;
-        let next = call(id, slot + 1).name();
-        return Some(if elapsed < DWELL {
+        let dest = call(id, slot + 1);
+        let next = dest.name();
+        let mut text = if elapsed < DWELL {
             format!("E leave · {} · next {next}", call(id, slot).name())
         } else {
             format!(
@@ -230,12 +255,23 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 id + 1,
                 (LEG - elapsed).div_ceil(30)
             )
-        });
+        };
+        if elapsed < DWELL && call(id, slot) == Works {
+            text.push_str(" · ");
+            text.push_str(&onward(g));
+        } else if dest == Relief {
+            text.push_str(" · Basin Steps closed");
+        } else if elapsed < DWELL && call(id, slot) == Relief {
+            text.push_str(" · stay aboard for Quay 6 / East Ridge");
+        }
+        return Some(text);
     }
     let stop = nearby(g, i)?;
     if let Some(id) = alongside(stop, g.tick) {
         let transfer = if stop == Works {
-            format!(" · {}", crate::buses::quay_connection(g, stop.gate()))
+            format!(" · {}", onward(g))
+        } else if call(id, slot + 1) == Relief && vacant(g, id).is_some() {
+            " · Basin Steps closed".into()
         } else {
             String::new()
         };
@@ -254,7 +290,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         Works => format!(
             "Ramp shut · ferry {}s · {}",
             (LEG - elapsed).div_ceil(30),
-            crate::buses::quay_connection(g, stop.gate())
+            onward(g)
         ),
         Steps if next % 8 == 7 => format!("Closed · {}", next_sailing(stop, g.tick)),
         Relief if next % 8 != 7 => format!("Relief only · {}", next_sailing(stop, g.tick)),
@@ -268,12 +304,17 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         if e && g.tick % LEG < DWELL {
             let stop = call(n / SEATS, g.tick / LEG);
             g.changes.remove(&key(i));
-            let transfer = (stop == Works).then(|| crate::buses::quay_connection(g, stop.gate()));
+            let transfer = (stop == Works).then(|| onward(g));
             let p = &mut g.players[i];
             p.pos = stop.gate();
             p.drift = [0.; 2];
             if let Some(bus) = transfer {
-                p.say(g.tick, format!("{bus} · {}", ridge_connection(g.tick)));
+                p.say(g.tick, bus);
+            } else if stop == Relief {
+                p.say(
+                    g.tick,
+                    "Basin Steps closed · inland then east along promenade",
+                );
             } else {
                 p.say(
                     g.tick,
@@ -328,6 +369,14 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         let light = match id {
             Some(id) if vacant(g, id).is_some() => 0x60ffc2,
             Some(_) => 0xff5946,
+            None if matches!(stop, Steps | Relief) => {
+                let next = g.tick / LEG + u64::from(g.tick % LEG >= DWELL);
+                if alongside(stop, next * LEG).is_none() {
+                    0xff5946
+                } else {
+                    0xffbe44
+                }
+            }
             None => 0xffbe44,
         };
         let post = |y| Pos::new(p.x + 1.6, y, p.z + stop.inland() * 1.8);

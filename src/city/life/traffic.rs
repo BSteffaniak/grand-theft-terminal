@@ -3,6 +3,8 @@ use super::*;
 use crate::city::drive_streets::Crossing;
 use std::collections::BTreeMap;
 
+mod lanes;
+
 pub(super) const INCIDENT: &str = "service/street/incident";
 pub(super) const SITE: &str = "service/street/site";
 const STALL: &str = "service/street/cab-wait";
@@ -23,17 +25,17 @@ const CAB_PATH: &[(f32, f32)] = &[
 const FLOUR: &[(f32, f32)] = &[(2.2, 11.), (2.2, 17.), (4.7, 24.)];
 const END: i32 = 320;
 // 0.2 m per tick: nose past the stop line through rear axle clear of Jade.
-const TURN: std::ops::RangeInclusive<i32> = 142..=235;
+pub(super) const TURN: std::ops::RangeInclusive<i32> = 142..=235;
 pub(super) fn turn_clear(g: &Game) -> bool {
-    (142..=252).step_by(5).all(|n| {
-        let p = cab(n).pos;
-        !occupied(g, p, 3.6)
-            && !g
-                .players
-                .iter()
-                .enumerate()
-                .any(|(i, q)| !riding(g, i) && p.dist(q.pos) < 2. && (p.y - q.pos.y).abs() < 1.8)
-    })
+    (142..=if get(g, SOUTH) != 0 { 285 } else { 252 })
+        .step_by(5)
+        .all(|n| {
+            let p = moving_cab(g, n).pos;
+            !occupied(g, p, 3.6)
+                && !g.players.iter().enumerate().any(|(i, q)| {
+                    !riding(g, i) && p.dist(q.pos) < 2. && (p.y - q.pos.y).abs() < 1.8
+                })
+        })
 }
 const ARRIVE: i32 = 80;
 const UNLOAD: i32 = 260;
@@ -59,14 +61,14 @@ pub(super) fn request(g: &mut Game) {
     }
 }
 pub(super) fn walk_now(g: &Game) -> bool {
-    (46..=255).contains(&get(g, WALK)) && !TURN.contains(&get(g, TAXI))
+    (46..=255).contains(&get(g, WALK)) && !jade_reserved(g)
 }
 pub(in crate::city) fn override_light(g: &Game, p: Pos, base: Light) -> Light {
     if !jade(p) {
         return base;
     }
     // A committed turn reserves the conflict area until the tail exits.
-    if TURN.contains(&get(g, TAXI)) {
+    if jade_reserved(g) {
         return Light::Red;
     }
     if get(g, WALK) == 0 {
@@ -120,7 +122,7 @@ pub(super) fn service_obstacle(g: &Game, p: Pos) -> bool {
     {
         return true;
     }
-    if p.x.abs() > 40. || !(8.0..83.).contains(&p.z) {
+    if p.x.abs() > 44. || !(8.0..88.).contains(&p.z) {
         return false;
     }
     vehicles(g)
@@ -157,6 +159,25 @@ pub(super) fn cab(n: i32) -> Car {
     pose(CAB_PATH, n as f32 * 0.2)
 }
 fn moving_cab(g: &Game, n: i32) -> Car {
+    if get(g, SOUTH) != 0 {
+        // Westbound from the far side of the Jade shelter, then left
+        // across the box into the southbound Meridian lane.
+        let z = south_stop(g).1;
+        return pose(
+            &[
+                (40., 84.7),
+                (33., 82.2),
+                (9., 82.2),
+                (5., 81.5),
+                (2., 80.),
+                (-0.6, 77.),
+                (-2.2, 72.),
+                (-2.2, z + 7.),
+                (-4.7, z),
+            ],
+            n as f32 * 0.2,
+        );
+    }
     if (-79..37).contains(&n) && (n < 0 || get(g, BAKERY) != 0) {
         pose(&[(4.7, 24.), (2.2, 31.), (2.2, 47.)], (n + 80) as f32 * 0.2)
     } else {
@@ -165,13 +186,33 @@ fn moving_cab(g: &Game, n: i32) -> Car {
 }
 pub(super) const BAKERY: &str = "service/street/cab-origin";
 pub(super) fn end_trip(g: &mut Game, i: usize, done: bool) {
-    let origin = if get(g, BAKERY) != 0 { PICKUP } else { RANK };
+    let south = get(g, SOUTH);
+    let destination = if south != 0 {
+        south_stop(g)
+    } else {
+        (32., 72.4)
+    };
+    set(g, SOUTH, 0);
+    let origin = if south != 0 {
+        ARCADE
+    } else if get(g, BAKERY) != 0 {
+        PICKUP
+    } else {
+        RANK
+    };
     set(g, BAKERY, 0);
     let p = &mut g.players[i];
     if done {
         p.cash -= FARE;
-        p.pos = ground(32., 72.4);
-        p.say(g.tick, "Jade Arcade · $6");
+        p.pos = ground(destination.0, destination.1);
+        p.say(
+            g.tick,
+            match south {
+                1 => "Meridian West · $6",
+                2 => "First Rise West · $6",
+                _ => "Jade Arcade · $6",
+            },
+        );
     } else {
         p.pos = ground(origin.0, origin.1);
         p.say(g.tick, "Taxi cancelled");
@@ -182,7 +223,13 @@ pub(super) fn end_trip(g: &mut Game, i: usize, done: bool) {
 }
 pub(super) fn advance_cab(g: &mut Game, i: usize) {
     let n = get(g, TAXI);
-    if n >= END {
+    let south = get(g, SOUTH) != 0;
+    let arrived = if south {
+        moving_cab(g, n).pos.dist(ground(-4.7, south_stop(g).1)) < 0.05
+    } else {
+        n >= END
+    };
+    if arrived {
         end_trip(g, i, true);
         return;
     }
@@ -196,7 +243,7 @@ pub(super) fn advance_cab(g: &mut Game, i: usize) {
     set(g, STALL, wait + 1);
     let mut c = moving_cab(g, n + 1);
     if occupied(g, c.pos, 3.1)
-        || ((0..46).contains(&n) && occupied(g, ground(2.2, 45.), 4.))
+        || (!south && (0..46).contains(&n) && occupied(g, ground(2.2, 45.), 4.))
         || (n <= -80 && occupied(g, ground(4.7, 24.), 3.5))
         || (get(g, INCIDENT) > 0 && c.pos.z < 60.)
     {
@@ -206,7 +253,18 @@ pub(super) fn advance_cab(g: &mut Game, i: usize) {
     // finish the turn even if the phase changes under the rear axle.
     // Reserve from the stop bar, not three metres into the box. Check
     // the swept path and a full car length beyond the exit, on this deck.
-    if n == *TURN.start() - 1 && (!north_green(g) || !turn_clear(g)) {
+    if n == *TURN.start() - 1 {
+        let j = junction();
+        let axis = usize::from((j.headings[0].cos().abs() < 0.8) != south);
+        if override_light(g, j.center, j.light(g.tick, axis)) != Light::Green || !turn_clear(g) {
+            return;
+        }
+    }
+    if g.players
+        .iter()
+        .enumerate()
+        .any(|(other, p)| other != i && p.pos.dist(c.pos) < 1.8 && (p.pos.y - c.pos.y).abs() < 1.8)
+    {
         return;
     }
     set(g, STALL, 0);
@@ -652,6 +710,8 @@ pub(in crate::city) fn govern_fleet(
         if let Some(i) = circuit.locate(c) {
             cmd = circuit.steer(c, i);
         }
+    } else if c.traffic {
+        lanes::guide(g, id, &mut cmd, district);
     }
     // Don't enter the box behind a stopped tail that leaves no room to exit.
     let mut gap = f32::INFINITY;
@@ -694,7 +754,7 @@ pub(in crate::city) fn govern_fleet(
     if gap.is_finite() {
         brake(&mut cmd, c, gap - 5.8);
     }
-    let held = get(g, WALK) > 0 || TURN.contains(&get(g, TAXI));
+    let held = get(g, WALK) > 0 || jade_reserved(g);
     if gap < 34. || held {
         for j in &streets().crossings {
             if (j.center.x - c.pos.x).abs() > 36.
