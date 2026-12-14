@@ -1,6 +1,6 @@
 //! A span is a second support, never a replacement for bare terrain.
 //! Local u follows the centreline, v runs across it. All dimensions in metres.
-use super::{Pos, height, port};
+use super::{Pos, garage, height, port};
 use crate::world::R;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,12 +216,18 @@ fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
 /// approach keeps its ground reference for the vehicle's body probes; a
 /// wheel touching a retaining wall must not hoist the car above that wall.
 pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
+    if let Some(court) = garage::section(x, z) {
+        return Some(court.floor(y, 0.65));
+    }
     section(x, z, 0.)
         .filter(|s| !s.foot_only && y >= s.top - 0.65)
         .map(|s| s.top)
 }
 
 pub(super) fn blocked(p: Pos) -> bool {
+    if let Some(court) = garage::section(p.x, p.z) {
+        return court.blocked(p.y, 0.08);
+    }
     // The driving solver samples at most every 24 cm at ordinary speeds;
     // expand the thin parapet for body probes so a corner cannot skip it.
     if let Some(s) = section(p.x, p.z, 0.06) {
@@ -247,6 +253,9 @@ pub(in crate::world) const BODY: f32 = 1.85;
 /// Upper limit for ascending feet. Use the same conservative flange envelope
 /// on entry from the side and when jumping vertically inside the opening.
 pub(in crate::world) fn ceiling(p: Pos) -> Option<f32> {
+    if let Some(court) = garage::section(p.x, p.z) {
+        return court.ceiling(p.y);
+    }
     section(p.x, p.z, R)
         .filter(|s| !s.fill && p.y < s.soffit)
         .map(|s| s.soffit - BODY)
@@ -255,6 +264,9 @@ pub(in crate::world) fn ceiling(p: Pos) -> Option<f32> {
 /// None means no legal contact. A jump may land on a parapet, never pass
 /// through it. Walking cannot step sideways through the same parapet.
 pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
+    if let Some(court) = garage::section(p.x, p.z) {
+        return court.support(p.y, airborne);
+    }
     if let Some(s) = section(p.x, p.z, R) {
         let step = if airborne { 0.01 } else { 0.3 };
         if p.y >= s.top - step {
@@ -280,5 +292,5 @@ pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
 }
 
 pub(super) fn paved(x: f32, z: f32) -> bool {
-    section(x, z, 0.).is_some_and(|s| !s.foot_only) || port::paved(x, z)
+    garage::apron(x, z) || section(x, z, 0.).is_some_and(|s| !s.foot_only) || port::paved(x, z)
 }

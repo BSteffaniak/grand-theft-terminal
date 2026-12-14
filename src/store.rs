@@ -66,6 +66,9 @@ fn validate(game: &Game) -> io::Result<()> {
         }
         if !finite(p.pos)
             || !p.yaw.is_finite()
+            || !p.vertical_speed.is_finite()
+            || !p.drift.iter().all(|v| v.is_finite())
+            || !p.jump_floor.is_none_or(f32::is_finite)
             || !p.home.is_none_or(finite)
             || !p.goal.is_none_or(finite)
         {
@@ -1006,6 +1009,60 @@ mod tests {
         assert_eq!(archive, bytes);
     }
 
+    // Synthetic, frozen against 5cae2a6's v5 schema, not an exported player
+    // save. Don't use today's Game serializer to construct the old payload.
+    #[test]
+    fn v5_workshop_and_receipts_survive_upgrade_and_restore() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut bytes = b"GTT\x05".to_vec();
+        bytes.extend_from_slice(
+            br#"{
+            "tick":72000,"cars":[],"pvp":false,
+            "players":[{"pos":{"x":25.0,"y":0.0,"z":87.6},"yaw":0.0,
+              "vertical_speed":0.0,"jump_held":false,"jump_floor":null,"perched":false,
+              "drift":[0.0,0.0],"gait":{"airborne":false,"weight":0,"run":0,"heading":0},
+              "stride":0,"moving":false,"cash":970,"hp":100,"heat":0,"car":null,
+              "train":null,"msg":"","until":0,"owned":[],"job":"","goal":null,
+              "score":2,"home":null,"cooldown":0,"job_start":0,"visited":[]}],
+            "changes":{"service/district/workshop":5,"service/rooftop-market/setup":0,
+                "jobs:0:quay":0,"service/street/incident":315,"service/street/site":48}
+        }"#,
+        );
+        bytes.extend_from_slice(&checksum(&bytes));
+        commit(dir, &bytes)?;
+        let game = load(dir)?.unwrap();
+        assert_eq!(read_checkpoint(dir)?.unwrap(), bytes);
+        assert_eq!(game.players[0].pos, Pos::new(25., 0., 87.6));
+        save(dir, &game)?;
+        let slot = dir.join("upgraded.bak");
+        backup(dir, &slot)?;
+        save(dir, &Game::default())?;
+        restore(dir, &slot)?;
+        let mut restored = load(dir)?.unwrap();
+        assert_eq!(encode(&restored)?, encode(&game)?);
+        assert_eq!(restored.changes["service/district/workshop"], 5);
+        assert_eq!(restored.changes["jobs:0:quay"], 0);
+        assert_eq!(restored.changes[crate::places::STALL], 0);
+        assert_eq!(restored.changes["service/street/site"], 48);
+        // A retry during the same open morning cannot redeem an old receipt.
+        let p = &mut restored.players[0];
+        p.pos = crate::places::market_roof();
+        p.goal = Some(p.pos);
+        p.job = "Raise stall".into();
+        p.job_start = restored.tick - 100;
+        crate::advance(
+            &mut restored,
+            &[crate::model::Input {
+                action: 'f',
+                ..Default::default()
+            }],
+        );
+        let p = &restored.players[0];
+        assert_eq!((p.cash, p.score, p.job.as_str()), (970, 2, "Return crate"));
+        assert_eq!(restored.changes["service/street/incident"], 314);
+        Ok(())
+    }
+
     #[test]
     fn v6_retains_rider_offset_and_dynamics() {
         let mut game = sold();
@@ -1074,6 +1131,22 @@ mod tests {
         game.players[0].owned.clear();
         game.cars[0].speed = f32::NAN;
         assert!(save(dir, &game).is_err());
+        // JSON would silently write non-finite motion as null (and even
+        // erase a Some jump floor). Reject it before replacing the slot.
+        for field in 0..4 {
+            let mut bad = sold();
+            let p = &mut bad.players[0];
+            match field {
+                0 => p.vertical_speed = f32::INFINITY,
+                1 => p.jump_floor = Some(f32::NAN),
+                _ => p.drift[field - 2] = f32::NEG_INFINITY,
+            }
+            assert!(save(dir, &bad).is_err());
+            assert_eq!(
+                read_checkpoint(dir).unwrap().unwrap(),
+                encode(&sold()).unwrap()
+            );
+        }
         let mut bytes = encode(&Game::default()).unwrap();
         for idx in [3, 10] {
             bytes[idx] ^= 1;

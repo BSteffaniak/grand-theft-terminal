@@ -305,6 +305,171 @@ fn relief_requires_boarding_and_controlled_stop() {
 }
 
 #[test]
+fn garden_express_passes_both_local_platforms_in_each_direction() {
+    let local = ROUTES.iter().find(|r| r.name == "Garden 3").unwrap();
+    let express = &ROUTES[3];
+    for (k, bypass) in [(2, [3, 4]), (3, [6, 7])] {
+        let c = express.calls[0].iter().find(|c| c.k == k).unwrap();
+        for j in bypass {
+            let stop = &local.stops[j];
+            let t = (c.close..c.end)
+                .min_by(|&a, &b| {
+                    let gap = |t| express.horizontal(*c, t).0.dist(stop.p);
+                    gap(a).total_cmp(&gap(b))
+                })
+                .unwrap();
+            let (p, yaw) = express.horizontal(*c, t);
+            assert!(p.dist(stop.p) < 7. && (yaw - stop.yaw).cos() > 0.9);
+            assert!(express.call(express.first, t).unwrap().close <= t);
+            let mut g = game(1);
+            g.players[0].pos = stop.p;
+            g.tick = local.boards[j][0];
+            assert!(ride(&mut g, 0, action('e')));
+            assert_eq!(
+                route(g.changes[&key(0)] as usize).unwrap().first,
+                local.first
+            );
+        }
+    }
+}
+
+#[test]
+fn quay_full_dwell_is_skipped_without_poisoning_next_sailing() {
+    let r = ROUTES.iter().find(|r| r.quay()).unwrap();
+    let mut g = game(CAPACITY + 1);
+    for i in 0..=CAPACITY {
+        g.players[i].pos = r.stops[0].p;
+        assert!(ride(&mut g, i, action('e')));
+    }
+    let next = r.boards[0][1];
+    assert_eq!(r.next_boarding(&g, 0, 1), next);
+    assert_eq!(r.next_boarding(&g, 0, next), next);
+    assert!(waiting(&g, CAPACITY, r, 0));
+    assert!(quay_connection(&g, quay_bay()).starts_with("next Quay 6"));
+}
+
+#[test]
+fn day_of_boardings_from_both_wheel_tracks() {
+    let mut g = game(2);
+    for r in ROUTES.iter() {
+        let mut waits = Vec::new();
+        for (v, calls) in r.calls.iter().enumerate() {
+            for c in calls.iter().filter(|c| !c.last) {
+                let s = &r.stops[c.k];
+                // A slower approach can miss this dwell. Use the real next
+                // open door then ride to the next flag, including day rollover.
+                for (i, duration) in [30, 75].into_iter().enumerate() {
+                    let ready = c.close - 45 + duration;
+                    let wait = r.arrivals(c.k, ready)[0];
+                    waits.push(wait);
+                    g.tick = ready + wait;
+                    g.players[i].pos = offset(s.p, s.yaw, if i == 0 { -0.6 } else { 0.6 }, 0.);
+                    assert!(ride(&mut g, i, action('e')));
+                    let id = g.changes[&key(i)] as usize;
+                    if i == 0 {
+                        assert_eq!(id, r.first + v);
+                    }
+                    let call = r.call(id, g.tick).unwrap();
+                    assert_eq!(call.k, c.k);
+                    g.tick = g.tick - g.tick % DAY + call.end;
+                    assert!(ride(&mut g, i, action('e')));
+                    assert_eq!(g.players[i].pos, r.stops[r.next(c.k)].p);
+                    assert_eq!(load(&g, id), 0);
+                }
+            }
+        }
+        waits.sort_unstable();
+        assert_eq!(
+            waits.len(),
+            2 * r.boards.iter().map(Vec::len).sum::<usize>()
+        );
+        eprintln!(
+            "{}: {} boardings, p95 {} ticks including overnight",
+            r.name,
+            waits.len(),
+            waits[waits.len() * 95 / 100]
+        );
+    }
+}
+
+#[test]
+fn full_duties_return_to_origin_on_every_line() {
+    for r in ROUTES.iter() {
+        let mut g = game(1);
+        g.tick = r.calls[0][0].close + 1;
+        g.players[0].pos = r.stops[0].p;
+        assert!(ride(
+            &mut g,
+            0,
+            Input {
+                forward: 1.,
+                ..action('j')
+            }
+        ));
+        assert!(shift::active(&g, 0), "{}", r.name);
+        for k in 0..r.stops.len() {
+            assert_eq!(shift::leg(&g, r), k);
+            assert_eq!(g.players[0].cash, 0);
+            let step = |g: &mut Game, cmd| {
+                g.tick += 1;
+                assert!(ride(g, 0, cmd));
+            };
+            if k == 1 {
+                g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+                let mut skipped = g.clone();
+                step(
+                    &mut skipped,
+                    Input {
+                        forward: 1.,
+                        ..Default::default()
+                    },
+                );
+                assert!(!shift::active(&skipped, 0));
+                assert_eq!(skipped.players[0].cash, 0);
+            }
+            step(&mut g, action('e'));
+            for _ in 0..90 {
+                step(&mut g, Input::default());
+            }
+            for _ in 0..4000 {
+                let d = g.changes.get("service/bus/relief/mm").copied().unwrap_or(0) as f32 / 1000.;
+                let v = g.changes["service/bus/relief/speed"] as f32 / 1000.;
+                let gap = r.distance(k) - d;
+                if gap <= 2. && v == 0. {
+                    break;
+                }
+                step(
+                    &mut g,
+                    Input {
+                        forward: if gap < 1. + v * v / 6. { -1. } else { 1. },
+                        ..Default::default()
+                    },
+                );
+                assert!(shift::active(&g, 0), "{} {k}: {gap} m, {v} m/s", r.name);
+            }
+            step(&mut g, action('e'));
+            if r.turning(k) {
+                for _ in 0..180 {
+                    step(&mut g, Input::default());
+                }
+            }
+            let (_, pose, open, _) = shift::bus(&g).unwrap();
+            assert!(
+                open && pose.local(3.3, 0., 3.75).dist(r.stops[r.next(k)].p) < 0.3,
+                "{} {k}",
+                r.name
+            );
+            for _ in 0..90 {
+                step(&mut g, Input::default());
+            }
+        }
+        assert!(!shift::active(&g, 0));
+        assert_eq!(g.players[0].cash, 50 * r.stops.len() as i32);
+        assert_eq!(g.players[0].pos, r.stops[0].p);
+    }
+}
+
+#[test]
 fn after_hours_and_last_run_leave_on_the_curb() {
     let mut g = game(1);
     let e = action('e');

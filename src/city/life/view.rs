@@ -133,6 +133,7 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
         }
     }
     curb::draw(g, eye, out);
+    response::draw(g, eye, out);
     if eye.dist(Pos::new(8., 0., 47.)) > 125. {
         return;
     }

@@ -1,17 +1,22 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
 use super::{Pos, cell, nearby, street};
+mod garage;
 mod hillside;
 mod layers;
 mod port;
 mod structures;
 pub(super) use layers::{ceiling, support as outdoor_support};
-pub(super) use port::{rescue, reserved, stranded};
+pub(super) use port::{rescue, stranded, works};
+pub(super) fn reserved(x: f32, z: f32) -> bool {
+    garage::apron(x, z) || port::reserved(x, z)
+}
 
 pub(super) fn deck(x: f32) -> f32 {
     layers::LEGACY.top(x)
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<crate::model::Block>) {
+    garage::emit(eye, out);
     port::emit(eye, out);
     structures::emit(eye, out);
     hillside::emit(eye, out);
@@ -150,6 +155,13 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
 pub fn height(x: f32, z: f32) -> f32 {
     // A rotated foundation may cross the flat railway apron boundary.
     port::bed(x, z, super::foundation(x, z, grade(x, z)))
+}
+
+/// Excavate only the background mesh and camera floor. Keep the railway
+/// survey datum stable; actual contacts always use the garage section.
+#[cfg(feature = "client")]
+pub(crate) fn mesh_height(x: f32, z: f32) -> f32 {
+    garage::cut(x, z).unwrap_or_else(|| height(x, z))
 }
 
 /// Dry tyre friction factor and rolling deceleration, m/s². There is no

@@ -2,6 +2,8 @@
 //! `service/` is the existing replicated public world namespace.
 use crate::{model::*, world};
 use std::sync::LazyLock;
+#[cfg(test)]
+mod access;
 #[cfg(feature = "client")]
 pub mod atlas;
 mod dispatch;
@@ -11,8 +13,8 @@ mod shift;
 mod tests;
 mod transfers;
 mod view;
-pub(crate) use dispatch::from_ridge;
 use dispatch::*;
+pub(crate) use dispatch::{from_ridge, ridge_board};
 use routes::{Pose, ROUTES, Route, offset};
 pub use view::blocks;
 
@@ -72,12 +74,9 @@ pub(crate) fn quay_connection(g: &Game, gate: Pos) -> String {
     let r = ROUTES.iter().find(|r| r.quay()).unwrap();
     let p = r.stops[0].p;
     let walk = (p.x - gate.x).abs() + (p.z - gate.z).abs();
-    let ready = g.tick + (walk * 10.).ceil() as u64;
-    let mut wait = r.arrivals(0, ready)[0];
-    let (id, c) = r.doors(0, ready + wait).unwrap();
-    if r.doors(0, g.tick).is_some() && load(g, id) >= CAPACITY && wait == 0 {
-        wait = r.arrivals(0, ready)[1];
-    }
+    let ready = g.tick + (walk * 10.).ceil() as u64 + 1;
+    let wait = r.next_boarding(g, 0, ready) - ready;
+    let (_, c) = r.doors(0, ready + wait).unwrap();
     let close =
         ready + wait + (c.close - c.start) - if wait == 0 { ready % DAY - c.start } else { 0 };
     let status = if wait > 0 { "next" } else { "catch" };
@@ -221,7 +220,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         None if read(g, i, "queue") != 0 => "Queued · E when open",
         None => "E queue",
     };
-    let incident = if r.circular
+    let incident = if r.name == "Garden 3X" && matches!(k, 2 | 3) {
+        " · Express skips West Allotments and Orchard Bend · Garden 3 for local stops"
+    } else if r.circular
         && k == 0
         && g.changes
             .get("service/street/incident")
@@ -232,7 +233,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         ""
     };
     let shift = if k == 0 && shift::available(g, r) {
-        " · J drive relief"
+        " · J drive relief · W+J full circuit"
     } else {
         ""
     };
@@ -289,7 +290,8 @@ fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
         return;
     }
     if let Some((x, walk)) = interchange(p) {
-        g.players[i].say(g.tick, crate::transit::ridge_connection(g.tick, x, walk));
+        let text = crate::transit::ridge_connection(g.tick, x, walk + 1);
+        g.players[i].say(g.tick, text);
     }
 }
 
@@ -318,7 +320,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
                 return false;
             }
             cancel(g, i);
-            return shift::start(g, i, r);
+            return shift::start(g, i, r, input.forward > 0.);
         }
         let Some((id, _)) = r
             .doors(k, g.tick)
@@ -337,10 +339,11 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         // at the centre. The aisle remains freely traversable after boarding.
         let seat = (0..CAPACITY)
             .find(|&n| {
-                !(0..g.players.len()).any(|other| {
-                    g.changes.get(&key(other)) == Some(&(id as i32))
-                        && read(g, other, "seat") == n as i32
-                })
+                !transfers::occupied(g, id, n)
+                    && !(0..g.players.len()).any(|other| {
+                        g.changes.get(&key(other)) == Some(&(id as i32))
+                            && read(g, other, "seat") == n as i32
+                    })
             })
             .unwrap_or(0);
         g.changes.insert(field(i, "seat"), seat as i32);
@@ -430,26 +433,32 @@ pub fn advance(g: &mut Game) {
             };
             let c = r.update(g, id, c);
             let (p, yaw) = r.horizontal(c, g.tick % DAY);
-            let mut height = None;
-            for car in &mut g.cars {
-                if !car.traffic
-                    || (car.pos.x - p.x).abs() > 35.
-                    || (car.pos.z - p.z).abs() > 35.
-                    || (car.yaw - yaw).cos() < 0.8
-                {
-                    continue;
-                }
-                let (s, h) = car.yaw.sin_cos();
-                let (x, z) = (p.x - car.pos.x, p.z - car.pos.z);
-                let gap = x * s + z * h;
-                if gap > 0.
-                    && (x * h - z * s).abs() < 2.65
-                    && (car.pos.y - *height.get_or_insert_with(|| world::height(p.x, p.z))).abs()
-                        < 2.5
-                {
-                    car.speed = car.speed.min(((gap - 9.).max(0.) * 5.).sqrt());
-                }
-            }
+            protect_lane(&mut g.cars, p, yaw);
+        }
+    }
+    if let Some((_, b, _, _)) = shift::bus(g) {
+        protect_lane(&mut g.cars, b.p, b.yaw);
+    }
+}
+
+fn protect_lane(cars: &mut [Car], p: Pos, yaw: f32) {
+    let mut height = None;
+    for car in cars {
+        if !car.traffic
+            || (car.pos.x - p.x).abs() > 35.
+            || (car.pos.z - p.z).abs() > 35.
+            || (car.yaw - yaw).cos() < 0.8
+        {
+            continue;
+        }
+        let (s, h) = car.yaw.sin_cos();
+        let (x, z) = (p.x - car.pos.x, p.z - car.pos.z);
+        let gap = x * s + z * h;
+        if gap > 0.
+            && (x * h - z * s).abs() < 2.65
+            && (car.pos.y - *height.get_or_insert_with(|| world::height(p.x, p.z))).abs() < 2.5
+        {
+            car.speed = car.speed.min(((gap - 9.).max(0.) * 5.).sqrt());
         }
     }
 }

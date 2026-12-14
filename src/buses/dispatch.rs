@@ -36,6 +36,18 @@ pub(super) fn reserved(g: &Game) -> bool {
     get("service/street/walk") > 0 || crate::city::jade_reserved(g)
 }
 
+pub(super) fn meridian_bypass(g: &Game, p: Pos, yaw: f32) -> Option<i32> {
+    let site = *g.changes.get("service/street/site")?;
+    ((22..=58).contains(&site)
+        && g.changes
+            .get("service/street/incident")
+            .is_some_and(|&v| v > 0)
+        && yaw.cos() > 0.94
+        && (0.0..5.6).contains(&p.x)
+        && (17.0..=34.).contains(&(site as f32 - p.z)))
+    .then_some(site)
+}
+
 fn movement(id: usize) -> String {
     format!("service/bus/{id}/movement")
 }
@@ -118,22 +130,9 @@ impl Route {
                 }
             }
         }
-        if self.circular
-            && c.k == 0
-            && c.bypass == 0
-            && g.changes
-                .get("service/street/incident")
-                .is_some_and(|&v| v > 0)
-            && let Some(&site) = g.changes.get("service/street/site")
-            && (22..=58).contains(&site)
-        {
+        if self.circular && c.k == 0 && c.bypass == 0 {
             let (p, yaw) = self.horizontal(c, t);
-            if yaw.cos() > 0.94
-                && (0.0..5.6).contains(&p.x)
-                && (17.0..=34.).contains(&(site as f32 - p.z))
-            {
-                c.bypass = site;
-            }
+            c.bypass = meridian_bypass(g, p, yaw).unwrap_or_default();
         }
         if old != (c.bypass, c.hold) {
             g.changes
@@ -293,6 +292,20 @@ impl Route {
         })
     }
 
+    // A known full bus is unavailable only during this dwell. Don't carry
+    // its load into the next trip on the same vehicle (especially Quay 6).
+    pub fn next_boarding(&self, g: &Game, k: usize, ready: u64) -> u64 {
+        let [first, second] = self.arrivals(k, ready);
+        if let Some((id, c)) = self.doors(k, g.tick)
+            && ready - g.tick < c.close - g.tick % DAY
+            && load(g, id) >= CAPACITY
+        {
+            ready + second
+        } else {
+            ready + first
+        }
+    }
+
     pub fn arrivals(&self, k: usize, tick: u64) -> [u64; 2] {
         let list = &self.boards[k];
         let t = tick % DAY;
@@ -302,18 +315,32 @@ impl Route {
     }
 }
 
-// Walk the two curb axes from the farther Ridge platform (±6m),
-// allowing ten ticks per metre at normal player speed.
+// These are surveyed platform exits, not proximity matches. The southern
+// Lock flags need a different approach. East Market uses a dogleg around
+// the frontage. Both platform directions are replayed in tests.
 pub(super) fn interchange(p: Pos) -> Option<(f32, u64)> {
-    [0., -480., 480.].into_iter().find_map(|x| {
-        let walk = (p.x - x).abs() + p.z.abs() + 6.;
-        (walk <= 210.).then_some((x, (walk * 10.).ceil() as u64))
-    })
+    let x = if p.x.abs() <= 110. && p.z.abs() <= 90. {
+        0.
+    } else if (p.x + 480.).abs() < 35. && (25.0..90.).contains(&p.z) {
+        -480.
+    } else if (p.x - 360.).abs() < 10. && (60.0..85.).contains(&p.z) {
+        480.
+    } else {
+        return None;
+    };
+    let exit = x + (p.x - x).signum() * 7.6;
+    let turn = if x == 480. { 72.4 } else { p.z };
+    let walk = 7.6 + (p.x - exit).abs() + turn.abs() + (turn - p.z).abs() + 6.;
+    Some((x, (walk * 10.).ceil() as u64))
 }
 
 // At the station compare boardable trips *after* the walk, not the
 // closest flag or the next departure from a platform we cannot reach.
 pub(crate) fn from_ridge(tick: u64, x: f32) -> Option<String> {
+    ridge_board(tick, x, None)
+}
+
+pub(crate) fn ridge_board(tick: u64, x: f32, live: Option<(&Game, f32)>) -> Option<String> {
     if !matches!(x, -480. | 0. | 480.) {
         return None;
     }
@@ -326,8 +353,15 @@ pub(crate) fn from_ridge(tick: u64, x: f32) -> Option<String> {
             if station != x {
                 continue;
             }
-            let ready = tick + walk;
-            let arrival = ready + r.arrivals(k, ready)[0];
+            let walk = match live {
+                Some((_, dir)) if stop.p.z * dir > 0. => walk - 120,
+                _ => walk,
+            };
+            let ready = tick + walk + 1;
+            let arrival = match live {
+                Some((g, _)) => r.next_boarding(g, k, ready),
+                None => ready + r.arrivals(k, ready)[0],
+            };
             if best.is_none_or(|(time, _, _, _)| arrival < time) {
                 best = Some((arrival, r, k, walk));
             }
@@ -337,8 +371,13 @@ pub(crate) fn from_ridge(tick: u64, x: f32) -> Option<String> {
     let p = r.stops[k].p;
     let north = if p.z >= 0. { "N" } else { "S" };
     let east = if p.x >= x { "E" } else { "W" };
+    let via = if x == 480. {
+        " then west on south curb"
+    } else {
+        ""
+    };
     Some(format!(
-        "{} → {} · bay {} ~{}m {north}{east} · board in {}s",
+        "{} → {} · bay {} ~{}m {north}{east} via {east} exit{via} · board in {}s",
         r.name,
         r.destination(k),
         bay(r, k),

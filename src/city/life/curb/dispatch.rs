@@ -37,17 +37,83 @@ impl Round {
             ],
         }
     }
-    fn due(self, tick: u64) -> bool {
-        let m = env::minutes(tick);
-        match self {
-            Court => tick.is_multiple_of(if matches!(m, 420..=539 | 960..=1110) {
-                900
-            } else {
-                3600
-            }),
-            Parcel => (300..539).contains(&m) && tick.is_multiple_of(1800),
-            Sweep => (210..300).contains(&m) && tick.is_multiple_of(900),
+    // Search twice more while the slot is young. Even an uninterrupted
+    // trip takes longer than this retry window, so it cannot run twice.
+    fn slot(self, tick: u64) -> Option<u64> {
+        let age = tick % 900;
+        if !matches!(age, 0 | 150 | 300) {
+            return None;
         }
+        let start = tick - age;
+        let m = env::minutes(start);
+        let weekday = crate::places::day(start) % 7 < 5;
+        let headway = match self {
+            Court if weekday && matches!(m, 420..=539 | 960..=1110) => 900,
+            Court if !weekday && (600..960).contains(&m) => 1800,
+            Court => 3600,
+            Parcel if (300..539).contains(&m) && !weekday => 3600,
+            Parcel if (300..539).contains(&m) => 1800,
+            Sweep if (210..300).contains(&m) => 900,
+            _ => return None,
+        };
+        start.is_multiple_of(headway).then_some(start)
+    }
+
+    // Relative requests per surveyed bay, not absolute population counts.
+    fn demand(self, area: &str, m: u32, weekday: bool) -> u32 {
+        match (self, area, m) {
+            (Court, "Exchange" | "University", 420..=539) if weekday => 5,
+            (Court, "Garden Belt" | "Old Town", 960..=1110) if weekday => 5,
+            (Court, "Chinatown" | "Old Town", 600..=959) if !weekday => 4,
+            (Parcel, "Docklands" | "Chinatown", 300..=419) => 4,
+            (Parcel, "Exchange" | "University", 420..=539) => 4,
+            (Sweep, "Old Town" | "Chinatown", _) => 2,
+            _ => 1,
+        }
+    }
+
+    fn destination(self, g: &Game, slot: u64) -> Option<usize> {
+        let m = env::minutes(slot);
+        let weekday = crate::places::day(slot) % 7 < 5;
+        let weight = |s: Site| self.demand(world::neighborhood(s.bay), m, weekday);
+        let eligible = STOPS
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, s)| self.accepts(s, m));
+        let total: u32 = eligible.clone().map(|(_, s)| weight(s)).sum();
+        // Spread successive slots across the whole map even for headways
+        // that share factors with the bay count. Retries keep the same goal.
+        let phase = (slot / 900) as u32;
+        let mut ticket = (u64::from(phase.wrapping_mul(0x9e37_79b9)) * u64::from(total)) >> 32;
+        let (target, goal) = eligible.clone().find(|&(_, s)| {
+            let count = u64::from(weight(s));
+            if ticket < count {
+                return true;
+            }
+            ticket -= count;
+            false
+        })?;
+        let available = |s: Site| {
+            !blocked(g, s.bay)
+                && !blocked(g, self.body(s, 1).pos)
+                && !ROUNDS
+                    .iter()
+                    .any(|r| r.site(g).is_some_and(|a| a.bay.dist(s.bay) < 36.))
+        };
+        if available(goal) {
+            return Some(target);
+        }
+        // A delivery belongs to its address. Give the bay time to clear
+        // before substituting another loading job on the final attempt.
+        if self == Parcel && g.tick - slot < 300 {
+            return None;
+        }
+        // Search outwards from the requested address, not in map key order.
+        eligible
+            .filter(|&(k, s)| k != target && available(s))
+            .min_by(|(_, a), (_, b)| a.bay.dist(goal.bay).total_cmp(&b.bay.dist(goal.bay)))
+            .map(|(k, _)| k)
     }
     fn accepts(self, s: Site, m: u32) -> bool {
         match self {
@@ -106,22 +172,10 @@ impl Round {
         let n = get(g, progress);
         let m = env::minutes(g.tick);
         if n == 0 {
-            if !self.due(g.tick) {
+            let Some(slot) = self.slot(g.tick) else {
                 return;
-            }
-            let start = (g.tick / 900) as usize;
-            let Some(k) = (0..STOPS.len())
-                .map(|i| (i + start) % STOPS.len())
-                .find(|&k| {
-                    let s = STOPS[k];
-                    self.accepts(s, m)
-                        && !blocked(g, s.bay)
-                        && !blocked(g, self.body(s, 1).pos)
-                        && !ROUNDS
-                            .iter()
-                            .any(|r| r.site(g).is_some_and(|a| a.bay.dist(s.bay) < 36.))
-                })
-            else {
+            };
+            let Some(k) = self.destination(g, slot) else {
                 return;
             };
             set(g, id, k as i32 + 1);
@@ -150,6 +204,13 @@ impl Round {
             set(g, wait, delay + 1);
         } else {
             set(g, wait, 0);
+            // At the doorstep the courier turns back empty-handed. Credit
+            // exactly on this persisted transition, never while waiting.
+            if self == Parcel && n + 1 == IN + 120 {
+                let key = activity::supplies(s);
+                let count = get(g, &key).saturating_add(1);
+                set(g, &key, count);
+            }
             set(g, progress, n + 1);
         }
     }
@@ -192,6 +253,7 @@ pub(super) fn reserved(g: &Game, p: Pos) -> bool {
 }
 fn blocked(g: &Game, p: Pos) -> bool {
     occupied(g, p, 4.8)
+        || response::closures(g).any(|q| (q.y - p.y).abs() < 1.5 && q.dist(p) < 5.5)
         || g.players
             .iter()
             .any(|q| q.pos.dist(p) < 2.6 && (q.pos.y - p.y).abs() < 2.)
@@ -261,6 +323,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commute_reverses_and_weekends_move_the_peak() {
+        let morning = 70 * 450; // 07:00, outside the base headway
+        let weekend = 5 * DAY;
+        assert_eq!(Court.slot(morning), Some(morning));
+        assert_eq!(Court.slot(weekend + morning), None);
+        let lunch = 252 * 450;
+        assert_eq!(Court.slot(lunch), None);
+        assert_eq!(Court.slot(weekend + lunch), Some(weekend + lunch));
+        let office = |m| Court.demand("Exchange", m, true);
+        let home = |m| Court.demand("Garden Belt", m, true);
+        assert!(office(480) > home(480));
+        assert!(office(1020) < home(1020));
+        assert!(Parcel.demand("Docklands", 360, true) > Parcel.demand("Exchange", 360, true));
+        assert!(Parcel.demand("Docklands", 480, true) < Parcel.demand("Exchange", 480, true));
+    }
+
+    #[test]
+    fn blocked_delivery_retries_its_address_and_finishes_once() {
+        let mut g = Game {
+            tick: 188 * 450, // final weekday slot at 08:58
+            ..Default::default()
+        };
+        let target = Parcel.destination(&g, g.tick).unwrap();
+        g.cars.push(Car {
+            pos: STOPS[target].bay,
+            ..Default::default()
+        });
+        Parcel.advance(&mut g);
+        assert!(Parcel.site(&g).is_none());
+        assert_eq!(get(&g, Parcel.keys()[3]), 0);
+        g.cars.clear();
+        g.tick += 150;
+        Parcel.advance(&mut g);
+        assert_eq!(get(&g, Parcel.keys()[1]), target as i32 + 1);
+        let address = activity::supplies(STOPS[target]);
+        assert_eq!(get(&g, &address), 0);
+        for _ in 0..750 {
+            g.tick += 1;
+            Parcel.advance(&mut g);
+        }
+        assert_eq!(env::minutes(g.tick), 540);
+        assert!(Parcel.site(&g).is_none());
+        assert_eq!(get(&g, Parcel.keys()[3]), 1);
+        assert_eq!(get(&g, &address), 1);
+        assert_eq!(Parcel.slot(g.tick), None);
+    }
+
+    #[test]
     fn full_courts_retry_without_counting_failed_searches() {
         let mut g = Game {
             cars: STOPS
@@ -278,7 +388,7 @@ mod tests {
         assert!(Court.site(&g).is_none());
         assert_eq!(get(&g, Court.keys()[3]), 0);
         g.cars.clear();
-        g.tick = 3600;
+        g.tick = 300; // last retry, well before the next off-peak slot
         Court.advance(&mut g);
         let s = Court.site(&g).unwrap();
         assert!(Court.body(s, IN).pos.dist(s.bay) < 1.6);

@@ -93,7 +93,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             let (mut p, yaw) = if j < n {
                 (b.local(0.68, 0.47, -(j as f32)), b.yaw)
             } else {
-                let s = &r.stops[0];
+                let s = &r.stops[shift::leg(g, r)];
                 (offset(s.p, s.yaw, 0., -0.8 * j as f32), s.yaw - 1.57)
             };
             if j >= n {

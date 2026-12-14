@@ -5,6 +5,28 @@ use crate::world::urban::{self, Finish, Use, streets::LANE_EDGE};
 const ZEBRA: u32 = 0xddd8c7;
 const CENTRE: u32 = 0xffbf54;
 
+// At a nearest-road bisector the sign can jump but the distance is continuous.
+// Fold only edge panels: never infer a direction for stop or centre paint.
+fn fold(values: [f32; 4]) -> bool {
+    values.iter().all(|v| v.abs() >= 5.)
+        && values.iter().any(|v| *v < 0.)
+        && values.iter().any(|v| *v > 0.)
+}
+
+fn border(finish: Finish, x: f32, z: f32) -> (f32, u32) {
+    // Header courses follow the surveyed footway, not a world-axis grid.
+    match finish {
+        Finish::Brick => (0.42, 0x763e34),
+        Finish::Stone => (0.32, 0x575d64),
+        _ => match crate::world::neighborhood(super::Pos::new(x, 0., z)) {
+            "Old Town" => (0.38, 0x796956),
+            "University" => (0.32, 0x965548),
+            "Exchange" => (0.26, 0x627381),
+            _ => (0.21, 0x92897c),
+        },
+    }
+}
+
 pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: f32, d: f32) {
     let (face, section) = urban::paving(x, z, d);
     if face.usage == Use::RailCut {
@@ -27,6 +49,8 @@ pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: 
     let [a, b, c, e] = ids;
     if let Some(section) = section {
         let values = ids.map(|i| offsets[i as usize]);
+        let folded = fold(values);
+        let values = if folded { values.map(f32::abs) } else { values };
         let lo = values.into_iter().fold(f32::INFINITY, f32::min);
         let hi = values.into_iter().fold(f32::NEG_INFINITY, f32::max);
         // Signed offsets jump at the bisector of unrelated alignments.
@@ -53,10 +77,18 @@ pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: 
             } else {
                 margin
             };
+            let (width, trim) = if section.strips[3].1.usage == Use::Sidewalk
+                && section.strips[2].1.usage != Use::Drop
+            {
+                border(section.strips[3].1.material, x, z)
+            } else {
+                (0.25, walk)
+            };
             let bands = [
                 (-m, land),
                 (-w, margin),
-                (-t, walk),
+                (-t - width, walk),
+                (-t, trim),
                 (-k, touch),
                 (-g, curb),
                 (-LANE_EDGE, gutter),
@@ -78,6 +110,7 @@ pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: 
                 (g, gutter),
                 (k, curb),
                 (t, touch),
+                (t + width, trim),
                 (w, walk),
                 (m, margin),
                 (f32::INFINITY, land),
@@ -85,7 +118,7 @@ pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: 
             let start = bands.partition_point(|&(limit, _)| limit <= lo);
             if hi > bands[start].0 {
                 for tri in [[a, b, c], [a, c, e]] {
-                    cut(mesh, offsets, tri, &bands[start..]);
+                    cut(mesh, offsets, folded, tri, &bands[start..]);
                 }
                 return;
             }
@@ -102,9 +135,12 @@ pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: 
 
 // Clipping a triangle by parallel bands leaves at most five vertices. Keep
 // both sides of a cut on the same plane and reuse the intersection vertices.
-fn cut(mesh: &mut Mesh, offsets: &[f32], tri: [u32; 3], bands: &[(f32, u32)]) {
+fn cut(mesh: &mut Mesh, offsets: &[f32], folded: bool, tri: [u32; 3], bands: &[(f32, u32)]) {
     let mut poly = [(0, 0.); 5];
-    poly[..3].copy_from_slice(&tri.map(|id| (id, offsets[id as usize])));
+    poly[..3].copy_from_slice(&tri.map(|id| {
+        let v = offsets[id as usize];
+        (id, if folded { v.abs() } else { v })
+    }));
     let mut n = 3;
     for (index, &(limit, color)) in bands.iter().enumerate() {
         // Country shoulders and unmarked junctions share adjacent colors.
@@ -148,4 +184,15 @@ fn cut(mesh: &mut Mesh, offsets: &[f32], tri: [u32; 3], bands: &[(f32, u32)]) {
         poly = outer;
         n = outside;
     }
+}
+
+#[test]
+fn bisector_preserves_edges_but_not_directional_paint() {
+    assert!(fold([-6., 6.5, 7., -7.]));
+    assert!(!fold([-1., 1., 1., -1.]));
+    assert!(!fold([-6., -7., -7., -6.]));
+    assert_ne!(
+        border(Finish::Brick, -260., 100.),
+        border(Finish::Stone, -720., -130.)
+    );
 }

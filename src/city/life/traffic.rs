@@ -377,17 +377,8 @@ fn turnover(g: &mut Game) {
         set(g, PARK, n + 1);
     }
 }
-pub(in crate::city) fn incident(changes: &mut BTreeMap<String, i32>, _tick: u64, p: Pos) {
-    if p.x > 0.
-        && p.x < 5.6
-        && (22.0..58.).contains(&p.z)
-        && (p.y - world::height(p.x, p.z)).abs() < 1.
-        && !changes.contains_key(INCIDENT)
-        && !changes.contains_key(response::MEDIC)
-    {
-        changes.insert(SITE.into(), p.z.round() as i32);
-        changes.insert(INCIDENT.into(), 630);
-    }
+pub(in crate::city) fn incident(changes: &mut BTreeMap<String, i32>, tick: u64, p: Pos) {
+    response::incident(changes, tick, p);
 }
 // Port routes carry surveyed support heights, unlike the parcel road list.
 // Keep wheel bodies in the normal fleet so seats, collisions, snapshots and
@@ -652,6 +643,7 @@ pub(super) fn step(g: &mut Game) {
         }
     }
     response::dispatch(g);
+    lanes::plan(g);
     freight(g);
     // Parking has one departure tick per headway; collection can retry
     // throughout its window. An active truck still reserves the curb.
@@ -749,6 +741,12 @@ pub(in crate::city) fn govern_fleet(
                     brake(&mut cmd, c, dz - 6.);
                 }
             }
+        }
+    }
+    // A car already beyond the last diversion waits for timed reopening.
+    for p in response::cordons(g) {
+        if let Some(d) = ahead(c, p) {
+            gap = gap.min(d);
         }
     }
     if gap.is_finite() {

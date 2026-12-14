@@ -1,6 +1,5 @@
-//! K04: replay every bus tick through the next morning. Advance the real
-//! road fleet during player rides and the Meridian disruption; outside
-//! those windows this is a service replay, not a full-world benchmark.
+//! K04: replay bus service and the road fleet every tick to next morning.
+//! This exercises the service subsystems, not the whole host or renderer.
 use crate::{
     buses, fresh,
     model::{Game, Input, Pos},
@@ -16,6 +15,7 @@ const RIDER: &str = "places:1:jade";
 
 #[derive(Default, Debug, PartialEq)]
 struct Ledger {
+    road_ticks: u64,
     spawned: usize,
     boarded: usize,
     alighted: usize,
@@ -116,6 +116,8 @@ fn replay(near: bool) -> Ledger {
     let mut departed = false;
     let mut queued = None;
     let mut detouring = false;
+    let fleet = g.cars.len();
+    let mut moving_ticks = 0;
     let mut t = 0;
     // Include next morning's first pickup and drop-off. Track yesterday's
     // cohort separately so new arrivals are never labelled stranded.
@@ -199,12 +201,28 @@ fn replay(near: bool) -> Ledger {
                 assert!(!blocks.is_empty());
             }
         }
-        if g.changes.contains_key(RIDER) || (NIGHT..NIGHT + 1800).contains(&t) {
-            crate::city::tick(&mut g, &[]);
+        crate::city::tick(&mut g, &[]);
+        log.road_ticks += 1;
+        assert_eq!(g.cars.len(), fleet, "fleet at tick {t}");
+        let mut moving = false;
+        for car in &g.cars {
+            let p = car.pos;
+            assert!(
+                p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && car.speed.is_finite(),
+                "car at {t}: {p:?}"
+            );
+            moving |= car.traffic && car.speed.abs() > 0.01;
         }
+        moving_ticks += u64::from(moving);
         t += 1;
     }
-    assert!(!detouring && !g.changes.contains_key(INCIDENT));
+    eprintln!(
+        "near={near} fleet={fleet} road_ticks={} moving_ticks={moving_ticks}",
+        log.road_ticks
+    );
+    assert_eq!(log.road_ticks, DAY + 9001);
+    assert!(moving_ticks > DAY);
+    assert!(!detouring && !g.changes.contains_key(INCIDENT) && !g.changes.contains_key(SITE));
     assert!(queued.is_none() && !g.changes.contains_key(RIDER));
     assert!(roster.keys().all(|&start| start >= DAY));
     log

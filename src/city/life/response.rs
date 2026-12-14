@@ -1,6 +1,123 @@
-//! Southbound Meridian services. Progress lives in the authority snapshot;
+//! Meridian services and regional incident clocks. Progress lives in the authority snapshot;
 //! neither the camera nor a blocked tick advances a vehicle or earns a receipt.
 use super::*;
+use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
+
+const WARNING: i32 = 90;
+const CLOSED: i32 = 540;
+const LIFETIME: i32 = WARNING + CLOSED;
+const REGION: &str = "service/street/closure/";
+
+// One public snapshot entry per collision, including its support layer. The
+// clock is the value so dispatch can advance it without rewriting coordinates.
+fn regional(changes: &BTreeMap<String, i32>) -> impl Iterator<Item = (Pos, i32)> + '_ {
+    changes
+        .range::<str, _>((Included(REGION), Unbounded))
+        .take_while(|(k, _)| k.starts_with(REGION))
+        .filter_map(|(k, &remaining)| {
+            let mut coords = k[REGION.len()..].split('/');
+            let mut next = || Some(coords.next()?.parse::<i32>().ok()? as f32 / 10.);
+            let p = Pos::new(next()?, next()?, next()?);
+            (coords.next().is_none() && (1..=LIFETIME).contains(&remaining))
+                .then_some((p, remaining))
+        })
+}
+
+// The bus, map and physical medic share one Meridian stop. Never retarget a
+// moving unit or replace its stop with a regional coordinate. Other calls get
+// their own timed cordon, even while the ambulance is leaving.
+pub(super) fn incident(changes: &mut BTreeMap<String, i32>, _tick: u64, p: Pos) {
+    if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+        return;
+    }
+    let meridian = p.x > 0.
+        && p.x < 5.6
+        && (22.0..58.).contains(&p.z)
+        && (p.y - world::height(p.x, p.z)).abs() < 1.;
+    if !meridian
+        && ((p.y - world::drive_height(p.x, p.z, p.y)).abs() >= 1.
+            || world::road_distance(p.x, p.z) > 6.)
+    {
+        return;
+    }
+    // Multiple contacts in one pileup must not restart the warning or keep
+    // a road closed indefinitely.
+    if meridian
+        && let Some(&site) = changes.get(SITE)
+        && (p.z - site as f32).abs() < 8.
+        && (changes.contains_key(INCIDENT) || changes.contains_key(MEDIC))
+    {
+        return;
+    }
+    if regional(changes).any(|(q, _)| (q.y - p.y).abs() < 1.8 && q.dist(p) < 6.) {
+        return;
+    }
+    if meridian && !changes.contains_key(INCIDENT) && !changes.contains_key(MEDIC) {
+        changes.insert(SITE.into(), p.z.round() as i32);
+        changes.insert(INCIDENT.into(), LIFETIME);
+    } else {
+        let dm = |m: f32| (m * 10.).round() as i32;
+        let key = format!("{REGION}{}/{}/{}", dm(p.x), dm(p.y), dm(p.z));
+        changes.insert(key, LIFETIME);
+    }
+}
+
+// Publish both warning and closed phases. The lingering SITE during the
+// ambulance's departure is not a closure.
+pub(super) fn closures(g: &Game) -> impl Iterator<Item = Pos> + '_ {
+    let site = get(g, SITE);
+    let primary =
+        (get(g, INCIDENT) > 0 && (22..=58).contains(&site)).then(|| ground(2.9, site as f32));
+    primary
+        .into_iter()
+        .chain(regional(&g.changes).map(|(p, _)| p))
+}
+
+// Call before view's Meridian distance cull. The warning beacon precedes
+// the cordon; markers are not collision bodies that can trap a car inside.
+pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
+    for (p, remaining) in regional(&g.changes) {
+        if eye.dist(p) > 125. {
+            continue;
+        }
+        let light = if g.tick % 30 < 15 { 0xffbf36 } else { 0x734524 };
+        out.push(Block::new(
+            Pos::new(p.x, p.y + 1., p.z),
+            0.3,
+            0.4,
+            0.3,
+            light,
+        ));
+        if remaining <= CLOSED {
+            for (dx, dz) in [(0., 2.), (0., -2.), (2., 0.), (-2., 0.)] {
+                let q = Pos::new(p.x + dx, p.y + 0.25, p.z + dz);
+                out.push(Block::new(q, 0.27, 0.5, 0.27, 0xf36527));
+            }
+        }
+    }
+}
+
+pub(super) fn cordons(g: &Game) -> impl Iterator<Item = Pos> + '_ {
+    regional(&g.changes).filter_map(|(p, left)| (left <= CLOSED).then_some(p))
+}
+
+fn advance_regional(g: &mut Game) {
+    let mut expired = Vec::new();
+    for (key, remaining) in g.changes.range_mut::<str, _>((Included(REGION), Unbounded)) {
+        if !key.starts_with(REGION) {
+            break;
+        }
+        if (2..=LIFETIME).contains(remaining) {
+            *remaining -= 1;
+        } else {
+            expired.push(key.clone());
+        }
+    }
+    for key in expired {
+        g.changes.remove(&key);
+    }
+}
 
 pub(super) const MEDIC: &str = "service/street/medic";
 const CLEARED: &str = "service/street/assisted";
@@ -75,6 +192,8 @@ fn blocked(g: &Game, p: Pos) -> bool {
 }
 
 pub(super) fn dispatch(g: &mut Game) {
+    // traffic::step already decremented the legacy Meridian clock.
+    advance_regional(g);
     let age = get(g, INCIDENT);
     let site = get(g, SITE);
     let n = get(g, MEDIC);
@@ -125,5 +244,74 @@ pub(super) fn collect(g: &mut Game) {
         }
     } else {
         set(g, COLLECTION, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn advance_calls(g: &mut Game, ticks: i32) {
+        for _ in 0..ticks {
+            g.tick += 1;
+            let remaining = get(g, INCIDENT);
+            if remaining > 0 {
+                set(g, INCIDENT, remaining - 1);
+            }
+            dispatch(g);
+        }
+    }
+
+    #[test]
+    fn regional_warning_reload_and_staggered_reopening() {
+        let mut g = Game::default();
+        let mut roads = world::road_routes()
+            .flat_map(|(_, points)| points)
+            .filter(|p| p.x.abs() > 100.);
+        let a = *roads.next().unwrap();
+        let b = *roads.find(|p| p.dist(a) > 200.).unwrap();
+        let a = ground(a.x, a.z);
+        let b = ground(b.x, b.z);
+        incident(&mut g.changes, g.tick, a);
+        assert!(closures(&g).next().unwrap().dist(a) < 0.1);
+        advance_calls(&mut g, WARNING - 1);
+        let mut markers = Vec::new();
+        draw(&g, a, &mut markers);
+        assert_eq!(markers.len(), 1);
+        incident(&mut g.changes, g.tick, a);
+        advance_calls(&mut g, 1);
+        markers.clear();
+        draw(&g, a, &mut markers);
+        assert_eq!(markers.len(), 5);
+        incident(&mut g.changes, g.tick, b);
+        let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        assert_eq!(closures(&g).count(), 2);
+        assert!(!g.changes.contains_key("service/street/incident"));
+        assert!(!g.changes.contains_key("service/street/site"));
+        advance_calls(&mut g, CLOSED);
+        assert_eq!(closures(&g).count(), 1);
+        assert!(closures(&g).next().unwrap().dist(b) < 0.1);
+        advance_calls(&mut g, WARNING);
+        assert!(closures(&g).next().is_none());
+        assert!(!g.changes.keys().any(|k| k.starts_with(REGION)));
+    }
+
+    #[test]
+    fn concurrent_call_does_not_retarget_bus_or_double_credit_medic() {
+        let mut g = Game::default();
+        incident(&mut g.changes, g.tick, ground(2., 48.));
+        advance_calls(&mut g, 1);
+        incident(&mut g.changes, g.tick, ground(2., 28.));
+        assert_eq!(closures(&g).count(), 2);
+        assert_eq!(get(&g, "service/street/site"), 48);
+        assert_eq!(get(&g, "service/street/incident"), 629);
+        advance_calls(&mut g, (ENTRY - 48) * 5 + DWELL - 1);
+        assert!(medic(&g).is_some());
+        assert_eq!(get(&g, INCIDENT), 0);
+        assert_eq!(closures(&g).map(|p| p.z).collect::<Vec<_>>(), [28.]);
+        advance_calls(&mut g, LIFETIME);
+        assert_eq!(get(&g, CLEARED), 1);
+        assert_eq!(get(&g, SITE), 0);
+        assert!(closures(&g).next().is_none());
     }
 }

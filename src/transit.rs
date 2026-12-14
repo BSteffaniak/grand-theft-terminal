@@ -197,6 +197,10 @@ fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
     }
     None
 }
+fn occupancy(g: &Game, id: usize) -> usize {
+    g.players.iter().filter(|p| p.train == Some(id)).count() + crate::city::passengers(g.tick, id)
+}
+
 fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static str> {
     let p = g.players[i].pos;
     if remaining > r.departure() {
@@ -205,9 +209,7 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
     if !r.open() {
         return Err("Doors closed");
     }
-    let occupied = g.players.iter().filter(|p| p.train == Some(r.id)).count()
-        + crate::city::passengers(g.tick, r.id);
-    if occupied >= CAPACITY {
+    if occupancy(g, r.id) >= CAPACITY {
         return Err("Full");
     }
     let (along, side) = r.line.local(p);
@@ -233,7 +235,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 r.next(),
                 (r.departure() - r.elapsed).div_ceil(HZ),
                 r.delay(),
-                r.onward(g.tick)
+                r.onward(g)
             )
         } else {
             format!(
@@ -245,15 +247,19 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         });
     }
     let (r, remaining) = departure(g, i)?;
+    let status = match boarding(g, i, r, remaining) {
+        Err("Full") => format!("Full · next {}s", (LEG - g.tick % LEG).div_ceil(HZ)),
+        Err(reason) => reason.to_owned(),
+        Ok(()) => format!("E board · {}/{CAPACITY}", occupancy(g, r.id)),
+    };
     Some(format!(
-        "{} | {} | {} to {} in {}s{}{} | {}",
+        "{} | {status} | {} to {} in {}s{}{} | {}",
         r.line.name(r.x),
-        boarding(g, i, r, remaining).err().unwrap_or("E board"),
         r.direction(),
         r.next(),
         remaining.div_ceil(HZ),
         r.delay(),
-        r.onward(g.tick),
+        r.onward(g),
         r.line.label()
     ))
 }
@@ -273,7 +279,8 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             let side = 6. * r.dir;
             p.pos = r.line.world(r.x, r.line.ground(r.x, side), side);
             p.drift = [0.; 2];
-            p.say(g.tick, format!("{}{}", r.line.name(r.x), r.onward(g.tick)));
+            let onward = r.onward(g);
+            g.players[i].say(g.tick, format!("{}{onward}", r.line.name(r.x)));
             return true;
         }
         // The snapshot stores world coordinates. Recover carriage-local coordinates
@@ -305,9 +312,22 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     if boarding(g, i, r, remaining).is_err() {
         return false;
     }
+    // The first player retains the centre spawn. Fill gaps rather than
+    // using the load as a seat index when someone leaves out of order.
+    let cabin = r.body().0;
+    let position = (0..CAPACITY)
+        .map(|n| {
+            let row = n.div_ceil(2) as f32 * if n % 2 == 0 { -1. } else { 1. };
+            cabin.world(Pos::new(0., 0., row * 1.3))
+        })
+        .find(|&q| {
+            !g.players
+                .iter()
+                .any(|p| p.train == Some(r.id) && p.pos.dist(q) < 0.6)
+        });
     let p = &mut g.players[i];
     p.train = Some(r.id);
-    p.pos = r.pos();
+    p.pos = position.unwrap_or_else(|| r.pos());
     p.say(g.tick, format!("{} to {}", r.direction(), r.next()));
     true
 }
@@ -511,6 +531,10 @@ mod tests {
             assert!(ride(&mut g, i, interact()));
         }
         assert_eq!(g.players[0].train, Some(10));
+        assert!(prompt(&g, CAPACITY).unwrap().contains("Full · next 60s"));
+        for (i, p) in g.players[..CAPACITY].iter().enumerate() {
+            assert!(g.players[..i].iter().all(|q| q.pos.dist(p.pos) > 1.));
+        }
         assert!(!ride(&mut g, CAPACITY, interact()));
         assert!(ride(&mut g, 0, interact()));
         assert!(ride(&mut g, CAPACITY, interact()));

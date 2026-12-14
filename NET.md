@@ -60,10 +60,27 @@ Protocol v8 rejects mismatched versions before seat admission. Public poses now 
 
 ## Checks and limits of the measurement
 
-`cargo test --offline net` exercises yaw accumulation and one-shot delivery, handbrake expiry, car round trips, malformed frames, wire privacy, bounds, TLS rejection, reconnect/restart, a purchase read back from disk, concurrent admission and stop with a stalled handshake. The larger test is opt-in:
+Run the focused release checks, including the opt-in 100-client load test, with enough descriptors and threads:
 
 ```sh
-cargo test --offline --release --no-default-features net::tests::hundred_loopback -- --ignored --nocapture
+cargo test --release --locked --offline --no-default-features -- net:: store:: --include-ignored --test-threads=1 --nocapture
 ```
 
-One macOS arm64 release run used 100 simultaneous one-seat TLS clients on loopback, joining in groups of eight and turning in place. In 5.02 seconds after admission each client observed 49–50 full-population frames, from first observed tick 45 to final tick 192. The v3 final seat-0 sample was 15,128 public + 281 private bytes, excluding framing/TLS (full saved Game JSON: 74,390 bytes). At that sample size, 100 clients × 10 updates/s would require roughly **15.4 MB/s outbound** before overhead. That is an estimate, not measured throughput. This short same-machine run does not establish sustainable capacity, tick tails, performance at 128, WAN behavior, large-world costs or performance under frequent purchases.
+- `missed_delivery_windows_over_wire` checks competing deliveries and retries on the last payable tick, at closing and on the next opening for market setup, noon parcels and night food. Exact tick checks use framed owner and observer snapshots. The six missed cases also reload the checkpoint, reconnect over pinned TLS and retry: both seats must return the cargo unpaid.
+- `reconnect_split_during_two_moving_services` runs two split connections during a street closure. One pair rides a bus and ferry while the other queues and earns the stall reward. Both see the closure countdown, loads and shared receipt, but not the other pair’s private queue ticket, bus ticket or payout. **Ferry occupancy is public** (`service/ferry/…`). The test checks both reconnects and the stopped host’s save.
+- `v5_workshop_and_receipts_survive_upgrade_and_restore` uses synthetic JSON based on revision `5cae2a6`, not a collected historic save. It checks a retained stop, construction stage, incident and receipts through upgrade and backup/restore, then retries a paid task. Save validation rejects non-finite jump and drift state before JSON can turn it into `null`.
+
+### Measured loopback traffic
+
+One macOS arm64 release run, 100 one-seat TLS clients joining in groups of eight and turning in place. Each client observed 48–50 full-population frames in 5.025 seconds after admission.
+
+| Client socket counters | Client → host | Host → client |
+| --- | ---: | ---: |
+| Through last admission, including earlier clients’ updates | 201,188 B | 17,915,408 B |
+| Timed interval | 744,800 B | 106,219,360 B |
+| Timed aggregate rate | 0.148 MB/s | 21.140 MB/s |
+| Cumulative through end of sample | 945,988 B | 124,134,768 B |
+
+Test-only counters sum successful socket reads and writes below TLS, including handshakes, framing and encrypted records, not TCP/IP headers, retransmissions, shutdown or the separate stalled socket. Sampling across concurrent clients is not atomic. The final seat-0 snapshot alone was 21,211 public + 455 private bytes before framing; the rates above are measured, not extrapolated from it.
+
+Running the release test executable directly under macOS `/usr/bin/time -l` with `--exact net::tests::hundred_loopback --ignored --nocapture` reported 59,457,536 bytes maximum RSS versus 28,721,152 for `--exact net::tests::concurrent_join_and_stop --nocapture` (four clients, one-second sample). These are whole-process peaks including host, clients and test harness, not server-only memory or a historical comparison. Short loopback runs do not establish sustainable capacity, WAN behavior or terminal delivery performance.

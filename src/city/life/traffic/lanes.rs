@@ -46,6 +46,9 @@ fn intersection(a: Pos, b: Pos, c: Pos, d: Pos) -> Option<(Pos, f32, f32)> {
     ((p.y - mix(c, d, q).y).abs() <= 0.65).then_some((p, t, q))
 }
 
+pub(super) use routing::plan;
+mod routing;
+
 struct Arm {
     road: usize,
     at: f32,
@@ -127,8 +130,11 @@ struct Junction {
     signal: Option<Crossing>,
     arms: Vec<Arm>,
 }
+// Sample position, junction and exit arm for the incident lookup.
+type OutboundSample = (Pos, usize, usize);
 #[derive(Default)]
 struct Graph {
+    outbound: HashMap<(i32, i32), Vec<OutboundSample>>,
     nodes: Vec<Junction>,
     nearby: HashMap<(i32, i32), Vec<usize>>,
     // Directed running lanes between exit tapers and downstream pockets.
@@ -242,13 +248,24 @@ impl Graph {
                 }
             }
         }
-        for j in &graph.nodes {
-            for arm in &j.arms {
-                let Some((next, inbound)) = arm.next else {
+        for (node, j) in graph.nodes.iter().enumerate() {
+            for (exit, arm) in j.arms.iter().enumerate() {
+                let length = arm.next.map_or(40., |(next, inbound)| {
+                    (graph.nodes[next].arms[inbound].at - arm.at).abs()
+                });
+                // Match reports to directed lanes along the survey, not to
+                // chords between distant junction centres.
+                for d in (4..length.ceil() as usize).step_by(3) {
+                    let p = arm.lane(&roads, d as f32, 2.2);
+                    graph
+                        .outbound
+                        .entry(bin(p))
+                        .or_default()
+                        .push((p, node, exit));
+                }
+                if arm.next.is_none() {
                     continue;
-                };
-                let arrival = &graph.nodes[next].arms[inbound];
-                let length = (arrival.at - arm.at).abs();
+                }
                 let mut s = 16.;
                 while s < length - 26. {
                     let p = arm.lane(&roads, s, 2.2);
@@ -371,7 +388,16 @@ impl Graph {
         }
         result
     }
+    #[cfg(test)]
     fn locate(&self, id: usize, c: &Car) -> Option<(&Junction, &Movement, usize)> {
+        self.locate_with(id, c, 0)
+    }
+    fn locate_with(
+        &self,
+        id: usize,
+        c: &Car,
+        choice: i32,
+    ) -> Option<(&Junction, &Movement, usize)> {
         let (s, k) = c.yaw.sin_cos();
         let mut best = 7.;
         let mut result = None;
@@ -381,7 +407,7 @@ impl Graph {
                 continue;
             }
             for from in 0..j.arms.len() {
-                let m = j.route(from, id);
+                let m = routing::chosen(j, node, from, choice).unwrap_or_else(|| j.route(from, id));
                 for (i, w) in m.path.windows(2).take(27).enumerate() {
                     let dx = w[0].x - c.pos.x;
                     let dz = w[0].z - c.pos.z;
@@ -406,7 +432,8 @@ impl Graph {
 pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Car, usize)>]) {
     let c = &g.cars[id];
     let map = graph();
-    let Some((j, m, i)) = map.locate(id, c) else {
+    let choice = routing::choice(g, id);
+    let Some((j, m, i)) = map.locate_with(id, c, choice) else {
         if let Some(aim) = map.running(c) {
             let angle = (aim.x - c.pos.x).atan2(aim.z - c.pos.z) - c.yaw;
             cmd.turn = (angle.sin() * 3.4).clamp(-1., 1.);
@@ -428,7 +455,7 @@ pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Ca
     }
     // Do not recheck the light halfway through a turn. Keep the pilot's
     // upstream speed limits and the fleet governor's obstacle brakes.
-    if i <= 12 && d >= 9. && (!j.green(g, c.yaw) || j.reserved(g, id, m, district)) {
+    if i <= 12 && d >= 9. && (choice < 0 || !j.green(g, c.yaw) || j.reserved(g, id, m, district)) {
         brake(cmd, c, d - 11.);
     }
 }

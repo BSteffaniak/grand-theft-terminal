@@ -174,7 +174,7 @@ pub(super) fn camera(
                 let f = i as f32 / samples as f32;
                 let x = eye.x + delta.x * f;
                 let z = eye.z + delta.z * f;
-                let floor = world::height(x, z) + 0.28;
+                let floor = world::mesh_height(x, z) + 0.28;
                 delta.y = delta.y.max((floor - eye.y) / f);
             }
         }

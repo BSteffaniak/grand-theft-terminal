@@ -39,6 +39,7 @@ mod survey;
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     view::blocks(g, seat, out);
     terrain::emit(g.players[seat].pos, out);
+    terrain::works::emit(g, seat, out);
     urban::furniture::emit(g.players[seat].pos, out);
 }
 #[cfg(feature = "client")]
@@ -139,6 +140,8 @@ pub fn neighborhood(p: Pos) -> &'static str {
         "Countryside"
     }
 }
+#[cfg(feature = "client")]
+pub(crate) use terrain::mesh_height;
 #[cfg(test)]
 pub use terrain::surface;
 pub use terrain::{
@@ -463,6 +466,9 @@ enum Action {
 }
 fn action(g: &Game, i: usize) -> Option<Action> {
     let p = g.players[i].pos;
+    if urban::furniture::newsstand(p) {
+        return Some(Action::Counter("Newsstand • trail mix", 2, 8));
+    }
     let h = nearby(p)?;
     let (x, z) = h.local(p);
     if h.on_roof(p) {
@@ -520,16 +526,20 @@ fn action(g: &Game, i: usize) -> Option<Action> {
         .then(|| Action::Light(h.light(h.floor(p.y), z.signum() as i32)))
 }
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
-    if let Some(task) = errands::prompt(g, i) {
+    if let Some(task) = terrain::works::prompt(g, i).or_else(|| errands::prompt(g, i)) {
         return Some(task);
     }
     let p = g.players[i].pos;
+    let a = action(g, i)?;
+    if let Action::Counter(label, cost, hp) = a {
+        return Some(format!("E {label} • ${cost} (+{hp} HP)"));
+    }
     let h = nearby(p)?;
     let level = h.floor(p.y) + 1;
-    Some(match action(g, i)? {
+    Some(match a {
         Action::Directory(name) => format!("E Directory • {name}"),
         Action::Light(_) if h.modern() => format!("E Lights • F{level} • {}", h.purpose(level - 1)),
-        Action::Counter(label, cost, hp) => format!("E {label} • ${cost} (+{hp} HP)"),
+        Action::Counter(..) => unreachable!(),
         Action::Forecast => "E Read the local weather report".into(),
         Action::Lift(_, true) => format!("E Exit lift • F{level}"),
         Action::Lift(..) => format!("E Board lift • F{level}"),
@@ -544,7 +554,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     })
 }
 pub fn interact(g: &mut Game, i: usize) -> bool {
-    if errands::interact(g, i) {
+    if terrain::works::interact(g, i) || errands::interact(g, i) {
         return true;
     }
     let Some(a) = action(g, i) else { return false };

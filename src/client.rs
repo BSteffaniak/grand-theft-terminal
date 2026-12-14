@@ -47,6 +47,7 @@ struct View {
     atlas_zoom: usize,
     layer: atlas::Layer,
     guide: atlas::Guide,
+    stop: usize,
     site: usize,
     contrast: bool,
     calm: bool,
@@ -146,12 +147,20 @@ impl Controls {
                     };
                 }
             } else if self.view.panel == Panel::Map && i < 4 && phase == Phase::Press {
-                let n = crate::world::landmarks().len() + 1;
-                self.view.site = (self.view.site + if i == 2 { n - 1 } else { 1 }) % n;
+                let count = self.view.guide.destinations();
+                let (choice, n) = if count > 0 {
+                    (&mut self.view.stop, count + 1)
+                } else {
+                    (&mut self.view.site, crate::world::landmarks().len() + 1)
+                };
+                *choice = (*choice + if i == 2 { n - 1 } else { 1 }) % n;
             } else if self.view.panel == Panel::Map && phase == Phase::Press {
                 match i {
                     4 => self.view.layer = self.view.layer.next(),
-                    5 => self.view.guide = self.view.guide.next(),
+                    5 => {
+                        self.view.guide = self.view.guide.next();
+                        self.view.stop = 0;
+                    }
                     _ => {}
                 }
             } else if self.view.panel == Panel::Phone && i < 2 {
@@ -907,7 +916,17 @@ fn draw(
                 }
             }
             let rider = atlas::onboard(g, id);
-            let instructions = instructions.filter(|_| rider.is_none());
+            let instructions = if rider.is_some() {
+                None
+            } else if floor.is_none() {
+                atlas::street_hint(g, id, local, v).or_else(|| {
+                    matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes)
+                        .then_some(instructions)
+                        .flatten()
+                })
+            } else {
+                instructions
+            };
             let prompt = seat_text(
                 &rider
                     .as_ref()
@@ -1038,7 +1057,13 @@ fn draw(
                     bar(cx, w, h - 3, &names, MINT, INK);
                 }
             }
-            let select = if local == 0 {
+            let select = if !matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes) {
+                if local == 0 {
+                    "A/D target"
+                } else {
+                    "←/→ target"
+                }
+            } else if local == 0 {
                 "A/D site"
             } else {
                 "←/→ site"
@@ -1384,6 +1409,21 @@ mod tests {
         assert_eq!(d.seats[1].view.guide, atlas::Guide::Bus);
         assert_eq!(d.seats[0].view.layer, atlas::Layer::Survey);
         assert_eq!(d.seats[0].view.guide, atlas::Guide::Off);
+    }
+    #[test]
+    fn split_trip_selection_is_local_and_resets_on_mode_change() {
+        let mut d = desk();
+        for (t, k) in [Key::Char('.'), Key::Char(']'), Key::Right]
+            .into_iter()
+            .enumerate()
+        {
+            d.event(key(k), Phase::Press, t as u64);
+        }
+        assert_eq!(d.seats[1].view.stop, 1);
+        assert_eq!(d.seats[0].view.stop, 0);
+        d.event(key(Key::Char(']')), Phase::Press, 10);
+        assert_eq!(d.seats[1].view.stop, 0);
+        assert_eq!(d.seats[1].view.guide, atlas::Guide::Rail);
     }
     #[test]
     fn map_site_selection_is_local_and_wraps_through_off() {

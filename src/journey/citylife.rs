@@ -83,19 +83,7 @@ fn bakery_before_work_and_home_after_reload() {
     t.game = round_trip(&t.game);
     t.idle(90);
     assert_eq!(t.game.players[0].cash, paid);
-    t.walk_to(24., 27.);
-    t.walk_to(18., 27.);
-    for floor in 1..=5 {
-        t.walk_to(18., 21.);
-        t.walk_to(14., 21.);
-        t.walk_to(14., 33.);
-        assert!((t.game.players[0].pos.y - floor as f32 * 3.6).abs() < 0.01);
-        t.walk_to(18., 33.);
-    }
-    t.walk_to(18., 27.);
-    t.walk_to(24., 27.);
-    t.walk_to(24., 33.);
-    assert!((t.game.players[0].pos.y - world::spawn().y).abs() < 0.01);
+    upstairs(&mut t);
     t.replay(fresh(2));
 }
 
@@ -267,17 +255,7 @@ fn apartment_to_lantern_via_salt_exchange() {
     initial.tick = 49_500;
     assert_eq!(env::clock(initial.tick), "07:40");
     let mut t = downstairs(initial.tick);
-    // Follow the east side of Meridian Street from the station forecourt.
-    for (x, z) in [
-        (24., 15.),
-        (7.6, 15.),
-        (7.6, 45.),
-        (7.6, 75.),
-        (7.6, 87.6),
-        (25., 87.6),
-    ] {
-        t.walk_to(x, z);
-    }
+    to_jade(&mut t);
     let departure = 19 * 2790;
     assert!((50_370..departure).contains(&t.game.tick));
     t.interact();
@@ -323,3 +301,39 @@ fn rainy_midnight_has_no_phantom_jade_boarding() {
         "{cue}"
     );
 }
+
+fn upstairs(t: &mut Trip) {
+    t.walk_to(24., 27.);
+    t.walk_to(18., 27.);
+    for floor in 1..=5 {
+        t.walk_to(18., 21.);
+        t.walk_to(14., 21.);
+        t.walk_to(14., 33.);
+        assert!((t.game.players[0].pos.y - floor as f32 * 3.6).abs() < 0.01);
+        t.walk_to(18., 33.);
+    }
+    t.walk_to(18., 27.);
+    t.walk_to(24., 27.);
+    t.walk_to(24., 33.);
+    assert!((t.game.players[0].pos.y - world::spawn().y).abs() < 0.01);
+    assert!(t.game.players[0].pos.dist(world::spawn()) < 0.05);
+}
+
+fn to_jade(t: &mut Trip) {
+    // Follow the east side of Meridian Street from the station forecourt.
+    for (x, z) in [
+        (24., 15.),
+        (7.6, 15.),
+        (7.6, 45.),
+        (7.6, 75.),
+        (7.6, 87.6),
+        (25., 87.6),
+    ] {
+        t.walk_to(x, z);
+    }
+}
+
+mod corridor;
+mod disruption;
+mod excursion;
+mod frontages;

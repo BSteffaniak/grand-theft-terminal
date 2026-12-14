@@ -6,6 +6,8 @@ use crate::{
     transit::{LEG, passenger, ridge_event},
 };
 
+mod population;
+
 const DAY: u64 = 1440 * 450; // starts at 05:50, exactly 360 service slots
 const RETURN: u64 = DAY / 3;
 const WALK_TICKS: u64 = 22;
@@ -194,6 +196,7 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     if eye.z.abs() > 120. {
         return;
     }
+    population::blocks(g.tick, eye, out);
     for s in roster() {
         if eye.x < s.station(false) - 95. || eye.x > s.station(true) + 125. {
             continue;

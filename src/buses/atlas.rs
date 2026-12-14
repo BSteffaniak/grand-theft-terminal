@@ -16,12 +16,15 @@ pub fn stops(tick: u64) -> impl Iterator<Item = (Pos, bool)> {
 }
 
 pub fn vehicles(g: &Game) -> impl Iterator<Item = Pos> + '_ {
-    ROUTES.iter().flat_map(move |r| {
-        (r.first..r.first + r.fleet).filter_map(move |id| {
-            let call = r.live(g, id, r.call(id, g.tick)?);
-            Some(r.horizontal(call, g.tick % DAY).0)
+    ROUTES
+        .iter()
+        .flat_map(move |r| {
+            (r.first..r.first + r.fleet).filter_map(move |id| {
+                let call = r.live(g, id, r.call(id, g.tick)?);
+                Some(r.horizontal(call, g.tick % DAY).0)
+            })
         })
-    })
+        .chain(shift::bus(g).map(|(_, b, _, _)| b.p))
 }
 
 pub fn onboard(g: &Game, seat: usize) -> Option<String> {

@@ -35,6 +35,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 mod horizon;
+mod lighting;
 mod paving;
 pub(crate) mod pose;
 use pose::camera;
@@ -52,7 +53,7 @@ fn ground(x: i32, z: i32) -> Mesh {
     for &z in &zs {
         for &x in &xs {
             offsets.push(world::curve_offset(x, z));
-            mesh.push_vertex(point(Pos::new(x, world::height(x, z), z)), white);
+            mesh.push_vertex(point(Pos::new(x, world::mesh_height(x, z), z)), white);
         }
     }
     let stride = xs.len() as u32;
@@ -187,14 +188,15 @@ pub fn draw_look(
     world::skyline(p.pos, &mut blocks);
     let accent = district_light(p.pos);
     let weather = Weather::new(game.tick, day, accent, rain, drops);
+    let sun = lighting::daylight(day);
     let environment = Environment {
         sky: rgb(weather.horizon).rgb().unwrap(),
         ambient: if indoor {
             0.60
         } else if rain {
-            0.38 + 0.23 * f64::from(day)
+            0.23 + 0.38 * f64::from(sun)
         } else {
-            0.34 + 0.15 * f64::from(day)
+            0.20 + 0.29 * f64::from(sun)
         },
         light: DirectionalLight {
             direction: if indoor {
@@ -211,9 +213,9 @@ pub fn draw_look(
                 0xffe5c6
             } else {
                 if rain {
-                    mix(0x65739b, 0xc3d0da, day)
+                    mix(0x1a2846, 0xc3d0da, sun)
                 } else {
-                    mix(mix(0x738bc6, 0xfff2d7, day), 0xffab69, weather.twilight)
+                    mix(mix(0x263762, 0xfff2d7, sun), 0xffab69, weather.twilight)
                 }
             })
             .rgb()
@@ -267,31 +269,16 @@ pub fn draw_look(
             &view,
             &environment,
         );
-        pass.lights.clear();
+        lighting::collect(
+            &mut pass.lights,
+            &blocks,
+            p.pos,
+            indoor,
+            sun,
+            p.car.and_then(|id| game.cars.get(id)),
+        );
         for b in blocks {
             let pos = point(b.pos);
-            // Cast light from ceiling fixtures and street lamps even just outside the frustum.
-            if matches!(b.color, 0xffea95 | 0xffde91 | 0xffedbb)
-                && b.pos.dist(p.pos) < 36.
-                && (b.pos.y - p.pos.y).abs() < 5.
-            {
-                let lamp = if indoor {
-                    0xffdfaa
-                } else {
-                    mix(0xffd689, accent, 0.48)
-                };
-                let radius = if indoor { 4.8 } else { 7.5 };
-                let intensity = if indoor {
-                    0.31
-                } else {
-                    0.54 * (1. - f64::from(day))
-                };
-                pass.lights.push(
-                    PointLight::new(pos, rgb(lamp).rgb().unwrap(), radius)
-                        .intensity(intensity)
-                        .bands(12),
-                );
-            }
             let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
             if !view.sphere_visible(pos, scale.length() * 0.5) {
                 continue;
@@ -301,7 +288,7 @@ pub fn draw_look(
             }
             let transform = pose::transform(&b);
             let tint = rgb(b.color).rgb().unwrap();
-            let luminous = tint.r.max(tint.g).max(tint.b) > 235 && b.size.y < 1.5;
+            let luminous = lighting::luminous(b.color);
             pass.raster.draw(
                 &mut pass.frame,
                 &view,

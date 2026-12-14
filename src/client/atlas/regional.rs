@@ -1,0 +1,582 @@
+//! A trip is made of surveyed legs, never of lines between map labels.
+use super::*;
+use std::sync::LazyLock;
+
+type Place = (&'static str, Pos);
+
+// Order is independent of player position: walking past a nearer bay or
+// crossing a district boundary must not change the selected destination.
+static DOORS: LazyLock<Vec<Place>> = LazyLock::new(|| {
+    let mut doors = Vec::new();
+    world::buildings(-4800., 25., 4800., 30., |center, _, purpose| {
+        if let Some(f) = super::super::Floor::at(center) {
+            let door = f.entry();
+            if door.z == 18. {
+                let name = match door.x {
+                    24. => "First Rise",
+                    504. => "Market arcade",
+                    584. => "School Row",
+                    -2856. => "Boxcar Row",
+                    _ => purpose,
+                };
+                doors.push((name, door));
+            }
+        }
+    });
+    doors.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    doors
+});
+
+pub(super) fn door(n: usize) -> Option<Place> {
+    let start = DOORS.partition_point(|(_, p)| p.x < 24.);
+    (n > 0 && n <= DOORS.len()).then(|| DOORS[(start + n - 1) % DOORS.len()])
+}
+
+pub(super) fn count(mode: Guide) -> usize {
+    match mode {
+        Guide::Walk => DOORS.len(),
+        Guide::Bus => buses::atlas::stops(0).count(),
+        Guide::Rail => transit::stations().count() * 2,
+        Guide::Ferry => piers(0).len(),
+        _ => 0,
+    }
+}
+
+pub(super) fn changes(g: &Game) -> Vec<(Pos, char, &'static str)> {
+    // The district receipt encodes day and phase, not elapsed building time.
+    let mut marks = Vec::new();
+    let phase = g
+        .changes
+        .get("service/district/workshop")
+        .copied()
+        .unwrap_or(0)
+        .rem_euclid(4);
+    if let Some(&(_, p)) = DOORS.iter().find(|(name, _)| *name == "Boxcar Row") {
+        let text = [
+            "Boxcar fenced",
+            "Boxcar scaffold",
+            "Boxcar fit-out",
+            "Boxcar open",
+        ][phase as usize];
+        marks.push((p, if phase == 3 { '+' } else { 'C' }, text));
+    }
+    // Same permit window as districts::life::Calendar; include setup and
+    // teardown, not just the performance. Only the service lane is closed.
+    if crate::places::day(g.tick) % 7 >= 5 {
+        let text = match crate::env::minutes(g.tick) {
+            570..600 => "Guild fair setup",
+            600..960 => "Guild busker fair",
+            960..990 => "Guild fair cleanup",
+            _ => return marks,
+        };
+        if let Some((_, center, ..)) = world::landmarks().iter().find(|s| s.0 == "Tide Guildhall")
+            && let Some(f) = super::super::Floor::at(*center)
+        {
+            marks.push((f.entry(), '♪', text));
+        }
+    }
+    marks
+}
+
+// Test whole segments: a closure can graze the path between samples.
+pub(super) fn blocked(path: &[Pos], c: Pos) -> bool {
+    path.first()
+        .is_some_and(|p| p.dist(c) < 4. && (p.y - c.y).abs() < 1.8)
+        || path.windows(2).any(|w| {
+            let (a, b) = (w[0], w[1]);
+            let (x, z) = (b.x - a.x, b.z - a.z);
+            let t = (((c.x - a.x) * x + (c.z - a.z) * z) / (x * x + z * z).max(1e-9)).clamp(0., 1.);
+            (a.y + t * (b.y - a.y) - c.y).abs() < 1.8
+                && (a.x + t * x - c.x).hypot(a.z + t * z - c.z) < 4.
+        })
+}
+
+// Switchback's Ridge platforms overlap the road survey. Walk the platform
+// to its west crossing before asking the public footway router for a path.
+fn switchback_exit(p: Pos) -> Option<Vec<Pos>> {
+    if !(-487.6..=-477.5).contains(&p.x) || !(6.0..=8.0).contains(&p.z.abs()) || p.y.abs() > 0.002 {
+        return None;
+    }
+    // The marked crossing meets the two sides at different offsets.
+    let z = if p.z < 0. { -8. } else { 6. };
+    let mut path = vec![p];
+    for end in [Pos::new(p.x, 0., z), Pos::new(-487.6, 0., z)] {
+        let start = *path.last()?;
+        let n = (start.dist(end) / 0.45).ceil() as usize;
+        let across_x = end.x == start.x;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let q = Pos::new(
+                start.x + (end.x - start.x) * t,
+                0.,
+                start.z + (end.z - start.z) * t,
+            );
+            let prev = *path.last()?;
+            // Check both wheel tracks as well as feet, in both directions.
+            for side in [0., -0.6, 0.6] {
+                let offset = |p: Pos| {
+                    if across_x {
+                        Pos { x: p.x + side, ..p }
+                    } else {
+                        Pos { z: p.z + side, ..p }
+                    }
+                };
+                let (u, v) = (offset(prev), offset(q));
+                for (a, b) in [(u, v), (v, u)] {
+                    let feet = world::walk(a, b.x - a.x, b.z - a.z, 0);
+                    if feet.dist(b) > 0.002 || (feet.y - b.y).abs() > 0.002 {
+                        return None;
+                    }
+                }
+            }
+            path.push(q);
+        }
+    }
+    Some(path)
+}
+
+// Re-use the audited door leads in both directions. The collector at the
+// far end of a cut may not be reachable on the origin's search lattice.
+fn onward(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    let lead = |p| {
+        urban::street_exit(p)
+            .or_else(|| switchback_exit(p))
+            .unwrap_or_else(|| vec![p])
+    };
+    let mut start = lead(a);
+    let end = lead(b);
+    if start.len() == 1 && end.len() == 1 {
+        return None;
+    }
+    let middle = urban::accessible_walk(*start.last()?, *end.last()?)?;
+    start.extend(middle.into_iter().skip(1));
+    start.extend(end.into_iter().rev().skip(1));
+    Some(start)
+}
+
+fn bypass(path: &[Pos], c: Pos) -> Option<Vec<Pos>> {
+    let first = path.iter().position(|p| p.dist(c) < 8.)?;
+    let last = path.iter().rposition(|p| p.dist(c) < 8.)?;
+    let (a, b) = (path[first], path[last]);
+    if a.dist(c) < 4. || b.dist(c) < 4. {
+        return None;
+    }
+    let yaw = (b.x - a.x).atan2(b.z - a.z);
+    let (s, k) = yaw.sin_cos();
+    for d in [-5., 5., -11., 11.] {
+        let mut result = path[..=first].to_vec();
+        for along in [-4., 4.] {
+            let x = c.x + d * k + along * s;
+            let z = c.z - d * s + along * k;
+            let q = Pos::new(x, world::height(x, z), z);
+            let Some(leg) = urban::accessible_walk(*result.last()?, q) else {
+                break;
+            };
+            if blocked(&leg, c) {
+                break;
+            }
+            result.extend(leg.into_iter().skip(1));
+            if let Some(tail) = urban::accessible_walk(q, b)
+                && !blocked(&tail, c)
+            {
+                result.extend(tail.into_iter().skip(1));
+                result.extend_from_slice(&path[last + 1..]);
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
+    // Bound split-seat memory. Both a closure and its removal change the
+    // key; no timetable, bell or permission to cross is cached here.
+    struct Trip {
+        key: (Pos, Pos, Vec<Pos>),
+        points: Vec<Pos>,
+    }
+    thread_local! {
+        static TRIPS: RefCell<Vec<Trip>> = const { RefCell::new(Vec::new()) };
+    }
+    TRIPS.with_borrow_mut(|trips| {
+        let key = (a, b, closed.to_vec());
+        if let Some(trip) = trips.iter().find(|t| t.key == key) {
+            return trip.points.clone();
+        }
+        let mut points = if a.dist(b) > 150. {
+            onward(a, b).or_else(|| urban::accessible_walk(a, b))
+        } else {
+            urban::accessible_walk(a, b).or_else(|| onward(a, b))
+        }
+        .unwrap_or_default();
+        for &c in closed {
+            if blocked(&points, c) {
+                points = bypass(&points, c).unwrap_or_default();
+            }
+        }
+        // A second detour must not re-enter a cordon passed earlier.
+        if closed.iter().any(|&c| blocked(&points, c)) {
+            points.clear();
+        }
+        if trips.len() >= 6 {
+            trips.remove(0);
+        }
+        trips.push(Trip {
+            key,
+            points: points.clone(),
+        });
+        points
+    })
+}
+
+// Follow a confirmed map plan on foot without starting a regional search
+// from every moving camera position. Never snap across a wall or a floor.
+struct Follow {
+    seat: usize,
+    choice: (Guide, usize, usize, bool),
+    points: Vec<Pos>,
+    closed: Vec<Pos>,
+    goal: Pos,
+}
+thread_local! {
+    static FOLLOW: RefCell<[Option<Follow>;2]> = const {RefCell::new([None,None])};
+}
+fn choice(v: super::super::View) -> (Guide, usize, usize, bool) {
+    (v.guide, v.stop, v.site, v.stairs)
+}
+pub(super) fn remember(
+    local: usize,
+    seat: usize,
+    v: super::super::View,
+    path: &[Pos],
+    target: Option<Pos>,
+    closed: &[Pos],
+) {
+    FOLLOW.with_borrow_mut(|plans| {
+        plans[local] = target
+            .filter(|q| {
+                path.last()
+                    .is_some_and(|p| p.dist(*q) < 0.05 && (p.y - q.y).abs() < 0.15)
+            })
+            .map(|goal| Follow {
+                seat,
+                choice: choice(v),
+                points: path.to_vec(),
+                closed: closed.to_vec(),
+                goal,
+            });
+    });
+}
+pub(in crate::client) fn street_hint(
+    g: &Game,
+    seat: usize,
+    local: usize,
+    v: super::super::View,
+) -> Option<String> {
+    let player = &g.players[seat];
+    let p = player.pos;
+    if player.car.is_some() || player.train.is_some() || v.guide == Guide::Off {
+        return None;
+    }
+    FOLLOW
+        .with_borrow(|plans| {
+            let plan = plans[local]
+                .as_ref()
+                .filter(|t| t.seat == seat && t.choice == choice(v))?;
+            if plan.closed != closures(g)
+                || (v.guide == Guide::Ferry && !piers(g.tick).iter().any(|s| s.1 == plan.goal))
+                || (v.guide == Guide::Walk
+                    && v.stop == 0
+                    && v.site == 0
+                    && player.goal != Some(plan.goal))
+            {
+                return Some("Trip changed · M replan".into());
+            }
+            let (i, foot) = plan
+                .points
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| (q.y - p.y).abs() < 0.15)
+                .min_by(|(_, a), (_, b)| a.dist(p).total_cmp(&b.dist(p)))?;
+            if foot.dist(p) > 0.45 {
+                return Some("Off route · M replan".into());
+            }
+            let path = &plan.points[i + 1..];
+            if path.is_empty() {
+                return Some("At destination".into());
+            }
+            if path
+                .iter()
+                .take(30)
+                .any(|q| q.x.abs() < 6. && (q.z - 71.).abs() < 2.)
+                && !crossing_open(g)
+            {
+                return Some("Jade WAIT · check crossing".into());
+            }
+            let (next, metres) = directions(*foot, path);
+            Some(format!(
+                "{} · {metres:.0}m left",
+                super::super::bearing(p, next)
+            ))
+        })
+        .map(|text| super::super::seat_text(&text, local))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::View;
+    use super::*;
+
+    fn replay(points: &[Pos]) {
+        let mut feet = points[0];
+        for &p in &points[1..] {
+            assert!(p.dist(feet) <= 0.72 && (p.y - feet.y).abs() <= p.dist(feet) / 12. + 0.001);
+            feet = world::walk(feet, p.x - feet.x, p.z - feet.z, 0);
+            assert!(
+                feet.dist(p) < 0.002 && (feet.y - p.y).abs() < 0.002,
+                "{feet:?} != {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn works_lock_approach_walk() {
+        let mut g = crate::fresh(1);
+        let bays: Vec<_> = buses::atlas::stops(0)
+            .enumerate()
+            .filter(|(_, (p, _))| {
+                let board = buses::board(0, *p);
+                board.starts_with("Lock Approach ") && board.contains("Works 5")
+            })
+            .collect();
+        assert_eq!(bays.len(), 2);
+        let mut trips = 0;
+        for (index, (bay, _)) in bays {
+            for stop in 1..=count(Guide::Rail) {
+                let (name, gate, station) = platform(bay, stop);
+                if name != "Switchback" {
+                    continue;
+                }
+                let alight = Pos::new(station.x, 0., 6. * gate.z.signum());
+                for (from, to, guide, selection) in [
+                    (alight, bay, Guide::Bus, index + 1),
+                    (bay, gate, Guide::Rail, stop),
+                ] {
+                    g.players[0].pos = from;
+                    let v = View {
+                        panel: crate::client::Panel::Map,
+                        guide,
+                        stop: selection,
+                        stairs: false,
+                        ..Default::default()
+                    };
+                    let trip = journey(&g, 0, 0, v, None, 40, 12).unwrap();
+                    assert_eq!(trip.target, Some(to));
+                    assert_eq!(
+                        trip.path.first(),
+                        Some(&from),
+                        "{from:?} -> {to:?} {}",
+                        trip.hint
+                    );
+                    assert_eq!(trip.path.last(), Some(&to));
+                    replay(&trip.path);
+                    trips += 1;
+                    g.players[0].pos = to;
+                    assert!(street_hint(&g, 0, 0, v).unwrap().contains("At destination"));
+                }
+            }
+        }
+        assert_eq!(trips, 8);
+    }
+
+    #[test]
+    fn ridge_destination_includes_both_frontages_and_replays_in_reverse() {
+        let mut g = crate::fresh(1);
+        let a = door(1).unwrap().1;
+        let b = Pos::new(184., 0., 18.);
+        g.players[0].pos = a;
+        let stop = (1..=count(Guide::Walk))
+            .find(|&n| door(n).unwrap().1 == b)
+            .unwrap();
+        let v = View {
+            guide: Guide::Walk,
+            stop,
+            ..Default::default()
+        };
+        let mut j = journey(&g, 0, 0, v, None, 40, 12).unwrap();
+        assert_eq!(j.target, Some(b));
+        assert!(j.path.starts_with(&urban::street_exit(a).unwrap()));
+        assert!(
+            j.path
+                .iter()
+                .rev()
+                .zip(urban::street_exit(b).unwrap())
+                .all(|(p, q)| *p == q)
+        );
+        replay(&j.path);
+        j.path.reverse();
+        replay(&j.path);
+    }
+
+    #[test]
+    fn workshop_and_permit_marks_follow_the_district_program_on_reload() {
+        let mut g = crate::fresh(1);
+        for (minute, event) in [
+            (569, false),
+            (570, true),
+            (600, true),
+            (960, true),
+            (990, false),
+        ] {
+            g.tick = (5 * 1440 + minute - 350) * 450;
+            let marks = changes(&g);
+            assert_eq!(marks.iter().any(|m| m.1 == '♪'), event);
+            if event {
+                let p = marks.iter().find(|m| m.1 == '♪').unwrap().0;
+                let (_, _, yaw, ..) = world::landmarks()
+                    .into_iter()
+                    .find(|m| m.0 == "Tide Guildhall")
+                    .unwrap();
+                g.players[0].pos = Pos::new(p.x - yaw.sin() * 2., p.y, p.z - yaw.cos() * 2.);
+                let cue = crate::districts::prompt(&g, 0).unwrap();
+                assert!(
+                    cue.contains(if minute == 960 { "sweeper" } else { "fair" }),
+                    "{cue}"
+                );
+            }
+        }
+        for (phase, desc) in ["fenced", "scaffold", "fit-out", "open"].iter().enumerate() {
+            g.changes
+                .insert("service/district/workshop".into(), 24 + phase as i32);
+            let loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+            let (p, ch, label) = changes(&loaded)[0];
+            assert_eq!(p, Pos::new(-2856., 0., 18.));
+            assert_eq!(ch == 'C', phase < 3);
+            assert!(label.contains(desc));
+            let v = View {
+                guide: Guide::Changes,
+                ..Default::default()
+            };
+            assert!(
+                journey(&loaded, 0, 0, v, None, 60, 16)
+                    .unwrap()
+                    .lines
+                    .join(" ")
+                    .contains(label)
+            );
+        }
+    }
+
+    #[test]
+    fn regional_cordon_avoids_only_its_deck_then_restores_after_reload() {
+        let mut g = crate::fresh(1);
+        let p = Pos::new(32., 0., 3.);
+        let q = Pos::new(52., 0., 3.);
+        let plan = |g: &Game| route(p, q, g.tick, false, &closures(g));
+        let normal = plan(&g);
+        assert!(!normal.is_empty());
+        g.changes
+            .insert("service/street/closure/420/70/30".into(), 70);
+        assert_eq!(normal, plan(&g));
+        let k = "service/street/closure/420/0/30";
+        g.changes.insert(k.into(), 90);
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let alternate = plan(&loaded);
+        assert_eq!(closures(&loaded).len(), 2);
+        assert!(!alternate.is_empty() && !blocked(&alternate, Pos::new(42., 0., 3.)));
+        assert_ne!(normal, alternate);
+        loaded.changes.remove(k);
+        assert_eq!(normal, plan(&loaded));
+    }
+
+    #[test]
+    fn incomplete_exit_never_becomes_street_guidance() {
+        let mut g = crate::fresh(1);
+        let door = door(1).unwrap().1;
+        g.players[0].pos = door;
+        let upstairs = Pos {
+            y: door.y + 4.,
+            ..door
+        };
+        g.players[0].goal = Some(upstairs);
+        let v = View {
+            panel: crate::client::Panel::Map,
+            guide: Guide::Walk,
+            ..Default::default()
+        };
+        let j = journey(&g, 0, 0, v, Some(("Upstairs", upstairs)), 40, 12).unwrap();
+        assert!(j.hint.starts_with("Exit only"));
+        assert_ne!(j.path.last(), Some(&upstairs));
+        assert!(street_hint(&g, 0, 0, v).is_none());
+        g.players[0].pos = Pos::new(7.7, 0., 40.);
+        let j = journey(&g, 0, 0, v, Some(("Upstairs", upstairs)), 40, 12).unwrap();
+        assert!(j.path.is_empty() && j.hint.contains("bearing only"));
+    }
+
+    #[test]
+    fn crossing_signal_is_live_on_map_and_street_without_replanning() {
+        let mut g = crate::fresh(2);
+        g.players[0].pos = Pos::new(7.7, 0., 71.);
+        g.players[0].goal = Some(Pos::new(-7.7, 0., 71.));
+        let v = View {
+            panel: crate::client::Panel::Map,
+            guide: Guide::Walk,
+            ..Default::default()
+        };
+        let site = Some(("West", g.players[0].goal.unwrap()));
+        let trip = journey(&g, 0, 0, v, site, 40, 12).unwrap();
+        assert!(trip.hint.starts_with("Jade WAIT"), "{}", trip.hint);
+        assert!(street_hint(&g, 0, 0, v).unwrap().contains("WAIT"));
+        assert!(street_hint(&g, 1, 0, v).is_none());
+        g.changes.insert("service/street/walk".into(), 100);
+        assert!(street_hint(&g, 0, 0, v).unwrap().contains("left"));
+        assert!(
+            journey(&g, 0, 0, v, site, 40, 12)
+                .unwrap()
+                .hint
+                .starts_with("Jade WALK")
+        );
+        g.changes
+            .insert("service/street/closure/0/0/710".into(), 100);
+        assert!(street_hint(&g, 0, 0, v).unwrap().contains("replan"));
+    }
+
+    #[test]
+    fn step_free_detour_replays_and_restores_after_reload() {
+        let mut g = crate::fresh(1);
+        let a = Pos::new(7.7, 0., 32.);
+        let b = Pos::new(7.7, 0., 48.);
+        let normal = regional(a, b, &[]);
+        let c = Pos::new(4., 0., 40.);
+        assert!(blocked(&normal, c));
+        let key = "service/street/closure/40/0/400";
+        g.changes.insert(key.into(), 80);
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let detour = regional(a, b, &closures(&loaded));
+        assert_eq!(detour.last(), Some(&b));
+        assert!(!blocked(&detour, c));
+        replay(&detour);
+        loaded.changes.remove(key);
+        assert_eq!(normal, regional(a, b, &closures(&loaded)));
+    }
+
+    #[test]
+    fn first_rise_to_real_boarding_window_and_back() {
+        let mut g = crate::fresh(1);
+        g.tick = 0;
+        let p = Pos::new(24., 0., 18.);
+        g.players[0].pos = p;
+        let v = View {
+            guide: Guide::Rail,
+            ..Default::default()
+        };
+        let mut j = journey(&g, 0, 0, v, None, 60, 14).unwrap();
+        let gate = j.target.unwrap();
+        assert_eq!(j.path.last(), Some(&gate), "{} {gate:?}", j.hint);
+        replay(&j.path);
+        g.players[0].pos = gate;
+        assert!(transit::prompt(&g, 0).unwrap().contains("E board"));
+        j.path.reverse();
+        replay(&j.path);
+    }
+}

@@ -216,7 +216,7 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
             "E request crossing".into()
         }
     } else {
-        return curb::prompt(p, g.tick);
+        return curb::player_prompt(g, i, p);
     })
 }
 fn lock_key(i: usize, axis: char) -> String {

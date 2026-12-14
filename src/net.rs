@@ -678,7 +678,44 @@ mod client {
             self.in_flight = [0.; 2];
         }
     }
+    // Count actual encrypted socket I/O, not estimated JSON or UI polls.
+    #[cfg(test)]
+    mod meter {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        #[derive(Default)]
+        pub struct Bytes {
+            sent: AtomicU64,
+            received: AtomicU64,
+        }
+        impl Bytes {
+            pub fn totals(&self) -> (u64, u64) {
+                (self.sent.load(Relaxed), self.received.load(Relaxed))
+            }
+        }
+        pub struct Socket(pub TcpStream, pub Arc<Bytes>);
+        impl Read for Socket {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.received.fetch_add(n as u64, Relaxed);
+                Ok(n)
+            }
+        }
+        impl Write for Socket {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.0.write(buf)?;
+                self.1.sent.fetch_add(n as u64, Relaxed);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+    }
     pub struct Remote {
+        #[cfg(test)]
+        pub(super) bytes: Arc<meter::Bytes>,
         socket: TcpStream,
         mailbox: Arc<Mutex<Mailbox>>,
         seats: Vec<usize>,
@@ -746,21 +783,26 @@ mod client {
                 .map_err(io::Error::other)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let mut conn = ClientConnection::new(Arc::new(config), "gtt.local".try_into().unwrap())
+            let conn = ClientConnection::new(Arc::new(config), "gtt.local".try_into().unwrap())
                 .map_err(io::Error::other)?;
-            let mut socket = addr
+            let socket = addr
                 .to_socket_addrs()?
                 .take(4)
                 .find_map(|a| TcpStream::connect_timeout(&a, TIMEOUT).ok())
                 .ok_or_else(closed)?;
             configure(&socket)?;
-            while conn.is_handshaking() {
-                conn.complete_io(&mut socket)?;
+            let transport = socket.try_clone()?;
+            #[cfg(test)]
+            let bytes = Arc::new(meter::Bytes::default());
+            #[cfg(test)]
+            let transport = meter::Socket(transport, bytes.clone());
+            let mut tls = StreamOwned::new(conn, transport);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
             }
-            if conn.peer_certificates().and_then(|c| c.first()) != Some(&pin) {
+            if tls.conn.peer_certificates().and_then(|c| c.first()) != Some(&pin) {
                 return Err(invalid());
             }
-            let mut tls = StreamOwned::new(conn, socket.try_clone()?);
             let hello = Hello {
                 version: VERSION,
                 token,
@@ -787,6 +829,8 @@ mod client {
             Ok((
                 Self {
                     socket,
+                    #[cfg(test)]
+                    bytes,
                     mailbox,
                     seats: seats.clone(),
                     base: game.clone(),
@@ -814,6 +858,13 @@ mod client {
             }
             let mut state = match self.mailbox.try_lock() {
                 Ok(state) => state,
+                // Never lose a one-shot press just because the network thread
+                // is swapping a frame. It holds no lock during socket I/O.
+                Err(std::sync::TryLockError::WouldBlock)
+                    if inputs.iter().any(|i| i.action != '\0') =>
+                {
+                    self.mailbox.lock().map_err(|_| closed())?
+                }
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
                 Err(_) => return Err(closed()),
             };
@@ -891,7 +942,7 @@ mod client {
     }
 
     fn exchange(
-        tls: &mut StreamOwned<ClientConnection, TcpStream>,
+        tls: &mut StreamOwned<ClientConnection, impl Read + Write>,
         mailbox: &Mutex<Mailbox>,
         seats: Vec<usize>,
     ) -> io::Result<()> {
@@ -1147,6 +1198,13 @@ mod tests {
             let mut ticks = vec![0; n];
             let mut frames = vec![0; n];
             let mut first_tick = None;
+            let volume = |clients: &[(usize, Remote)]| {
+                clients
+                    .iter()
+                    .map(|(_, r)| r.bytes.totals())
+                    .fold((0, 0), |(up, down), (u, d)| (up + u, down + d))
+            };
+            let (initial_up, initial_down) = volume(&clients);
             let start = Instant::now();
             while start.elapsed() < duration {
                 for (i, (id, remote)) in clients.iter_mut().enumerate() {
@@ -1168,9 +1226,18 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(25));
             }
+            let (total_up, total_down) = volume(&clients);
+            let elapsed = start.elapsed();
+            let (up, down) = (total_up - initial_up, total_down - initial_down);
+            assert!(up > 0 && down > 0);
+            eprintln!(
+                "TLS bytes client→host/host→client: through admission {initial_up}/{initial_down}, timed {up}/{down} ({:.3}/{:.3} MB/s), cumulative {total_up}/{total_down}",
+                up as f64 / elapsed.as_secs_f64() / 1e6,
+                down as f64 / elapsed.as_secs_f64() / 1e6
+            );
             eprintln!(
                 "{n} clients over {:?}: first full tick {:?}, last {:?}..{:?}, observed frames/client {:?}..{:?}",
-                start.elapsed(),
+                elapsed,
                 first_tick,
                 ticks.iter().min(),
                 ticks.iter().max(),
@@ -1224,6 +1291,151 @@ mod tests {
         concurrent(100, Duration::from_secs(5))
     }
 
+    // Start just before expiry, with no connected driver. A reconnect must
+    // not revive the order. Pair F with a turn so we can wait for proof the
+    // authority consumed that batch, not just an older mailbox snapshot.
+    fn retry_expired(game: &Game, key: &str, secret: [u8; 32]) -> io::Result<()> {
+        let root = env::temp_dir().join(format!("gtt-expiry-{}-{}", std::process::id(), game.tick));
+        fs::create_dir(&root)?;
+        crate::store::save(&root, game)?;
+        let game = crate::store::load(&root)?.unwrap();
+        server_config(&root)?;
+        let cert = fs::read(root.join("server.der"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let dir = root.clone();
+        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 3));
+        let result = (|| -> io::Result<_> {
+            let (mut remote, base, seats) = Remote::join(&addr, 2, "test".into(), cert, secret)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let input = Input {
+                    action: 'f',
+                    turn: 0.5,
+                    ..Default::default()
+                };
+                if let Some(frame) = remote.step(vec![input; 2])?
+                    && frame.players[0].yaw != base.players[0].yaw
+                {
+                    return Ok((seats, frame));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(io::Error::other("late retry not acknowledged"))
+        })();
+        fs::write(root.join("STOP"), [])?;
+        host.join().unwrap()?;
+        let saved = crate::store::load(&root)?.unwrap();
+        fs::remove_dir_all(root)?;
+        let (seats, frame) = result?;
+        assert_eq!(seats, [0, 1]);
+        for view in [&frame, &saved] {
+            assert!(!view.changes.contains_key(key));
+            for p in &view.players[..2] {
+                assert_eq!((p.job.as_str(), p.cash, p.score), ("Return crate", 350, 0));
+                assert_eq!(p.goal, Some(crate::buses::lantern()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missed_delivery_windows_over_wire() -> io::Result<()> {
+        use crate::{buses, jobs, places};
+        let deliver = Input {
+            action: 'f',
+            ..Default::default()
+        };
+        for (name, open, close, key, amount) in [
+            ("Market setup", 350, 540, places::STALL, 260),
+            (
+                "Noon parcel",
+                690,
+                750,
+                "service/rooftop-market/parcel",
+                175,
+            ),
+            (
+                "Night food",
+                1200,
+                1360,
+                "service/first-rise/night-food",
+                135,
+            ),
+        ] {
+            let secret = [42; 32];
+            let mut ready = crate::fresh(0);
+            assert_eq!(assign(&mut ready, &digest(&secret), 2, 3), Some(vec![0, 1]));
+            ready.players.push(crate::new_player(2));
+            ready.tick = (open - 350) * 450;
+            for i in 0..2 {
+                ready.players[i].pos = buses::lantern();
+                for _ in 0..64 {
+                    jobs::act(&mut ready, i, 'j');
+                    if ready.players[i].job == name {
+                        break;
+                    }
+                }
+                assert_eq!(ready.players[i].job, name);
+                jobs::act(&mut ready, i, 'f');
+                if name == "Market setup" {
+                    ready.players[i].pos = places::market_roof();
+                    jobs::act(&mut ready, i, 'f');
+                }
+            }
+            ready.tick += 3 * 30;
+            for i in 0..2 {
+                if name == "Noon parcel" {
+                    jobs::act(&mut ready, i, 'f');
+                }
+                ready.players[i].pos = ready.players[i].goal.unwrap();
+            }
+            let end = (close - 350) * 450;
+            for tick in [end - 1, end, (open + 1440 - 350) * 450] {
+                let mut game = ready.clone();
+                game.tick = tick - 1;
+                if tick >= end {
+                    retry_expired(&game, key, secret)?;
+                }
+                // Two contenders on the final payable tick, at closing, or
+                // on reopening with yesterday's cargo; then retry both.
+                for _ in 0..2 {
+                    crate::advance(&mut game, &[deliver, deliver]);
+                    let public = public_frame(&game)?;
+                    for seats in [&[0, 1][..], &[2][..]] {
+                        let frame = observation(&game, seats, public.clone())?;
+                        let mut wire = Vec::new();
+                        send(&mut wire, &frame.public, SNAPSHOT)?;
+                        send(&mut wire, &frame.private, SNAPSHOT)?;
+                        let (view, ids) = client::read_frame(&mut &wire[..])?;
+                        assert_eq!(ids, seats);
+                        let paid = tick < end;
+                        assert_eq!(
+                            view.changes.get(key).copied(),
+                            paid.then_some(0),
+                            "{name} at {tick}"
+                        );
+                        for (i, p) in view.players[..2].iter().enumerate() {
+                            if seats.contains(&i) {
+                                let winner = paid && i == 0;
+                                assert_eq!(p.cash, 350 + if winner { amount } else { 0 });
+                                assert_eq!(p.score, u32::from(winner));
+                                if !winner {
+                                    assert_eq!(p.job, "Return crate");
+                                    assert_eq!(p.goal, Some(buses::lantern()));
+                                }
+                            } else {
+                                assert_eq!((p.cash, p.score), (0, 0));
+                                assert!(p.msg.is_empty() && p.job.is_empty() && p.goal.is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn reconnect_split_during_two_moving_services() -> io::Result<()> {
         let root = env::temp_dir().join(format!(
@@ -1252,28 +1464,83 @@ mod tests {
             crate::advance(&mut game, &[]);
         }
         let tickets = ["places:0:jade", "service/ferry/1"].map(|key| game.changes[key]);
+        assert_eq!(assign(&mut game, &digest(&other), 2, 4), Some(vec![2, 3]));
+        game.players[2].pos = Pos::new(25., crate::world::height(25., 87.6), 87.6);
+        let roof = crate::places::market_roof();
+        let courier = &mut game.players[3];
+        courier.pos = roof;
+        courier.goal = Some(roof);
+        courier.job = "Raise stall".into();
+        courier.job_start = game.tick - 3 * 30;
+        const QUEUE: &str = "places:2:bus:queue";
+        const INCIDENT: &str = "service/street/incident";
+        const SITE: &str = "service/street/site";
+        game.changes.insert(INCIDENT.into(), 630);
+        game.changes.insert(SITE.into(), 48);
+        let started = game.tick;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?.to_string();
         let dir = root.clone();
-        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 3));
+        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 4));
         let result = (|| -> io::Result<_> {
-            let join = |n, id| Remote::join(&addr, n, "test".into(), cert.clone(), id);
-            let (split, before, _) = join(2, secret)?;
+            let join = |id| Remote::join(&addr, 2, "test".into(), cert.clone(), id);
+            let (split, before, _) = join(secret)?;
+            let (mut workers, _, _) = join(other)?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            // One press per seat. Repeated F while polling can replace the
+            // payout notification with the next job prompt before delivery.
+            workers.step(vec![
+                board,
+                Input {
+                    action: 'f',
+                    ..Default::default()
+                },
+            ])?;
+            let paid = loop {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("queue and payment not observed"));
+                }
+                if let Some(view) = workers.step(vec![Input::default(); 2])?
+                    && view.changes.contains_key(QUEUE)
+                    && view.players[3].score == 1
+                {
+                    break view;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
             drop(split);
-            let (_observer, public, _) = join(1, other)?;
-            let (_replacement, after, seats) = join(2, secret)?;
-            Ok((before, public, after, seats))
+            let (_replacement, after, seats) = join(secret)?;
+            drop(workers);
+            let (_workers, rejoined, ids) = join(other)?;
+            Ok((before, paid, after, seats, rejoined, ids))
         })();
         fs::write(root.join("STOP"), [])?;
         host.join().unwrap()?;
-        let (before, public, after, seats) = result?;
+        let (before, paid, after, seats, rejoined, ids) = result?;
         assert_eq!(seats, [0, 1]);
-        assert!(!public.changes.contains_key("places:0:jade"));
-        for view in [&before, &public, &after] {
+        assert_eq!(ids, [2, 3]);
+        let saved = crate::store::load(&root)?.unwrap();
+        for view in [&paid, &rejoined, &saved] {
+            assert_eq!(view.changes[QUEUE], paid.changes[QUEUE]);
+            assert_eq!((view.players[3].cash, view.players[3].score), (610, 1));
+        }
+        assert!(paid.players[3].msg.contains("+$260"));
+        assert!(!after.changes.contains_key(QUEUE));
+        assert_eq!((after.players[3].cash, after.players[3].score), (0, 0));
+        assert!(after.players[3].msg.is_empty());
+        for view in [&paid, &rejoined] {
+            assert!(!view.changes.contains_key("places:0:jade"));
+        }
+        for view in [&paid, &after, &rejoined, &saved] {
+            assert_eq!(view.changes[crate::places::STALL], 0);
+            assert_eq!(view.changes[SITE], 48);
+            assert_eq!(view.changes[INCIDENT], 630 - (view.tick - started) as i32);
+        }
+        for view in [&before, &paid, &after, &rejoined, &saved] {
             assert_eq!(view.changes["service/bus/0/load"], 1);
             assert_eq!(view.changes["service/ferry/1"], tickets[1]);
         }
-        assert_eq!(after.players.len(), 3);
+        assert_eq!(after.players.len(), 4);
         assert_eq!(after.changes["places:0:jade"], tickets[0]);
         for seat in seats {
             assert_ne!(after.players[seat].pos, before.players[seat].pos);

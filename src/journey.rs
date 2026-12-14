@@ -106,7 +106,14 @@ impl Trip {
     fn wait_for(&mut self, cue: &str) {
         // Allow two one-minute service slots and the full door cycle.
         for _ in 0..(30 * 135) {
-            if transit::prompt(&self.game, 0).is_some_and(|s| s.contains(cue)) {
+            // An onward connection can say “via E exit” while doors are
+            // closed. Match the train's own action field, not wayfinding.
+            if transit::prompt(&self.game, 0).is_some_and(|s| {
+                s.split(" | ")
+                    .nth(1)
+                    .and_then(|status| status.split(" · ").next())
+                    == Some(cue)
+            }) {
                 return;
             }
             self.step(Input::default());
@@ -210,6 +217,10 @@ fn drive_across_grass_with_a_parked_save() {
 fn downstairs(start: u64) -> Trip {
     let mut game = fresh(2);
     game.tick = start;
+    descend(game)
+}
+
+fn descend(game: Game) -> Trip {
     let mut trip = Trip {
         game,
         script: Vec::new(),

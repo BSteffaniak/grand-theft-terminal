@@ -21,6 +21,14 @@ fn roster(g: &Game) -> impl Iterator<Item = (u64, i32)> + '_ {
 pub(super) fn count(g: &Game, id: usize) -> usize {
     roster(g).filter(|&(_, s)| s == id as i32).count()
 }
+// Public roster slots let an observer draw the same starting seats without
+// access to another player's private ticket. Old saves lack slot records.
+fn slot(start: u64) -> String {
+    format!("service/bus/slot/{start}")
+}
+pub(super) fn occupied(g: &Game, id: usize, n: usize) -> bool {
+    roster(g).any(|(start, s)| s == id as i32 && g.changes.get(&slot(start)) == Some(&(n as i32)))
+}
 fn record(g: &mut Game, start: u64, state: i32) {
     g.changes.insert(format!("{PREFIX}{start}"), state);
 }
@@ -44,16 +52,22 @@ fn walk_start(r: &Route, start: u64) -> u64 {
 
 fn home(r: &Route, elapsed: u64) -> (Pos, f32, bool) {
     let start = r.stops[1].p;
+    // The centre of the gap at x=-80 is blocked near z=66. Use its east edge.
+    let crossing = -75.;
     let east = std::f32::consts::FRAC_PI_2;
     let (x, z, yaw) = if elapsed < 1000 {
         let u = elapsed as f32 / 1000.;
-        (start.x + (-80. - start.x) * u, start.z, east)
+        (start.x + (crossing - start.x) * u, start.z, east)
     } else if elapsed < 2320 {
         let u = (elapsed - 1000) as f32 / 1320.;
-        (-80., start.z + (14. - start.z) * u, std::f32::consts::PI)
+        (
+            crossing,
+            start.z + (14. - start.z) * u,
+            std::f32::consts::PI,
+        )
     } else if elapsed < ENTRY {
         let u = (elapsed - 2320) as f32 / (ENTRY - 2320) as f32;
-        (-80. + 24. * u, 14., east)
+        (crossing + (-56. - crossing) * u, 14., east)
     } else {
         (-56., 14. + (elapsed.min(HOME) - ENTRY) as f32 / 20., 0.)
     };
@@ -107,13 +121,24 @@ pub(super) fn step(g: &mut Game) {
                     && load(g, id) < CAPACITY
                     && !(0..g.players.len()).any(|i| waiting(g, i, r, 0) && queue_age(g, i) >= wait)
                 {
-                    record(g, start, id as i32);
+                    let seat = (0..CAPACITY).rev().find(|&n| {
+                        !occupied(g, id, n)
+                            && !(0..g.players.len()).any(|i| {
+                                g.changes.get(&key(i)) == Some(&(id as i32))
+                                    && read(g, i, "seat") == n as i32
+                            })
+                    });
+                    if let Some(n) = seat {
+                        g.changes.insert(slot(start), n as i32);
+                        record(g, start, id as i32);
+                    }
                 }
             }
             id if id >= 0 => {
                 if r.call(id as usize, t).is_none_or(|c| c.k != 0) {
                     // Store elapsed time to alighting, not the latest arrival
                     // at this platform (which would send walkers back to it).
+                    g.changes.remove(&slot(start));
                     record(g, start, ALIGHT - age as i32);
                 }
             }
@@ -140,10 +165,14 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 // Salt Exchange east sidewalk, then the Jade curb.
                 // End the approach at the actual flag even if the survey
                 // shifted the boarding point to clear a foundation.
-                let along = u * (s.p.z - 10. + s.p.x - 7.6);
-                let z = (10. + along).min(s.p.z);
-                let x = 7.6 + (10. + along - z).max(0.);
-                (Pos::new(x, 0., z), if z < s.p.z { 0. } else { 1.57 }, true)
+                let along = u * (s.p.z - 6. + s.p.x);
+                let z = (6. + (along - 7.6).max(0.)).min(s.p.z);
+                let x = along.min(7.6) + (along - 7.6 - (s.p.z - 6.)).max(0.);
+                (
+                    Pos::new(x, 0., z),
+                    if along >= 7.6 && z < s.p.z { 0. } else { 1.57 },
+                    true,
+                )
             }
             WAIT => {
                 queue += 1;
@@ -167,7 +196,12 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             n if n >= 0 => {
                 if let Some(c) = r.call(n as usize, g.tick) {
                     let b = r.pose(r.live(g, n as usize, c), g.tick % DAY);
-                    let p = b.local(-0.75, 0.47, -2. + (id % 4) as f32);
+                    let seat = g.changes.get(&slot(start)).copied().unwrap_or(11);
+                    let p = b.local(
+                        if seat % 2 == 0 { -0.52 } else { 0.52 },
+                        0.47,
+                        3.1 - (seat / 2) as f32 * 1.3,
+                    );
                     if eye.dist(p) < 45. {
                         crate::people::person(out, p, b.yaw, id, 0., false, true);
                     }
@@ -189,6 +223,23 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             );
         }
     }
+}
+
+#[test]
+fn every_metre_to_gallery() {
+    let r = &ROUTES[0];
+    let mut p = r.stops[0].p;
+    let walk = walk_time(r);
+    for t in 1..=walk + HOME {
+        let q = if t <= walk {
+            r.curb(0, r.distance(0) * t as f32 / walk as f32).0
+        } else {
+            home(r, t - walk).0
+        };
+        p = world::walk(p, q.x - p.x, q.z - p.z, t);
+        assert!(p.dist(q) < 0.005, "{t}: {p:?} to {q:?}");
+    }
+    assert!(world::inside(p));
 }
 
 #[test]

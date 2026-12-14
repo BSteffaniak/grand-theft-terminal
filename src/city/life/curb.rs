@@ -9,6 +9,7 @@ pub(crate) fn reserved(g: &Game, p: Pos) -> bool {
         || dispatch::reserved(g, p)
 }
 
+mod activity;
 pub(in crate::city) mod dispatch;
 use crate::world::urban::{self, Use as Land};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -144,17 +145,29 @@ pub(crate) fn restricted(p: Pos, t: u64) -> bool {
         s.bay.dist(p) < 4. && (s.bay.y - p.y).abs() < 0.8 && s.role(env::minutes(t)) != Use::Parking
     })
 }
-pub(super) fn prompt(p: Pos, t: u64) -> Option<String> {
+pub(super) fn player_prompt(g: &Game, i: usize, p: Pos) -> Option<String> {
+    let t = g.tick;
     let s = booth(p)?;
     Some(if s.garage() {
         "Motor court · K recall · B buy".into()
+    } else if activity::at_bench(s, p) {
+        activity::prompt(s, g, i)
     } else {
-        format!("E water fountain · {:?} bay", s.role(env::minutes(t)))
+        format!(
+            "E water fountain · {:?} bay · {} at bench",
+            s.role(env::minutes(t)),
+            activity::label(s, t)
+        )
     })
 }
 pub(super) fn use_site(g: &mut Game, i: usize) {
     let p = &mut g.players[i];
-    if garage(p.pos).is_some() {
+    let Some(s) = booth(p.pos) else { return };
+    if activity::at_bench(s, p.pos) {
+        activity::work(g, i, s);
+        return;
+    }
+    if s.garage() {
         p.say(g.tick, "Covered pickup · K recall your car");
         return;
     }
@@ -207,6 +220,7 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             for z in [1., 2.2] {
                 part(s.kiosk, 0., 0.2, z, 0.41, 0.4, 0.12, 0x344851);
             }
+            activity::draw(g, s, out);
         }
     }
 }

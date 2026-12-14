@@ -124,6 +124,28 @@ pub(super) static ROUTES: LazyLock<Vec<Route>> = LazyLock::new(|| {
             false,
         ),
     ];
+    // Append, never renumber the saved vehicle ids. The local follows the
+    // same survey as 3X, serving both intermediate bends of its 740 m gap.
+    // Common stops have separate flags so E never selects the wrong service.
+    routes.push(Route::new(
+        "Garden 3",
+        0x347750,
+        3,
+        &[
+            ("North Station Approach", (-480., 0.), (-480., 80.)),
+            ("Jade Street", (-480., 80.), (-560., 160.)),
+            ("Saltmarsh Road", (-560., 160.), (-861., 686.)),
+        ],
+        &[
+            ("Switchback Rail", -480., 54.),
+            ("Saltmarsh", -735., 214.),
+            ("Foundry Lane", -982., 319.),
+            ("West Allotments", -1252., 294.),
+            ("Orchard Bend", -1163., 496.),
+            ("Garden Belt", -917., 594.),
+        ],
+        false,
+    ));
     let mut first = 0;
     for route in &mut routes {
         route.first = first;
@@ -150,6 +172,26 @@ pub(super) fn offset(p: Pos, yaw: f32, right: f32, forward: f32) -> Pos {
         p.y,
         p.z - right * s + forward * c,
     )
+}
+
+// Leave a clear 1.8 m approach from the rear of the shelter, including
+// the two outside wheel tracks. Check actual support, not just foundations.
+pub(super) fn landing(p: Pos, yaw: f32) -> bool {
+    [-0.6, 0., 0.6].into_iter().all(|x| {
+        let mut prev = offset(p, yaw, x, 0.);
+        prev.y = world::height(prev.x, prev.z);
+        (0..=12).all(|i| {
+            let mut q = offset(p, yaw, x, -0.25 * i as f32);
+            q.y = world::height(q.x, q.z);
+            let reached = world::walk(prev, q.x - prev.x, q.z - prev.z, 0);
+            let ok = clear(q)
+                && reached.dist(q) < 0.002
+                && (reached.y - q.y).abs() < 0.002
+                && (q.y - prev.y).abs() <= 0.25 / 12. + 0.001;
+            prev = q;
+            ok
+        })
+    })
 }
 
 fn clear(p: Pos) -> bool {
@@ -217,16 +259,17 @@ impl Route {
                     let (body, yaw) = line.at(d, dir, 4.3);
                     let mut p = offset(body, yaw, 3.3, 3.75);
                     p.y = world::height(p.x, p.z);
-                    [0., -0.8, 0.8]
+                    ([0., -0.8, 0.8]
                         .into_iter()
                         .all(|z| clear(offset(p, yaw, 0., z)))
-                        .then_some(Stop {
-                            name,
-                            p,
-                            yaw,
-                            d,
-                            dir,
-                        })
+                        && landing(p, yaw))
+                    .then_some(Stop {
+                        name,
+                        p,
+                        yaw,
+                        d,
+                        dir,
+                    })
                 })
                 .expect(name);
             line.stops.push(stop);

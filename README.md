@@ -35,13 +35,19 @@ In solo local play, C simulates an hour of waiting. Use forward/back to scroll t
 
 At an active district court, stand on amber for two seconds, cross to mint and stay for the displayed time. Try Marble Arch lunch at 12:30 or weekend Garden Belt sports at 14:20. The place is shared; a completed turn pays once per player per day. For a night ride back from Jade Arcade, cross to the gold taxi sign at (40, 87.4). Press **E** for Meridian West or hold **W** and press **E** for First Rise West ($6).
 
-Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. At an available origin bay, **J** starts a guided relief shift: **E** loads, **W/S** accelerate and brake, **J** quits.
+Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. For Northlight Works, board **Works 5** at Salt Exchange North (near 99, 80), not the Jade bay. Check the through-service prompt before boarding; stay on through Switchback North and Lock Approach. Use the opposite curb for the return. Ridge transfers include the walk from the platform; check the door prompt when you arrive.
 
-Open **M** for the atlas. **Q** changes layers, **R** cycles trip guidance, and **3** toggles access guidance (second seat: **[**, **]**, **8**). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
+At a free origin bay, **J** starts a one-leg relief shift; hold **W** while pressing **J** for a full circuit. **E** loads at rest. Wait for the doors to shut, then use **W/S** to accelerate and brake. Stop within 2 m before the marker and press **E** again. A rough stop can cost the payout; **J** abandons the duty.
+
+Open **M** for the atlas. **Q** changes layers, **R** cycles Bus → Rail → Ferry → Walk → Changes → Off. In the first four modes, **A/D** (←/→) select a stop, platform, pier or Ridge address; changing modes resets that seat’s target. Close the atlas for street directions. **3** toggles access guidance (second seat: **[** layer, **]** mode, **8** access). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
 
 ### Harbor post and street services
 
 Select **Harbor post** with **J**. At Basin Steps (4780, 263), press **F** to collect mail and **E** to board. Leave at Crane Quay with **E** and sign with **F** for $145 base pay once daily. Follow the waterfront west for Quay 6. North of the port, try the Stonecut tunnel (4708, 390) and the summit road (4708, 414). Start a fresh world to see the new freight circuits.
+
+At Berth 1, press **E** at the weighbridge (4756, 134.5), pump controls (4784, 161.8), then east fence (4767.6, 185) to release the launch. The work order is shared. For stacked parking, approach Copper Quay garage (−84, −68) facing north: left goes down, center stays level, right goes up.
+
+At a district workbench, press **E** on green for a shift kit or unpack a delivery when prompted. Take kits to a food stand and use **E** for each stage (frame, roof, stove), then return for a daily meal.
 
 Look for water points beside marked bays: **E** restores up to 5 HP with a 60-second refill. At a covered motor court, stand at the kiosk and use **K** to recall an owned car into the bay. Occupied courts refuse delivery.
 
@@ -59,7 +65,7 @@ Open **M** and compare Greektown (585, −245) around Marble Arch with Little It
 
 Open the atlas with **M** (player 2: **.**). Tap **W/S** (↑/↓) to zoom in/out. Outdoors, north is up. Indoors the closest view is your current floor, aligned to the building; the legend tells you which compass direction is up. Zoom out to see streets and rail again.
 
-With the map open, tap **A/D** (←/→) to cycle backward/forward through six landmarks and off. Try **D** once from off for Tidal Crown. Close the map to walk. The selection stays with that local seat and takes priority over the usual goal cue without changing the job. It guides you around the building to the front and toward the ground-floor service point, not through every street or errand step.
+With trip guidance off or on Changes, open the map and tap **A/D** (←/→) to cycle backward/forward through six landmarks and off. Try **D** once from off for Tidal Crown. Close the map to walk. The selection stays with that local seat and takes priority over the usual goal cue without changing the job. It guides you around the building to the front and toward the ground-floor service point, not through every street or errand step.
 
 For a first [landmark errand](PLACES.md), select Lantern Court, enter from Silk Exchange and walk past the tea counter. Follow the task bearing and press **E** (Enter) when the action appears. These one-time errands are separate from the **L** stamp tour and **J** jobs.
 

@@ -28,10 +28,14 @@ pub(crate) fn ridge_connection(tick: u64, x: f32, walk: u64) -> String {
 }
 
 impl Run {
-    pub(super) fn onward(self, tick: u64) -> String {
+    pub(super) fn onward(self, g: &Game) -> String {
         let mut hint = self.line.transfer(self.x).to_owned();
         if self.line == Line::Ridge
-            && let Some(bus) = crate::buses::from_ridge(tick, self.x)
+            && let Some(bus) = if self.open() {
+                crate::buses::ridge_board(g.tick, self.x, Some((g, self.dir)))
+            } else {
+                crate::buses::from_ridge(g.tick, self.x)
+            }
         {
             hint += " | ";
             hint += &bus;
