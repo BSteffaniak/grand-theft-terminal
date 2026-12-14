@@ -114,6 +114,9 @@ pub fn tick(g: &mut Game, inputs: &[Input]) {
 }
 
 fn signals(out: &mut Vec<Block>, t: u64, x: f32, z: f32) {
+    if !world::grid_junction(x, z) {
+        return;
+    }
     for (dx, dz) in [(1., 1.), (-1., -1.), (1., -1.), (-1., 1.)] {
         let p = ground(x + dx * 6.45, z + dz * 6.45);
         let along_z = dx != dz;

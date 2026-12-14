@@ -319,6 +319,12 @@ fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
     let (body, pivots) = r.body();
     track::bogies(out, r, pivots);
     // Shell dimensions are length, height, width. Local +Z is along-track.
+    if !inside {
+        out.push(
+            body.part(Pos::new(0., 2.91, 0.), Pos::new(3.6, 0.38, 18.), 0xd4dfde)
+                .shaped(crate::model::Shape::Vault),
+        );
+    }
     let mut part = |x: f32, y, z: f32, w, h, d, color| {
         out.push(body.part(Pos::new(-z, y, x), Pos::new(d, h, w), color));
     };
@@ -330,10 +336,8 @@ fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
         0xc05039
     };
     part(0., -0.15, 0., 18., 0.3, 3.5, IRON);
-    if !inside {
-        part(0., 2.85, 0., 18., 0.22, 3.6, 0xd4dfde);
-    }
     for side in [-1., 1.] {
+        part(9.01 * side, 1.92, 0., 0.04, 0.97, 2.86, 0x223e54);
         part(8.9 * side, 1.35, 0., 0.2, 2.7, 3.5, paint);
         part(
             9.05 * side,

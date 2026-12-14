@@ -114,8 +114,25 @@ impl Default for Look {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Box,
+    Bevel,
+    Drum,
+    Spire,
+    Dome,
+    Hip,
+    Vault,
+    Crown,
+    Palm,
+    Column,
+    Chassis,
+    Glass,
+    Roof,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
+    pub shape: Shape,
     pub pitch: f32,
     pub roll: f32,
     pub wheel: bool,
@@ -125,6 +142,10 @@ pub struct Block {
     pub yaw: f32,
 }
 impl Block {
+    pub fn shaped(mut self, shape: Shape) -> Self {
+        self.shape = shape;
+        self
+    }
     pub fn part(
         origin: Pos,
         local: Pos,
@@ -142,6 +163,7 @@ impl Block {
             yaw,
             pitch,
             roll,
+            shape: Shape::Box,
             wheel: false,
         }
     }
@@ -153,6 +175,7 @@ impl Block {
             yaw: 0.,
             pitch: 0.,
             roll: 0.,
+            shape: Shape::Box,
             wheel: false,
         }
     }

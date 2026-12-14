@@ -54,8 +54,11 @@ pub fn district(p: Pos) -> &'static str {
 
 mod terrain;
 #[cfg(feature = "client")]
-pub use terrain::lantern_route;
-pub use terrain::{drive_height, height, road_distance, solid, surface};
+pub use terrain::{curve_offset, lantern_route};
+pub(crate) fn grid_junction(x: f32, z: f32) -> bool {
+    !terrain::park(x, z)
+}
+pub use terrain::{drive_height, height, road_distance, road_routes, solid, surface};
 
 #[derive(Clone, Copy, Debug)]
 struct House {
@@ -87,7 +90,7 @@ fn house(i: i32, j: i32, k: i32) -> Option<House> {
         return None;
     }
     // Reserve the full foundation blend plus the road and shoulders.
-    if terrain::lantern(x, z) < 30. {
+    if terrain::park(x, z) || terrain::curve_distance(x, z) < 30. {
         return None;
     }
     let floors = if (i, j, k) == (0, 0, 0) {
@@ -265,13 +268,30 @@ fn support(h: House, p: Pos, t: u64) -> Option<f32> {
 fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
     let x = i as f32 * 80.;
     let z = j as f32 * 80.;
+    if terrain::park(x + 40., z + 40.) {
+        // Plant small groves off the former streets, leaving the axes clear
+        // for curb-based contracts and pedestrian crossings. Trunks go
+        // through the same emitter as street trees, including collision.
+        let seed = (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x7f4a7c15);
+        for k in 0..3 {
+            let bits = seed.rotate_left(10 * k);
+            let u = x + 18. + (bits % 44) as f32;
+            let v = z + 18. + ((bits >> 8) % 44) as f32;
+            for (a, b) in [(u, v), (u + 4., v - 3.), (u - 3., v - 5.)] {
+                if terrain::curve_distance(a, b) > 14. && (a - x - 40.).abs() > 3. {
+                    emit(Rect(a, b, 0.65, 0.65), 3., 0x795840)
+                }
+            }
+        }
+        return;
+    }
     for (u, v, w, d, y, c) in [
         (10., 24., 0.3, 0.3, 4., 0x627480),
         (10., 48., 0.7, 3., 0.65, 0xa37853),
         (70., 32., 0.65, 0.65, 3., 0x835b3c),
         (70., 57., 1., 1., 1.3, 0x44756e),
     ] {
-        if terrain::lantern(x + u, z + v) > 10. {
+        if terrain::curve_distance(x + u, z + v) > 10. {
             emit(Rect(x + u, z + v, w, d), y, c)
         }
     }
@@ -484,6 +504,11 @@ pub fn validate() -> Result<(), String> {
     }
     // Sample a 1 m longitudinal chord every 8 m on both axes of the
     // retained street network. This excludes the separate upper bridge.
+    for (name, points) in road_routes() {
+        if points.len() < 2 || points.windows(2).any(|p| p[0].dist(p[1]) > 5.) {
+            return Err(format!("disconnected map route: {name}"));
+        }
+    }
     terrain::verify_drive()?;
     for i in -62..=62 {
         for j in -50..=50 {

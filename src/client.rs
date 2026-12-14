@@ -1168,6 +1168,10 @@ fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
                 }
             } else if scale >= 80. {
                 ("·", SLATE, INK)
+            } else if (wx % 80 == 0 || wz % 80 == 0)
+                && crate::world::road_distance(wx as f32, wz as f32) > 7.
+            {
+                ("·", MINT, INK)
             } else {
                 match (wx % 80 == 0, wz % 80 == 0) {
                     (true, true) => ("┼", BLUE, SLATE),
@@ -1191,6 +1195,13 @@ fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
             );
         }
     };
+    for (name, points) in crate::world::road_routes() {
+        if name != "Lantern Drive" {
+            for &pt in points {
+                mark(pt, "·", MINT);
+            }
+        }
+    }
     for pt in crate::world::lantern_route() {
         mark(pt, "·", GOLD);
     }

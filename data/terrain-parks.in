@@ -1,0 +1,18 @@
+// Protected open land: west, south, east, north edges in metres.
+// The four boundary streets stay. Inside, only the surveyed curves remain.
+// Keep these street-aligned, with disjoint interiors; leave the station
+// frontages and the +/-160 m circulating taxi strip clear.
+[
+    (-240., 240., 80., 480.),       // Switchback common
+    (320., 480., 720., 720.),       // Lantern saddle
+    (80., -640., 400., -320.),      // Winter gardens
+    (480., -800., 800., -560.),     // Lower orchard
+    (-1200., 240., -800., 560.),    // Salt meadow
+    (-880., 560., -640., 800.),     // Heron fields
+    (-1760., -800., -1360., -560.), // Breakwater dunes
+    (-1040., -560., -720., -320.),  // West bluff
+    (1040., 320., 1520., 640.),     // Fern woods
+    (1680., 400., 2080., 800.),     // Reservoir approach
+    (2080., 480., 2320., 720.),     // Overlook
+    (1680., -1520., 2160., -1200.), // Circuit infield
+]

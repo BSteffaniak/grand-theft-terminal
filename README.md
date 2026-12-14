@@ -73,6 +73,8 @@ cargo run --locked --release -- bench 7200 4
 cargo run --locked --release -- bench 7200 100 --spread
 ```
 
+For a visual check, `cargo test --release --locked postcards -- --ignored` exports four 200×64-cell views to `target/postcards.ppm`. Each cell contributes two vertical samples, as in terminal solid mode.
+
 The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
 
 ## Scope

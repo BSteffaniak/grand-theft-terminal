@@ -9,7 +9,7 @@ use bmux_tui_components::{
     world::{Camera, Vec3},
 };
 
-pub(super) fn transform(b: &Block) -> Affine {
+pub(crate) fn transform(b: &Block) -> Affine {
     // S R_y(yaw) R_x(-pitch) R_z(roll) S, S = diag(1,1,-1).
     Transform::at(point(b.pos))
         .rotated(-f64::from(b.yaw), -f64::from(b.pitch), f64::from(b.roll))

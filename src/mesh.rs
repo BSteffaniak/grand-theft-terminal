@@ -1,0 +1,196 @@
+//! Shared unit meshes. Profiles run bottom to top; azimuth starts at BMUX +Z
+//! (the rear of a vehicle). Instance scale, suspension and pitch stay in pose.
+use crate::model::{Block, Shape};
+use bmux_tui::style::Color;
+use bmux_tui_components::{
+    raster3d::{Environment, FrameBuffer, Instance, Material, Mesh, Rasterizer, View},
+    world::Vec3,
+};
+use std::{f64::consts::TAU, sync::OnceLock};
+
+pub fn emit(
+    b: &Block,
+    raster: &mut Rasterizer,
+    frame: &mut FrameBuffer,
+    view: &View,
+    environment: &Environment,
+) -> bool {
+    if b.shape == Shape::Box {
+        return false;
+    }
+    static CACHE: [OnceLock<Mesh>; Shape::Roof as usize + 1] =
+        [const { OnceLock::new() }; Shape::Roof as usize + 1];
+    let mesh = CACHE[b.shape as usize].get_or_init(|| build(b.shape));
+    let tint = Color::Rgb((b.color >> 16) as u8, (b.color >> 8) as u8, b.color as u8)
+        .rgb()
+        .unwrap();
+    raster.draw(
+        frame,
+        view,
+        environment,
+        mesh,
+        &Instance::new(crate::render::pose::transform(b)).tinted(tint),
+    );
+    true
+}
+fn face(m: &mut Mesh, p: [Vec3; 3], light: u8) {
+    let c = Color::Rgb(light, light, light).rgb().unwrap();
+    let ids = p.map(|v| m.push_vertex(v, c));
+    assert!(m.push_triangle(ids, None));
+}
+// Connect corresponding stations of a closed section, including both caps.
+fn loft(rings: Vec<Vec<Vec3>>) -> Mesh {
+    let mut m = Mesh::new();
+    let n = rings[0].len();
+    for pair in rings.windows(2) {
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (a, b, c, d) = (pair[0][i], pair[0][j], pair[1][j], pair[1][i]);
+            face(&mut m, [a, b, c], 255);
+            face(&mut m, [a, c, d], 255);
+        }
+    }
+    let top = rings.last().unwrap();
+    let base = &rings[0];
+    for i in 1..n - 1 {
+        face(&mut m, [base[0], base[i + 1], base[i]], 185);
+        face(&mut m, [top[0], top[i], top[i + 1]], 255);
+    }
+    m
+}
+// Horizontal chamfered sections: height, half width, rear, front, corner inset.
+fn cut(profile: &[(f64, f64, f64, f64, f64)]) -> Mesh {
+    loft(
+        profile
+            .iter()
+            .map(|&(y, x, r, f, c)| {
+                [
+                    (x - c, r),
+                    (x, r - c),
+                    (x, f + c),
+                    (x - c, f),
+                    (c - x, f),
+                    (-x, f + c),
+                    (-x, r - c),
+                    (c - x, r),
+                ]
+                .map(|(x, z)| Vec3::new(x, y, z))
+                .to_vec()
+            })
+            .collect(),
+    )
+}
+fn build(shape: Shape) -> Mesh {
+    use Shape::*;
+    let round = |n: usize, profile: &[(f64, f64)]| {
+        loft(
+            profile
+                .iter()
+                .enumerate()
+                .map(|(j, &(y, r))| {
+                    (0..n)
+                        .map(|i| {
+                            let a = TAU * i as f64 / n as f64;
+                            let r = match shape {
+                                Crown => r * (0.86 + 0.14 * (a * 3. + j as f64).sin()),
+                                Column if i % 2 == 0 => r * 0.86,
+                                _ => r,
+                            };
+                            Vec3::new(a.sin() * r, y, a.cos() * r)
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    };
+    match shape {
+        Box => unreachable!(),
+        Bevel => cut(&[(-0.5, 0.5, 0.5, -0.5, 0.13), (0.5, 0.5, 0.5, -0.5, 0.13)]),
+        Chassis => cut(&[
+            (-0.5, 0.45, 0.47, -0.47, 0.06),
+            (-0.13, 0.5, 0.5, -0.5, 0.055),
+            (0.26, 0.49, 0.497, -0.495, 0.065),
+            (0.5, 0.45, 0.46, -0.42, 0.09),
+        ]),
+        Glass => cut(&[
+            (-0.5, 0.5, 0.5, -0.5, 0.06),
+            (0.36, 0.416, 0.36, -0.26, 0.055),
+            (0.5, 0.39, 0.31, -0.22, 0.06),
+        ])
+        .with_material(Material::DEFAULT.emissive(0.23)),
+        Roof => cut(&[
+            (-0.5, 0.5, 0.5, -0.5, 0.11),
+            (0.25, 0.455, 0.45, -0.45, 0.1),
+            (0.5, 0.32, 0.33, -0.33, 0.08),
+        ]),
+        Hip => cut(&[
+            (-0.5, 0.5, 0.5, -0.5, 0.01),
+            (0.5, 0.31, 0.012, -0.012, 0.005),
+        ]),
+        Drum => round(16, &[(-0.5, 0.5), (0.5, 0.5)]),
+        Spire => round(8, &[(-0.5, 0.5), (0.5, 0.012)]),
+        Column => round(16, &[(-0.5, 0.5), (0.5, 0.33)]),
+        Dome => round(
+            16,
+            &[
+                (-0.5, 0.5),
+                (-0.12, 0.462),
+                (0.207, 0.354),
+                (0.424, 0.191),
+                (0.5, 0.025),
+            ],
+        ),
+        Crown => round(9, &[(-0.5, 0.18), (-0.18, 0.5), (0.2, 0.46), (0.47, 0.2)]),
+        Vault => loft(
+            (0..=7)
+                .map(|i| {
+                    let a = i as f64 * TAU / 28.;
+                    let x = 0.5 * a.cos().max(0.02);
+                    let y = a.sin() - 0.5;
+                    [(x, 0.5), (x, -0.5), (-x, -0.5), (-x, 0.5)]
+                        .map(|(x, z)| Vec3::new(x, y, z))
+                        .to_vec()
+                })
+                .collect(),
+        ),
+        Palm => {
+            let mut m = Mesh::new();
+            for i in 0..11 {
+                let a = i as f64 * 2.4;
+                let (s, c) = a.sin_cos();
+                let h = 0.5 - (i % 3) as f64 * 0.19;
+                let p = |r: f64, y: f64, w: f64| Vec3::new(r * s + w * c, y, r * c - w * s);
+                let root = p(0., -0.5, 0.);
+                let mid = p(0.22, h, 0.);
+                let end = p(0.5, h - 0.56, 0.);
+                for side in [-1., 1.] {
+                    let rim = p(0.26, h - 0.2, side * 0.082);
+                    face(&mut m, [root, mid, rim], 210);
+                    face(&mut m, [mid, rim, end], 255);
+                }
+            }
+            m.with_material(Material::DEFAULT.cull_back_faces(false))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mesh_bounds() {
+        use Shape::*;
+        for shape in [
+            Bevel, Drum, Spire, Dome, Hip, Vault, Crown, Palm, Column, Chassis, Glass, Roof,
+        ] {
+            let m = build(shape);
+            assert!(m.triangles().len() > 12);
+            for v in m.vertices() {
+                let p = v.position;
+                assert!(
+                    p.x.abs().max(p.y.abs()).max(p.z.abs()) <= 0.501,
+                    "{shape:?}"
+                );
+            }
+        }
+    }
+}

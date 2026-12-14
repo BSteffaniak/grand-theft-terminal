@@ -36,6 +36,9 @@ fn braking_matrix_and_reverse() {
         let grass = braking(id, 0.51);
         eprintln!("18m/s class {id} stop: dry {dry:.2} wet {wet:.2} grass {grass:.2}");
         assert!(dry < wet && wet < grass);
+        if id == 0 {
+            assert!((12.0..14.5).contains(&dry) && (19.0..23.0).contains(&wet));
+        }
     }
     let mut c = Car::default();
     for _ in 0..60 {
@@ -319,5 +322,126 @@ fn drive_crossing_preserves_support_layer() {
         assert!(
             (car.pos.y - world::height(0., 120.) - if elevated { 5. } else { 0. }).abs() < 0.02
         );
+    }
+}
+
+// Flat test strip, same 30 Hz control samples and adaptive substeps as step().
+fn frame(c: &mut Car, id: usize, input: Input, mu: f32) {
+    let n = substeps(c);
+    for _ in 0..n {
+        integrate(c, spec(id), input, flat(mu), DT / n as f32);
+    }
+}
+#[test]
+fn handling_trace() {
+    for (label, speed, gas_on, mu, brake) in [
+        ("dry", 18., 1., 1., false),
+        ("wet", 18., 1., 0.64, false),
+        ("coast", 18., 0., 1., false),
+        ("launch", 0., 1., 1., false),
+        ("drift", 14., 0., 1., true),
+        ("slow", 4., 0., 1., false),
+        ("fast", 30., 1., 1., false),
+    ] {
+        let mut c = Car {
+            speed,
+            ..Default::default()
+        };
+        let mut peak = 0f32;
+        let mut heading = 0f32;
+        let mut tail = 0f32;
+        for t in 0..60 {
+            let input = if t < 30 {
+                Input {
+                    turn: 1.,
+                    forward: gas_on,
+                    handbrake: brake && (16..25).contains(&t),
+                    ..Default::default()
+                }
+            } else {
+                Input::default()
+            };
+            frame(&mut c, 0, input, mu);
+            peak = peak.max(c.lateral.abs());
+            if t == 29 {
+                heading = c.yaw.to_degrees();
+            }
+            if t == 44 {
+                tail = c.lateral.abs();
+            }
+        }
+        assert!(heading > 15. && c.yaw_rate.abs() < 0.05, "{label}: {c:?}");
+        if brake {
+            assert!(peak > 2. && tail < 0.6 && c.speed > 4.);
+        } else {
+            assert!(peak < 2.5 && tail < 0.65, "{label}: {peak} {tail}");
+            assert!((c.yaw.to_degrees() - heading).abs() < 6., "{label}");
+        }
+        if label == "dry" {
+            assert!((25.0..34.0).contains(&heading) && c.speed > 15. && tail < 0.2);
+        }
+        if label == "wet" {
+            assert!((16.0..25.0).contains(&heading) && c.speed > 13.);
+        }
+        eprintln!(
+            "trace {label}: yaw@1 {heading:.2} peak {peak:.3} slip@1.5 {tail:.3} yaw@2 {:.2} rate {:.3} speed {:.2}",
+            c.yaw.to_degrees(),
+            c.yaw_rate,
+            c.speed
+        );
+    }
+    let mut c = Car {
+        speed: 18.,
+        ..Default::default()
+    };
+    for _ in 0..60 {
+        frame(&mut c, 0, gas(0.), 1.);
+    }
+    assert!((12.0..14.0).contains(&c.speed));
+    eprintln!("coast 2s {:.2} m/s", c.speed);
+}
+
+#[test]
+fn parking_tap_and_slalom_recover_across_classes() {
+    for id in 0..3 {
+        let mut c = Car {
+            speed: 3.,
+            ..Default::default()
+        };
+        frame(
+            &mut c,
+            id,
+            Input {
+                turn: 1.,
+                ..gas(0.4)
+            },
+            1.,
+        );
+        assert!(c.steer > 0.10 && c.yaw_rate > 0.035, "tap: {c:?}");
+        frame(&mut c, id, gas(0.4), 1.);
+        assert!(c.steer.abs() < 0.001);
+        for mu in [1., 0.64] {
+            let mut c = Car {
+                speed: 16.,
+                ..Default::default()
+            };
+            for t in 0..90 {
+                let cmd = if t < 60 {
+                    Input {
+                        turn: if t % 30 < 15 { 1. } else { -1. },
+                        run: true,
+                        ..gas(1.)
+                    }
+                } else {
+                    Input::default()
+                };
+                frame(&mut c, id, cmd, mu);
+                assert!(c.lateral.abs() < 3., "class={id} mu={mu} t={t} {c:?}");
+            }
+            assert!(
+                c.speed > 10. && c.lateral.abs() < 0.2 && c.yaw_rate.abs() < 0.02,
+                "class={id} mu={mu} {c:?}"
+            );
+        }
     }
 }

@@ -34,7 +34,8 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-mod pose;
+mod paving;
+pub(crate) mod pose;
 use pose::camera;
 
 fn street(x: f32) -> f32 {
@@ -49,7 +50,7 @@ fn ground(x: i32, z: i32) -> Mesh {
             v.push((tile * 40 + i * 2) as f32);
         }
         let axis = (tile + tile.rem_euclid(2)) * 40;
-        for d in [0.15, 4.5, 5.65, 9., 11.5, 13., 17.] {
+        for d in [0.15, 1., 3., 4.5, 5.65, 7., 9., 11.5, 13., 17.] {
             v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
         }
         v.sort_by(f32::total_cmp);
@@ -58,9 +59,11 @@ fn ground(x: i32, z: i32) -> Mesh {
     let xs = marks(x);
     let zs = marks(z);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
+    let mut offsets = Vec::with_capacity(xs.len() * zs.len());
     let white = rgb(0xffffff).rgb().unwrap();
     for &z in &zs {
         for &x in &xs {
+            offsets.push(world::curve_offset(x, z));
             mesh.push_vertex(point(Pos::new(x, world::height(x, z), z)), white);
         }
     }
@@ -77,22 +80,36 @@ fn ground(x: i32, z: i32) -> Mesh {
             let d = world::road_distance(a, b);
             let (grip, _) = world::surface(a, b);
             let along = if dx < dz { b } else { a };
+            let across = if dx < dz { a } else { -b };
+            let signed = |v: f32| v - (v / 80.).round() * 80.;
             let grid = dx.min(dz);
             // Paint is part of the support triangles, never a coplanar overlay.
             let color = if d <= 6. {
-                if dx.max(dz) > 9. && grid < 0.15 && along.rem_euclid(8.) < 4. {
+                let cross = dx.max(dz);
+                // Broad worn zebra bars, stop lines and gutters share the grade.
+                // The wheel paths use low contrast so they merge at distance.
+                if (7.0..9.).contains(&cross) && (1.0..2.).contains(&grid.rem_euclid(2.)) {
+                    0xcccabf
+                } else if (9.0..10.).contains(&cross)
+                    && grid < 5.65
+                    && signed(across) * signed(along) < 0.
+                {
+                    0xc6c4b6
+                } else if cross > 10. && grid < 0.15 && along.rem_euclid(8.) < 4. {
                     0xffcb69
                 } else if dx.max(dz) > 9. && d > 5.65 {
                     0xd8d4bd
                 } else if d < grid && d < 0.55 {
                     0xe7b766
                 } else if d > 4.5 {
-                    0x535a67
+                    0x343b47
+                } else if cross > 9. && ((1.0..2.).contains(&d) || (3.0..4.).contains(&d)) {
+                    0x434954
                 } else {
-                    0x414858
+                    0x4a515c
                 }
             } else if grip > 0.8 {
-                if d < 6.5 { 0xd6cdb6 } else { 0xaca598 }
+                if d < 7. { 0xd1c7b4 } else { 0xa9a29a }
             } else if grip > 0.62 {
                 0x978568
             } else {
@@ -101,6 +118,17 @@ fn ground(x: i32, z: i32) -> Mesh {
             };
             let first = j as u32 * stride + i as u32;
             let next = first + stride;
+            if d <= 14.
+                && (grid > 6. || !world::grid_junction(a, b))
+                && paving::curve(
+                    &mut mesh,
+                    &offsets,
+                    [first, first + 1, next + 1, next],
+                    color,
+                )
+            {
+                continue;
+            }
             let paint = rgb(color).rgb();
             mesh.push_triangle([first, first + 1, next + 1], paint);
             mesh.push_triangle([first, next + 1, next], paint);
@@ -239,39 +267,42 @@ pub fn draw_look(
     let rain = env::rain_at(game.tick, p.pos.x, p.pos.z);
     let drops = rain && !sheltered(p, &blocks);
     let accent = district_light(p.pos);
-    let horizon = if rain {
-        mix(0x1e283e, 0xa8bbc5, day)
-    } else if day < 0.5 {
-        mix(0x101832, 0xffb28a, day * 2.)
-    } else {
-        mix(0xffb28a, 0xc2eafa, day * 2. - 1.)
-    };
-    let horizon = mix(horizon, accent, 0.17 * (1. - day));
-    let sky = if rain {
-        mix(0x0f1528, 0x53687d, day)
-    } else {
-        mix(0x030822, 0x408ad3, day)
-    };
+    let weather = Weather::new(game.tick, day, accent, rain, drops);
     let environment = Environment {
-        sky: rgb(horizon).rgb().unwrap(),
+        sky: rgb(weather.horizon).rgb().unwrap(),
         ambient: if indoor {
-            0.62
+            0.60
+        } else if rain {
+            0.38 + 0.23 * f64::from(day)
         } else {
-            0.39 + f64::from(day) * 0.19
+            0.34 + 0.15 * f64::from(day)
         },
         light: DirectionalLight {
-            direction: Vec3::new(-0.65, -0.42 - f64::from(day), -0.45),
+            direction: if indoor {
+                Vec3::new(-0.65, -1., -0.45)
+            } else {
+                // Keep the cool night fill above the skyline when the sun sets.
+                Vec3::new(
+                    -weather.sun.x,
+                    -weather.sun.y.abs().max(0.14),
+                    -weather.sun.z,
+                )
+            },
             color: rgb(if indoor {
                 0xffe5c6
             } else {
-                mix(accent, if rain { 0xb9c7d0 } else { 0xffeac1 }, day)
+                if rain {
+                    mix(0x65739b, 0xc3d0da, day)
+                } else {
+                    mix(mix(0x738bc6, 0xfff2d7, day), 0xffab69, weather.twilight)
+                }
             })
             .rgb()
             .unwrap(),
         },
         fog: Fog::Linear {
-            start: if rain { 12. } else { 34. },
-            end: if rain { 103. } else { 155. },
+            start: if rain { 7. } else { 18. },
+            end: if rain { 102. } else { 155. },
         },
     };
     PASSES.with_borrow_mut(|passes| {
@@ -297,6 +328,12 @@ pub fn draw_look(
                     continue;
                 }
                 let mesh = pass.tiles.entry((x, z)).or_insert_with(|| ground(x, z));
+                // Use the exact cached height range to reject tiles above or below the lens.
+                if let Some((min, max)) = mesh.bounds()
+                    && !view.box_visible(min, max)
+                {
+                    continue;
+                }
                 pass.raster.draw(
                     &mut pass.frame,
                     &view,
@@ -335,6 +372,9 @@ pub fn draw_look(
             if !view.sphere_visible(pos, scale.length() * 0.5) {
                 continue;
             }
+            if crate::mesh::emit(&b, &mut pass.raster, &mut pass.frame, &view, &environment) {
+                continue;
+            }
             let transform = pose::transform(&b);
             let tint = rgb(b.color).rgb().unwrap();
             let luminous = tint.r.max(tint.g).max(tint.b) > 235 && b.size.y < 1.5;
@@ -355,12 +395,6 @@ pub fn draw_look(
         pass.raster
             .light(&mut pass.frame, &view, &environment, &pass.lights);
         pass.raster.finish(&mut pass.frame, &environment);
-        let weather = Weather {
-            sky,
-            horizon,
-            rain: drops,
-            tick: game.tick,
-        };
         #[cfg(test)]
         let start = std::time::Instant::now();
         pass.paint(cx, area, &view, glyph, weather);
@@ -372,10 +406,87 @@ pub fn draw_look(
 }
 
 struct Weather {
-    sky: u32,
+    zenith: u32,
     horizon: u32,
+    cloud: u32,
+    twilight: f32,
+    sun: Vec3,
+    drift: f32,
+    storm: bool,
     rain: bool,
     tick: u64,
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+impl Weather {
+    fn new(tick: u64, day: f32, accent: u32, storm: bool, rain: bool) -> Self {
+        let time = env::minutes(tick) as f64 + (tick % 450) as f64 / 450.;
+        let (east, vertical) = (time * std::f64::consts::TAU / 1440.).sin_cos();
+        let sun = Vec3::new(east, 0.075 - vertical * 0.85, 0.36)
+            .normalized()
+            .unwrap();
+        let twilight = smooth(1. - (vertical.abs() as f32 / 0.52));
+        let noon = smooth((day - 0.09) / 0.91);
+        let (zenith, horizon, cloud) = if storm {
+            (
+                mix(0x090f20, 0x536779, noon),
+                mix(0x263246, 0xacc2ca, noon),
+                mix(0x1a2437, 0x6a7a89, noon),
+            )
+        } else {
+            let dusk = if east > 0. { 0xffbb89 } else { 0xff9366 };
+            (
+                mix(mix(0x050920, 0x2067a7, noon), 0x404988, twilight),
+                mix(mix(0x14223f, 0xc9e7f3, noon), dusk, twilight),
+                mix(mix(0x1e2e4c, 0xf6f5ee, noon), 0xf5b7ad, twilight),
+            )
+        };
+        Self {
+            zenith,
+            horizon: mix(horizon, accent, 0.13 * (1. - day)),
+            cloud,
+            sun,
+            twilight,
+            storm,
+            rain,
+            tick,
+            drift: (tick % 108000) as f32 * std::f32::consts::TAU / 108000.,
+        }
+    }
+
+    // World-space rays keep the sun and broad cloud banks fixed during a pan.
+    // Smooth lobes rather than per-pixel noise keep still views cheap to diff.
+    fn sky(&self, ray: Vec3) -> u32 {
+        let ray = ray.scale(1. / ray.length());
+        let h = ray.y as f32;
+        if h <= 0. {
+            return self.horizon;
+        }
+        let facing = ray.dot(self.sun).max(0.) as f32;
+        let glow = facing.powi(12) * smooth((self.sun.y as f32 + 0.12) * 8.);
+        let elevation = (h * 1.65).min(1.);
+        let mut sky = mix(self.horizon, self.zenith, elevation * (2. - elevation));
+        if !self.storm {
+            sky = mix(sky, 0xffdb9e, glow * (0.15 + 0.59 * self.twilight));
+            sky = mix(sky, 0xfffbe2, smooth((facing - 0.9986) * 1200.));
+        }
+        let x = ray.x as f32;
+        let z = ray.z as f32;
+        let front = (x * 5. + z * 3. + self.drift).sin();
+        let ripple = (z * 13. - x * 9. + h * 15. + self.drift * 2.).sin();
+        let bank = (h * 22. + front * 1.8 + ripple * 0.55).sin() + 0.48 * front + 0.2 * ripple;
+        let cover = smooth((bank - if self.storm { -0.55 } else { 0.38 }) * 1.7) * smooth(h * 11.);
+        let rim = mix(
+            self.cloud,
+            0xfff2d0,
+            if self.storm { 0. } else { glow * 0.7 },
+        );
+        mix(sky, rim, cover * (0.56 + 0.2 * front))
+    }
 }
 
 fn banded(c: u32, mask: u32) -> Color {
@@ -434,21 +545,17 @@ impl Pass {
         }
         self.hold.resize(area.size());
         let lens = view.lens();
-        let horizon = lens.cy + lens.fy * lens.basis.forward.y / lens.basis.up.y;
         for row in 0..area.height {
             let y = 2 * row;
-            let sky = |py: u16| {
-                mix(
-                    weather.horizon,
-                    weather.sky,
-                    ((horizon - f64::from(py)) / (lens.fy * 0.45)).clamp(0., 1.) as f32,
-                )
-            };
-            let skies = [sky(y), sky(y + 1)];
             for x in 0..area.width {
                 let pixel = |py: u16| {
                     if self.frame.depth(x, py).is_none() {
-                        return rgb(skies[usize::from(py - y)]).rgb().unwrap();
+                        let ray = lens
+                            .basis
+                            .forward
+                            .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
+                            .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy);
+                        return rgb(weather.sky(ray)).rgb().unwrap();
                     }
                     self.frame.pixel(x, py).unwrap()
                 };
@@ -507,6 +614,43 @@ mod tests {
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
 
     #[test]
+    fn sunset_clouds_are_stable_in_both_cell_styles() {
+        let area = Rect::new(0, 0, 80, 24);
+        let tick = 730 * 450;
+        let make_sky = || Weather::new(tick, env::light(tick), 0xb8a0ff, false, false);
+        let sky = make_sky();
+        assert!(sky.sun.x < -0.9);
+        let west = sky.sky(sky.sun);
+        let east = sky.sky(Vec3::new(-sky.sun.x, sky.sun.y, sky.sun.z));
+        assert!(west & 255 > east & 255);
+        let camera =
+            bmux_tui_components::world::Camera::new(Vec3::ZERO, Vec3::new(-1., 0.35, 0.36));
+        let view = View::new(&camera, area.size(), 2.).unwrap();
+        let mut pass = Pass::default();
+        pass.frame.resize(area.size());
+        pass.raster
+            .begin(&mut pass.frame, &view, &Environment::default());
+        for glyph in [false, true] {
+            let mut buffer = Buffer::empty(area);
+            let mut capture = || {
+                pass.paint(
+                    &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                    area,
+                    &view,
+                    glyph,
+                    make_sky(),
+                );
+                (0..area.width)
+                    .map(|x| buffer.get(Point::new(x, 10)).unwrap().style)
+                    .collect::<Vec<_>>()
+            };
+            let row = capture();
+            assert_eq!(row, capture());
+            assert!(row.windows(2).filter(|p| p[0] != p[1]).count() > 5);
+        }
+    }
+
+    #[test]
     fn terrain_tiles_share_the_survey_at_their_seam() {
         let left = ground(-6, 5);
         let right = ground(-5, 5);
@@ -519,9 +663,21 @@ mod tests {
         };
         let edge = seam(&left);
         assert!(edge.len() > 20);
-        assert_eq!(edge, seam(&right));
-        for p in edge {
+        // Survey vertices precede the paint cuts. Each additional edge point
+        // must lie on the identical shared segment, even at a T-junction.
+        let (survey, cuts) = edge.split_at(31);
+        let other = seam(&right);
+        assert_eq!(survey, &other[..31]);
+        for p in survey {
             assert_eq!(p.y, f64::from(world::height(p.x as f32, -p.z as f32)));
+        }
+        assert!(!cuts.is_empty());
+        for p in cuts.iter().chain(&other[31..]) {
+            assert!(survey.windows(2).any(|pair| {
+                let [a, b] = [pair[0], pair[1]];
+                let t = (p.z - a.z) / (b.z - a.z);
+                (0.0..=1.0).contains(&t) && (a.y + t * (b.y - a.y) - p.y).abs() < 1e-8
+            }));
         }
     }
 

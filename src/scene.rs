@@ -17,33 +17,28 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
         let shirt = if id == seat { 0xf4a848 } else { 0x4fdad2 };
         let mut body = Block::new(Pos::new(x, y + 1.04, z), 0.57, 0.78, 0.38, shirt);
         body.yaw = p.yaw;
-        out.push(body);
-        out.push(Block::new(
-            Pos::new(x, y + 1.59, z),
-            0.34,
-            0.35,
-            0.34,
-            0xc18766,
-        ));
-        out.push(Block::new(
-            Pos::new(x, y + 1.78, z),
-            0.39,
-            0.13,
-            0.39,
-            0x261f33,
-        ));
+        out.push(body.shaped(Shape::Bevel));
+        out.push(
+            Block::new(Pos::new(x, y + 1.59, z), 0.34, 0.35, 0.34, 0xc18766).shaped(Shape::Drum),
+        );
+        out.push(
+            Block::new(Pos::new(x, y + 1.78, z), 0.39, 0.13, 0.39, 0x261f33).shaped(Shape::Dome),
+        );
         for sign in [-1., 1.] {
-            out.push(Block::new(
-                Pos::new(
-                    x + 0.15 * sign * p.yaw.cos(),
-                    y + 0.34,
-                    z - 0.15 * sign * p.yaw.sin(),
-                ),
-                0.21,
-                0.68,
-                0.22,
-                0x232e46,
-            ));
+            out.push(
+                Block::new(
+                    Pos::new(
+                        x + 0.15 * sign * p.yaw.cos(),
+                        y + 0.34,
+                        z - 0.15 * sign * p.yaw.sin(),
+                    ),
+                    0.21,
+                    0.68,
+                    0.22,
+                    0x232e46,
+                )
+                .shaped(Shape::Bevel),
+            );
         }
     }
     // Wet street reflections persist after a passing shower.

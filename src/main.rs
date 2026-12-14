@@ -5,11 +5,15 @@ mod env;
 mod jobs;
 #[cfg(test)]
 mod journey;
+#[cfg(feature = "client")]
+mod mesh;
 mod model;
 #[cfg(feature = "native")]
 mod native;
 mod net;
 mod places;
+#[cfg(all(test, feature = "client"))]
+mod postcards;
 #[cfg(feature = "client")]
 mod render;
 mod scene;

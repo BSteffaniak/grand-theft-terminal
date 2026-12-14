@@ -210,6 +210,55 @@ fn no_terrace_steps_or_inaccessible_approaches() {
     }
 }
 #[test]
+fn park_retires_real_parcels_but_keeps_perimeter_and_job_axes() {
+    // Switchback common includes a formerly guaranteed southwest lot.
+    assert!(house(-2, 4, 0).is_none());
+    assert!(roof(Pos::new(-136., 0., 347.)).is_none());
+    assert!(road_distance(-80., 400.) > 40.);
+    assert_eq!(road_distance(-80., 480.), 0.);
+    assert_eq!(surface(-80., 400.), (0.51, 1.05));
+    let mut trees = 0;
+    for i in -3..1 {
+        for j in 3..6 {
+            street(i, j, |Rect(x, z, _, _), _, _| {
+                trees += 1;
+                assert!(solid(Pos::new(x, height(x, z) + 0.6, z)));
+                assert!(road_distance(x, z) > 12.);
+            });
+            for (u, v) in [(0., 0.), (10., 0.), (-10., 24.), (0., 28.), (0., -22.)] {
+                let x = i as f32 * 80. + u;
+                let z = j as f32 * 80. + v;
+                assert!(!solid(Pos::new(x, height(x, z) + 0.5, z)));
+            }
+        }
+    }
+    assert!(trees > 12);
+}
+#[test]
+fn routes_are_separate_and_keep_station_frontages() {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, points) in road_routes() {
+        assert!(names.insert(name));
+        for p in points {
+            assert!(road_distance(p.x, p.z) < 0.001, "{name} {p:?}");
+        }
+        if name == "Lantern Drive" {
+            let gates: &[(f32, f32, f32, f32)] = &include!("../../data/terrain-lantern.in");
+            for &(x, z, _, _) in gates {
+                assert!(points.iter().any(|p| p.x == x && p.z == z))
+            }
+        }
+    }
+    assert!(names.contains("Lantern Drive") && names.len() >= 6);
+    for i in -10..=10 {
+        let x = i as f32 * 480. + 24.;
+        assert!(roof(Pos::new(x, 0., 27.)).is_some());
+    }
+    for x in [-1896., -456., 984., 1944.] {
+        assert!(roof(Pos::new(x, 0., -933.)).is_some());
+    }
+}
+#[test]
 fn parcels_and_stream_budget() {
     validate().unwrap();
     for i in -10..=10 {

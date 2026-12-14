@@ -57,7 +57,7 @@ impl Spec {
         self.mass * (self.length * self.length + 0.95 * 0.95) / 3.
     }
     fn lock_at(self, v: f32) -> f32 {
-        self.lock / (1. + 0.004 * v * v)
+        self.lock / (1. + 0.008 * v * v)
     }
 }
 #[derive(Clone, Copy)]
@@ -120,7 +120,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     c.steer = approach(
         c.steer,
         lock * turn,
-        dt * if turn == 0. { 3.1 } else { 2.25 },
+        dt * if turn == 0. { 5.2 } else { 3.6 },
     );
     let braking = gas * c.speed < 0.;
     let gear = if c.speed < 10. {
@@ -173,6 +173,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         (c.pitch, c.roll)
     };
     let (mut fx, mut fz, mut torque, mut nose, mut side) = (0., 0., 0., 0., 0.);
+    let mut grip = 0.;
     let mut spin = 0.;
     for (i, q) in w.iter().enumerate() {
         let (x, z) = s.arm(i);
@@ -186,22 +187,44 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         let vz = c.speed - c.yaw_rate * x;
         let along = vz * b + vx * a;
         let across = vx * b - vz * a;
-        let budget = normal * q.mu * s.grip * if skid { 0.38 } else { 1. };
+        // Loaded tyres supply both the cornering force and yaw damping.
+        let budget = normal * q.mu * s.grip * 1.18;
+        grip += budget;
+        let budget = if skid { budget * 0.38 } else { budget };
         let brake = if skid {
             4.5
         } else if braking {
-            gas.abs() * if rear { 2.25 } else { 3.6 }
+            gas.abs() * if rear { 2.9 } else { 4.6 }
         } else {
             0.
         };
-        let drag = (q.drag + if gas == 0. { 0.55 } else { 0. }) * 0.25;
+        let drag = (q.drag
+            + if gas == 0. {
+                (0.36 * along.abs()).min(1.35) + 0.052 * along.abs()
+            } else {
+                0.
+            })
+            * 0.25;
         let demand = if rear { engine * 0.5 } else { 0. };
         let longitudinal = demand - along.signum() * (brake + drag).min(along.abs() / (4. * dt));
-        // Saturated drive becomes tyre slip rather than extra acceleration.
-        let thrust = longitudinal.clamp(-budget, budget);
+        // City Racer retains lateral authority even under full power. Here
+        // traction control trades thrust for it inside the friction circle;
+        // locking the rear wheels explicitly disables that intervention.
+        let angle = across.atan2(along.abs().max(1.6));
+        let peak = if rear { 0.085 } else { 0.105 };
+        let corner = -budget * (angle / peak).clamp(-1., 1.);
+        let reserve = if skid {
+            0.
+        } else {
+            corner * if rear { 0.96 } else { 0.82 }
+        };
+        let available = (budget * budget - reserve * reserve).max(0.).sqrt();
+        let thrust = longitudinal.clamp(-available, available);
         let remaining = (budget * budget - thrust * thrust).max(0.).sqrt();
-        let angle = across.atan2(along.abs().max(2.));
-        let lateral = -(angle * 17.).clamp(-remaining, remaining);
+        // Cap low-speed correction at the impulse that removes slip. This
+        // matters for the coarser traffic step as well as parking manoeuvres.
+        let limit = remaining.min(across.abs() / (4. * dt));
+        let lateral = corner.clamp(-limit, limit);
         let right = lateral * b + thrust * a;
         let forward = thrust * b - lateral * a;
         fx += right;
@@ -245,7 +268,29 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     if u.abs() < 0.003 && supported > 0.5 {
         u = 0.;
     }
-    c.yaw_rate = (c.yaw_rate + dt * torque * s.mass / s.inertia()).clamp(-3.5, 3.5);
+    let damping = if input.handbrake {
+        0.35
+    } else if turn == 0. {
+        4.8
+    } else {
+        1.55
+    };
+    let contact = (grip / G).min(1.);
+    c.yaw_rate = ((c.yaw_rate + dt * torque * s.mass / s.inertia())
+        / (1. + dt * damping * contact))
+        .clamp(-3.5, 3.5);
+    // On release, settle the last few cm/s without arresting a downhill roll.
+    if gas == 0.
+        && contact > 0.5
+        && grade.abs() < 0.025
+        && bank.abs() < 0.025
+        && v.hypot(u) < 0.1
+        && c.yaw_rate.abs() < 0.15
+    {
+        v = 0.;
+        u = 0.;
+        c.yaw_rate = 0.;
+    }
     let dy = c.yaw_rate * dt;
     let (sn, cs) = dy.sin_cos();
     c.speed = (v * cs + u * sn).clamp(-65., 65.);
@@ -434,6 +479,10 @@ fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos]) {
     }
 }
 
+fn substeps(c: &Car) -> usize {
+    (c.speed.hypot(c.lateral) * DT / 0.24).ceil().clamp(4., 10.) as usize
+}
+
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
@@ -458,11 +507,7 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
         } else {
             pilot(c, g.tick)
         };
-        let steps = if near || parked {
-            (c.speed.hypot(c.lateral) * DT / 0.24).ceil().clamp(4., 10.) as usize
-        } else {
-            1
-        };
+        let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
         let mut car = c.clone();
         if driver.is_some() {
@@ -504,53 +549,124 @@ pub(super) fn vehicle(out: &mut Vec<Block>, c: &Car, id: usize, near: bool) {
     } else {
         1.54
     };
-    let mut part = |x, y, z, w, h, d, color| {
-        out.push(Block::part(
-            c.pos,
-            Pos::new(x, y, z),
-            Pos::new(w, h, d),
-            color,
-            c.yaw,
-            c.pitch,
-            c.roll,
-        ))
+    use crate::model::Shape::{Bevel, Chassis, Glass, Roof};
+    let mut part = |shape, x, y, z, w, h, d, color| {
+        out.push(
+            Block::part(
+                c.pos,
+                Pos::new(x, y, z),
+                Pos::new(w, h, d),
+                color,
+                c.yaw,
+                c.pitch,
+                c.roll,
+            )
+            .shaped(shape),
+        )
     };
-    part(0., 0.78, 0., 1.86, 0.39, s.length * 2., c.color);
-    part(0., 0.45, 0., 1.85, 0.29, 2. * s.axle - 0.85, c.color);
+    let coupe = id % 3 == 2;
+    let glass_length = if coupe { 2.88 } else { 2.61 };
+    let center = if van { 0.42 } else { -0.15 };
+    part(Chassis, 0., 0.755, 0., 1.89, 0.48, s.length * 2., c.color);
+    part(Bevel, 0., 0.43, 0., 1.82, 0.27, 2. * s.axle - 0.85, c.color);
     part(
+        Glass,
         0.,
-        (roof + 0.96) / 2.,
-        -0.14,
-        1.62,
-        roof - 0.96,
-        2.34,
-        0x274454,
+        (roof + 0.94) / 2.,
+        center,
+        1.76,
+        roof - 0.94,
+        glass_length,
+        0x49718a,
     );
-    part(0., roof, -0.14, 1.68, 0.1, 2.38, c.color);
+    part(
+        Roof,
+        0.,
+        roof,
+        center - 0.045 * glass_length,
+        1.48,
+        0.115,
+        glass_length * 0.61,
+        c.color,
+    );
     if van {
-        part(0., 1.54, -1.29, 1.84, 1.36, 2.18, c.color);
+        part(Bevel, 0., 1.54, -1.23, 1.84, 1.36, 2.21, c.color);
     }
     if near {
-        for side in [-1., 1.] {
-            part(side * 0.63, 0.77, s.length, 0.43, 0.19, 0.06, 0xfff1b2);
-            part(side * 0.63, 0.77, -s.length, 0.45, 0.19, 0.06, 0xff3727);
+        part(Bevel, 0., 0.68, s.length, 0.85, 0.17, 0.045, 0x182231);
+        part(Bevel, 0., 0.72, -s.length, 0.36, 0.13, 0.045, 0xeedab4);
+        if coupe {
             part(
+                Roof,
                 0.,
-                0.47,
-                side * (s.length - 0.16),
-                1.84,
+                1.025,
+                -s.length + 0.22,
+                1.63,
+                0.09,
                 0.24,
+                0x292737,
+            );
+        }
+        for side in [-1., 1.] {
+            part(
+                Bevel,
+                side * 0.59,
+                0.79,
+                s.length - 0.01,
+                0.45,
+                0.12,
+                0.08,
+                0xfff1b2,
+            );
+            part(
+                Bevel,
+                side * 0.59,
+                0.78,
+                -s.length + 0.01,
+                0.49,
+                0.135,
+                0.08,
+                if c.speed < 0. { 0xffeece } else { 0xff3727 },
+            );
+            part(
+                Bevel,
+                0.,
+                0.48,
+                side * (s.length - 0.16),
+                1.8,
+                0.22,
                 0.32,
                 0x343744,
             );
             part(
-                side * 0.81,
-                (roof + 0.96) / 2.,
-                -0.2,
-                0.07,
-                roof - 0.96,
-                0.14,
+                Bevel,
+                side * 0.94,
+                1.05,
+                center + 0.73,
+                0.245,
+                0.115,
+                0.18,
                 c.color,
+            );
+            part(
+                Bevel,
+                side * 0.81,
+                (roof + 0.94) / 2.,
+                center - 0.2,
+                0.15,
+                roof - 0.94,
+                0.105,
+                0x23303e,
+            );
+            part(
+                Bevel,
+                side * 0.914,
+                0.38,
+                0.,
+                0.06,
+                0.075,
+                2. * s.axle - 0.83,
+                0x293445,
             );
         }
     }
