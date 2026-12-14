@@ -80,7 +80,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         let mut on_foot = false;
         let mut action = cmd.action;
         if p.car.is_none() {
-            let riding = transit::ride(g, i, cmd);
+            let riding = !p.gait.airborne && !p.perched && transit::ride(g, i, cmd);
             if riding {
                 if action == 'e' {
                     action = '\0';
@@ -90,14 +90,18 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                 let (s, c) = p.yaw.sin_cos();
                 let speed =
                     if cmd.run { 6.0 } else { 3.1 } / 30. / cmd.forward.hypot(cmd.strafe).max(1.);
-                p.pos = world::walk(
-                    p.pos,
+                world::motion(
+                    p,
                     (s * cmd.forward + c * cmd.strafe) * speed,
                     (c * cmd.forward - s * cmd.strafe) * speed,
+                    cmd.handbrake,
                     g.tick,
                 );
                 on_foot = true;
                 p.step_gait(origin, cmd.run);
+                if p.gait.airborne || p.perched {
+                    action = '\0';
+                }
                 if action == 'e' {
                     // A closed door must not turn a boarding attempt into car theft.
                     if let Some(board) = transit::prompt(g, i) {
@@ -111,6 +115,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         }
         if !on_foot {
             let p = &mut g.players[i];
+            p.jump_held = cmd.handbrake;
             p.step_gait(p.pos, false);
         }
         if action == 'f' && places::buy_breakfast(g, i) {
@@ -128,6 +133,14 @@ fn advance(g: &mut Game, inputs: &[Input]) {
 }
 fn prompt(g: &Game, i: usize) -> String {
     let p = &g.players[i];
+    if p.gait.airborne {
+        return if p.vertical_speed > 0. {
+            "Jumping"
+        } else {
+            "Falling"
+        }
+        .into();
+    }
     if let Some(offer) = places::breakfast(g, i) {
         return offer;
     }

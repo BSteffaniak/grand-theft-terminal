@@ -1,7 +1,9 @@
 //! Coordinates are metres; positions refer to feet. The same parcel recipe is
 //! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
+mod jump;
 mod plan;
+pub(crate) use jump::motion;
 mod style;
 #[cfg(feature = "client")]
 pub use style::quarter;
@@ -378,6 +380,8 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
         return;
     }
     for (u, v, w, d, y, c) in [
+        // Low masonry seat wall in the courtyard behind First Rise.
+        (24., 40., 6., 1.4, 0.85, 0xb58b69),
         (10., 24., 0.3, 0.3, 4., 0x627480),
         (10., 48., 0.7, 3., 0.65, 0xa37853),
         (70., 32., 0.65, 0.65, 3., 0x835b3c),

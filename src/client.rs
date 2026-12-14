@@ -1109,9 +1109,9 @@ fn phone(
     let rows = [
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
         if local == 0 {
-            "5 mouse · Space handbrake"
+            "5 mouse · Space jump/brake"
         } else {
-            "0 mouse · \\ handbrake"
+            "0 mouse · \\ jump/brake"
         }
         .into(),
         "Mouse: A/D or arrows strafe · wheel zoom · Esc release".into(),

@@ -19,7 +19,7 @@ use std::{
 };
 
 // Map coordinates, traffic routes and interior collision must match the host.
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 

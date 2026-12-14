@@ -17,7 +17,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 |---|---|---|
 | Walk / reverse and turn | W S / A D | Up Down / Left Right |
 | Strafe, run | Q R, Shift | [ ], Shift |
-| Handbrake | Space | `\` |
+| Jump on foot / handbrake driving | Space | `\` |
 | Capture / release mouse | 5 | 0 |
 | Cell-edge turning | Z | − |
 | Interact, board, exit or enter car | E | Enter |
@@ -30,6 +30,10 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
 In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+
+### Jumping and health
+
+Tap **Space** on foot (second seat: **`\`**). Run before takeoff for more distance. Steer in the air; release and press again after landing for another jump. Try the low courtyard wall at (24, 40) behind First Rise. You can jump over a roof parapet, but a long drop can cost all 100 HP. Ordinary jumps on level ground are safe. When you're not wanted or dueling, you recover 2 HP per second. Food and treatment also restore HP. At zero HP you return home or to spawn; outstanding heat can mean a fine.
 
 ### Walk the neighborhoods
 
@@ -66,7 +70,7 @@ See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets
 
 ## Saves and self-hosting
 
-**Checkpoint v5 · network protocol v7.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
+**Checkpoint v5 · network protocol v8.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 

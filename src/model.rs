@@ -49,6 +49,8 @@ impl Pos {
 /// Authoritative animation state, stepped at 30 Hz, never at render time.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gait {
+    #[serde(default)]
+    pub airborne: bool,
     pub weight: u8,
     pub run: u8,
     pub heading: i8, // degrees relative to look yaw, backpedalling handled by phase
@@ -68,6 +70,16 @@ impl Gait {
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Player {
+    #[serde(default)]
+    pub vertical_speed: f32,
+    #[serde(default)]
+    pub jump_held: bool,
+    #[serde(default)]
+    pub jump_floor: Option<f32>,
+    #[serde(default)]
+    pub perched: bool,
+    #[serde(default)]
+    pub drift: [f32; 2],
     #[serde(default)]
     pub gait: Gait,
     // One turn per stride; quantised for stable network/replay poses.

@@ -587,6 +587,11 @@ fn recover(g: &mut Game, i: usize) {
     p.cooldown = 0;
     p.train = None;
     p.pos = p.home.unwrap_or_else(spawn);
+    p.gait = Default::default();
+    p.vertical_speed = 0.;
+    p.perched = false;
+    p.jump_floor = None;
+    p.drift = [0.; 2];
     p.hp = 100;
     p.heat = 0;
     cancel(p);

@@ -94,6 +94,13 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                         Block::new(Pos::new(x - 0.7, y + 4., z), 1.8, 0.25, 0.6, 0xffde91)
                             .shaped(Shape::Dome),
                     ),
+                    0 if w > 1. => out.push(Block::new(
+                        Pos::new(x, y + dy - 0.04, z),
+                        w + 0.04,
+                        0.08,
+                        d + 0.04,
+                        0xe9cfac,
+                    )),
                     0 => out.push(Block::new(
                         Pos::new(x + 0.3, y + 0.9, z),
                         0.12,

@@ -113,6 +113,13 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
         hip = 0.95 + weight * (-0.1 * bob + run * (0.195 * bob - 0.12));
         for (i, target) in targets.iter_mut().enumerate() {
             *target = step((phase / TAU + i as f32 * 0.5).fract(), gait);
+            if gait.airborne {
+                *target = if i == 0 {
+                    (0.30, 0.34, 0.2)
+                } else {
+                    (-0.32, 0.19, -0.5)
+                };
+            }
             let (reach, lift, _) = *target;
             hip = hip.min(0.08 + lift + (0.878_f32.powi(2) - reach * reach).max(0.).sqrt());
         }
@@ -344,7 +351,11 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
             lean * if player { 0.82 } else { 1. } - (0.038 + run * 0.026) * side * stride,
         );
         let pump = run * weight;
-        let arm = -0.09 - 0.52 * pump - (0.43 + 0.39 * run) * side * stride;
+        let arm = if gait.airborne {
+            -0.4 + side * 0.97
+        } else {
+            -0.09 - 0.52 * pump - (0.43 + 0.39 * run) * side * stride
+        };
         let elbow = along(shoulder, arm, 0.303, 0.);
         let lower = arm + 0.24 + 0.13 * swing.abs() + pump * (1.14 - 0.17 * side * stride);
         let wrist = along(elbow, lower, 0.259, 0.);
@@ -410,6 +421,7 @@ mod tests {
                 weight: Gait::STEPS,
                 run,
                 heading: 0,
+                airborne: false,
             },
             ..Default::default()
         };

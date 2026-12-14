@@ -143,6 +143,7 @@ fn stride_sheet() {
             weight: Gait::STEPS,
             run: if i >= 4 { Gait::STEPS } else { 0 },
             heading: 0,
+            airborne: false,
         };
         p.stride = ((i % 4) * 8192) as u16;
         draw(cx, &g, true, -0.23);
