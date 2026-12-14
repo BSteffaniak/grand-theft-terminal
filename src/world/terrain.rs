@@ -1,5 +1,5 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
-use super::{House, Pos, cell, deck, nearby, street};
+use super::{Pos, cell, deck, nearby, street};
 mod network;
 pub use network::road_routes;
 #[cfg(test)]
@@ -14,8 +14,15 @@ const DRIVE: &[Station] = &include!("../../data/terrain-lantern.in");
 const ROUTES: &[(&str, &[Station])] = &include!("../../data/terrain-routes.in");
 const PARKS: &[(f32, f32, f32, f32)] = &include!("../../data/terrain-parks.in");
 
+/// Urban character only. Neither road contact nor parcel residency depends
+/// on this outline. The freight apron and old town extend beyond the core.
 pub fn downtown(x: f32, z: f32) -> bool {
-    x.abs() <= 720. && z.abs() <= 160.
+    let ellipse =
+        |cx: f32, cz: f32, w: f32, h: f32| ((x - cx) / w).powi(2) + ((z - cz) / h).powi(2) <= 1.;
+    ellipse(-415., 16., 376., 238.)
+        || ellipse(-104., 30., 354., 204.)
+        || ellipse(227., -101., 325., 222.)
+        || ellipse(492., 36., 277., 209.)
 }
 pub(super) fn park(x: f32, z: f32) -> bool {
     PARKS
@@ -27,31 +34,16 @@ fn smooth(v: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-// Finite streets: outside the rectangle only the distance to the edge
-// (or corner) matters. No projection onto imaginary street extensions.
-fn town_offset(x: f32, z: f32) -> f32 {
-    if !downtown(x, z) {
-        return (x.abs() - 720.).max(0.).hypot((z.abs() - 160.).max(0.));
-    }
-    let dx = x - (x / 80.).round() * 80.;
-    let dz = z - (z / 80.).round() * 80.;
-    if dx.abs() < dz.abs() { dx } else { -dz }
-}
+/// Signed shortest distance to the same surveyed chords used by tyres.
 #[cfg(any(feature = "client", test))]
 pub fn curve_offset(x: f32, z: f32) -> f32 {
-    let town = town_offset(x, z);
-    let curve = network::nearest(x, z, town.abs());
-    if curve.abs() < town.abs() {
-        curve
-    } else {
-        town
-    }
+    network::nearest(x, z, f32::INFINITY)
 }
 pub(super) fn curve_distance(x: f32, z: f32) -> f32 {
     network::nearest(x, z, f32::INFINITY).abs()
 }
 pub fn road_distance(x: f32, z: f32) -> f32 {
-    network::nearest(x, z, town_offset(x, z).abs()).abs()
+    curve_distance(x, z)
 }
 
 fn relief(x: f32, z: f32, patches: &[Hill]) -> f32 {
@@ -84,12 +76,15 @@ fn corridor(x: f32, z: f32) -> f32 {
 /// This survey is also used to compile parcels. It must remain independent
 /// of all buildings, street furniture, transit simulation and height().
 pub(super) fn grade(x: f32, z: f32) -> f32 {
-    if z.abs() <= 64. {
+    // Keep the centres of rotated foundation pads crossing the 64 m
+    // railway reservation level too (up to 36 m of diagonal reach).
+    const LEVEL_APPROACH: f32 = 100.;
+    if z.abs() <= LEVEL_APPROACH {
         return 0.;
     }
     let bench =
         1. - (1. - smooth((x.abs() - 34.) / 65.)) * (1. - smooth(((z - 120.).abs() - 16.) / 65.));
-    let apron = bench * smooth((z.abs() - 64.) / 180.);
+    let apron = bench * smooth((z.abs() - LEVEL_APPROACH) / 180.);
     let rail = corridor(x, z);
     let d = network::nearest(x, z, 450.).abs();
     let high = smooth((z.abs() - 700.) / 950.);
@@ -121,43 +116,17 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
         }
     }
     if d < 7. {
-        let fade = if downtown(x, z) {
-            smooth((town_offset(x, z).abs() - 6.) / 8.)
-        } else {
-            smooth(town_offset(x, z) / 14.)
-        };
-        y += 0.045 * (1. - (d / 7.).powi(2)).powi(2) * fade * smooth((rail - 16.) / 30.);
+        // Ease the crown out across the flat station apron and the
+        // underpass so there is no grade seam at the bridge abutments.
+        y += 0.045 * (1. - (d / 7.).powi(2)).powi(2) * apron * smooth((rail - 16.) / 30.);
     }
     y
 }
 
 /// Bare ground including local foundation cuts; bridge decks are separate.
 pub fn height(x: f32, z: f32) -> f32 {
-    let natural = grade(x, z);
-    if !downtown(x, z) {
-        return super::foundation(x, z, natural);
-    }
-    if z.abs() <= 64. {
-        return 0.;
-    }
-    // Work out the only parcel that can affect this sample. Matching
-    // half-gaps guarantee zero contribution on the parcel Voronoi seams.
-    let (i, j) = (cell(x), cell(z));
-    let (u, v) = (x - i as f32 * 80., z - j as f32 * 80.);
-    let k = i32::from(u >= 40.) + 2 * i32::from(v >= 40.);
-    let dx = (u - if k & 1 == 0 { 24. } else { 56. }).abs();
-    let dz = (v - if k < 2 { 27. } else { 53. }).abs();
-    if dx >= 16. || dz >= 13. {
-        return natural;
-    }
-    let Some(House { c, .. }) = super::house(i, j, k) else {
-        return natural;
-    };
-    let t = 1. - (1. - smooth((dx - 12.5) / 3.5)) * (1. - smooth((dz - 10.) / 3.));
-    if t >= 1. {
-        return natural;
-    }
-    c.y + (natural - c.y) * t
+    // A rotated foundation may cross the flat railway apron boundary.
+    super::foundation(x, z, grade(x, z))
 }
 
 /// Dry tyre friction factor and rolling deceleration, m/s². There is no

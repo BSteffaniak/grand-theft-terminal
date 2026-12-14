@@ -1,19 +1,27 @@
 use super::*;
 
 #[test]
-fn finite_downtown_and_country_chords() {
-    for sign in [-1., 1.] {
-        assert!(downtown(sign * 720., sign * 160.));
-        assert!(!downtown(sign * 720.01, 0.) && !downtown(0., sign * 160.01));
-        assert_eq!(road_distance(sign * 720., sign * 160.), 0.);
-        assert!(road_distance(sign * 4000., sign * 3840.) > 40.);
+fn only_surveyed_roads_have_pavement() {
+    assert!(downtown(-260., 100.) && downtown(200., -130.));
+    assert!(!downtown(720., 160.) && !downtown(-720., -160.));
+    for (x, z) in [(0., 0.), (0., 120.), (160., 0.), (-480., 80.), (0., -160.)] {
+        assert!(road_distance(x, z) < 0.001);
+    }
+    for (x, z) in [
+        (40., 40.),
+        (4000., 3840.),
+        (-4000., -3840.),
+        (720., 160.),
+        (-720., -160.),
+    ] {
+        assert!(road_distance(x, z) > 10., "{x},{z}");
     }
     for i in -12..=12 {
         for j in -9..=9 {
             let (x, z) = (i as f32 * 399., j as f32 * 421.);
             let expected = network::brute(x, z);
             assert!((expected - curve_distance(x, z)).abs() < 0.002);
-            assert!((road_distance(x, z) - expected.min(town_offset(x, z).abs())).abs() < 0.002);
+            assert!((road_distance(x, z) - expected).abs() < 0.002);
             assert!((curve_offset(x, z).abs() - road_distance(x, z)).abs() < 0.002);
         }
     }
@@ -24,8 +32,43 @@ fn finite_downtown_and_country_chords() {
                 end.x + (end.x - inside.x) * 2.,
                 end.z + (end.z - inside.z) * 2.,
             );
-            let expected = network::brute(x, z).min(town_offset(x, z).abs());
+            let expected = network::brute(x, z);
             assert!((curve_offset(x, z).abs() - expected).abs() < 0.002);
+        }
+    }
+}
+
+#[test]
+fn protected_frontages_and_belt_junctions() {
+    // Measure the centreline against the actual 24 x 18 m shells, not
+    // just their centres. Pavement extends six metres either side.
+    let mut lots: Vec<_> = (-7..=8).map(|i| (80. * i as f32 + 24., 27.)).collect();
+    for x in [-56., -24., 24., 56.] {
+        for z in [-53., -27., 27., 53.] {
+            lots.push((x, z));
+        }
+    }
+    for (name, points) in road_routes() {
+        for p in points
+            .iter()
+            .filter(|p| p.z.abs() < 75. && p.x.abs() < 720.)
+        {
+            for &(x, z) in &lots {
+                let gap = ((p.x - x).abs() - 12.)
+                    .max(0.)
+                    .hypot(((p.z - z).abs() - 9.).max(0.));
+                assert!(gap >= 6.2, "{name} at {p:?}, lot {x},{z} clearance {gap}");
+            }
+        }
+    }
+    let belts = ["North Belt", "East Belt", "South Belt", "West Belt"]
+        .map(|n| road_routes().find(|(name, _)| *name == n).unwrap().1);
+    for i in 0..4 {
+        assert_eq!(belts[i].last(), belts[(i + 1) % 4].first());
+    }
+    for i in -1000..=1000 {
+        for z in [-64., -60., 0., 60., 64.] {
+            assert_eq!(height(i as f32 * 5., z), 0., "rail apron at {i}, {z}");
         }
     }
 }
@@ -33,16 +76,13 @@ fn finite_downtown_and_country_chords() {
 #[test]
 fn routes_reach_downtown_by_shared_stakes() {
     use std::collections::BTreeSet;
-    let mut reachable = BTreeSet::new();
+    let mut reachable = BTreeSet::from([(0_u32, 0_u32)]);
     let mut pending: Vec<_> = road_routes().collect();
     let key = |p: &Pos| (p.x.to_bits(), p.z.to_bits());
     loop {
         let n = pending.len();
         pending.retain(|(_, route)| {
-            if route
-                .iter()
-                .any(|p| downtown(p.x, p.z) || reachable.contains(&key(p)))
-            {
+            if route.iter().any(|p| reachable.contains(&key(p))) {
                 reachable.extend(route.iter().map(key));
                 false
             } else {

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 type Point = (f32, f32);
 const COUNTRY: &[(&str, &[Point])] = &include!("../../../data/terrain-country.in");
+const TOWN: &[(&str, &[Point])] = &include!("../../../data/terrain-town.in");
+const SUBURBS: &[(&str, &[Point])] = &include!("../../../data/terrain-suburbs.in");
 #[derive(Clone, Copy)]
 pub(super) struct Link {
     pub x: f32,
@@ -135,7 +137,8 @@ fn network() -> &'static Network {
         for &(name, stations) in ROUTES {
             routes.push((name, survey(stations)))
         }
-        for &(name, points) in COUNTRY {
+        // Append, never reorder the established road and job handles.
+        for &(name, points) in COUNTRY.iter().chain(TOWN).chain(SUBURBS) {
             let stations: Vec<_> = (0..points.len()).map(|i| tangent(points, i)).collect();
             routes.push((name, survey(&stations)));
         }

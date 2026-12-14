@@ -293,9 +293,11 @@ mod tests {
         blocks(&g, p, &mut out);
         for along in [-2.6, 2.6] {
             let feet = passenger(g.tick, id, along, 0.92);
-            assert!(out.iter().any(|b| b.size.y == 0.76
-                && b.pos.dist(feet) < 0.001
-                && (b.pos.y - feet.y - 1.03).abs() < 0.001));
+            assert!(out.iter().any(|b| matches!(
+                b.shape,
+                crate::model::Shape::Coat | crate::model::Shape::Jacket
+            ) && b.pos.dist(feet) < 0.09
+                && (0.9..1.45).contains(&(b.pos.y - feet.y))));
         }
         assert!(matches!(clerk.location(2 * LEG), Location::Street(_)));
         g.tick = 2 * LEG + 39 * 22 - 1;

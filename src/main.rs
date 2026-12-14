@@ -11,6 +11,7 @@ mod model;
 #[cfg(feature = "native")]
 mod native;
 mod net;
+mod people;
 mod places;
 #[cfg(all(test, feature = "client"))]
 mod postcards;
@@ -75,6 +76,8 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         if p.car.is_none() {
             p.yaw = (p.yaw + cmd.turn * 0.076 + cmd.look_yaw).rem_euclid(std::f32::consts::TAU);
         }
+        let origin = p.pos;
+        p.moving = false;
         let mut action = cmd.action;
         if p.car.is_none() {
             let riding = transit::ride(g, i, cmd);
@@ -93,6 +96,17 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                     (c * cmd.forward - s * cmd.strafe) * speed,
                     g.tick,
                 );
+                let travel = origin.dist(p.pos);
+                if travel > 0.0001 {
+                    p.moving = true;
+                    let delta =
+                        (travel * 65536. / if cmd.run { 2.35 } else { 1.65 }).round() as u16;
+                    p.stride = if cmd.forward < 0. {
+                        p.stride.wrapping_sub(delta)
+                    } else {
+                        p.stride.wrapping_add(delta)
+                    };
+                }
                 if action == 'e' {
                     // A closed door must not turn a boarding attempt into car theft.
                     if let Some(board) = transit::prompt(g, i) {

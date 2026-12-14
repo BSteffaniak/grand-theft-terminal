@@ -5,6 +5,21 @@ mod architecture;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
+#[cfg(feature = "client")]
+pub(crate) fn skyline(eye: Pos, out: &mut Vec<Block>) {
+    let near = if inside(eye) { 110. } else { 160. };
+    let radius = 1050.;
+    for i in cell(eye.x - radius)..=cell(eye.x + radius) {
+        for j in cell(eye.z - radius)..=cell(eye.z + radius) {
+            houses(i, j, |h| {
+                let d = eye.dist(h.c);
+                if d > near && d < (340. + h.floors as f32 * 52.).min(radius) {
+                    architecture::silhouette(h, out);
+                }
+            });
+        }
+    }
+}
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let eye = g.players[seat].pos;
     let radius = if inside(eye) { 110. } else { 160. };
@@ -214,15 +229,25 @@ fn bridge_profiles_follow_contact_and_leave_the_underpass_open() {
 // turn the complete assembly toward the surveyed street exactly once.
 fn building(g: &Game, h: House, eye: Pos, d: f32, out: &mut Vec<Block>) {
     let start = out.len();
-    let paint = architecture::exterior(h, h.local(eye), d, out);
-    if d < 24. {
+    let local = h.local(eye);
+    // Measure the room LOD in design metres. A wide hall can contain the
+    // player even when its centre is over 24 world metres away.
+    let rooms = d < 24. || local.0.hypot(local.1) < 24.;
+    let paint = architecture::exterior(h, local, d, rooms, out);
+    if rooms {
         interior(g, eye, h, paint, out);
         interiors::details(h, h.floor(eye.y), out);
     }
-    if h.yaw != 0. {
+    if h.yaw != 0. || h.sx != 1. || h.sz != 1. {
         let (s, c) = h.yaw.sin_cos();
         for b in &mut out[start..] {
-            let (x, z) = (b.pos.x - h.c.x, b.pos.z - h.c.z);
+            let x = (b.pos.x - h.c.x) * h.sx;
+            let z = (b.pos.z - h.c.z) * h.sz;
+            // Local sideways members run across the plot depth. Decide this
+            // before adding the road bearing; storey heights stay in metres.
+            let sideways = b.yaw != 0. && b.yaw.cos().abs() < std::f32::consts::FRAC_1_SQRT_2;
+            b.size.x *= if sideways { h.sz } else { h.sx };
+            b.size.z *= if sideways { h.sx } else { h.sz };
             b.pos.x = h.c.x + x * c + z * s;
             b.pos.z = h.c.z + z * c - x * s;
             b.yaw += h.yaw;

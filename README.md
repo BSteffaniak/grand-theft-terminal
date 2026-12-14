@@ -35,7 +35,7 @@ In solo local play, C simulates an hour of waiting. Use forward/back in a panel 
 
 Press **M** and use **W/S** to change scale. Outdoors the survey shows relief, roads, trains and, at close range, buildings and their uses. Indoors it aligns the floor plan to the building. For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass and Cloud Road to **Cloudline Inn (−4487, 3371)**. Walk in from the road and press **E** in the front room for a hot meal. See [the other cliff stops](TERRAIN.md).
 
-Checkpoint v3 migrates older saves and archives the previous checkpoint on replacement. Back up first; people in removed buildings can be relocated. Multiplayer requires protocol v4 on both ends.
+Checkpoint v4 migrates older saves and archives the previous checkpoint on replacement. Back up first; people in removed buildings can be relocated. Multiplayer requires protocol v5 on both ends.
 
 ### Try the hills
 
@@ -85,4 +85,4 @@ The three explicit benchmarks are opt-in. The loopback test creates hundreds of 
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). The old town retains its street grid. Elsewhere, surveyed roads determine parcels and frontage. Building uses and furnishings vary, but the stairs, lifts and main circulation still share a common plan. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). Building uses and furnishings vary, but the stairs, lifts and main circulation still share a common plan. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

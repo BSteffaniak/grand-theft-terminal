@@ -39,36 +39,14 @@ mod paving;
 pub(crate) mod pose;
 use pose::camera;
 
-fn street(x: f32) -> f32 {
-    (x - (x / 80.).round() * 80.).abs()
-}
-fn marks(tile: i32, along_x: bool) -> Vec<f32> {
-    let mut v = Vec::new();
-    // Match tile edges exactly while resolving the crown and foundation cuts.
-    for i in 0..=20 {
-        v.push((tile * 40 + i * 2) as f32);
-    }
-    // Only downtown axes need crosswalk and lane-line subdivisions. Every
-    // neighbour on this axis uses the same sequence, even at the city edge.
-    let mid = (tile * 40 + 20) as f32;
-    if !(if along_x {
-        world::downtown(mid, 0.)
-    } else {
-        world::downtown(0., mid)
-    }) {
-        return v;
-    }
-    let axis = (tile + tile.rem_euclid(2)) * 40;
-    for d in [0.15, 1., 3., 4.5, 5.65, 7., 9., 11.5, 13., 17.] {
-        v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
-    }
-    v.sort_by(f32::total_cmp);
-    v
+fn marks(tile: i32) -> [f32; 21] {
+    std::array::from_fn(|i| (tile * 40 + i as i32 * 2) as f32)
 }
 fn ground(x: i32, z: i32) -> Mesh {
     let mut mesh = Mesh::new();
-    let xs = marks(x, true);
-    let zs = marks(z, false);
+    let xs = marks(x);
+    let zs = marks(z);
+    let junctions = paving::junctions(x, z);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
     let mut offsets = Vec::with_capacity(xs.len() * zs.len());
     let white = rgb(0xffffff).rgb().unwrap();
@@ -90,58 +68,7 @@ fn ground(x: i32, z: i32) -> Mesh {
             let first = j as u32 * stride + i as u32;
             let next = first + stride;
             let ids = [first, first + 1, next + 1, next];
-            if !world::downtown(a, b) {
-                paving::country(&mut mesh, &offsets, ids, a, b, d);
-                continue;
-            }
-            let (dx, dz) = (street(a), street(b));
-            let (grip, _) = world::surface(a, b);
-            let along = if dx < dz { b } else { a };
-            let across = if dx < dz { a } else { -b };
-            let signed = |v: f32| v - (v / 80.).round() * 80.;
-            let grid = dx.min(dz);
-            // Paint is part of the support triangles, never a coplanar overlay.
-            let color = if d <= 6. {
-                let cross = dx.max(dz);
-                // Broad worn zebra bars, stop lines and gutters share the grade.
-                // The wheel paths use low contrast so they merge at distance.
-                if (7.0..9.).contains(&cross) && (1.0..2.).contains(&grid.rem_euclid(2.)) {
-                    0xcccabf
-                } else if (9.0..10.).contains(&cross)
-                    && grid < 5.65
-                    && signed(across) * signed(along) < 0.
-                {
-                    0xc6c4b6
-                } else if cross > 10. && grid < 0.15 && along.rem_euclid(8.) < 4. {
-                    0xffcb69
-                } else if dx.max(dz) > 9. && d > 5.65 {
-                    0xd8d4bd
-                } else if d < grid && d < 0.55 {
-                    0xe7b766
-                } else if d > 4.5 {
-                    0x343b47
-                } else if cross > 9. && ((1.0..2.).contains(&d) || (3.0..4.).contains(&d)) {
-                    0x434954
-                } else {
-                    0x4a515c
-                }
-            } else if grip > 0.8 {
-                if d < 7. { 0xd1c7b4 } else { 0xa9a29a }
-            } else if grip > 0.62 {
-                0x978568
-            } else {
-                let elevation = world::height(a, b);
-                mix(0x497960, 0xa0ad6f, ((elevation + 12.) / 104.).clamp(0., 1.))
-            };
-            if d <= 14.
-                && (grid > 6. || d < grid - 0.01)
-                && paving::curve(&mut mesh, &offsets, ids, color, true)
-            {
-                continue;
-            }
-            let paint = rgb(color).rgb();
-            mesh.push_triangle([first, first + 1, next + 1], paint);
-            mesh.push_triangle([first, next + 1, next], paint);
+            paving::panel(&mut mesh, &offsets, ids, a, b, d, &junctions);
         }
     }
     mesh
@@ -214,23 +141,6 @@ fn district_light(p: Pos) -> u32 {
     }
 }
 
-// Scene extraction emits the local ochre torso followed by head, cap and legs.
-// Hide only that group, not other passengers or thin nearby architecture.
-fn take_avatar(blocks: &mut Vec<Block>, p: &Player) -> Option<[Block; 5]> {
-    if p.car.is_some() {
-        return None;
-    }
-    let i = blocks.windows(5).position(|parts| {
-        parts[0].color == 0xf4a848
-            && parts[0].pos == Pos::new(p.pos.x, p.pos.y + 1.04, p.pos.z)
-            && parts[1].color == 0xc18766
-            && parts[2].color == 0x261f33
-    })?;
-    let parts = blocks[i..i + 5].try_into().ok();
-    blocks.drain(i..i + 5);
-    parts
-}
-
 #[allow(dead_code)]
 pub fn draw(
     cx: &mut PaintCx<'_, '_>,
@@ -258,12 +168,11 @@ pub fn draw_look(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let mut blocks = scene::blocks(game, seat);
+    let (mut blocks, avatar_start) = scene::with_avatar(game, seat);
     let indoor = world::inside(p.pos) || p.train.is_some();
-    let avatar = take_avatar(&mut blocks, p);
     let (camera, at_eye) = camera(
         p,
-        &blocks,
+        &blocks[..avatar_start],
         first,
         indoor,
         look,
@@ -273,12 +182,13 @@ pub fn draw_look(
     let Some(view) = View::new(&camera, area.size(), 2.) else {
         return;
     };
-    if !at_eye && let Some(parts) = avatar {
-        blocks.extend(parts);
+    if at_eye {
+        blocks.truncate(avatar_start);
     }
     let day = env::light(game.tick);
     let rain = env::rain_at(game.tick, p.pos.x, p.pos.z);
     let drops = rain && !sheltered(p, &blocks);
+    world::skyline(p.pos, &mut blocks);
     let accent = district_light(p.pos);
     let weather = Weather::new(game.tick, day, accent, rain, drops);
     let environment = Environment {
@@ -734,6 +644,33 @@ mod tests {
     }
 
     #[test]
+    fn surveyed_core_has_crossings_and_no_retired_grid_paint() {
+        // Check both sides of the former 80 m rows near the curved market streets.
+        let mut crossings = 0;
+        let mut centerlines = 0;
+        for tx in -11..=0 {
+            for tz in 1..=3 {
+                let tile = ground(tx, tz);
+                for tri in tile.triangles() {
+                    let c = tri.color.unwrap();
+                    let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                    match color {
+                        0xddd8c7 => crossings += 1,
+                        0xffbf54 => centerlines += 1,
+                        0xcccabf | 0xc6c4b6 | 0xffcb69 => panic!("retired grid paint"),
+                        _ => continue,
+                    }
+                    let [a, b, c] = tri.indices.map(|i| tile.vertices()[i as usize].position);
+                    let centroid = (a + b + c).scale(1. / 3.);
+                    let distance = world::road_distance(centroid.x as f32, -centroid.z as f32);
+                    assert!(distance <= 6., "paint outside surveyed road: {centroid:?}");
+                }
+            }
+        }
+        assert!(crossings > 0 && centerlines > 0);
+    }
+
+    #[test]
     fn retired_intersection_has_no_paint() {
         // Find a former 80 m junction away from *any* surveyed road.
         let tx = (10..55)
@@ -767,7 +704,7 @@ mod tests {
         assert!(edge.len() > 20);
         // Survey vertices precede the paint cuts. Each additional edge point
         // must lie on the identical shared segment, even at a T-junction.
-        let count = marks(5, false).len();
+        let count = marks(5).len();
         let (survey, cuts) = edge.split_at(count);
         let other = seam(&right);
         assert_eq!(survey, &other[..count]);
@@ -837,14 +774,22 @@ mod tests {
         let mut game = crate::fresh(2);
         game.tick = 2000;
         game.players[0].pos = Pos::new(120., 0., 0.);
-        let mut blocks = scene::blocks(&game, 0);
+        let (blocks, start) = scene::with_avatar(&game, 0);
         let p = &game.players[0];
         assert!(env::rain_at(game.tick, p.pos.x, p.pos.z));
-        assert!(sheltered(p, &blocks));
-        let n = blocks.len();
-        assert!(take_avatar(&mut blocks, p).is_some());
-        assert_eq!(blocks.len(), n - 5);
-        assert!(blocks.iter().any(|b| b.color == 0x4fdad2));
+        assert!(sheltered(p, &blocks[..start]));
+        assert!(start < blocks.len());
+        // A nearby passenger remains in the camera's obstacle prefix. Removing
+        // that passenger must not change the size of the local avatar suffix.
+        let mut alone = game.clone();
+        alone.players.pop();
+        let (single, local) = scene::with_avatar(&alone, 0);
+        assert!(local < start);
+        assert_eq!(blocks.len() - start, single.len() - local);
+        game.players[0].car = Some(0);
+        let (driving, end) = scene::with_avatar(&game, 0);
+        assert_eq!(end, driving.len());
+        game.players[0].car = None;
         game.players[0].pos = Pos::new(3., 0., 42.);
         assert!(!sheltered(&game.players[0], &scene::blocks(&game, 0)));
         game.players[0].train = Some(0);

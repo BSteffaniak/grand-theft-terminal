@@ -312,7 +312,7 @@ struct Lanes {
 fn bin(p: Pos) -> (i32, i32) {
     ((p.x / 24.).floor() as i32, (p.z / 24.).floor() as i32)
 }
-fn offset(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
+pub(super) fn offset(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
     let len = a.dist(b).max(0.001);
     let (s, k) = ((b.x - a.x) / len, (b.z - a.z) / len);
     Pos::new(p.x + k * side + s * along, 0., p.z - s * side + k * along)
@@ -428,77 +428,124 @@ fn lanes() -> &'static Lanes {
     MAP.get_or_init(|| {
         let mut lanes = Lanes::default();
         for (_, road) in world::road_routes() {
-            for stretch in road.split(|&p| !clear_of_rails(p) || world::downtown(p.x, p.z)) {
+            for stretch in road.split(|&p| !clear_of_rails(p)) {
                 lanes.add(stretch);
             }
         }
         lanes
     })
 }
-pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
-    let routes = &lanes().loops;
-    if routes.is_empty() {
-        return;
+fn seed_candidate(fleet: &[Car], p: Pos, yaw: f32, traffic: bool) -> Option<Car> {
+    let d = world::road_distance(p.x, p.z);
+    if d > 6.05
+        || (!traffic && d < 4.8)
+        || (traffic && d > 3.)
+        || fleet.iter().any(|c| c.pos.dist(p) < 9.)
+    {
+        return None;
     }
-    // Spread pairs over the entire network, even when it has more stretches
-    // than the snapshot budget. Repeated laps stagger seeds on short lists.
-    const PAIRS: usize = 57;
-    for slot in 0..2 * PAIRS {
-        let route = if routes.len() > PAIRS {
-            slot / 2 * routes.len() / PAIRS
-        } else {
-            slot / 2 % routes.len()
-        };
-        let lane = &routes[route];
-        let lap = slot / 2 / routes.len();
-        // The van needs a wider turning circle than the end bays. Assign
-        // it the parked position of each pair before creating any handles.
-        let first = slot % 2 == 0;
-        let traffic = if first {
-            fleet.len() % 3 != 1
-        } else {
-            fleet.last().is_some_and(|c| !c.traffic) && fleet.len() % 3 != 1
-        };
-        let start = (route * 173
-            + lap * lane.len() / PAIRS.div_ceil(routes.len())
-            + if traffic { 0 } else { lane.len() / 3 })
-            % lane.len();
-        for attempt in 0..48 {
-            let i = (start + attempt * 7) % lane.len();
-            let a = lane[i];
-            let b = lane[(i + 1) % lane.len()];
-            if a.dist(b) < 0.01 {
+    let car = Car {
+        pos: ground(p.x, p.z),
+        yaw,
+        speed: if traffic { 7. } else { 0. },
+        traffic,
+        color: PAINT[fleet.len() * 3 % 8],
+        ..Default::default()
+    };
+    if [-1., 0., 1.].iter().any(|&x| {
+        [-2.5, 0., 2.5]
+            .iter()
+            .any(|&z| blocked(point(&car, x, 0.6, z)))
+    }) {
+        return None;
+    }
+    Some(car)
+}
+// Project the original eight pickup bays onto the nearest surveyed curb.
+fn opening(fleet: &[Car], anchor: Pos) -> Option<Car> {
+    let mut best = None;
+    let mut distance = 32.;
+    for (_, road) in world::road_routes() {
+        for pair in road.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.dist(anchor) > distance + 8. {
                 continue;
             }
-            let p = if traffic { a } else { offset(a, a, b, 3.3, 0.) };
-            let d = world::road_distance(p.x, p.z);
-            if !clear_of_rails(p)
-                || world::downtown(p.x, p.z)
-                || d > 6.
-                || (!traffic && d < 4.9)
-                || (traffic && d > 3.)
-                || fleet.iter().any(|c| c.pos.dist(p) < 12.)
-            {
-                continue;
+            for (a, b) in [(a, b), (b, a)] {
+                let p = offset(a, a, b, 6., 0.);
+                let d = p.dist(anchor);
+                if d < distance
+                    && let Some(c) = seed_candidate(fleet, p, (b.x - a.x).atan2(b.z - a.z), false)
+                {
+                    best = Some(c);
+                    distance = d;
+                }
             }
-            let car = Car {
-                pos: ground(p.x, p.z),
-                yaw: (b.x - a.x).atan2(b.z - a.z),
-                speed: if traffic { 7. } else { 0. },
-                traffic,
-                color: PAINT[fleet.len() * 3 % 8],
-                ..Default::default()
-            };
-            if [-1., 0., 1.].iter().any(|&x| {
-                [-2.5, 0., 2.5]
-                    .iter()
-                    .any(|&z| blocked(point(&car, x, 0.6, z)))
-            }) {
-                continue;
-            }
-            fleet.push(car);
-            break;
         }
+    }
+    best
+}
+pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
+    let loops = &lanes().loops;
+    let (town, country): (Vec<_>, Vec<_>) = loops
+        .iter()
+        .partition(|lane| lane.iter().any(|p| world::downtown(p.x, p.z)));
+    for id in 0..141 {
+        if id < 8 {
+            let along = 16. + 16. * (id / 2) as f32;
+            let anchor = if id % 2 == 0 {
+                ground(along, 6.)
+            } else {
+                ground(6., along)
+            };
+            if let Some(c) = opening(fleet, anchor) {
+                fleet.push(c);
+                continue;
+            }
+        }
+        // Retain the original downtown fleet roles. For country pairs the
+        // wider van parks, leaving the return loop to the short wheelbase.
+        let traffic = match id {
+            0..8 => false,
+            8..23 => (id - 8) % 5 >= 2,
+            23..27 => true,
+            _ => id % 3 != 1 && (id % 2 == 1 || !fleet.last().is_some_and(|c| c.traffic)),
+        };
+        let urban = id < 27;
+        let routes = if urban { &town } else { &country };
+        let slot = if urban { id } else { (id - 27) / 2 };
+        let start = if !urban && routes.len() > 57 {
+            slot * routes.len() / 57
+        } else {
+            slot
+        };
+        let car = routes
+            .iter()
+            .copied()
+            .cycle()
+            .skip(start)
+            .take(routes.len())
+            .chain(loops.iter())
+            .find_map(|lane| {
+                let begin = (id * 173 + lane.len() / 3) % lane.len();
+                (0..lane.len().min(96)).find_map(|n| {
+                    let i = (begin + n * 7) % lane.len();
+                    let a = lane[i];
+                    let b = lane[(i + 1) % lane.len()];
+                    if a.dist(b) < 0.01 {
+                        return None;
+                    }
+                    let p = if traffic { a } else { offset(a, a, b, 3.3, 0.) };
+                    if !clear_of_rails(p)
+                        || world::downtown(p.x, p.z) != urban
+                        || streets().crossings.iter().any(|j| j.center.dist(p) < 14.)
+                    {
+                        return None;
+                    }
+                    seed_candidate(fleet, p, (b.x - a.x).atan2(b.z - a.z), traffic)
+                })
+            });
+        fleet.push(car.expect("survey must supply a clear bay for each stable fleet ID"));
     }
 }
 fn follow(c: &Car, lane: &[Pos], i: usize) -> Input {
@@ -531,51 +578,21 @@ fn follow(c: &Car, lane: &[Pos], i: usize) -> Input {
     }
 }
 
-// Pure pursuit around the block containing the lane. Both near and distant
-// traffic use the same controls; only contact resolution changes with range.
 fn pilot(c: &Car, t: u64) -> Input {
-    let x = c.pos.x;
-    let z = c.pos.z;
-    if !world::downtown(x, z) {
-        return lanes().nearest(c).map_or(
-            Input {
-                handbrake: true,
-                ..Default::default()
-            },
-            |(lane, i)| follow(c, lane, i),
-        );
-    }
-    let dx = x.rem_euclid(80.) - 40.;
-    let dz = z.rem_euclid(80.) - 40.;
-    let (s, k) = if dx.abs() > dz.abs() {
-        (0., -dx.signum())
-    } else {
-        (dz.signum(), 0.)
+    let Some((lane, i)) = lanes().nearest(c) else {
+        return Input {
+            handbrake: true,
+            ..Default::default()
+        };
     };
-    let d = 40. - dx * s - dz * k;
-    let across = dx * k - dz * s + 38.;
-    let advance = (d - 2.).min(8.);
-    let right = 8. - advance - across;
-    let angle = (advance * s + right * k).atan2(advance * k - right * s);
-    let turn = ((angle - c.yaw + PI).rem_euclid(TAU) - PI) * 2.4;
-    // Leave a margin for finite braking response and a wet approach.
-    let stop = d >= 8.
-        && world::grid_junction(grid(x + s * d), grid(z + k * d))
-        && light(t, grid(x + s * d), grid(z + k * d), k != 0.) != Light::Green;
-    let mut target = if d < 16. || turn.abs() > 0.35 {
-        4.3f32
-    } else {
-        10.
-    };
-    if stop {
-        target = target.min(((d - 9.25).max(0.) * 5.).sqrt());
+    let mut cmd = follow(c, lane, i);
+    for junction in &streets().crossings {
+        if let Some(limit) = junction.limit(c, t) {
+            cmd.forward = cmd.forward.min(((limit - c.speed) * 0.8).clamp(-1., 1.));
+            cmd.handbrake |= limit == 0.;
+        }
     }
-    Input {
-        forward: ((target - c.speed) * 0.8).clamp(-1., 1.),
-        turn: turn.clamp(-1., 1.),
-        handbrake: target == 0.,
-        ..Default::default()
-    }
+    cmd
 }
 
 // Separating-axis contact, normal points from b to a. Resolve against the

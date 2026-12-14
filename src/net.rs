@@ -19,7 +19,7 @@ use std::{
 };
 
 // Map coordinates, traffic routes and interior collision must match the host.
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 
@@ -259,7 +259,7 @@ fn assign(game: &mut Game, id: &str, count: usize, cap: usize) -> Option<Vec<usi
 
 // Explicit public allowlist. Positions retain the actor index, not the
 // actor's inventory, finances, messages, task state or reconnect identity.
-type Pose = (Pos, f32, Option<usize>, Option<usize>);
+type Pose = (Pos, f32, Option<usize>, Option<usize>, u16, bool);
 #[derive(Serialize, Deserialize)]
 struct Public {
     tick: u64,
@@ -312,7 +312,7 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
         poses: game
             .players
             .iter()
-            .map(|p| (p.pos, p.yaw, p.car, p.train))
+            .map(|p| (p.pos, p.yaw, p.car, p.train, p.stride, p.moving))
             .collect(),
         world: game
             .changes
@@ -586,7 +586,9 @@ mod client {
             players: public
                 .poses
                 .into_iter()
-                .map(|(pos, yaw, car, train)| Player {
+                .map(|(pos, yaw, car, train, stride, moving)| Player {
+                    stride,
+                    moving,
                     pos,
                     yaw,
                     car,

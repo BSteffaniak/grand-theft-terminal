@@ -1,6 +1,6 @@
 //! Authoritative street rules. Player.job is also the persisted contract stage.
 use crate::model::{Block, Car, Game, Player, Pos};
-use crate::world::{district, downtown, drive_height, height, solid, spawn};
+use crate::world::{district, drive_height, height, solid, spawn};
 
 const HZ: u64 = 30;
 const PRICE: i32 = 350;
@@ -79,11 +79,12 @@ fn closest_road(p: Pos) -> RoadPoint {
         for (index, a) in route.iter().enumerate() {
             let d = (p.x - a.x).powi(2) + (p.z - a.z).powi(2);
             if d < dist {
-                best = Some(RoadPoint { route, index });
-                dist = d;
-                if d == 0. {
-                    break;
+                let sample = RoadPoint { route, index };
+                if d == 0. && !solid(sample.ground()) {
+                    return sample;
                 }
+                best = Some(sample);
+                dist = d;
             }
         }
     }
@@ -100,32 +101,11 @@ fn closest_road(p: Pos) -> RoadPoint {
         })
         .unwrap_or(at)
 }
-fn junction(p: Pos) -> Pos {
-    if !downtown(p.x, p.z) {
-        return closest_road(p).ground();
-    }
-    street((p.x / 80.).round() * 80., (p.z / 80.).round() * 80.)
-}
-fn leg(a: Pos, dx: f32, dz: f32) -> Pos {
-    if downtown(a.x, a.z) && (a.x % 80. == 0. || a.z % 80. == 0.) {
-        // Turn back at the downtown edge rather than projecting a grid
-        // extension into fields, or jumping to a remote unrelated road.
-        for (x, z) in [(dx, dz), (-dx, dz), (dx, -dz), (-dx, -dz)] {
-            if downtown(a.x + x, a.z + z) {
-                let dest = street(a.x + x, a.z + z);
-                if !solid(dest) && crate::world::road_distance(dest.x, dest.z) < 1. {
-                    return dest;
-                }
-            }
-        }
-    }
+// Signed metres along the survey, independent of the compass heading.
+fn leg(a: Pos, metres: f32) -> Pos {
     let at = closest_road(a);
-    let distance = dx.abs() + dz.abs();
-    let forward = if dx.abs() >= dz.abs() {
-        dx > 0.
-    } else {
-        dz > 0.
-    };
+    let distance = metres.abs();
+    let forward = metres > 0.;
     // A short spur may not fit a full fare. Use its farthest clear end
     // rather than completing a contract at its pickup location.
     at.advance(distance, forward)
@@ -141,31 +121,14 @@ fn leg(a: Pos, dx: f32, dz: f32) -> Pos {
         .unwrap_or_else(|| at.ground())
 }
 fn curb(p: Pos) -> Pos {
-    if !downtown(p.x, p.z) {
-        let at = closest_road(p);
-        let a = at.ground();
-        return [3., -3.]
-            .into_iter()
-            .map(|side| support(a, at.heading(), side, 0.))
-            .find(|&b| !solid(b) && near(p, b, 8.))
-            .unwrap_or(a);
-    }
-    let j = junction(p);
-    if (p.x - j.x).abs() < (p.z - j.z).abs() {
-        let x = if downtown(j.x + 3., p.z) {
-            j.x + 3.
-        } else {
-            j.x - 3.
-        };
-        street(x, p.z)
-    } else {
-        let z = if downtown(p.x, j.z + 3.) {
-            j.z + 3.
-        } else {
-            j.z - 3.
-        };
-        street(p.x, z)
-    }
+    let at = closest_road(p);
+    let a = at.ground();
+    [3., -3.]
+        .into_iter()
+        .map(|side| support(a, at.heading(), side, 0.))
+        .filter(|&b| !solid(b))
+        .min_by(|a, b| p.dist(*a).total_cmp(&p.dist(*b)))
+        .unwrap_or(a)
 }
 fn nearest(g: &Game, i: usize) -> Option<usize> {
     let p = g.players[i].pos;
@@ -463,8 +426,8 @@ fn cycle(g: &mut Game, i: usize) {
         "Rail mail" => Some(street((p.pos.x / 480.).round().clamp(-10., 10.) * 480., 8.)),
         "Lantern Drive" => Some(lantern(0)),
         "Crew" | "Duel" | "Boost" => None,
-        "Pixel Pop" => Some(leg(junction(p.pos), 10., 0.)),
-        _ => Some(junction(p.pos)),
+        "Pixel Pop" => Some(leg(p.pos, 10.)),
+        _ => Some(closest_road(p.pos).ground()),
     };
     p.say(g.tick, format!("{} • J next • X cancel", p.job));
 }
@@ -540,7 +503,7 @@ fn checkpoint(g: &mut Game, i: usize) {
                 stage(p, &format!("Lantern #{next}"), lantern(next), t)
             }
         }
-        "Relay" => stage(p, "Exchange", leg(a, 0., 80. * dir), t),
+        "Relay" => stage(p, "Exchange", leg(a, 80. * dir), t),
         "Exchange" => {
             let partner = g
                 .players
@@ -551,7 +514,7 @@ fn checkpoint(g: &mut Game, i: usize) {
                 })
                 .map(|(s, _)| s);
             if let Some(s) = partner {
-                let finish = leg(a, 80. * dir, 0.);
+                let finish = leg(a, 80. * dir);
                 // Transfer, don't clone, the last leg. The original runner can escort.
                 let runner = &mut g.players[i];
                 runner.goal = None;
@@ -565,7 +528,7 @@ fn checkpoint(g: &mut Game, i: usize) {
             }
         }
         "Anchor" => pay(g, i, 360),
-        "Ice run" => stage(p, "Cold drop", leg(a, 80. * dir, 0.), t),
+        "Ice run" => stage(p, "Cold drop", leg(a, 80. * dir), t),
         "Rail mail" => {
             let step = if a.x.abs() >= 4800. {
                 -a.x.signum()
@@ -574,10 +537,10 @@ fn checkpoint(g: &mut Game, i: usize) {
             };
             stage(p, "Express", street(a.x + 480. * step, a.z), t)
         }
-        "Taxi" => stage(p, "Fare", leg(a, 160. * dir, 80.), t),
-        "Circuit" => stage(p, "Gate 1", leg(a, 160. * dir, 0.), t),
-        "Gate 1" => stage(p, "Gate 2", leg(a, 0., 80.), t),
-        "Gate 2" => stage(p, "Finish", leg(a, -160. * dir, 0.), t),
+        "Taxi" => stage(p, "Fare", leg(a, 240. * dir), t),
+        "Circuit" => stage(p, "Gate 1", leg(a, 160. * dir), t),
+        "Gate 1" => stage(p, "Gate 2", leg(a, 80.), t),
+        "Gate 2" => stage(p, "Finish", leg(a, -160. * dir), t),
         "Cold drop" => pay(g, i, if elapsed < 25 { 145 } else { 100 }),
         "Express" => pay(g, i, 315),
         "Fare" => pay(g, i, 180 + 2 * (45 - elapsed as i32)),
@@ -678,8 +641,8 @@ fn action(g: &mut Game, i: usize) {
         let p = &mut g.players[i];
         p.cooldown = t + 15;
         return match p.job.as_str() {
-            "Pixel Pop" => stage(p, "Pop 2", leg(a, -10., 24.), t),
-            "Pop 2" => stage(p, "Pop 3", leg(a, 0., 28.), t),
+            "Pixel Pop" => stage(p, "Pop 2", leg(a, 34.), t),
+            "Pop 2" => stage(p, "Pop 3", leg(a, 28.), t),
             _ => pay(g, i, 120),
         };
     }
@@ -690,10 +653,10 @@ fn action(g: &mut Game, i: usize) {
         if p.car.is_none_or(|n| p.owned.contains(&n)) {
             return g.players[i].say(t, "Find a non-owned ride • E then F");
         }
-        let a = junction(p.pos);
+        let a = p.pos;
         let p = &mut g.players[i];
         p.job_start = t;
-        stage(p, "Getaway", leg(a, 160., -80.), t);
+        stage(p, "Getaway", leg(a, 240.), t);
         wanted(g, i, 3);
         return;
     }
@@ -1000,13 +963,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     } else {
         pilot_gate(&p.job)
     };
-    let road_heading = |a: Pos| {
-        if downtown(a.x, a.z) {
-            0.
-        } else {
-            closest_road(a).heading()
-        }
-    };
+    let road_heading = |a: Pos| closest_road(a).heading();
     let heading = pilot.map_or_else(
         || {
             if matches!(p.job.as_str(), "Rail mail" | "Express") {
@@ -1135,23 +1092,12 @@ mod tests {
         let mut checked = 0;
         for (name, route) in crate::world::road_routes() {
             for start in [route[0], route[route.len() / 2], route[route.len() - 1]] {
-                if downtown(start.x, start.z) {
-                    continue;
-                }
                 checked += 1;
-                let a = junction(start);
+                let a = closest_road(start).ground();
                 assert!(a.dist(start) < 4., "{name}: {a:?}");
                 assert!(a.dist(curb(a)) < 4.);
-                for (dx, dz) in [
-                    (80., 0.),
-                    (-80., 0.),
-                    (160., 80.),
-                    (0., 80.),
-                    (-160., 0.),
-                    (160., -80.),
-                    (10., 0.),
-                ] {
-                    let b = leg(a, dx, dz);
+                for metres in [80., -80., 240., -160., 160., 10.] {
+                    let b = leg(a, metres);
                     assert!(b.dist(a) > 7. && !solid(b), "{name}: {a:?} -> {b:?}");
                     assert!(
                         crate::world::road_routes()
@@ -1190,14 +1136,34 @@ mod tests {
         assert_eq!(g.players[0].cash, 320);
     }
     #[test]
-    fn downtown_edge_does_not_extend_the_grid() {
-        for x in [-720., 720.] {
-            for z in [-160., 160.] {
-                let a = street(x, z);
-                let b = leg(a, x.signum() * 160., z.signum() * 80.);
-                assert!(downtown(b.x, b.z));
-                assert!(a.dist(b) > 100.);
-            }
+    fn town_pickups_and_drops_use_survey_samples() {
+        for (x, z) in [
+            (-720., -160.),
+            (-720., 160.),
+            (720., -160.),
+            (720., 160.),
+            (157., 39.),
+            (-252., -71.),
+            (-406., 70.),
+            (226., -118.),
+        ] {
+            let mut g = game();
+            g.players[0].pos = street(x, z);
+            act(&mut g, 0, 'j');
+            let pickup = g.players[0].goal.unwrap();
+            let nearest = crate::world::road_routes()
+                .flat_map(|(_, r)| r)
+                .map(|q| q.dist(g.players[0].pos))
+                .fold(f32::INFINITY, f32::min);
+            assert!((pickup.dist(g.players[0].pos) - nearest).abs() < 0.01);
+            g.players[0].pos = pickup;
+            act(&mut g, 0, 'f');
+            let drop = g.players[0].goal.unwrap();
+            assert!(pickup.dist(drop) > 16. && !solid(drop));
+            assert!(
+                crate::world::road_routes()
+                    .any(|(_, points)| points.iter().any(|q| q.dist(drop) < 0.01))
+            );
         }
     }
     #[test]

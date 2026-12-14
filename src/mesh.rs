@@ -18,9 +18,7 @@ pub fn emit(
     if b.shape == Shape::Box {
         return false;
     }
-    static CACHE: [OnceLock<Mesh>; Shape::Roof as usize + 1] =
-        [const { OnceLock::new() }; Shape::Roof as usize + 1];
-    let mesh = CACHE[b.shape as usize].get_or_init(|| build(b.shape));
+    let mesh = cached(b.shape);
     let tint = Color::Rgb((b.color >> 16) as u8, (b.color >> 8) as u8, b.color as u8)
         .rgb()
         .unwrap();
@@ -32,6 +30,11 @@ pub fn emit(
         &Instance::new(crate::render::pose::transform(b)).tinted(tint),
     );
     true
+}
+fn cached(shape: Shape) -> &'static Mesh {
+    static CACHE: [OnceLock<Mesh>; Shape::DistantLimb as usize + 1] =
+        [const { OnceLock::new() }; Shape::DistantLimb as usize + 1];
+    CACHE[shape as usize].get_or_init(|| build(shape))
 }
 fn face(m: &mut Mesh, p: [Vec3; 3], light: u8) {
     let c = Color::Rgb(light, light, light).rgb().unwrap();
@@ -80,6 +83,48 @@ fn cut(profile: &[(f64, f64, f64, f64, f64)]) -> Mesh {
             .collect(),
     )
 }
+// Elliptical cross sections in model space: elevation, half width, back and
+// front coordinates. BMUX faces -Z. Offsetting sections shapes the instep,
+// calves and shoulders without moving the part's pivot.
+fn contour(profile: &[(f64, f64, f64, f64)]) -> Mesh {
+    loft(
+        profile
+            .iter()
+            .map(|&(y, x, back, front)| {
+                (0..8)
+                    .map(|i| {
+                        let (s, c) = (TAU * i as f64 / 8.).sin_cos();
+                        Vec3::new(x * s, y, (c * (front - back) - front - back) * 0.5)
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+// The fringe clears the brow, slopes past the temples, and drops to the nape.
+fn hair() -> Mesh {
+    loft(
+        [(0.46, -0.5), (0.5, 0.16), (0.38, 0.39), (0.19, 0.5)]
+            .into_iter()
+            .enumerate()
+            .map(|(row, (r, h))| {
+                (0..12)
+                    .map(|i| {
+                        let (s, c) = (TAU * i as f64 / 12.).sin_cos();
+                        let y = if row == 0 {
+                            h + 0.29 * (1. - c) + s * 0.07
+                        } else {
+                            h
+                        };
+                        let sweep = if row >= 2 { 0.085 } else { 0. };
+                        Vec3::new(s * r + sweep, y, c * r)
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
 fn build(shape: Shape) -> Mesh {
     use Shape::*;
     let round = |n: usize, profile: &[(f64, f64)]| {
@@ -105,6 +150,102 @@ fn build(shape: Shape) -> Mesh {
     };
     match shape {
         Box => unreachable!(),
+        Jacket => contour(&[
+            (-0.5, 0.42, -0.43, 0.43),
+            (-0.4, 0.46, -0.48, 0.46),
+            (-0.18, 0.405, -0.41, 0.44),
+            (0.22, 0.48, -0.46, 0.5),
+            (0.38, 0.5, -0.43, 0.38),
+            (0.5, 0.24, -0.27, 0.25),
+        ]),
+        Coat => contour(&[
+            (-0.5, 0.5, -0.5, 0.49),
+            (-0.17, 0.44, -0.45, 0.45),
+            (0.03, 0.38, -0.4, 0.41),
+            (0.31, 0.45, -0.46, 0.5),
+            (0.42, 0.48, -0.42, 0.4),
+            (0.5, 0.22, -0.21, 0.24),
+        ]),
+        Trousers => contour(&[
+            (-0.5, 0.32, -0.32, 0.29),
+            (-0.22, 0.49, -0.5, 0.43),
+            (0.18, 0.5, -0.48, 0.5),
+            (0.5, 0.44, -0.39, 0.44),
+        ]),
+        Thigh => contour(&[
+            (-0.5, 0.32, -0.28, 0.34),
+            (-0.31, 0.37, -0.31, 0.37),
+            (0.18, 0.5, -0.46, 0.5),
+            (0.41, 0.49, -0.5, 0.44),
+            (0.5, 0.36, -0.36, 0.35),
+        ]),
+        Shin => contour(&[
+            (-0.5, 0.39, -0.35, 0.38),
+            (-0.36, 0.35, -0.34, 0.33),
+            (0.14, 0.5, -0.5, 0.4),
+            (0.39, 0.44, -0.39, 0.48),
+            (0.5, 0.36, -0.31, 0.41),
+        ]),
+        Sleeve => contour(&[
+            (-0.5, 0.36, -0.36, 0.33),
+            (-0.34, 0.4, -0.41, 0.41),
+            (0.14, 0.5, -0.48, 0.5),
+            (0.36, 0.48, -0.5, 0.47),
+            (0.5, 0.27, -0.27, 0.25),
+        ]),
+        Forearm => contour(&[
+            (-0.5, 0.31, -0.29, 0.33),
+            (-0.33, 0.32, -0.31, 0.36),
+            (0.19, 0.5, -0.43, 0.5),
+            (0.4, 0.48, -0.5, 0.44),
+            (0.5, 0.38, -0.39, 0.34),
+        ]),
+        Knuckle => round(
+            8,
+            &[
+                (-0.5, 0.19),
+                (-0.28, 0.43),
+                (0., 0.5),
+                (0.28, 0.43),
+                (0.5, 0.19),
+            ],
+        ),
+        Hand => contour(&[
+            (-0.5, 0.24, -0.33, 0.16),
+            (-0.29, 0.44, -0.5, 0.33),
+            (0.04, 0.5, -0.47, 0.5),
+            (0.38, 0.39, -0.33, 0.36),
+            (0.5, 0.36, -0.3, 0.29),
+        ]),
+        Sneaker => contour(&[
+            (-0.5, 0.48, -0.49, 0.49),
+            (-0.25, 0.5, -0.5, 0.5),
+            (-0.08, 0.48, -0.49, 0.41),
+            (0.27, 0.44, -0.48, 0.08),
+            (0.5, 0.38, -0.46, -0.02),
+        ]),
+        Sole => contour(&[
+            (-0.5, 0.45, -0.48, 0.46),
+            (-0.12, 0.5, -0.5, 0.5),
+            (0.5, 0.49, -0.49, 0.49),
+        ]),
+        Face => cut(&[
+            (-0.5, 0.23, 0.04, -0.43, 0.103),
+            (-0.33, 0.405, 0.32, -0.47, 0.18),
+            (-0.02, 0.49, 0.49, -0.5, 0.21),
+            (0.24, 0.5, 0.5, -0.47, 0.23),
+            (0.46, 0.33, 0.34, -0.29, 0.17),
+            (0.5, 0.17, 0.18, -0.14, 0.09),
+        ]),
+        Hair => hair(),
+        Satchel => cut(&[
+            (-0.5, 0.39, 0.38, -0.38, 0.18),
+            (-0.38, 0.5, 0.5, -0.5, 0.2),
+            (0.21, 0.48, 0.43, -0.5, 0.2),
+            (0.42, 0.38, 0.27, -0.45, 0.18),
+            (0.5, 0.24, 0.13, -0.34, 0.13),
+        ]),
+        DistantLimb => round(6, &[(-0.5, 0.33), (0.28, 0.5), (0.5, 0.38)]),
         Bevel => cut(&[(-0.5, 0.5, 0.5, -0.5, 0.13), (0.5, 0.5, 0.5, -0.5, 0.13)]),
         Chassis => cut(&[
             (-0.5, 0.45, 0.47, -0.47, 0.06),
@@ -177,10 +318,73 @@ fn build(shape: Shape) -> Mesh {
 mod tests {
     use super::*;
     #[test]
+    fn person_bounds_through_stride() {
+        use crate::{model::Pos, people::person};
+        let mut parts = Vec::new();
+        for id in [0, 1, 2, 3, 4, 5, 6, 7, 1_000_000, 1_000_001] {
+            for near in [false, true] {
+                for frame in 0..=32 {
+                    parts.clear();
+                    person(
+                        &mut parts,
+                        Pos::default(),
+                        0.8,
+                        id,
+                        frame as f32 * std::f32::consts::TAU / 32.,
+                        frame != 0,
+                        near,
+                    );
+                    let mut bottom = f32::INFINITY;
+                    let mut top = 0_f32;
+                    for b in &parts {
+                        assert_ne!(b.shape, Shape::Box);
+                        // Yaw doesn't affect height; negate the mesh's BMUX Z.
+                        let (s, c) = b.pitch.sin_cos();
+                        for vertex in cached(b.shape).vertices() {
+                            let p = vertex.position;
+                            let y = b.pos.y + c * b.size.y * p.y as f32 - s * b.size.z * p.z as f32;
+                            assert!(y.is_finite());
+                            bottom = bottom.min(y);
+                            top = top.max(y);
+                        }
+                    }
+                    assert!(bottom.abs() < 0.0001, "{id} {frame} {near}: {bottom}");
+                    assert!((1.63..1.92).contains(&top), "{id} {frame}: {top}");
+                }
+            }
+        }
+    }
+    #[test]
     fn mesh_bounds() {
         use Shape::*;
         for shape in [
-            Bevel, Drum, Spire, Dome, Hip, Vault, Crown, Palm, Column, Chassis, Glass, Roof,
+            Bevel,
+            Drum,
+            Spire,
+            Dome,
+            Hip,
+            Vault,
+            Crown,
+            Palm,
+            Column,
+            Chassis,
+            Glass,
+            Roof,
+            Jacket,
+            Coat,
+            Trousers,
+            Thigh,
+            Shin,
+            Sleeve,
+            Forearm,
+            Knuckle,
+            Hand,
+            Sneaker,
+            Sole,
+            Face,
+            Hair,
+            Satchel,
+            DistantLimb,
         ] {
             let m = build(shape);
             assert!(m.triangles().len() > 12);

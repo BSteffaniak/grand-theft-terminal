@@ -48,6 +48,11 @@ impl Pos {
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Player {
+    // One turn per stride; quantised for stable network/replay poses.
+    #[serde(default)]
+    pub stride: u16,
+    #[serde(default)]
+    pub moving: bool,
     pub pos: Pos,
     pub yaw: f32,
     pub cash: i32,
@@ -129,6 +134,21 @@ pub enum Shape {
     Chassis,
     Glass,
     Roof,
+    Jacket,
+    Coat,
+    Trousers,
+    Thigh,
+    Shin,
+    Sleeve,
+    Forearm,
+    Knuckle,
+    Hand,
+    Sneaker,
+    Sole,
+    Face,
+    Hair,
+    Satchel,
+    DistantLimb,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Block {

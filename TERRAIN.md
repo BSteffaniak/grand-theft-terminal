@@ -2,7 +2,7 @@
 
 Coordinates are metres, Y up. The surveys in `data/terrain-*.in` are Rust array expressions compiled into the binary. There is no random terrain pass or startup file dependency. Edit a row, rebuild and run `cargo test --offline world -- --nocapture` and `cargo test --offline journey`.
 
-Grid streets end at X ±720 m and Z ±160 m. `terrain-routes.in` and `terrain-country.in` form a connected network of 38 routes (107.13 km). The road index measures distance to finite segments, not imaginary extensions. `terrain-mountains.in` and `terrain-scarps.in` describe the high country. The 40 m terrain sample spans −91 to 704 m; roads use lower passes (maximum sampled centreline grade 6.96%). Buildings outside the core turn toward the road and blend into level foundations.
+`terrain-town.in`, `terrain-suburbs.in`, `terrain-routes.in`, `terrain-country.in` and Lantern Drive form one connected network of 112 routes (154.6 km). The 80 m cells index nearby objects; they do not generate roads. The road index measures distance to finite segments, not imaginary extensions. `terrain-mountains.in` and `terrain-scarps.in` describe the high country. The 40 m terrain sample spans −91 to 704 m; roads use lower passes (maximum sampled centreline grade 6.96%). Except for fixed historical addresses, buildings turn toward the road and blend into level foundations.
 
 ## Roadside cliff stops
 

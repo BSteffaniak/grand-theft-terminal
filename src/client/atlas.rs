@@ -204,50 +204,12 @@ impl Plate {
         let z1 = -(top * 2 * scale) as f32;
         let x1 = x0 + w as f32 * s;
         let z0 = z1 - h as f32 * s * 2.;
-        if scale <= 5 {
-            // Sample the same grove candidates as world::street, then check
-            // collision so a cleared verge is never labelled as a tree.
-            for i in ((x0 / 80.).floor() as i32).max(-62)..=((x1 / 80.).floor() as i32).min(61) {
-                for j in ((z0 / 80.).floor() as i32).max(-50)..=((z1 / 80.).floor() as i32).min(49)
-                {
-                    let (x, z) = (i as f32 * 80., j as f32 * 80.);
-                    if world::downtown(x + 40., z + 40.) {
-                        continue;
-                    }
-                    let seed =
-                        (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x7f4a7c15);
-                    for k in 0..3 {
-                        let bits = seed.rotate_left(10 * k);
-                        let u = x + 18. + (bits % 44) as f32;
-                        let v = z + 18. + ((bits >> 8) % 44) as f32;
-                        if v.abs() < 22.
-                            || (v + 960.).abs() < 21.
-                            || (u + 480.).abs() < 20.
-                            || world::road_distance(u, v) <= 14.
-                        {
-                            continue;
-                        }
-                        let q = Pos::new(u, world::height(u, v) + 1., v);
-                        if world::solid(q) && world::purpose(q).is_none() {
-                            let at = plate.xy(q);
-                            if let Some(t) = plate.at(at) {
-                                t.ink = Ink {
-                                    ch: '♠',
-                                    fg: Rgb(113, 184, 114),
-                                    bg: Rgb(26, 76, 62),
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if scale <= 20 {
             world::buildings(
-                x0 - 15.,
-                z0 - 15.,
-                x1 + 15.,
-                z1 + 15.,
+                x0 - 48.,
+                z0 - 48.,
+                x1 + 48.,
+                z1 + 48.,
                 |p, floors, purpose| {
                     let (x, y) = plate.xy(p);
                     let tone = if floors >= 7 {
@@ -255,13 +217,13 @@ impl Plate {
                     } else {
                         Rgb(148, 107, 95)
                     };
-                    let Some((center, yaw)) = world::building_pose(p) else {
+                    let Some((center, yaw, sx, sz)) = world::building_pose(p) else {
                         return;
                     };
-                    // 15 m half-diagonal. Inverse-project cell centres, not
-                    // the axis-aligned bounds of the rotated house.
-                    let rx = (15. / s).ceil() as i32;
-                    let ry = (7.5 / s).ceil() as i32;
+                    let (half_x, half_z) = (12. * sx, 9. * sz);
+                    let (sin, cos) = yaw.sin_cos();
+                    let rx = ((half_x * cos.abs() + half_z * sin.abs()) / s).ceil() as i32;
+                    let ry = ((half_x * sin.abs() + half_z * cos.abs()) / (2. * s)).ceil() as i32;
                     for j in -ry..=ry {
                         for i in -rx..=rx {
                             let offset = Pos::new(
@@ -270,7 +232,9 @@ impl Plate {
                                 -(top + y + j) as f32 * 2. * s - center.z,
                             )
                             .unrotated(yaw, 0., 0.);
-                            if (i != 0 || j != 0) && (offset.x.abs() > 12. || offset.z.abs() > 9.) {
+                            if (i != 0 || j != 0)
+                                && (offset.x.abs() > half_x || offset.z.abs() > half_z)
+                            {
                                 continue;
                             }
                             if let Some(t) = plate.at((x + i, y + j)) {
@@ -287,37 +251,21 @@ impl Plate {
                             at: (x, y),
                             text: purpose,
                             color: ROOF,
-                            rank: 2,
+                            rank: 3,
                         });
                     }
                 },
             );
         }
-        // Only the downtown grid survives. Query the actual centreline before
-        // plotting it, so removed streets never cross a park or the countryside.
-        if scale <= 20 {
-            for y in 0..h {
-                for x in 0..w {
-                    let (wx, wz) = ((left + x) * scale, -(top + y) * 2 * scale);
-                    let (a, b) = (wx as f32, wz as f32);
-                    if (wx % 80 != 0 && wz % 80 != 0)
-                        || !world::downtown(a, b)
-                        || world::road_distance(a, b) > 0.5
-                    {
-                        continue;
-                    }
-                    let t = plate.at((x, y)).unwrap();
-                    t.links = match (wx % 80 == 0, wz % 80 == 0) {
-                        (true, true) => 15,
-                        (true, false) => 5,
-                        _ => 10,
-                    };
-                    t.ink = Ink {
-                        ch: LINES[t.links as usize],
-                        fg: Rgb(151, 169, 178),
-                        bg: Rgb(50, 62, 72),
-                    };
-                }
+        for &(name, x, z) in world::neighborhood_centers() {
+            let at = plate.xy(Pos::new(x, 0., z));
+            if plate.at(at).is_some() {
+                plate.labels.push(Label {
+                    at,
+                    text: name,
+                    color: PAPER,
+                    rank: 0,
+                });
             }
         }
         // Only project chunks whose bounds overlap this plate. The short
@@ -356,7 +304,7 @@ impl Plate {
                     at,
                     text: name,
                     color: ROAD,
-                    rank: 1,
+                    rank: 2,
                 });
             }
         }
@@ -406,7 +354,7 @@ impl Plate {
                     at,
                     text: name,
                     color,
-                    rank: 0,
+                    rank: 1,
                 });
             }
         }
@@ -534,7 +482,13 @@ pub(super) fn draw(
                     (x - n / 2, y + 1),
                     (x + 2, y),
                     (x - n - 1, y),
-                ] {
+                ]
+                .into_iter()
+                .chain((2..=if l.rank == 0 { 5 } else { 2 }).flat_map(|d| {
+                    [y - d, y + d]
+                        .into_iter()
+                        .flat_map(move |row| [(x - n / 2, row), (x - n, row), (x, row)])
+                })) {
                     let end = start + n;
                     if start < 1
                         || end >= w
@@ -626,7 +580,8 @@ mod tests {
         let mut found = None;
         world::buildings(-2000., -1600., 2000., 1600., |p, _, _| {
             if found.is_none()
-                && let Some((center, yaw)) = world::building_pose(p)
+                && let Some((center, yaw, sx, sz)) = world::building_pose(p)
+                && (sx - sz).abs() > 0.1
                 && yaw.sin().abs() > 0.65
                 && yaw.cos().abs() > 0.3
             {
@@ -665,7 +620,9 @@ mod tests {
         let f = Floor::at(center).unwrap();
         let exit = navigation(&g, 0, Some(f), false).unwrap().1.unwrap();
         let d = Pos::new(exit.x - center.x, 0., exit.z - center.z).unrotated(yaw, 0., 0.);
-        assert!(d.x.abs() < 0.001 && (d.z + 12.).abs() < 0.001);
+        assert!(d.x.abs() < 0.001 && (d.z + 12. * f.sz).abs() < 0.001);
+        let local = f.local(f.point(9., -4.));
+        assert!((local.x - 9.).abs() < 0.001 && (local.z + 4.).abs() < 0.001);
         let text = capture(&g, Rect::new(0, 0, 81, 28), 0);
         assert!(
             text.contains(&format!("{} up", DIR[compass(yaw)])),
@@ -683,12 +640,12 @@ mod tests {
         for j in -4..=4 {
             for i in -8..=8 {
                 let q = Pos::new(((x + i) * 2) as f32, center.y, (-(y + j) * 4) as f32);
-                let inside = world::building_pose(q).is_some_and(|(c, _)| c == center);
+                let inside = world::building_pose(q).is_some_and(|(c, ..)| c == center);
                 let delta = Pos::new(q.x - center.x, 0., q.z - center.z);
-                if delta.dist(Pos::default()) > 15. {
+                if delta.dist(Pos::default()) > (12. * f.sx).hypot(9. * f.sz) {
                     continue;
                 }
-                different |= inside != (delta.x.abs() <= 12. && delta.z.abs() <= 9.);
+                different |= inside != (delta.x.abs() <= 12. * f.sx && delta.z.abs() <= 9. * f.sz);
                 let at = plate.xy(q);
                 assert_eq!(plate.at(at).unwrap().ink.fg == ROOF, inside, "{q:?}");
             }
@@ -760,7 +717,19 @@ mod tests {
         }
     }
     #[test]
-    fn road_links_follow_the_survey_not_an_infinite_grid() {
+    fn neighborhoods_are_indexed_and_projected() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = Pos::default();
+        let text = capture(&g, Rect::new(0, 0, 144, 56), 4);
+        let plate = Plate::new(-72, -28, 144, 56, 40);
+        for &(name, x, z) in world::neighborhood_centers() {
+            let at = plate.xy(Pos::new(x, 0., z));
+            assert!(plate.labels.iter().any(|l| l.text == name && l.at == at));
+            assert!(text.contains(name), "{name}");
+        }
+    }
+    #[test]
+    fn road_links_follow_only_the_survey() {
         let mut plate = Plate::new(-100, -80, 200, 160, 10);
         for (_, route) in world::road_routes() {
             for &p in route {
@@ -777,8 +746,11 @@ mod tests {
                     (-(y + plate.top) * 2 * plate.scale) as f32,
                 );
                 let t = plate.at((x, y)).unwrap();
-                if !world::downtown(wx, wz) && t.links != 0 {
-                    assert!(t.fixed, "fabricated grid at {wx},{wz}");
+                if t.links != 0 {
+                    assert!(
+                        world::road_distance(wx, wz) <= 2.5 * plate.scale as f32,
+                        "unsurveyed road at {wx},{wz}"
+                    );
                 }
             }
         }

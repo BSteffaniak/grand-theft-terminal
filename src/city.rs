@@ -1,13 +1,15 @@
 //! Street simulation. Car indices are save/seat handles; never compact the fleet.
 mod commute;
 mod drive;
+mod drive_streets;
 use crate::{
     env,
     model::{Block, Car, Game, Input, Pos},
     world,
 };
 pub use commute::passengers;
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use drive_streets::streets;
+use std::f32::consts::{PI, TAU};
 
 const DT: f32 = 1. / 30.;
 const PAINT: [u32; 8] = [
@@ -16,44 +18,8 @@ const PAINT: [u32; 8] = [
 fn ground(x: f32, z: f32) -> Pos {
     Pos::new(x, world::height(x, z), z)
 }
-fn grid(x: f32) -> f32 {
-    (x / 80.).round() * 80.
-}
-
 pub fn cars() -> Vec<Car> {
-    let mut fleet = Vec::new();
-    let mut put = |x, z, yaw, traffic| {
-        fleet.push(Car {
-            pos: ground(x, z),
-            yaw,
-            speed: if traffic { 7. } else { 0. },
-            traffic,
-            color: PAINT[fleet.len() * 3 % 8],
-            ..Default::default()
-        })
-    };
-    for n in [16., 32., 48., 64.] {
-        put(n, 6., -FRAC_PI_2, false);
-        put(6., n, 0., false);
-    }
-    // Keep the starter cars and downtown taxis on the surviving streets.
-    for i in -1..=1 {
-        let x = i as f32 * 480.;
-        put(x - 26., -6., FRAC_PI_2, false);
-        put(x - 6., 38., PI, false);
-        let x = if i == -1 { x + 160. } else { x };
-        put(x + 2., 102., 0., true);
-        put(x + 78., 135., PI, true);
-        put(x - 36., -82., FRAC_PI_2, true);
-    }
-    for (x, z, yaw) in [
-        (42., 158., FRAC_PI_2),
-        (57., 82., -FRAC_PI_2),
-        (-2., 100., PI),
-        (2., -107., 0.),
-    ] {
-        put(x, z, yaw, true);
-    }
+    let mut fleet = Vec::with_capacity(141);
     drive::seed_routes(&mut fleet);
     for (i, c) in fleet.iter_mut().enumerate() {
         drive::settle(c, i);
@@ -66,14 +32,6 @@ enum Light {
     Green,
     Amber,
     Red,
-}
-fn light(t: u64, x: f32, z: f32, along_z: bool) -> Light {
-    let shift = ((x / 80.) as i32 * 79 + (z / 80.) as i32 * 137).rem_euclid(600) as u64;
-    match (t % 600 + shift + if along_z { 0 } else { 300 }) % 600 {
-        0..=233 => Light::Green,
-        234..=269 => Light::Amber,
-        _ => Light::Red,
-    }
 }
 fn approach(v: f32, target: f32, step: f32) -> f32 {
     v + (target - v).clamp(-step, step)
@@ -109,45 +67,6 @@ pub fn tick(g: &mut Game, inputs: &[Input]) {
     drive::step(g, inputs, &trains);
 }
 
-fn signals(out: &mut Vec<Block>, t: u64, x: f32, z: f32) {
-    if !world::downtown(x, z) || !world::grid_junction(x, z) {
-        return;
-    }
-    for (dx, dz) in [(1., 1.), (-1., -1.), (1., -1.), (-1., 1.)] {
-        let p = ground(x + dx * 6.45, z + dz * 6.45);
-        let along_z = dx != dz;
-        let color = match light(t, x, z, along_z) {
-            Light::Green => 0x42ff87,
-            Light::Amber => 0xffbd27,
-            Light::Red => 0xff2924,
-        };
-        out.push(Block::new(
-            Pos::new(p.x, p.y + 1.6, p.z),
-            0.12,
-            3.2,
-            0.12,
-            0x39404b,
-        ));
-        out.push(Block::new(
-            Pos::new(p.x, p.y + 3.35, p.z),
-            0.5,
-            0.84,
-            0.5,
-            0x252937,
-        ));
-        let (lx, lz) = if along_z { (0., dz) } else { (dx, 0.) };
-        out.push(Block::new(
-            Pos::new(p.x + lx * 0.26, p.y + 3.35, p.z + lz * 0.26),
-            0.33,
-            0.37,
-            0.33,
-            color,
-        ));
-    }
-}
-
-// A home block and slot are the permanent citizen ID. The clock alone recovers
-// the trip after a save, or for any number of observers. Indoor time is omitted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Walker {
     x: f32,
@@ -175,143 +94,62 @@ fn trip(path: &[(f32, f32)], mut meters: f32) -> Option<Walker> {
     }
     None
 }
-fn resident(i: i32, j: i32, id: u32, t: u64) -> Option<Walker> {
+// The opening bakery queue is tied to the shop doorway and the delivery clock.
+fn bakery(id: u32, t: u64) -> Option<Walker> {
+    if id == 0 {
+        return None;
+    }
     let now = env::minutes(t) as f32 + (t % 450) as f32 / 450.;
-    // The clerk and express courier belong only to the rail roster.
-    if i == 0 && j == 0 && id < 8 {
-        if id == 0 {
-            return None;
-        }
-        let start = 350. + id as f32 * 0.36;
-        let leave = 350. + commute::sale(id as u64) as f32 / 450.;
-        let end = 17.5 - id as f32;
-        let path = [(8., 8.), (24., 8.), (24., end)];
-        let length = 16. + end - 8.;
-        let progress = if now < leave {
-            ((now - start) * 19.).min(length)
-        } else {
-            length - (now - leave) * 19.
-        };
-        if progress == length {
-            return Some(Walker {
-                x: 24.,
-                z: end,
-                yaw: 0.,
-                walking: false,
-            });
-        }
-        let mut w = trip(&path, progress)?;
-        if now >= leave {
-            w.yaw += PI;
-        }
-        return Some(w);
-    }
-    let seed = ((i + 62) * 101 + j + 49) as u32;
-    let hash = (seed * 64 + id).wrapping_mul(0x9e3779b9);
-    let hash = hash ^ (hash >> 16);
-    let lane = 7.45 + (hash % 5) as f32 * 0.26;
-    let home = 16. + ((hash >> 8) % 48) as f32;
-    let dest = 15. + ((hash >> 16) % 50) as f32;
-    let station = j == 0 && i % 6 == 0 && id < 20;
-    // Local couriers have repeated rounds while commuters keep one daily shift.
-    let courier = id >= 40;
-    let start = if courier {
-        ((now + (hash % 24) as f32) / 24.).floor() * 24. - (hash % 24) as f32
-    } else if station {
-        345. + (id % 12) as f32 * 0.94
+    let start = 350. + id as f32 * 0.36;
+    let leave = 350. + commute::sale(id as u64) as f32 / 450.;
+    let end = 17.5 - id as f32;
+    let path = [(8., 8.), (24., 8.), (24., end)];
+    let length = 16. + end - 8.;
+    let progress = if now < leave {
+        ((now - start) * 19.).min(length)
     } else {
-        match id % 4 {
-            0 => 340. + (hash % 45) as f32,
-            1 => 390. + (hash % 175) as f32,
-            2 => 640. + (hash % 200) as f32,
-            _ => 925. + (hash % 190) as f32,
-        }
+        length - (now - leave) * 19.
     };
-    if courier {
-        // Decide once per round, not every frame: a shower cannot erase a trip in progress.
-        let elapsed = (env::minutes(t) - start.max(0.) as u32) as u64 * 450 + t % 450;
-        if !(330.0..1320.).contains(&start)
-            || (id.is_multiple_of(2)
-                && env::rain_at(t.saturating_sub(elapsed), i as f32 * 80., j as f32 * 80.))
-        {
-            return None;
-        }
+    if progress == length {
+        return Some(Walker {
+            x: 24.,
+            z: end,
+            yaw: 0.,
+            walking: false,
+        });
     }
-    let back = start
-        + if courier {
-            12.
-        } else if station {
-            600.
-        } else {
-            240. + (hash % 65) as f32
-        };
-    let speed = 18. + (hash % 7) as f32;
-    let path = [
-        (home, lane),
-        (lane, lane),
-        (lane, if station { lane } else { dest }),
-    ];
-    let distance = home - lane + if station { 0. } else { dest - lane };
-    let returning = now >= back;
-    let progress = if returning {
-        distance - (now - back) * speed
-    } else {
-        (now - start) * speed
-    };
     let mut w = trip(&path, progress)?;
-    if returning {
+    if now >= leave {
         w.yaw += PI;
-    }
-    if !station {
-        for _ in 0..(hash >> 24) % 4 {
-            (w.x, w.z) = (w.z, 80. - w.x);
-            w.yaw += FRAC_PI_2;
-        }
     }
     Some(w)
 }
+
+// The commuter renderer already culls at 90 metres; include carriage detail.
 fn pedestrian(out: &mut Vec<Block>, p: Pos, w: Walker, id: u32, t: u64, outside: bool) {
-    let coat = PAINT[id as usize % 8];
-    let mut part = |y: f32, width, height, depth, color| {
-        let mut b = Block::new(Pos::new(p.x, p.y + y, p.z), width, height, depth, color);
-        b.yaw = w.yaw;
-        out.push(b);
-    };
-    part(1.03, 0.53, 0.76, 0.36, coat);
-    part(
-        1.59,
-        0.34,
-        0.35,
-        0.34,
-        if id.is_multiple_of(2) {
-            0x945c44
-        } else {
-            0xd49c73
-        },
-    );
+    draw_person(out, p, w, id, t, outside, true);
+}
+fn draw_person(
+    out: &mut Vec<Block>,
+    p: Pos,
+    w: Walker,
+    id: u32,
+    t: u64,
+    outside: bool,
+    near: bool,
+) {
+    let phase = (t % 30) as f32 * TAU / 30. + (id % 31) as f32;
+    crate::people::person(out, p, w.yaw, id, phase, w.walking, near);
     if outside && env::rain_at(t, p.x, p.z) {
-        part(1.94, 1.12, 0.13, 1.12, coat);
-    }
-    let (s, k) = w.yaw.sin_cos();
-    let stride = if w.walking {
-        ((t % 30) as f32 * TAU / 30. + id as f32).sin() * 0.14
-    } else {
-        0.
-    };
-    for leg in [-1., 1.] {
-        let mut b = Block::new(
-            Pos::new(
-                p.x + leg * (k * 0.14 + s * stride),
-                p.y + 0.34,
-                p.z + leg * (k * stride - s * 0.14),
-            ),
-            0.19,
-            0.68,
-            0.24,
-            0x343448,
-        );
-        b.yaw = w.yaw;
-        out.push(b);
+        out.push(Block::part(
+            p,
+            Pos::new(0., 1.94, 0.),
+            Pos::new(1.12, 0.13, 1.12),
+            PAINT[id as usize % 8],
+            w.yaw,
+            0.,
+            0.,
+        ));
     }
 }
 
@@ -327,26 +165,14 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             drive::vehicle(out, c, id, d < 65.);
         }
     }
-    let cx = (eye.x / 80.).floor() as i32;
-    let cz = (eye.z / 80.).floor() as i32;
-    for i in cx - 2..=cx + 2 {
-        for j in cz - 2..=cz + 2 {
-            let x = i as f32 * 80.;
-            let z = j as f32 * 80.;
-            if (eye.x - x).hypot(eye.z - z) < 100. {
-                signals(out, g.tick, x, z);
-            }
-            // Only generate sidewalk trips for intact downtown blocks.
-            if !world::downtown(x + 40., z + 40.) || (eye.x - x - 40.).hypot(eye.z - z - 40.) > 145.
-            {
-                continue;
-            }
-            for id in 0..56 {
-                if let Some(w) = resident(i, j, id, g.tick) {
-                    let p = ground(x + w.x, z + w.z);
-                    if eye.dist(p) < 90. {
-                        pedestrian(out, p, w, id, g.tick, true);
-                    }
+    streets().render(eye, g.tick, out);
+    if eye.dist(ground(24., 18.)) < 110. {
+        for id in 1..8 {
+            if let Some(w) = bakery(id, g.tick) {
+                let p = ground(w.x, w.z);
+                let d = eye.dist(p);
+                if d < 90. {
+                    draw_person(out, p, w, 16 + id, g.tick, true, d < 38.);
                 }
             }
         }
@@ -439,7 +265,7 @@ mod tests {
     }
     #[test]
     fn bakery_queue_does_not_clone_the_clerk() {
-        assert!(resident(0, 0, 0, 2400).is_none());
-        assert!(!resident(0, 0, 1, 2400).unwrap().walking);
+        assert!(bakery(0, 2400).is_none());
+        assert!(!bakery(1, 2400).unwrap().walking);
     }
 }

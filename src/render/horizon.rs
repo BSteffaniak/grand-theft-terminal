@@ -92,7 +92,7 @@ fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
             let origin = (axis * 40 + 20) as f32;
             let reverse = side == 1 || side == 2;
             for i in -4..=4 {
-                let mut coords = marks(axis + if reverse { -i } else { i }, side.is_multiple_of(2));
+                let mut coords = marks(axis + if reverse { -i } else { i });
                 if reverse {
                     coords.reverse();
                 }
@@ -155,11 +155,7 @@ mod tests {
         assert_eq!(edge(&north), edge(&east));
         assert!(edge(&north).len() > 30);
         let tile = super::super::ground(0, 4);
-        for v in tile
-            .vertices()
-            .iter()
-            .take(marks(0, true).len() * marks(4, false).len())
-        {
+        for v in tile.vertices().iter().take(marks(0).len() * marks(4).len()) {
             if v.position.z == -200. {
                 assert!(north.vertices().iter().any(|w| w.position == v.position));
             }

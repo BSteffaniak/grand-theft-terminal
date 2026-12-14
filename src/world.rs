@@ -1,8 +1,10 @@
 //! Coordinates are metres; positions refer to feet. The same parcel recipe is
-//! evaluated for point contacts and for bounded render queries (no resident map).
+//! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
 mod view;
 pub use view::blocks;
+#[cfg(feature = "client")]
+pub(crate) use view::skyline;
 #[cfg(test)]
 mod tests;
 
@@ -61,13 +63,50 @@ pub use terrain::downtown;
 
 #[cfg(feature = "client")]
 pub use terrain::curve_offset;
-pub(crate) fn grid_junction(x: f32, z: f32) -> bool {
-    downtown(x, z)
+// Older districts follow the harbour and rail alignments; valley towns have
+// their own catchments. These anchors are shared by zoning and the atlas.
+pub fn neighborhood_centers() -> &'static [(&'static str, f32, f32)] {
+    &[
+        ("Chinatown", -260., 100.),
+        ("Old Town", 200., -130.),
+        ("Exchange", 410., 95.),
+        ("University", 730., 320.),
+        ("Docklands", -720., -130.),
+        ("Garden Belt", -925., 515.),
+    ]
+}
+pub fn neighborhood(p: Pos) -> &'static str {
+    let (x, z) = (p.x, p.z);
+    if p.y > 70. && x.hypot(z) > 1500. {
+        return "Hill Country";
+    }
+    for (&(name, u, v), (w, d, lean)) in neighborhood_centers().iter().zip([
+        (205., 115., 0.33),
+        (235., 128., -0.42),
+        (300., 200., 0.12),
+        (335., 265., 0.28),
+        (470., 280., -0.52),
+    ]) {
+        if ((x - u - lean * (z - v)) / w).powi(2) + ((z - v) / d).powi(2) < 1. {
+            return name;
+        }
+    }
+    if (x / 1770.).hypot(z / 1170.) < 1. {
+        if x.hypot(z) < 265. {
+            "Exchange"
+        } else {
+            "Garden Belt"
+        }
+    } else {
+        "Countryside"
+    }
 }
 pub use terrain::{drive_height, height, road_distance, road_routes, solid, surface};
 
 #[derive(Clone, Copy, Debug)]
 struct House {
+    sx: f32,
+    sz: f32,
     yaw: f32,
     c: Pos,
     floors: i32,
@@ -77,38 +116,27 @@ fn cell(a: f32) -> i32 {
     (a / 80.).floor() as i32
 }
 fn houses(i: i32, j: i32, mut visit: impl FnMut(House)) {
-    if !downtown(i as f32 * 80. + 40., j as f32 * 80. + 40.) {
-        for &h in settlement::lots(i, j) {
-            visit(h);
-        }
-        return;
-    }
-    for k in 0..4 {
-        if let Some(h) = house(i, j, k) {
-            visit(h);
-        }
+    for &h in settlement::lots(i, j) {
+        visit(h);
     }
 }
+// Historical addresses retained for the rail stops, tour and starting block.
 fn house(i: i32, j: i32, k: i32) -> Option<House> {
     if !(-62..62).contains(&i) || !(-50..50).contains(&j) {
         return None;
     }
     let x = i as f32 * 80. + if k & 1 == 0 { 24. } else { 56. };
     let z = j as f32 * 80. + if k < 2 { 27. } else { 53. };
-    if !(downtown(x, z) || k == 0 && i % 6 == 0 && (j == 0 || j == -12)) {
+    if !(k == 0 && i % 6 == 0 && (j == 0 || j == -12)
+        || (j == 0 && k == 0 && (-7..=8).contains(&i))
+        || (-1..=0).contains(&i) && (-1..=0).contains(&j))
+    {
         return None;
     }
     let d = zone(x, z);
     let mut seed = ((i + 62) * 400 + (j + 50) * 4 + k) as u32;
     seed = seed.wrapping_mul(0x9e3779b9);
     seed ^= seed >> 16;
-    if k != 0 && (seed.is_multiple_of(6) || ((d == 5 || d == 6) && !seed.is_multiple_of(3))) {
-        return None;
-    }
-    // Reserve the full foundation blend plus the road and shoulders.
-    if downtown(x, z) && (terrain::park(x, z) || terrain::curve_distance(x, z) < 30.) {
-        return None;
-    }
     let floors = if (i, j, k) == (0, 0, 0) {
         6
     } else {
@@ -120,6 +148,8 @@ fn house(i: i32, j: i32, k: i32) -> Option<House> {
         }
     };
     Some(House {
+        sx: 1.,
+        sz: 1.,
         yaw: 0.,
         c: Pos::new(x, terrain::grade(x, z), z),
         floors,
@@ -150,25 +180,16 @@ pub fn purpose(p: Pos) -> Option<&'static str> {
     Some(h.purpose(h.floor(p.y)))
 }
 #[cfg(feature = "client")]
-pub fn building_pose(p: Pos) -> Option<(Pos, f32)> {
+pub fn building_pose(p: Pos) -> Option<(Pos, f32, f32, f32)> {
     nearby(p)
         .filter(|h| h.contains(p, 0.))
-        .map(|h| (h.c, h.yaw))
+        .map(|h| (h.c, h.yaw, h.sx, h.sz))
 }
 fn nearby(p: Pos) -> Option<House> {
-    if !downtown(p.x, p.z) {
-        return settlement::close(p.x, p.z)
-            .iter()
-            .copied()
-            .find(|h| h.contains(p, 1.));
-    }
-    let (i, j) = (cell(p.x), cell(p.z));
-    let (x, z) = (p.x - i as f32 * 80., p.z - j as f32 * 80.);
-    if !(11.0..69.).contains(&x) || !(17.0..63.).contains(&z) {
-        return None;
-    }
-    let k = i32::from(x >= 40.) + 2 * i32::from(z >= 40.);
-    house(i, j, k).filter(|h| (p.x - h.c.x).abs() < 13. && (p.z - h.c.z).abs() < 10.)
+    settlement::close(p.x, p.z)
+        .iter()
+        .copied()
+        .find(|h| h.contains(p, 1.))
 }
 pub fn spawn() -> Pos {
     Pos::new(24., 5. * STOREY, 33.)
@@ -278,12 +299,12 @@ fn support(h: House, p: Pos, t: u64) -> Option<f32> {
 fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
     let x = i as f32 * 80.;
     let z = j as f32 * 80.;
-    if !downtown(x + 40., z + 40.) {
+    if i != 0 || j != 0 {
         // Plant small groves off the former streets, leaving the axes clear
         // for curb-based contracts and pedestrian crossings. Trunks go
         // through the same emitter as street trees, including collision.
         let seed = (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x7f4a7c15);
-        for k in 0..3 {
+        for k in 0..if downtown(x, z) { 1 } else { 3 } {
             let bits = seed.rotate_left(10 * k);
             let u = x + 18. + (bits % 44) as f32;
             let v = z + 18. + ((bits >> 8) % 44) as f32;
@@ -309,7 +330,7 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
         (70., 32., 0.65, 0.65, 3., 0x835b3c),
         (70., 57., 1., 1., 1.3, 0x44756e),
     ] {
-        if terrain::curve_distance(x + u, z + v) > 10. {
+        if road_distance(x + u, z + v) > 7. {
             emit(Rect(x + u, z + v, w, d), y, c)
         }
     }
@@ -578,22 +599,6 @@ pub fn validate() -> Result<(), String> {
         }
     }
     terrain::verify_drive()?;
-    for i in -9..=9 {
-        for j in -2..=2 {
-            let x = i as f32 * 80.;
-            let z = j as f32 * 80.;
-            for k in 0..10 {
-                let d = k as f32 * 8.;
-                let along_x = (height(x + d + 0.5, z) - height(x + d - 0.5, z)).abs();
-                let along_z = (height(x, z + d + 0.5) - height(x, z + d - 0.5)).abs();
-                if (i < 9 && along_x > 0.10) || (j < 2 && along_z > 0.10) {
-                    return Err(format!(
-                        "excess street grade at {x},{z} +{d}: {along_x:.4}/{along_z:.4}"
-                    ));
-                }
-            }
-        }
-    }
     for i in -62..62 {
         for j in -50..50 {
             let mut good = true;

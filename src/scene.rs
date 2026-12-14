@@ -2,6 +2,9 @@ use crate::model::*;
 use crate::{city, env, jobs, transit, world};
 
 pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
+    with_avatar(g, seat).0
+}
+pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let mut out = Vec::with_capacity(2048);
     world::blocks(g, seat, &mut out);
     transit::blocks(g, seat, &mut out);
@@ -9,38 +12,6 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
     jobs::blocks(g, seat, &mut out);
     crate::places::blocks(g, seat, &mut out);
     let eye = g.players[seat].pos;
-    for (id, p) in g.players.iter().enumerate() {
-        if p.car.is_some() || eye.dist(p.pos) > 140. {
-            continue;
-        }
-        let Pos { x, y, z } = p.pos;
-        let shirt = if id == seat { 0xf4a848 } else { 0x4fdad2 };
-        let mut body = Block::new(Pos::new(x, y + 1.04, z), 0.57, 0.78, 0.38, shirt);
-        body.yaw = p.yaw;
-        out.push(body.shaped(Shape::Bevel));
-        out.push(
-            Block::new(Pos::new(x, y + 1.59, z), 0.34, 0.35, 0.34, 0xc18766).shaped(Shape::Drum),
-        );
-        out.push(
-            Block::new(Pos::new(x, y + 1.78, z), 0.39, 0.13, 0.39, 0x261f33).shaped(Shape::Dome),
-        );
-        for sign in [-1., 1.] {
-            out.push(
-                Block::new(
-                    Pos::new(
-                        x + 0.15 * sign * p.yaw.cos(),
-                        y + 0.34,
-                        z - 0.15 * sign * p.yaw.sin(),
-                    ),
-                    0.21,
-                    0.68,
-                    0.22,
-                    0x232e46,
-                )
-                .shaped(Shape::Bevel),
-            );
-        }
-    }
     // Wet street reflections persist after a passing shower.
     if !world::inside(eye) {
         for j in -3..=3 {
@@ -63,5 +34,28 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
             }
         }
     }
-    out
+    let draw = |out: &mut Vec<Block>, id: usize| {
+        let p = &g.players[id];
+        let d = eye.dist(p.pos);
+        if p.car.is_none() && d <= 140. {
+            let phase = f32::from(p.stride) * std::f32::consts::TAU / 65536.;
+            crate::people::person(
+                out,
+                p.pos,
+                p.yaw,
+                1_000_000 + id as u32,
+                phase,
+                p.moving,
+                d < 24.,
+            );
+        }
+    };
+    for id in 0..g.players.len() {
+        if id != seat {
+            draw(&mut out, id);
+        }
+    }
+    let start = out.len();
+    draw(&mut out, seat);
+    (out, start)
 }

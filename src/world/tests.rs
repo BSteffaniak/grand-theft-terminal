@@ -308,3 +308,27 @@ fn parcels_and_stream_budget() {
         assert!(b.iter().all(|v| v.pos.dist(p) < 180.));
     }
 }
+
+#[test]
+fn districts_have_real_frontage_and_a_range_of_scales() {
+    let mut counts = std::collections::BTreeMap::new();
+    for i in -62..62 {
+        for j in -50..50 {
+            houses(i, j, |h| {
+                let t = counts.entry(neighborhood(h.c)).or_insert((0, 0, 0, 0));
+                t.0 += 1;
+                t.1 += i32::from(h.yaw.sin().abs().min(h.yaw.cos().abs()) > 0.05);
+                t.2 += i32::from(h.sx >= 1.4);
+                t.3 = t.3.max(h.floors);
+                let door = h.at(0., h.c.y, -9.);
+                assert_eq!(nearby(door).unwrap().seed, h.seed);
+            });
+        }
+    }
+    eprintln!("district: (lots, oblique, broad, tallest) {counts:?}");
+    for &(district, _, _) in neighborhood_centers() {
+        let (total, oblique, _, _) = counts[district];
+        assert!(total >= 5 && oblique >= 3, "{district}");
+    }
+    assert!(counts["Exchange"].2 > 0 && counts["Exchange"].3 > 15);
+}

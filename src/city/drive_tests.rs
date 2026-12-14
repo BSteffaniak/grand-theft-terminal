@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::Player;
+use std::f32::consts::FRAC_PI_2;
 const H: f32 = DT / 4.;
 fn flat(mu: f32) -> [Patch; 4] {
     [Patch {
@@ -214,15 +215,26 @@ fn glancing_hit_and_stacked_layers() {
     b.pos = Pos::new(0., 5., 0.);
     assert!(contact(&a, s, &b, s).is_none());
 }
+// The Meridian Street / Jade Street crossing has a northbound approach.
+fn meridian_red() -> u64 {
+    let j = streets()
+        .crossings
+        .iter()
+        .find(|j| j.center.dist(ground(0., 80.)) < 1.)
+        .expect("Meridian crossing");
+    let north = usize::from(j.headings[0].cos().abs() < 0.8);
+    (900 - (j.phase + 300 * north as u64) % 600) % 600
+}
 #[test]
 fn signal_holds_then_releases() {
     let c = Car {
-        pos: ground(2., -9.),
+        pos: ground(2.2, 70.5),
         traffic: true,
         ..Default::default()
     };
-    assert!(pilot(&c, 300).handbrake);
-    assert!(pilot(&c, 600).forward > 0.);
+    let red = meridian_red();
+    assert!(pilot(&c, red).handbrake);
+    assert!(pilot(&c, red + 300).forward > 0.);
 }
 #[test]
 #[ignore = "repeatable city-only timing; run with --ignored --nocapture"]
@@ -281,27 +293,28 @@ fn high_speed_building_contact_preserves_street_side() {
 }
 #[test]
 fn approaching_red_brakes_before_stop_line() {
+    let red = meridian_red();
     let mut c = Car {
-        pos: ground(2., -25.),
+        pos: ground(2.2, 55.),
         traffic: true,
         speed: 10.,
         ..Default::default()
     };
-    for t in 300..600 {
+    for t in red..red + 300 {
         let cmd = pilot(&c, t);
         for _ in 0..4 {
             integrate(&mut c, spec(0), cmd, flat(0.64), H);
         }
-        assert!(c.pos.z < -8., "{t}: {c:?}");
+        assert!(c.pos.z < 72., "{t}: {c:?}");
     }
     assert!(c.speed.abs() < 0.15, "{c:?}");
-    for t in 600..710 {
+    for t in red + 300..red + 410 {
         let cmd = pilot(&c, t);
         for _ in 0..4 {
             integrate(&mut c, spec(0), cmd, flat(1.), H);
         }
     }
-    assert!(c.pos.x > 3., "{c:?}");
+    assert!(c.pos.z > 80., "{c:?}");
 }
 #[test]
 fn drive_crossing_preserves_support_layer() {
@@ -523,4 +536,61 @@ fn no_grid_furniture_or_walkers_in_backcountry() {
     let mut out = vec![];
     blocks(&g, 0, &mut out);
     assert!(out.is_empty());
+}
+
+#[test]
+fn opening_and_town_fleet_follow_the_survey() {
+    let fleet = cars();
+    assert_eq!(fleet.len(), 141);
+    let mut town = 0;
+    for (id, c) in fleet.iter().enumerate() {
+        if id < 8 {
+            let along = 16. + 16. * (id / 2) as f32;
+            let p = if id % 2 == 0 {
+                ground(along, 6.)
+            } else {
+                ground(6., along)
+            };
+            assert!(!c.traffic && c.pos.dist(p) < 4., "{id}: {c:?}");
+        }
+        if !world::downtown(c.pos.x, c.pos.z) {
+            continue;
+        }
+        assert!(world::road_distance(c.pos.x, c.pos.z) <= 6.1);
+        if c.traffic {
+            town += 1;
+            assert!(lanes().nearest(c).is_some());
+        }
+    }
+    assert!(town >= 10);
+    eprintln!(
+        "{} signals, {town} urban drivers",
+        streets().crossings.len()
+    );
+}
+#[test]
+fn commuter_uses_shared_character_at_carriage_feet() {
+    let t = crate::transit::LEG + 480;
+    let train = (0..crate::transit::TRAIN_COUNT)
+        .find(|&n| passengers(t, n) > 0)
+        .unwrap();
+    let eye = crate::transit::train_pos(t, train);
+    let mut out = Vec::new();
+    commute::blocks(
+        &Game {
+            tick: t,
+            ..Default::default()
+        },
+        eye,
+        &mut out,
+    );
+    for along in [-2.6, 2.6] {
+        let p = crate::transit::passenger(t, train, along, 0.92);
+        assert!(
+            out.iter()
+                .filter(|b| b.pos.dist(p) < 0.6 && (b.pos.y - p.y).abs() < 2.)
+                .count()
+                >= 5
+        );
+    }
 }

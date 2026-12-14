@@ -522,13 +522,15 @@ fn seat_text(s: &str, local: usize) -> String {
 struct Floor {
     center: Pos,
     yaw: f32,
+    sx: f32,
+    sz: f32,
     level: i32,
     roof: bool,
 }
 impl Floor {
     fn at(p: Pos) -> Option<Self> {
         let top = crate::world::roof(p)?;
-        let (Pos { x, y: ground, z }, yaw) = crate::world::building_pose(p)?;
+        let (Pos { x, y: ground, z }, yaw, sx, sz) = crate::world::building_pose(p)?;
         let floors = ((top - ground) / 3.6).round() as i32;
         let roof = p.y >= top - 0.001;
         let level = (((p.y - ground) / 3.6).round() as i32).clamp(0, floors - 1);
@@ -543,6 +545,8 @@ impl Floor {
                 z,
             ),
             yaw,
+            sx,
+            sz,
             level: level + 1,
             roof,
         })
@@ -555,16 +559,17 @@ impl Floor {
         }
     }
     fn point(self, x: f32, z: f32) -> Pos {
-        let d = Pos::new(x, 0., z).rotated(self.yaw, 0., 0.);
+        let d = Pos::new(x * self.sx, 0., z * self.sz).rotated(self.yaw, 0., 0.);
         Pos::new(self.center.x + d.x, self.center.y, self.center.z + d.z)
     }
     fn local(self, p: Pos) -> Pos {
-        Pos::new(
+        let offset = Pos::new(
             p.x - self.center.x,
             p.y - self.center.y,
             p.z - self.center.z,
         )
-        .unrotated(self.yaw, 0., 0.)
+        .unrotated(self.yaw, 0., 0.);
+        Pos::new(offset.x / self.sx, offset.y, offset.z / self.sz)
     }
 }
 #[derive(Clone, Copy)]
@@ -705,8 +710,9 @@ fn navigation(g: &Game, id: usize, floor: Option<Floor>, stairs: bool) -> Option
 // floor slabs, ceiling and adjacent storeys; low furnishings remain visible.
 fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, cue: Option<Cue>) {
     let p = &g.players[id];
-    let sx = ((r.width - 1) as f32 / 24.).min(3.);
-    let sz = ((r.height - 1) as f32 / 18.).min(sx);
+    // Preserve physical proportions, including the 2:1 terminal cell aspect.
+    let density = ((r.width - 1) as f32 / (24. * f.sx)).min((r.height - 1) as f32 / (9. * f.sz));
+    let (sx, sz) = (density * f.sx, density * f.sz * 0.5);
     let project = |q: Pos| {
         (
             (r.width as f32 / 2. - 0.5 + q.x * sx).round() as i32,
@@ -742,8 +748,8 @@ fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, 
         // Wall meshes share the building yaw. Keep any additional rotation
         // of individual fittings when computing their plan bounds.
         let (sin, cos) = (b.yaw - f.yaw).sin_cos();
-        let rx = (cos.abs() * b.size.x + sin.abs() * b.size.z) * 0.5;
-        let rz = (sin.abs() * b.size.x + cos.abs() * b.size.z) * 0.5;
+        let rx = (cos.abs() * b.size.x + sin.abs() * b.size.z) * 0.5 / f.sx;
+        let rz = (sin.abs() * b.size.x + cos.abs() * b.size.z) * 0.5 / f.sz;
         let (left, bottom) = project(Pos::new(pos.x - rx, 0., pos.z - rz));
         let (right, top) = project(Pos::new(pos.x + rx, 0., pos.z + rz));
         for y in top..=bottom {
@@ -815,7 +821,7 @@ fn draw(
     } else {
         "CLEAR"
     };
-    let district = crate::world::district(p.pos);
+    let district = crate::world::neighborhood(p.pos);
     let place = crate::world::purpose(p.pos).unwrap_or(district);
     let heading = DIR[compass(p.yaw)];
     let mode = if let Some(c) = p.car.and_then(|i| g.cars.get(i)) {
@@ -949,7 +955,25 @@ fn draw(
             if let Some(f) = plan {
                 floor_plan(cx, Rect::new(0, 1, w, h - 3), g, id, f, cue);
             } else {
-                atlas::draw(cx, Rect::new(0, 1, w, h - 3), g, id, local, scale);
+                // Dense streets can leave no uninterrupted space for a name.
+                // Keep a bearing index on roomy maps without obscuring roads.
+                let index = w >= 96 && h >= 20 && scale >= 10;
+                atlas::draw(
+                    cx,
+                    Rect::new(0, 1, w, h - 3 - u16::from(index)),
+                    g,
+                    id,
+                    local,
+                    scale,
+                );
+                if index {
+                    let mut names = String::new();
+                    for &(name, x, z) in crate::world::neighborhood_centers() {
+                        let dir = DIR[compass((x - p.pos.x).atan2(z - p.pos.z))];
+                        names.push_str(&format!("{name} {dir}  "));
+                    }
+                    bar(cx, w, h - 3, &names, MINT, INK);
+                }
             }
             let zoom = if local == 0 {
                 "W/S zoom"
@@ -976,7 +1000,7 @@ fn draw(
             let route = p
                 .goal
                 .or(p.home)
-                .map(|q| format!("{} {}", crate::world::district(q), bearing(p.pos, q)))
+                .map(|q| format!("{} {}", crate::world::neighborhood(q), bearing(p.pos, q)))
                 .unwrap_or_else(|| {
                     crate::transit::stations()
                         .min_by(|a, b| a.0.dist(p.pos).total_cmp(&b.0.dist(p.pos)))
@@ -996,7 +1020,7 @@ fn draw(
                     )
                 } else {
                     format!(
-                        "{scale}m/col  {route}  ·  X{:+.0} Z{:+.0}  elev {:+.0}m  ·  {district}",
+                        "{scale}m/col  {district}  ·  {route}  ·  X{:+.0} Z{:+.0}  elev {:+.0}m",
                         p.pos.x,
                         p.pos.z,
                         crate::world::height(p.pos.x, p.pos.z)
@@ -1044,7 +1068,7 @@ fn phone(
         Some(q) => format!(
             "{}  {}  {}",
             p.job,
-            crate::world::district(q),
+            crate::world::neighborhood(q),
             bearing(p.pos, q)
         ),
         None if !p.job.is_empty() => p.job.clone(),

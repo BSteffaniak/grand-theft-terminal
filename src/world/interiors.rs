@@ -1,6 +1,6 @@
 //! Local coordinates: front is -Z. Each floor pairs a public room with a
 //! second use across the hall. Only the door frames and circulation are fixed.
-use super::{House, Rect, STOREY, zone};
+use super::{House, Rect, STOREY, neighborhood};
 use crate::model::{Block, Pos, Shape};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,15 @@ enum Room {
     Lab,
     Dining,
     Garage,
+    TeaHouse,
+    Apothecary,
+    Printworks,
+    Guildhall,
+    Reception,
+    Boardroom,
+    TradingFloor,
+    Clinic,
+    Produce,
 }
 use Room::*;
 
@@ -30,7 +39,11 @@ type Plan = (&'static str, Room, Room);
 const FLAT: Plan = ("Courtyard apartment", Lounge, Bedroom);
 const INN: Plan = ("Guest suites", Bedroom, Lounge);
 const OFFICE: Plan = ("Dispatch office", Desks, Stacks);
-const DEPOT: Plan = ("Freight depot", Freight, Workshop);
+const READING: Plan = ("Reading room", Stacks, Lounge);
+const MERCHANT: Plan = ("Merchant flat", Kitchen, Bedroom);
+const CLINIC: Plan = ("Family practice", Waiting, Clinic);
+const MEETING: Plan = ("Conference suites", Boardroom, Lounge);
+const RESEARCH: Plan = ("Research lab", Lab, Desks);
 const GARDEN: Plan = ("Plant nursery", Shop, Nursery);
 const SCHOOL: Plan = ("Classrooms", Classroom, Classroom);
 const STUDIO: Plan = ("Design studio", Gallery, Desks);
@@ -42,7 +55,7 @@ impl House {
     }
 
     fn plan(self, f: i32) -> Plan {
-        let Pos { x, y, z } = self.c;
+        let Pos { x, z, .. } = self.c;
         let top = f == self.floors - 1;
         // The twelve authored elevations and the outlying stamp-tour stops.
         match (x as i32, z as i32, f) {
@@ -73,108 +86,235 @@ impl House {
             (-456, -933, 0) => return ("Lock Arcade", Shop, Gallery),
             (984, -933, 0) => return ("Prism Link", Desks, Freight),
             (1944, -933, 0) => return ("Lap Bell", Garage, Desks),
+            (-4487, 3371, _) => return INN,
+            (2301, 3325, _) => return ("Weather station", Lab, Desks),
+            (-3852, -3102, _) => return ("Signal watch", Desks, Dorm),
+            (-44, -3510, _) => return ("Rescue quarters", Dorm, Kitchen),
+            (24, 27, _) => return FLAT,
+            (-456, 27, _) | (-936, 27, _) | (-2856, 27, _) => return OFFICE,
+            (-536, 27, _) => return ("Grain loft", Freight, Stacks),
+            (504, 27, _) => return ("Market offices", Desks, Boardroom),
+            (1464, 27, _) | (-1896, -933, _) => return RESEARCH,
+            (-456, -933, _) => return ("Restoration studio", Workshop, Gallery),
+            (984, -933, _) => return OFFICE,
+            (1944, -933, _) => return ("Race control", TradingFloor, Boardroom),
             _ => {}
         }
-        let variant = (self.seed ^ (self.seed >> 12)).wrapping_add(f as u32) as usize % 3;
-        if y >= 70. {
-            return if f == 0 {
-                [
-                    ("Mountain refuge", Dining, Dorm),
-                    ("Trail outfitter", Shop, Workshop),
-                    ("Ranger station", Desks, Garage),
-                    ("Fire lookout", Lab, Dorm),
-                    ("Climbing school", Classroom, Garage),
-                    ("Summit cafe", Dining, Kitchen),
-                    ("Ski workshop", Workshop, Freight),
-                    ("Alpine museum", Gallery, Stacks),
-                    ("Summit lodge", Lounge, Bedroom),
-                ][self.seed.rotate_left(5) as usize % 9]
-            } else if top {
-                ("Weather station", Lab, Desks)
-            } else {
-                ("Climbers' bunks", Dorm, Dorm)
-            };
-        }
-        if x.hypot(z) >= 1300. && z.abs() >= 220. && (z + 960.).abs() >= 185. {
-            return if f == 0 {
-                [
-                    ("Farm shop", Shop, Nursery),
-                    ("Dairy", Freezer, Kitchen),
-                    ("Equipment barn", Garage, Workshop),
-                    ("Farm kitchen", Kitchen, Dining),
-                    ("Orchard store", Shop, Freight),
-                    ("Plant centre", Nursery, Waiting),
-                    ("Field laboratory", Lab, Nursery),
-                    ("Sawmill", Workshop, Freight),
-                    ("Roadhouse", Lounge, Dining),
-                ][self.seed.rotate_left(5) as usize % 9]
-            } else {
-                [
-                    ("Farmhouse", Kitchen, Bedroom),
-                    ("Seed loft", Nursery, Freight),
-                    FLAT,
-                ][variant]
-            };
-        }
-        // Most frontages provide everyday neighbourhood services; the
-        // remaining lots specialise in the district's main industry.
-        if f == 0 && self.seed.rotate_left(9) % 5 < 3 {
-            let shops = [
-                ("Tailor", Shop, Workshop),
-                ("Bakery", Oven, Shop),
-                ("Cycle repair", Workshop, Garage),
-                ("Family practice", Waiting, Lab),
-                ("Dance school", Waiting, Classroom),
-                ("Post office", Desks, Freight),
-                ("Greengrocer", Shop, Nursery),
-                ("Hardware store", Shop, Stacks),
-                ("Tea room", Dining, Kitchen),
-                ("Library", Stacks, Lounge),
-                ("Photo studio", Gallery, Lab),
-                ("Barber", Waiting, Lounge),
-                ("Guesthouse", Desks, Bedroom),
-                ("Music school", Classroom, Desks),
-                ("Ceramics studio", Gallery, Workshop),
-                ("Delicatessen", Shop, Freezer),
-            ];
-            return shops[(self.seed.rotate_left(17) as usize) % shops.len()];
-        }
-        let district = zone(x, z);
-        if f > 0 {
-            return match district {
-                0 | 1 | 6 => [OFFICE, ("Crew quarters", Dorm, Kitchen), DEPOT],
-                4 | 8 => [STUDIO, INN, ("Research lab", Lab, Desks)],
-                5 => [GARDEN, FLAT, INN],
-                _ => [FLAT, ("Reading room", Stacks, Lounge), STUDIO],
-            }[variant];
-        }
-        match district {
-            0 => [
-                ("Rail workshop", Workshop, Freight),
-                OFFICE,
-                ("Railway hotel", Waiting, Dorm),
-            ][variant],
-            1 => [
-                ("Dock warehouse", Freight, Freezer),
+        // Choose a tenancy once per address. The storefront, work floors
+        // and living quarters belong together; only their order uses f.
+        let key = (self.seed ^ (self.seed >> 12)).rotate_left(5) as usize;
+        // A full trading or banquet floor needs both frontage and depth.
+        // A deep, narrow shophouse still has only one public bay.
+        let compact = self.sx < 1. || self.sz < 1. || self.sx * self.sz < 1.08;
+        let broad = !compact && self.sx >= 1.1 && self.sz >= 1.05;
+        let tower = self.floors >= 6;
+        let (street, work, crown) = match neighborhood(self.c) {
+            "Chinatown" => {
+                if broad && key.is_multiple_of(3) {
+                    (
+                        ("Banquet house", TeaHouse, Kitchen),
+                        ("Private dining", Dining, TeaHouse),
+                        ("Association hall", Guildhall, Boardroom),
+                    )
+                } else {
+                    let shops = [
+                        (
+                            ("Tea room", TeaHouse, Kitchen),
+                            ("Tea merchants", Apothecary, Stacks),
+                        ),
+                        (
+                            ("Supper club", TeaHouse, Kitchen),
+                            ("Private dining", Dining, TeaHouse),
+                        ),
+                        (("Herbal pharmacy", Apothecary, Clinic), CLINIC),
+                        (
+                            ("Greengrocer", Produce, Freezer),
+                            ("Produce office", Desks, Stacks),
+                        ),
+                        (("Bakery", Oven, Shop), ("Bakers' kitchen", Kitchen, Dining)),
+                        (
+                            ("Print shop", Printworks, Shop),
+                            ("Newspaper office", Desks, Printworks),
+                        ),
+                        (
+                            ("Tailor", Shop, Workshop),
+                            ("Cutting room", Workshop, Stacks),
+                        ),
+                    ];
+                    let (ground, trade) = shops[key % shops.len()];
+                    (ground, if compact { MERCHANT } else { trade }, MERCHANT)
+                }
+            }
+            "Old Town" => {
+                if !compact && key.is_multiple_of(4) {
+                    (
+                        ("Town hall", Reception, Guildhall),
+                        ("Civic records", Stacks, Desks),
+                        ("Council chamber", Guildhall, Boardroom),
+                    )
+                } else {
+                    [
+                        (
+                            ("Bookshop", Shop, Stacks),
+                            ("Bindery", Printworks, Workshop),
+                            MERCHANT,
+                        ),
+                        (("Coffee house", Dining, Kitchen), INN, INN),
+                        (
+                            ("Antiques showroom", Gallery, Shop),
+                            ("Restoration studio", Workshop, Gallery),
+                            FLAT,
+                        ),
+                        (
+                            ("Printing museum", Gallery, Printworks),
+                            READING,
+                            ("Manuscript archive", Stacks, Stacks),
+                        ),
+                        (("Guesthouse", Reception, Dining), INN, INN),
+                        (("Ceramics studio", Gallery, Workshop), STUDIO, FLAT),
+                    ][(key / 3) % 6]
+                }
+            }
+            "Exchange" if tower || broad => {
+                let lobby = match key % 6 {
+                    0 | 1 => ("Exchange lobby", Reception, Waiting),
+                    2 => ("Coffee house", Dining, Kitchen),
+                    3 => ("Canteen", Dining, Kitchen),
+                    4 => CLINIC,
+                    _ => ("Bank branch", Reception, Desks),
+                };
+                let offices = if f == 1 && broad && !matches!(lobby.1, Waiting) {
+                    ("Trading floor", TradingFloor, TradingFloor)
+                } else if tower && f == self.floors - 2 {
+                    MEETING
+                } else if compact {
+                    ("Private offices", Desks, Boardroom)
+                } else {
+                    ("Open plan offices", Desks, TradingFloor)
+                };
+                (lobby, offices, ("Executive floor", Reception, Boardroom))
+            }
+            "Exchange" => [
+                (("Post office", Reception, Freight), OFFICE, OFFICE),
+                (CLINIC, ("Consulting rooms", Clinic, Desks), OFFICE),
+                (DINER, ("Accountants", Desks, Stacks), MEETING),
+                (("Copy centre", Printworks, Shop), STUDIO, MEETING),
+            ][key % 4],
+            "University" if compact => (
                 DINER,
-                ("Boatwright", Workshop, Shop),
-            ][variant],
-            2 => [
-                ("Wholesale hall", Shop, Stacks),
-                ("Coffee house", Dining, Kitchen),
-                ("Print shop", Workshop, Desks),
-            ][variant],
-            3 => [DINER, GARDEN, ("Corner grocer", Shop, Freezer)][variant],
-            4 => [
-                ("Exhibition hall", Gallery, Waiting),
-                ("Supper club", Dining, Kitchen),
-                ("Bookshop", Shop, Stacks),
-            ][variant],
-            5 => ("Forestry station", Nursery, Workshop),
-            6 => ("Ferry terminal", Waiting, Dining),
-            7 => ("Antiques showroom", Gallery, Shop),
-            8 => ("Glassworks", Gallery, Workshop),
-            _ => ("Pit garage", Garage, Workshop),
+                ("Student rooms", Dorm, Kitchen),
+                ("Study loft", Stacks, Desks),
+            ),
+            "University" => [
+                (
+                    ("University library", Reception, Stacks),
+                    READING,
+                    ("Special collections", Gallery, Stacks),
+                ),
+                (
+                    ("Science faculty", Gallery, Classroom),
+                    RESEARCH,
+                    ("Faculty offices", Desks, Boardroom),
+                ),
+                (
+                    ("Lecture hall", Guildhall, Classroom),
+                    SCHOOL,
+                    ("Seminar rooms", Boardroom, Classroom),
+                ),
+                (
+                    ("Residence hall", Reception, Dining),
+                    ("Student rooms", Dorm, Kitchen),
+                    ("Common room", Lounge, Kitchen),
+                ),
+            ][key % 4],
+            "Garden Belt" => {
+                let street = [
+                    GARDEN,
+                    ("Corner grocer", Produce, Freezer),
+                    CLINIC,
+                    ("Bakery", Oven, Shop),
+                    ("Florist", Nursery, Shop),
+                    ("Community centre", Guildhall, Kitchen),
+                ][key % 6];
+                (
+                    street,
+                    FLAT,
+                    if compact {
+                        FLAT
+                    } else {
+                        ("Garden apartment", Nursery, Bedroom)
+                    },
+                )
+            }
+            "Docklands" if compact => [
+                (("Boatwright", Workshop, Shop), OFFICE, MERCHANT),
+                (
+                    DINER,
+                    ("Crew quarters", Dorm, Kitchen),
+                    ("Crew quarters", Dorm, Kitchen),
+                ),
+                (("Freight agent", Reception, Stacks), OFFICE, MEETING),
+            ][key % 3],
+            "Docklands" => [
+                (
+                    ("Dock warehouse", Freight, Freezer),
+                    ("Bonded storage", Freight, Stacks),
+                    OFFICE,
+                ),
+                (
+                    ("Rail workshop", Workshop, Freight),
+                    ("Parts store", Stacks, Workshop),
+                    OFFICE,
+                ),
+                (
+                    ("Ferry terminal", Waiting, Reception),
+                    ("Port authority", Desks, Boardroom),
+                    ("Harbour watch", TradingFloor, Lounge),
+                ),
+                (
+                    ("Fish market", Produce, Freezer),
+                    OFFICE,
+                    ("Crew quarters", Dorm, Kitchen),
+                ),
+            ][key % 4],
+            "Hill Country" => {
+                let bunks = ("Climbers' bunks", Dorm, Dorm);
+                let weather = ("Weather station", Lab, Desks);
+                [
+                    (("Mountain refuge", Dining, Dorm), bunks, weather),
+                    (("Trail outfitter", Shop, Workshop), OFFICE, MERCHANT),
+                    (("Ranger station", Desks, Garage), bunks, weather),
+                    (("Fire lookout", Lab, Dorm), bunks, weather),
+                    (("Climbing school", Classroom, Garage), SCHOOL, bunks),
+                    (("Summit cafe", Dining, Kitchen), INN, INN),
+                    (("Ski workshop", Workshop, Freight), OFFICE, MERCHANT),
+                    (("Alpine museum", Gallery, Stacks), READING, RESEARCH),
+                    (("Summit lodge", Lounge, Bedroom), INN, INN),
+                ][key % 9]
+            }
+            "Countryside" => {
+                let home = ("Farmhouse", Kitchen, Bedroom);
+                let loft = ("Seed loft", Nursery, Freight);
+                [
+                    (("Farm shop", Produce, Nursery), loft, home),
+                    (("Dairy", Freezer, Kitchen), OFFICE, home),
+                    (("Equipment barn", Garage, Workshop), loft, home),
+                    (("Farm kitchen", Kitchen, Dining), home, home),
+                    (("Orchard store", Produce, Freight), loft, home),
+                    (("Plant centre", Nursery, Waiting), loft, home),
+                    (("Field laboratory", Lab, Nursery), RESEARCH, OFFICE),
+                    (("Sawmill", Workshop, Freight), OFFICE, home),
+                    (("Roadhouse", Lounge, Dining), INN, INN),
+                ][key % 9]
+            }
+            _ => (DINER, FLAT, FLAT),
+        };
+        if f == 0 {
+            street
+        } else if top {
+            crown
+        } else {
+            work
         }
     }
 }
@@ -192,6 +332,9 @@ enum Finish {
     Motor,
     Sculpture,
     Lamp,
+    TeaSet,
+    Jars,
+    Fruit,
 }
 use Finish::*;
 
@@ -214,6 +357,10 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         // Enclosed rooms have long returns; public halls spill out to the
         // stair aisle, and the workshops have a short sound baffle instead.
         let (west, east, paint) = match room {
+            TeaHouse | Apothecary => (5., 7., 0x934337),
+            Guildhall | Printworks => (2.6, 5., 0xa9845d),
+            Clinic | Boardroom => (7., 7., 0x93a8a8),
+            Reception | TradingFloor | Produce => (0., 2., 0x547375),
             Bedroom | Dorm | Kitchen => (7., 7., 0xc7ae94),
             Lounge | Dining | Oven => (3., 7., 0xc88b63),
             Lab | Freezer | Classroom => (7., 4., 0x88a6b2),
@@ -246,20 +393,20 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         // On service floors the entire rear bay belongs to the lock cabinet.
         if s < 0. || !h.service(f) {
             match room {
-                Workshop | Garage | Freight | Freezer => {
+                Workshop | Garage | Freight | Freezer | Printworks => {
                     part(10.5, 7., 1.6, 3., 1.3, IRON, Motor);
                     part(7., 8., 2., 1., 1.6, WOOD, Plain);
                 }
-                Bedroom | Dorm | Lounge | Dining => {
+                Bedroom | Dorm | Lounge | Dining | TeaHouse | Guildhall => {
                     part(8.5, 8., 4.2, 1., 0.5, TILE, Quilt);
                     part(10.3, 6., 0.9, 0.9, 0.67, WOOD, Lamp);
                 }
-                Lab | Desks | Classroom | Stacks => {
+                Lab | Desks | Classroom | Stacks | TradingFloor | Boardroom | Clinic => {
                     // Side study with an opening toward the lift landing.
                     part(7.5, 7.1, 0.16, 3.8, 2.7, paint, Plain);
                     part(9.6, 8., 3.2, 1., 0.82, WOOD, Monitor);
                 }
-                Gallery | Nursery | Waiting => {
+                Gallery | Nursery | Waiting | Reception => {
                     part(
                         9.,
                         7.,
@@ -270,6 +417,17 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                         if room == Gallery { Sculpture } else { Leaves },
                     );
                 }
+                Produce | Apothecary => {
+                    part(
+                        8.6,
+                        7.6,
+                        4.2,
+                        1.,
+                        1.2,
+                        WOOD,
+                        if room == Produce { Fruit } else { Jars },
+                    );
+                }
                 Oven | Kitchen | Shop => {
                     part(8.5, 7., 4.5, 1., 1., WOOD, Bread);
                     part(10.4, 5.7, 0.7, 1.6, 1., WOOD, Plain);
@@ -277,6 +435,83 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
             }
         }
         match room {
+            TeaHouse => {
+                // Screened booths face a shared tea counter across the aisle.
+                for z in [3.7, 6.5] {
+                    part(-2.65, z, 1.45, 1., 0.72, 0x723828, TeaSet);
+                    for dz in [-0.87, 0.87] {
+                        part(-2.65, z + dz, 1.8, 0.49, 0.46, 0xb64835, Plain);
+                    }
+                }
+                part(-2.65, 5.1, 2.6, 0.12, 1.85, 0xb5874e, Plain);
+                part(2.9, 6.5, 3., 0.97, 0.98, 0x723828, TeaSet);
+                part(4., 4.4, 0.8, 3.2, 1.5, WOOD, Jars);
+            }
+            Apothecary => {
+                // Drawer banks behind a dispensing bench; a separate weighing table.
+                for z in [3.4, 4.95, 6.5, 8.05] {
+                    part(-3.35, z, 0.85, 1.4, 1.78, WOOD, Jars);
+                }
+                part(-1.5, 5.5, 0.79, 3.9, 0.98, 0x87482e, Jars);
+                part(3., 6.5, 2.3, 1.5, 0.9, TILE, Jars);
+                part(3., 3.2, 3., 1., 1.32, WOOD, Books);
+            }
+            Produce => {
+                for z in [3.5, 5., 6.5] {
+                    part(3., z, 3., 1.03, 0.68, WOOD, Fruit);
+                }
+                part(-2.8, 6., 2.2, 0.85, 0.96, IRON, Monitor);
+                part(-3.2, 3.8, 1.3, 1.6, 1.2, WOOD, Fruit);
+            }
+            Printworks => {
+                part(-2.6, 5.4, 2., 3.2, 0.9, IRON, Motor);
+                part(3., 6.5, 2.8, 1.8, 0.94, WOOD, Books);
+                for x in [1.65, 2.85, 4.05] {
+                    part(x, 3.3, 0.9, 1.1, 1.48, 0xb39c78, Plain);
+                }
+            }
+            Guildhall => {
+                for z in [3.4, 4.95, 6.5] {
+                    for x in [-2.55, 3.] {
+                        part(x, z, 2.45, 0.58, 0.5, WOOD, Plain);
+                    }
+                }
+                part(-2.5, 8., 2., 0.75, 1.18, WOOD, Books);
+                part(3., 8., 2.8, 0.6, 1.7, 0x74452d, Lamp);
+            }
+            Reception => {
+                part(1.85, 5.25, 0.92, 3.5, 1.02, IRON, Monitor);
+                part(3.55, 6.5, 2.48, 1., 1.02, IRON, Lamp);
+                part(-3.28, 5.4, 1., 4., 0.5, TILE, Quilt);
+                part(-1.75, 5.35, 0.87, 1.9, 0.48, WOOD, Books);
+            }
+            TradingFloor => {
+                // Long cable spines carry paired terminals on the larger floors.
+                for x in [-2.45, 3.] {
+                    for z in [3.7, 6.5] {
+                        for dx in [-0.64, 0.64] {
+                            part(x + dx, z, 1.23, 1., 0.79, IRON, Monitor);
+                        }
+                        part(x, z + 0.95, 1.9, 0.52, 0.49, 0x486573, Plain);
+                    }
+                }
+            }
+            Boardroom => {
+                part(2.9, 5.55, 1.42, 4.1, 0.8, WOOD, Monitor);
+                for z in [4., 5.5, 7.] {
+                    for x in [1.55, 4.25] {
+                        part(x, z, 0.62, 0.68, 0.48, IRON, Plain);
+                    }
+                }
+                part(-3.4, 5.5, 0.4, 4.5, 2.4, 0x35495a, Plain);
+                part(-1.9, 4., 1., 1., 1.15, WOOD, Books);
+            }
+            Clinic => {
+                part(-2.75, 6.5, 1.5, 2.35, 0.81, LINEN, Quilt);
+                part(-2.65, 4.7, 2.6, 0.14, 2.22, TILE, Plain);
+                part(3., 6.5, 2.4, 1., 0.82, LINEN, Monitor);
+                part(3.8, 3.3, 1.55, 1., 1.55, TILE, Jars);
+            }
             Bedroom => {
                 part(-2.65, 5., 2.7, 0.16, 2.7, paint, Plain);
                 part(-3.15, 3.5, 1.1, 2., 2.3, WOOD, Plain);
@@ -501,6 +736,29 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
                 top(Column, 0., 0., 0., 0.43, 0.5, 0.43, 0x577581);
                 top(Spire, 0., 0.5, 0., w.min(1.1), 1.05, d.min(1.1), 0xe3aa56);
             }
+            TeaSet => {
+                top(Drum, 0., 0., 0., 0.35, 0.21, 0.35, 0x3b827b);
+                top(Dome, 0., 0.21, 0., 0.3, 0.09, 0.3, 0xc99752);
+                for side in [-1., 1.] {
+                    top(Drum, side * 0.32, 0., 0., 0.15, 0.13, 0.15, 0xf6eee0);
+                }
+            }
+            Jars | Fruit => {
+                let fruit = matches!(finish, Fruit);
+                let r = (w * 0.27).min(d * 0.75);
+                for (i, color) in [0xc45c31, 0xe4ae36, 0x849855].into_iter().enumerate() {
+                    top(
+                        if fruit { Dome } else { Drum },
+                        (i as f32 - 1.) * w * 0.31,
+                        0.,
+                        0.,
+                        r,
+                        if fruit { 0.26 } else { 0.39 },
+                        r,
+                        color,
+                    );
+                }
+            }
             Lamp => {
                 top(Column, 0., 0., 0., 0.08, 0.44, 0.08, 0x8b6340);
                 top(Dome, 0., 0.44, 0., 0.48, 0.24, 0.48, 0xffcb77);
@@ -535,6 +793,49 @@ mod tests {
         };
         assert_eq!(peak.purpose(0), "Mountain refuge");
         assert_eq!(peak.purpose(peak.floors - 1), "Weather station");
+    }
+
+    #[test]
+    fn tenancy_tracks_frontage_and_floor() {
+        let sample = |x, z| House {
+            c: Pos::new(x, 0., z),
+            floors: 6,
+            seed: 0,
+            sx: 1.17,
+            sz: 1.12,
+            ..nearby(spawn()).unwrap()
+        };
+        let wide = sample(-260., 100.);
+        let narrow = House { sx: 0.95, ..wide };
+        assert_eq!(wide.purpose(0), "Banquet house");
+        assert_eq!(wide.purpose(1), "Private dining");
+        assert_eq!(wide.purpose(5), "Association hall");
+        assert_eq!(narrow.purpose(0), "Tea room");
+        assert_eq!(narrow.purpose(1), "Merchant flat");
+        let town = sample(200., -130.);
+        assert_eq!(town.purpose(0), "Town hall");
+        assert_eq!(town.purpose(1), "Civic records");
+        assert_eq!(town.purpose(5), "Council chamber");
+        let office = sample(410., 95.);
+        assert_eq!(
+            (0..6).map(|f| office.purpose(f)).collect::<Vec<_>>(),
+            [
+                "Exchange lobby",
+                "Trading floor",
+                "Open plan offices",
+                "Open plan offices",
+                "Conference suites",
+                "Executive floor"
+            ]
+        );
+        let shallow = House { sz: 0.97, ..office };
+        assert_eq!(shallow.purpose(1), "Private offices");
+        let count = |h| {
+            let mut n = 0;
+            rooms(h, 1, |_, _, _| n += 1);
+            n
+        };
+        assert!(count(office) > count(shallow));
     }
 
     #[test]
