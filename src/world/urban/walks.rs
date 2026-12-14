@@ -227,11 +227,44 @@ fn lead(p: Pos) -> Option<Vec<Pos>> {
     Some(vec![p])
 }
 
+// A tangent that clears the doorstep can end against a bend or the
+// opposite edge of the walk. Try the two kerb turns and shallow offsets
+// around the chord before spending the local lattice search budget.
+fn link(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    if let Some(path) = line(a, b) {
+        return Some(path);
+    }
+    let d = a.dist(b);
+    if !(2. ..=150.).contains(&d) {
+        return None;
+    }
+    let (nx, nz) = ((b.z - a.z) / d, (a.x - b.x) / d);
+    let bend = |x, z| {
+        let p = surface_point(x, z);
+        if !supported(p) {
+            return None;
+        }
+        let mut first = line(a, p)?;
+        first.extend(line(p, b)?.into_iter().skip(1));
+        Some(first)
+    };
+    bend(a.x, b.z).or_else(|| bend(b.x, a.z)).or_else(|| {
+        [1., -1., 2., -2., 4., -4., 8., -8.]
+            .into_iter()
+            .find_map(|offset| {
+                bend(
+                    (a.x + b.x) * 0.5 + nx * offset,
+                    (a.z + b.z) * 0.5 + nz * offset,
+                )
+            })
+    })
+}
+
 pub(super) fn route(from: Pos, to: Pos) -> Option<Vec<Pos>> {
     if !supported(from) || !supported(to) {
         return None;
     }
-    if let Some(path) = line(from, to) {
+    if let Some(path) = link(from, to) {
         return Some(path);
     }
     let mut path = lead(from)?;
@@ -454,7 +487,7 @@ mod destinations {
             nearby.sort_by(|(_, x), (_, y)| a.dist(x.1).total_cmp(&a.dist(y.1)));
             candidates += usize::from(!nearby.is_empty());
             for (j, (other, b, back)) in nearby {
-                let Some(join) = line(*a, *b) else {
+                let Some(join) = link(*a, *b) else {
                     rejected += 1;
                     continue;
                 };
@@ -481,11 +514,11 @@ mod destinations {
             .collect();
         eprintln!(
             "B08 distinct doors linked={reached}/{} pairs={pairs}/{candidates} local searches, \
-             rejected chords={rejected}, one-way={metres:.1}m unresolved={} first={:08x?}",
+             rejected links={rejected}, one-way={metres:.1}m unresolved={} first={:08x?}",
             exits.len(),
             unresolved.len(),
             &unresolved[..unresolved.len().min(12)]
         );
-        assert!(pairs > 0 && reached + unresolved.len() == exits.len());
+        assert!(reached >= 484 && reached + unresolved.len() == exits.len());
     }
 }

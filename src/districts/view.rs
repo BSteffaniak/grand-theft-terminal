@@ -20,6 +20,20 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
     let phase = (program.tick % 30) as f32 * TAU / 30. + (v.id % 31) as f32;
     let first = out.len();
     people::person(out, v.p, v.yaw, v.id, phase, v.moving, r < 22. || v.seated);
+    if v.id == life::REPAIRER {
+        // Leather apron and a bright moving tool over the parts tray.
+        for (offset, size, paint) in [
+            (Pos::new(0., 0.92, 0.19), Pos::new(0.41, 0.62, 0.05), WOOD),
+            (Pos::new(0., 0.94, 0.4), Pos::new(0.49, 0.08, 0.27), DARK),
+            (
+                Pos::new(0.12, 1.1 + 0.07 * phase.sin(), 0.39),
+                Pos::new(0.08, 0.23, 0.08),
+                BRASS,
+            ),
+        ] {
+            out.push(Block::part(v.p, offset, size, paint, v.yaw, 0., 0.));
+        }
+    }
     if v.seated {
         // Bend at hip and knee. Leave soles on the pavement, not under it.
         let (s, c) = v.yaw.sin_cos();

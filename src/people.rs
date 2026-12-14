@@ -3,6 +3,8 @@ use crate::model::{Block, Gait, Player, Pos, Shape};
 use std::f32::consts::{PI, TAU};
 
 mod street;
+#[cfg(feature = "client")]
+pub(crate) use street::receiving_bay;
 pub(crate) use street::{blocked, blocks, interact, prompt};
 
 const PLAYER: u32 = 1_000_000;

@@ -191,11 +191,16 @@ pub fn advance(g: &mut Game) {
 
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let player = g.players.get(i)?;
-    if player.car.is_some() || player.train.is_some() || world::inside(player.pos) {
+    if player.car.is_some() || player.train.is_some() {
         return None;
     }
     let site = *SITES.iter().find(|s| s.nearby(player.pos))?;
     let program = Program::new(g, site);
+    if world::inside(player.pos) {
+        return (site.kind == Workshop)
+            .then(|| errands::hint(g, i, &program))
+            .flatten();
+    }
     let group = program.count();
     let weather = if program.raining() && group > 0 {
         " · rain shelter"

@@ -85,6 +85,45 @@ impl Trip {
 }
 
 #[test]
+fn plaza_fair_from_news_to_rings_and_back() {
+    let mut initial = fresh(2);
+    initial.tick = (720 - 350) * 450;
+    let p = &mut initial.players[0];
+    p.pos = Pos::new(8.5, 0., 29.);
+    p.hp = 80;
+    let (cash, score) = (p.cash, p.score);
+    let mut t = Trip {
+        game: initial.clone(),
+        script: vec![],
+    };
+    let use_at = |t: &mut Trip, z, expected: &str| {
+        t.walk_to(8.5, z);
+        let cue = crate::prompt(&t.game, 0);
+        assert!(cue.contains(expected), "{cue} at {z}");
+        t.interact();
+    };
+    use_at(&mut t, 29., "Post");
+    use_at(&mut t, 32., "toilet");
+    assert_eq!(t.game.players[0].hp, 85);
+    use_at(&mut t, 37., "fair kiosk");
+    assert_eq!(t.game.players[0].cash, cash - 1);
+    t.game = round_trip(&t.game);
+    use_at(&mut t, 48., "sit");
+    t.interact();
+    // Standing leaves us facing west. Turn back south before walking.
+    t.step(Input {
+        look_yaw: -std::f32::consts::FRAC_PI_2,
+        ..Default::default()
+    });
+    t.walk_to(8.5, 56.);
+    t.idle(90 - t.game.tick % 90);
+    use_at(&mut t, 56., "toss");
+    assert_eq!(t.game.players[0].score, score + 1);
+    t.walk_to(8.5, 29.);
+    t.replay(initial);
+}
+
+#[test]
 fn harbor_post_needs_the_actual_sailing_and_survives_reload() {
     let mut initial = fresh(2);
     initial.players[0].pos = crate::ferry::landing();

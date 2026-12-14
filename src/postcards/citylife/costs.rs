@@ -177,6 +177,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     let mut draw = vec![];
     let mut diff = vec![];
     let mut delivery = vec![];
+    let mut mesh = vec![];
     let mut bytes = 0;
     let mut worst = (Duration::ZERO, g.tick, 0.);
     let mut tile = (g.players[0].pos.x / 40.).floor();
@@ -201,6 +202,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
             })
             .unwrap();
         let backend = now.elapsed() - elapsed;
+        mesh.push(crate::render::take_mesh_time());
         let data = terminal.writer_mut();
         if live {
             let mut stdout = io::stdout().lock();
@@ -253,6 +255,8 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     );
     let mut record = |label: &str, samples| report(&mut table, &mode, label, samples);
     record("authority", sim);
+    record("near terrain mesh cold", vec![mesh.remove(0)]);
+    record("near terrain mesh steady", mesh);
     record("scene blocks", scene);
     record("draw including scene and terrain", draw);
     record("BMUX diff/encode to memory", diff);

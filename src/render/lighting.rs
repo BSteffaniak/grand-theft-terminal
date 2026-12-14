@@ -27,6 +27,7 @@ pub(super) fn luminous(color: u32) -> bool {
                 | 0xff7158
                 | 0x6ed3a6
                 | 0x42ff87
+                | 0x43ff95
                 | 0xffbd27
                 | 0xff2924
                 | 0xffefb6
@@ -40,10 +41,42 @@ pub(super) fn luminous(color: u32) -> bool {
         )
 }
 
-// Only the comparison capture can switch back to the original pools.
+// Compare the same wet scene with the previous pool spread and exposure.
 #[cfg(test)]
 thread_local! {
     static ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn wet_night(sun: f32) -> f64 {
+    #[cfg(test)]
+    if ORIGINAL.get() {
+        return 0.;
+    }
+    f64::from(smooth(1. - 2. * sun))
+}
+
+// Lift unlit surfaces without changing the sky, indoor exposure or day curve.
+pub(super) fn rain_ambient(sun: f32) -> f64 {
+    0.23 + 0.38 * f64::from(sun) + 0.085 * wet_night(sun)
+}
+
+// Dense platform and arcade lamps add up before the raster clamps channels.
+// Meter only selected neighbours, never the driver's reserved spots. Radius
+// and position stay fixed so the outer reach and nearest-24 ordering survive.
+fn meter_pools(pools: &mut [PointLight], amount: f64) {
+    if amount == 0. {
+        return;
+    }
+    for i in 0..pools.len() {
+        let mut overlap = 0.;
+        for (j, other) in pools.iter().enumerate() {
+            if i != j {
+                let distance = (pools[i].position - other.position).length();
+                overlap += (1. - distance / other.radius).max(0.).powi(2);
+            }
+        }
+        pools[i].intensity /= 1. + amount * (0.12 + 0.65 * overlap);
+    }
 }
 
 pub(super) fn collect(
@@ -92,8 +125,6 @@ pub(super) fn collect(
         0.
     };
     let spread = f64::from(wet * smooth(1. - 2. * sun));
-    #[cfg(test)]
-    let spread = if ORIGINAL.get() { 0. } else { spread };
     for b in blocks {
         if !fixture(b.color) || (b.pos.y - eye.y).abs() > 6. || b.pos.dist(eye) >= 36. {
             continue;
@@ -124,11 +155,43 @@ pub(super) fn collect(
             *last = light;
         }
     }
+    meter_pools(&mut lights[reserved..], f64::from(wet) * wet_night(sun));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wet_night_fill_fades_without_daylight_shift() {
+        let mut previous = rain_ambient(0.);
+        assert!(previous > 0.30 && previous < 0.33);
+        for step in 1..=100 {
+            let sun = step as f32 / 100.;
+            let fill = rain_ambient(sun);
+            assert!(fill >= previous && fill - previous < 0.004);
+            if sun >= 0.5 {
+                assert_eq!(fill, 0.23 + 0.38 * f64::from(sun));
+            }
+            previous = fill;
+        }
+    }
+
+    #[test]
+    fn wet_canopy_meters_overlap_not_distant_pools() {
+        let lamp = |x| Block::new(Pos::new(x, 4., 0.), 1., 0.15, 0.34, 0xffedbb);
+        let eye = Pos::new(0., 0., 0.);
+        let plate = Block::new(eye, 1.6, 0.016, 2.8, 0x68859a);
+        let blocks = [lamp(0.), lamp(1.), lamp(20.), plate];
+        let mut lights = Vec::new();
+        collect(&mut lights, &blocks, eye, false, 0., None);
+        assert_eq!(lights.len(), 3);
+        assert_eq!(lights[0].intensity, lights[1].intensity);
+        assert!(lights[0].intensity < 0.75 * lights[2].intensity);
+        assert_eq!(lights[0].radius, lights[2].radius);
+        collect(&mut lights, &blocks[..3], eye, false, 0., None);
+        assert!(lights.iter().all(|l| l.intensity == 0.49));
+    }
+
     #[test]
     fn night_sources_not_paint_and_nearest_pools_win() {
         assert!(luminous(0xffd696) && luminous(0xffe2a6));
@@ -289,6 +352,7 @@ mod tests {
         let mut id = 0_u64;
         let mut changed = 0;
         let mut approach = [[0; 5]; 2];
+        let mut exit = [[[0_usize; 5]; 2]; 2];
         let tick = 1_801_000;
         let mut roof = Pos::new(504., 0., 19.);
         roof.y = crate::world::roof(roof).unwrap();
@@ -337,6 +401,12 @@ mod tests {
                         if name == "approach" && !glyph {
                             approach[usize::from(!original)] = stats;
                         }
+                        if name == "exit" {
+                            let totals = &mut exit[usize::from(glyph)][usize::from(!original)];
+                            for (total, count) in totals.iter_mut().zip(stats) {
+                                *total += count;
+                            }
+                        }
                         let number = id + i;
                         let variant = if original == number.is_multiple_of(3) {
                             'a'
@@ -363,6 +433,7 @@ mod tests {
         }
         fs::write(format!("{root}/key.tsv"), key).unwrap();
         println!("Meridian solid original/new dim, hot, edges, ink, strong: {approach:?}");
+        println!("Exit [solid,glyph][original,new] dim, hot, edges, ink, strong: {exit:?}");
         println!("80x24 split: {changed}/{id} pairs differ; inspect both seats");
         assert!(changed > 0);
     }

@@ -532,6 +532,58 @@ fn obstructed_drop_retries_on_ground_only() {
 }
 
 #[test]
+fn district_shift_walkups_return_with_one_receipt() {
+    use crate::model::Input;
+    for (kind, day, minute, name, pay) in [
+        (Garden, 1, 425, "farm delivery", 5),
+        (Divide, 1, 970, "quarry samples", 6),
+        (Guild, 5, 580, "fair setup", 4),
+        (Exchange, 1, 735, "lobby lunch", 0),
+        (Arcade, 1, 660, "market dispatch", 4),
+    ] {
+        let s = site(kind);
+        let mut g = crate::fresh(1);
+        g.tick = at(day, minute);
+        if kind == Arcade {
+            g.changes.insert(crate::places::STALL.into(), day as i32);
+        }
+        let (x, d, steps) = if kind == Exchange {
+            (2.25, 4.55, 44)
+        } else {
+            (3.2, 3.65, 62)
+        };
+        let start = s.point(-x, d);
+        g.players[0].pos = start;
+        g.players[0].yaw = s.yaw;
+        let cash = g.players[0].cash;
+        let score = g.players[0].score;
+        let cue = prompt(&g, 0).unwrap();
+        assert!(cue.contains(name), "{cue}");
+        for (strafe, n) in [(0., 66), (1., steps), (0., 135), (-1., steps), (0., 66)] {
+            for _ in 0..n {
+                crate::advance(
+                    &mut g,
+                    &[Input {
+                        strafe,
+                        ..Default::default()
+                    }],
+                );
+            }
+        }
+        assert!(
+            start.dist(g.players[0].pos) < 0.1,
+            "{name}: {:?}",
+            g.players[0].pos
+        );
+        assert_eq!(g.players[0].cash, cash + pay, "{name}");
+        assert_eq!(g.players[0].score, score + 1, "{name}");
+        assert!(prompt(&g, 0).unwrap().contains("done today"));
+        g.tick = at(day, 1365);
+        assert!(!prompt(&g, 0).unwrap().contains(name));
+    }
+}
+
+#[test]
 fn terrace_lunch_with_normal_strafe_and_rest() {
     use crate::model::Input;
     let s = site(Marble);

@@ -49,6 +49,37 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
         out.push(Block::new(Pos::new(x, y, z), w, h, d, color));
     };
     let dark = crate::env::light(tick) < 0.5;
+    // The light sits directly on the live peg. No client-side animation clock.
+    let open = urban::furniture::fair(tick);
+    // Keep the housings in place after close; only the active lens changes.
+    if near(9.5, 56., 32.) {
+        let z = 56.
+            + if open {
+                urban::furniture::lit_peg(tick)
+            } else {
+                0.
+            };
+        add(
+            9.5,
+            height(9.5, 56.) + 1.2,
+            z,
+            0.23,
+            0.12,
+            0.23,
+            if open { 0x43ff95 } else { IRON },
+        );
+    }
+    if near(9.5, 37., 32.) {
+        add(
+            9.42,
+            height(9.5, 37.) + 1.78,
+            37.,
+            0.09,
+            0.16,
+            1.25,
+            if open { 0x43ff95 } else { IRON },
+        );
+    }
     for z in [26., 44., 62.] {
         // The city's coloured housings aren't point lights. Place one lens
         // below each hood, within render.rs's 5 m vertical light cutoff.
@@ -105,6 +136,25 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
                 add(x, y + 0.72, z + dz, 0.18, 0.1, 0.16, BRASS);
             }
         }
+    }
+}
+
+#[test]
+fn plaza_fair_light_tracks_the_throw_window() {
+    let noon = (720 - 350) * 450;
+    for (tick, target) in [
+        (noon - 1, None),
+        (noon, Some(56.)),
+        (noon + 45, Some(56.75)),
+        ((1080 - 350) * 450, None),
+    ] {
+        let mut detail = Vec::new();
+        emit(Pos::new(8.5, height(8.5, 56.), 56.), tick, &mut detail);
+        let mut lights = detail
+            .iter()
+            .filter(|b| b.color == 0x43ff95 && b.pos.x == 9.5);
+        assert_eq!(lights.next().map(|b| b.pos.z), target);
+        assert!(lights.next().is_none());
     }
 }
 

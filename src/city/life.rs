@@ -202,6 +202,8 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
         format!("E Meridian West · hold W + E First Rise West · ${FARE}")
     } else if near(p, RANK) || pickup(g, p) {
         format!("E hail → Jade Arcade · ${FARE}")
+    } else if let Some(text) = world::urban::plaza_prompt(g, i) {
+        text
     } else if near(p, BENCH) {
         "E sit".into()
     } else if near(p, PAPER) {
@@ -356,6 +358,8 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
             set(g, TAXI, if remote { -160 } else { 0 });
             g.players[i].pos = ground(stop.0, stop.1);
         }
+    } else if world::urban::plaza_use(g, i) {
+        return true;
     } else if near(p, BENCH) {
         if !(0..g.players.len()).any(|j| get(g, &mode(j)) == SEATED) {
             set(g, &key, SEATED);

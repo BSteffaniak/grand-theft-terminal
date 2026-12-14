@@ -401,3 +401,38 @@ fn recognition_sheets() {
     }
     fs::write("target/citylife/key.tsv", key).unwrap();
 }
+
+#[test]
+#[ignore = "plaza, receiving stages and occupied workshop at player eye height"]
+fn public_space_sheet() {
+    let area = Rect::new(0, 0, 120, 40);
+    fs::create_dir_all("target/citylife").unwrap();
+    sheet("citylife/public-space", area, 3, 3, |i, cx| {
+        let (x, z, yaw) = match i {
+            0..=2 => (6.1, [32., 37., 56.][i], PI / 2.),
+            3..=6 => (-2856., 9., 0.),
+            _ => (-2856., 19., 0.),
+        };
+        let tick = if i == 8 {
+            (1080 - 350) * 450
+        } else {
+            (720 - 350) * 450
+        };
+        let mut g = fixture(
+            tick,
+            Shot {
+                name: "public",
+                pos: Pos::new(x, world::height(x, z), z),
+                yaw,
+                pitch: 0.,
+                train: None,
+            },
+            1,
+        );
+        g.changes.insert(
+            "service/district/workshop".into(),
+            i.saturating_sub(3).min(3) as i32,
+        );
+        paint(cx, area, &g, 0., false);
+    });
+}

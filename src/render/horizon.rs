@@ -142,7 +142,28 @@ fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
                 301..=500 => 32,
                 _ => 18,
             };
-            for i in -half..=half {
+            // Keep a world-aligned strip straight ahead through the kilometre
+            // handoff. Otherwise the widening angular grid strides across an
+            // entire carriageway between rings, even on a straight retreat.
+            // Replace (don't overlay) coarse samples inside the strip; retain
+            // both corners and let the same zipper join the two resolutions.
+            let step = radius as f32 / half as f32;
+            let inner_steps = if radius <= 1120 {
+                (32. / step) as i32
+            } else {
+                0
+            };
+            for i in -half..-inner_steps {
+                sample(radius as f32 * i as f32 / half as f32, None);
+            }
+            if radius <= 1120 {
+                for i in -8..=8 {
+                    sample(4. * i as f32, None);
+                }
+            } else {
+                sample(0., None);
+            }
+            for i in inner_steps + 1..=half {
                 sample(radius as f32 * i as f32 / half as f32, None);
             }
             // Merge sorted edge parameters. No T-junctions at the transition
@@ -269,6 +290,7 @@ mod tests {
         );
         assert_eq!(transitions, 25);
         assert_eq!(gaps, 0);
+        assert_eq!((losses, returns), (0, 0), "Meridian pavement popped");
 
         // Independently retreat west from Harbor, keeping the same tide.
         // Require both the shaded channel under the span and open water

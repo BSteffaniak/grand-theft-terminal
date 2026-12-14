@@ -130,6 +130,11 @@ const MATERIALS: &str = "service/district/workshop-materials";
 fn delivery_point(phase: i32) -> Pos {
     SHOP.point(-4.85, [2.25, 2.94, 3.65][phase as usize])
 }
+#[cfg(feature = "client")]
+pub(crate) fn receiving_bay(g: &Game) -> Option<Pos> {
+    let phase = stage(g);
+    (phase < 3).then(|| delivery_point(phase))
+}
 fn delivered(g: &Game) -> bool {
     g.changes.get(MATERIALS) == Some(&(stage(g) + 1))
 }

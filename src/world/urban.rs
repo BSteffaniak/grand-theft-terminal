@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 #[cfg(test)]
 mod audit;
 mod faces;
+pub(crate) use furniture::{plaza_prompt, plaza_use};
 pub(super) mod furniture;
 mod links;
 pub(crate) mod streets;

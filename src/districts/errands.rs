@@ -33,7 +33,12 @@ fn turn(p: &Program) -> Option<Turn> {
         (Garden | School, Pickup) => ("school crossing", "marshal line", 4, 4),
         (Campus | Garden | School, Games) => ("shuttle run", "tag goal", 1, 5),
         (Divide, Load) => ("lodge porter", "drop luggage", 3, 6),
-        (Workshop, Trade) => ("repair counter", "sort tools", 4, 5),
+        (Divide, Trade) => ("quarry samples", "sort stone", 4, 6),
+        (Garden, Load) => ("farm delivery", "unpack produce", 3, 5),
+        (Arcade, Trade) => ("market dispatch", "weigh parcels", 3, 4),
+        (Exchange, Lunch) => ("lobby lunch", "share lunch", 4, 0),
+        (Guild, Load) => ("fair setup", "set out stools", 3, 4),
+        (Workshop, Trade) if p.indoor().is_some() => ("repair counter", "take tools inside", 4, 5),
         (_, Sweep | Clean) => ("cleanup", "bag litter", 4, 6),
         _ => return None,
     };
@@ -47,6 +52,10 @@ fn turn(p: &Program) -> Option<Turn> {
 }
 
 fn mark(p: &Program, end: bool) -> Pos {
+    if end && p.site.kind == Workshop {
+        // One metre across the tray from the mechanic, through the centre door.
+        return p.site.point(0.55, -4.25);
+    }
     let (x, d) = match p.activity() {
         Games => (6.9, 3.1),
         Study => (3.3, 1.85),
@@ -69,7 +78,7 @@ fn eligible(g: &Game, i: usize, s: Site) -> bool {
         && !a.gait.airborne
         && a.job.is_empty()
         && (a.pos.y - world::height(a.pos.x, a.pos.z)).abs() < 0.6
-        && !world::inside(a.pos)
+        && (s.kind == Workshop || !world::inside(a.pos))
         && !g.changes.contains_key(&format!("places:{i}:jade"))
         && !g.changes.contains_key(&format!("service/ferry/{i}"))
 }
@@ -165,7 +174,9 @@ pub(super) fn advance(g: &mut Game) {
         }
         let progress = keys.progress(g);
         let carrying = progress >= CLAIM;
-        if !stopped(g, i, mark(&p, carrying)) {
+        if !stopped(g, i, mark(&p, carrying))
+            || (s.kind == Workshop && carrying && !world::inside(g.players[i].pos))
+        {
             if !carrying {
                 keys.clear(g);
             } else if progress > CLAIM {
@@ -208,6 +219,9 @@ pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
     }
     let keys = Keys::new(p.site);
     let n = keys.progress(g);
+    if p.site.kind == Workshop && world::inside(g.players[i].pos) && keys.owner(g) != Some(i) {
+        return None;
+    }
     let text = match keys.owner(g) {
         Some(owner) if owner != i => "occupied".into(),
         Some(_) if n >= CLAIM => format!(
@@ -261,6 +275,21 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
             0.,
         ));
     };
+    if end && p.site.kind == Workshop {
+        // Lead the carrier around the jamb, not diagonally through the wall.
+        for (x, d) in [
+            (-2., 3.65),
+            (-1., 3.65),
+            (0., 3.65),
+            (0., 2.5),
+            (0., 1.25),
+            (0., 0.),
+            (0., -1.25),
+            (0., -2.5),
+        ] {
+            put(p.site.point(x, d), 0.025, Pos::new(0.23, 0.03, 0.23), color);
+        }
+    }
     put(base, 0.035, Pos::new(1.35, 0.05, 1.35), color);
     let fill = if end {
         (n - CLAIM) as f32 / (task.seconds * 5) as f32
@@ -316,6 +345,68 @@ mod boxcar {
     }
 
     #[test]
+    fn workshop_crew_turns_clear_of_each_work_face_after_reload() {
+        let site = *SITES.iter().find(|s| s.kind == Workshop).unwrap();
+        let mut g = crate::fresh(1);
+        for (stage, lane) in [2.25, 2.94, 3.65].into_iter().enumerate() {
+            g.changes
+                .insert("service/district/workshop".into(), stage as i32);
+            g.tick = (480 - 350) * 450;
+            let mut last = occupants(&Program::new(&g, site))[0].p;
+            let mut nearest = 5.5_f32;
+            for t in 1..=640 {
+                g.tick += 1;
+                if t == 50 {
+                    g = reload(&g);
+                }
+                let feet = occupants(&Program::new(&g, site))[0].p;
+                assert!(!people::blocked(&g, last, feet), "stage {stage}, tick {t}");
+                let reached = world::walk(last, feet.x - last.x, feet.z - last.z, g.tick);
+                assert!(reached.dist(feet) < 0.01, "stage {stage}, tick {t}");
+                nearest = nearest.min(site.door.z - feet.z);
+                last = feet;
+            }
+            assert!((nearest - lane).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn workshop_refuses_exterior_and_closed_handoffs_after_reload() {
+        let site = *SITES.iter().find(|s| s.kind == Workshop).unwrap();
+        let mut g = crate::fresh(1);
+        g.changes.insert("service/district/workshop".into(), 3);
+        g.tick = (1079 - 350) * 450;
+        let p = Program::new(&g, site);
+        let keys = Keys::new(site);
+        let cash = g.players[0].cash;
+        g.players[0].pos = mark(&p, false);
+        for _ in 0..66 {
+            crate::advance(&mut g, &[]);
+        }
+        assert_eq!(keys.progress(&g), CLAIM);
+        g = reload(&g);
+        // The former mint pad on the street no longer completes a repair.
+        g.players[0].pos = site.point(3.2, 3.65);
+        for _ in 0..132 {
+            crate::advance(&mut g, &[]);
+        }
+        assert_eq!(keys.progress(&g), CLAIM);
+        g.players[0].pos = mark(&p, true);
+        g.tick = (1080 - 350) * 450 - 60;
+        for _ in 0..48 {
+            crate::advance(&mut g, &[]);
+        }
+        assert!(keys.progress(&g) > CLAIM);
+        g = reload(&g);
+        for _ in 0..132 {
+            crate::advance(&mut g, &[]);
+        }
+        assert_eq!(keys.owner(&g), None);
+        assert_eq!(g.players[0].cash, cash);
+        assert!(!g.changes.contains_key(&receipt(&p, 0)));
+    }
+
+    #[test]
     fn workshop_route_delivery_and_tenancy_across_reloads() {
         let site = *SITES.iter().find(|s| s.kind == Workshop).unwrap();
         let mut g = crate::fresh(1);
@@ -346,7 +437,17 @@ mod boxcar {
             let ids: std::collections::BTreeSet<_> = party.iter().map(|v| v.id).collect();
             assert_eq!(ids.len(), party.len());
             g = reload(&g);
-            assert_eq!(occupants(&Program::new(&g, site)), party);
+            let restored = Program::new(&g, site);
+            assert_eq!(occupants(&restored), party);
+            assert_eq!(p.indoor(), restored.indoor());
+            assert_eq!(p.indoor().is_some(), open);
+            if let Some(tenant) = restored.indoor() {
+                assert!(world::inside(tenant.p));
+                assert!(!ids.contains(&tenant.id));
+                let mut blocks = Vec::new();
+                view::actor(&restored, tenant, mark(&p, true), &mut blocks);
+                assert!(blocks.iter().any(|b| b.size == Pos::new(0.49, 0.08, 0.27)));
+            }
 
             // Identical inward input on the work face and the public aisle.
             let edge = [1.41, 1.92, 2.62, 1.37][expected as usize];
@@ -401,15 +502,20 @@ mod boxcar {
                 }
                 assert_eq!(Keys::new(site).progress(&g), CLAIM);
                 g = reload(&g);
-                for _ in 0..62 {
-                    crate::advance(
-                        &mut g,
-                        &[Input {
-                            strafe: 1.,
-                            ..Default::default()
-                        }],
-                    );
+                for (strafe, forward, ticks) in [(1., 0., 31), (0., 1., 76), (1., 0., 5)] {
+                    for _ in 0..ticks {
+                        crate::advance(
+                            &mut g,
+                            &[Input {
+                                strafe,
+                                forward,
+                                ..Default::default()
+                            }],
+                        );
+                    }
+                    g = reload(&g);
                 }
+                assert!(world::inside(g.players[0].pos));
                 assert!(g.players[0].pos.dist(mark(&p, true)) < 0.2);
                 for _ in 0..132 {
                     crate::advance(&mut g, &[]);
@@ -417,7 +523,10 @@ mod boxcar {
                 assert_eq!(g.players[0].cash, cash + 5);
                 assert_eq!(g.changes.get(&receipt(&p, 0)), Some(&p.time.day));
                 g.tick = at(1080);
-                assert!(occupants(&Program::new(&g, site)).is_empty());
+                let closed = Program::new(&g, site);
+                assert!(occupants(&closed).is_empty());
+                assert!(closed.indoor().is_none());
+                assert!(turn(&closed).is_none());
                 return;
             }
             for minute in 960..1020 {

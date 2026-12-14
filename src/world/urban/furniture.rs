@@ -13,6 +13,9 @@ enum Kind {
     CraneGuard,
     News,
     Rack,
+    Washroom,
+    TokenBooth,
+    RingCourt,
 }
 struct Fixture {
     foot: Pos,
@@ -32,6 +35,9 @@ impl Fixture {
             CraneGuard => (1.8, 0.94, 0.44),
             News => (1.6, 2.35, 0.84),
             Rack => (1.8, 0.82, 0.45),
+            Washroom => (0.96, 2.5, 1.8),
+            TokenBooth => (0.88, 2.3, 1.6),
+            RingCourt => (0.88, 1.6, 2.4),
         }
     }
     fn hits(&self, p: Pos) -> bool {
@@ -68,6 +74,9 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
         (19., 11., Seat),
         (22., 11., Flowers),
         (12., 20., BinBox),
+        (9.5, 32., Washroom),
+        (9.5, 37., TokenBooth),
+        (9.5, 56., RingCourt),
     ] {
         strip.entry(bin(x, z)).or_default().push(Fixture {
             foot: Pos::new(x, height(x, z), z),
@@ -179,6 +188,98 @@ pub(in crate::world) fn top(p: Pos) -> Option<f32> {
     local(p, 1.8)
         .find(|f| f.hits(p))
         .map(|f| f.foot.y + f.size().1)
+}
+
+// The noon fair uses the city clock. The paid ring survives closing time;
+// never charge a second time for a throw the player hasn't taken yet.
+pub(in crate::world) fn fair(tick: u64) -> bool {
+    (720..1080).contains(&crate::env::minutes(tick))
+}
+
+pub(in crate::world) fn lit_peg(tick: u64) -> f32 {
+    [0., 0.75, 0., -0.75][(tick / 45 % 4) as usize]
+}
+
+const CLEANING: &str = "service/street/plaza/cleaning";
+
+fn counter(p: Pos) -> Option<&'static Fixture> {
+    if !(8.0..9.4).contains(&p.x) || !(31.0..58.0).contains(&p.z) {
+        return None;
+    }
+    local(p, 2.5).find(|f| {
+        matches!(f.kind, Washroom | TokenBooth | RingCourt)
+            && p.x <= f.foot.x - f.size().0 / 2. - R
+            && (p.z - f.foot.z).abs() < f.size().2 / 2.
+            && (p.y - height(p.x, p.z)).abs() < 0.25
+    })
+}
+
+fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> {
+    let f = counter(g.players.get(i)?.pos)?;
+    let ring = g
+        .changes
+        .contains_key(&format!("service/street/plaza/ring/{i}"));
+    let offer = match f.kind {
+        Washroom
+            if g.changes
+                .get(CLEANING)
+                .is_some_and(|&end| end > (g.tick / 30) as i32) =>
+        {
+            Err("Public toilet · cleaning")
+        }
+        Washroom => Ok(Washroom),
+        _ if !fair(g.tick) => Err("Ring fair · open 12:00–18:00"),
+        TokenBooth if ring => Err("Ring in hand · play past the bench"),
+        TokenBooth if g.players[i].cash < 1 => Err("Fair kiosk · need $1"),
+        RingCourt if !ring => Err("Ring toss · buy a ring at the striped kiosk"),
+        kind => Ok(kind),
+    };
+    Some((offer, f.foot.z))
+}
+
+pub(crate) fn plaza_prompt(g: &Game, i: usize) -> Option<String> {
+    let text = match plaza_offer(g, i)?.0 {
+        Ok(Washroom) => "E use public toilet · wash up",
+        Ok(TokenBooth) => "E fair kiosk · one ring $1",
+        Ok(RingCourt) => "E toss · line up with the green light",
+        Err(reason) => reason,
+        _ => return None,
+    };
+    Some(text.into())
+}
+
+// Called only on E after the street controller has ruled out travel modes.
+pub(crate) fn plaza_use(g: &mut Game, i: usize) -> bool {
+    let Some((offer, z)) = plaza_offer(g, i) else {
+        return false;
+    };
+    let p = &mut g.players[i];
+    let key = format!("service/street/plaza/ring/{i}");
+    let result = match offer {
+        Ok(Washroom) => {
+            g.changes.insert(CLEANING.into(), (g.tick / 30) as i32 + 10);
+            p.hp = (p.hp + 5).min(100);
+            "Washed up · toilet cleaning for 10s"
+        }
+        Ok(TokenBooth) => {
+            p.cash -= 1;
+            g.changes.insert(key, 1);
+            "One ring · pass the bench to find the court"
+        }
+        Ok(RingCourt) => {
+            g.changes.remove(&key);
+            if (p.pos.z - z - lit_peg(g.tick)).abs() <= 0.25 {
+                p.score = p.score.saturating_add(1);
+                "Ringer! +1 point"
+            } else {
+                "Miss · watch for the green light"
+            }
+        }
+        Err(reason) => reason,
+        _ => return false,
+    };
+    p.say(g.tick, result);
+    true
 }
 
 // Sales hatch faces the street. Don't sell through the back wall, from
@@ -297,6 +398,39 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                     }
                 }
             }
+            Washroom => {
+                add(0., h / 2., 0., w, h, d, 0x497e80);
+                add(-w / 2., 1.04, 0., 0.04, 2.08, 1.1, 0xdbe7de);
+                add(-0.54, 1., 0.39, 0.11, 0.07, 0.21, IRON);
+                for z in [-0.16, 0.16] {
+                    add(-0.52, 1.65, z, 0.05, 0.23, 0.15, IRON);
+                    add(-0.52, 1.85, z, 0.05, 0.11, 0.11, IRON);
+                }
+            }
+            TokenBooth => {
+                add(0., 0.5, 0., w, 1., d, 0xa74632);
+                add(0.2, 1.6, 0., 0.48, 1.2, d, IRON);
+                add(-0.06, 1.4, 0., 0.06, 0.1, 0.44, GOLD);
+                for j in -2..=2 {
+                    add(
+                        0.,
+                        2.2,
+                        j as f32 * 0.32,
+                        w,
+                        0.2,
+                        0.32,
+                        if j % 2 == 0 { GOLD } else { 0xffefcd },
+                    );
+                }
+            }
+            RingCourt => {
+                add(0., 0.34, 0., w, 0.68, d, 0x287169);
+                add(0.38, 1.14, 0., 0.12, 0.92, d, IRON);
+                for z in [-0.75, 0., 0.75] {
+                    add(0., 0.88, z, 0.09, 0.4, 0.09, GOLD);
+                    add(0., 1.1, z, 0.16, 0.1, 0.16, 0xffefcd);
+                }
+            }
             Post | BinBox => {
                 add(0., h * 0.5, 0., w, h, d, IRON);
                 add(
@@ -373,6 +507,119 @@ fn bakery_reading_ledge_jump_and_leave() {
         motion(&mut player, 0., -0.08, false, t);
     }
     assert!(!player.perched && !player.gait.airborne && player.pos.z < 10.);
+}
+
+#[cfg(test)]
+fn plaza_press(g: &mut Game, i: usize, expected: &str) {
+    use crate::city::{street_prompt, street_ride};
+    let prompt = street_prompt(g, i).unwrap();
+    assert!(
+        prompt.contains(expected),
+        "{prompt} at {:?}",
+        g.players[i].pos
+    );
+    assert!(street_ride(
+        g,
+        i,
+        crate::model::Input {
+            action: 'e',
+            ..Default::default()
+        }
+    ));
+}
+
+#[test]
+fn plaza_fair_walk_wash_buy_sit_throw_and_exit() {
+    let mut g = Game {
+        tick: (720 - 350) * 450,
+        ..Default::default()
+    };
+    let at = |z| Pos::new(8.5, height(8.5, z), z);
+    g.players.push(crate::model::Player {
+        pos: at(29.),
+        cash: 2,
+        hp: 80,
+        score: 0,
+        ..Default::default()
+    });
+    let go = |g: &mut Game, z| {
+        let p = &mut g.players[0].pos;
+        *p = walk(*p, 0., z - p.z, g.tick);
+        assert!(
+            p.dist(at(z)) < 0.002 && (p.y - at(z).y).abs() < 0.002,
+            "{p:?}"
+        );
+    };
+    plaza_press(&mut g, 0, "Meridian Post");
+    go(&mut g, 32.);
+    plaza_press(&mut g, 0, "use public toilet");
+    plaza_press(&mut g, 0, "cleaning");
+    assert_eq!(g.players[0].hp, 85);
+    go(&mut g, 37.);
+    plaza_press(&mut g, 0, "fair kiosk");
+    plaza_press(&mut g, 0, "Ring in hand");
+    assert_eq!(g.players[0].cash, 1);
+    go(&mut g, 48.);
+    plaza_press(&mut g, 0, "E sit");
+    assert!((g.players[0].pos.y - height(9.6, 48.) - 0.44).abs() < 0.002);
+    plaza_press(&mut g, 0, "stand up");
+    assert!(g.players[0].pos.dist(at(48.)) < 0.002);
+    go(&mut g, 56.);
+    plaza_press(&mut g, 0, "E toss");
+    plaza_press(&mut g, 0, "buy a ring");
+    assert_eq!(g.players[0].score, 1);
+    go(&mut g, 61.);
+    go(&mut g, 37.);
+    plaza_press(&mut g, 0, "fair kiosk");
+    g.tick += 45;
+    go(&mut g, 56.);
+    plaza_press(&mut g, 0, "E toss");
+    assert!(g.players[0].msg.contains("Miss"));
+    assert_eq!(g.players[0].score, 1);
+    go(&mut g, 29.);
+}
+
+#[test]
+fn plaza_fair_solids_faces_and_refusals() {
+    let mut g = Game {
+        tick: (720 - 350) * 450 - 1,
+        ..Default::default()
+    };
+    let at = |x, z| Pos::new(x, height(x, z), z);
+    for z in [32., 37., 56.] {
+        let stop = walk(at(8.5, z), 2., 0., g.tick);
+        assert!(stop.x > 8.6 && stop.x < 9.4, "{stop:?}");
+        assert!(counter(stop).is_some());
+        assert!(counter(at(11.5, z)).is_none());
+        assert!(
+            counter(Pos {
+                y: stop.y + 1.,
+                ..stop
+            })
+            .is_none()
+        );
+    }
+    for cash in [1, 0] {
+        g.players.push(crate::model::Player {
+            pos: at(8.5, 37.),
+            cash,
+            ..Default::default()
+        });
+    }
+    plaza_press(&mut g, 0, "open 12:00");
+    assert_eq!(g.players[0].cash, 1);
+    g.tick += 1;
+    plaza_press(&mut g, 1, "need $1");
+    plaza_press(&mut g, 0, "fair kiosk");
+    for p in &mut g.players {
+        p.pos = walk(p.pos, 0., 19., g.tick);
+    }
+    plaza_press(&mut g, 1, "buy a ring");
+    g.tick = (1080 - 350) * 450;
+    plaza_press(&mut g, 0, "open 12:00");
+    g.tick += 1080 * 450;
+    plaza_press(&mut g, 0, "E toss");
+    assert_eq!(g.players[0].cash, 0);
 }
 
 #[test]

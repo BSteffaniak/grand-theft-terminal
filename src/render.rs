@@ -43,7 +43,16 @@ use pose::camera;
 fn marks(tile: i32) -> [f32; 21] {
     std::array::from_fn(|i| (tile * 40 + i as i32 * 2) as f32)
 }
+// Only time cache misses; a warm draw may construct no tiles at all.
+#[cfg(test)]
+thread_local! {static MESH_TIME: std::cell::Cell<std::time::Duration> = const {std::cell::Cell::new(std::time::Duration::ZERO)};}
+#[cfg(test)]
+pub(crate) fn take_mesh_time() -> std::time::Duration {
+    MESH_TIME.take()
+}
 fn ground(x: i32, z: i32) -> Mesh {
+    #[cfg(test)]
+    let start = std::time::Instant::now();
     let mut mesh = Mesh::new();
     let xs = marks(x);
     let zs = marks(z);
@@ -68,6 +77,8 @@ fn ground(x: i32, z: i32) -> Mesh {
             paving::panel(&mut mesh, &offsets, ids, a, b, d);
         }
     }
+    #[cfg(test)]
+    MESH_TIME.set(MESH_TIME.get() + start.elapsed());
     mesh
 }
 
@@ -194,7 +205,7 @@ pub fn draw_look(
         ambient: if indoor {
             0.60
         } else if rain {
-            0.23 + 0.38 * f64::from(sun)
+            lighting::rain_ambient(sun)
         } else {
             0.20 + 0.29 * f64::from(sun)
         },

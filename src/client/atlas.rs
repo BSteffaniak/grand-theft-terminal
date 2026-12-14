@@ -1105,6 +1105,34 @@ fn leg(mut p: Pos, end: Pos, tick: u64, closed: &[Pos], path: &mut Vec<Pos>) -> 
     true
 }
 
+// Check dynamic work fences outside the geometry cache. The outer apron
+// stays usable when a scaffold grows across the direct approach.
+fn live_route(g: &Game, p: Pos, q: Pos, step_free: bool, closed: &[Pos]) -> Vec<Pos> {
+    let clear = |from: Pos, path: &[Pos]| {
+        !path.is_empty()
+            && std::iter::once(from)
+                .chain(path.iter().copied())
+                .zip(path.iter().copied())
+                .all(|(a, b)| !crate::people::blocked(g, a, b))
+    };
+    let direct = route(p, q, g.tick, step_free, closed);
+    if clear(p, &direct) {
+        return direct;
+    }
+    if let Some(bay) = crate::people::receiving_bay(g)
+        && q == bay
+    {
+        let turn = Pos::new(q.x, q.y, q.z.min(13.));
+        let mut first = route(p, turn, g.tick, step_free, closed);
+        let tail = route(turn, q, g.tick, step_free, closed);
+        if clear(p, &first) && clear(turn, &tail) {
+            first.extend(tail);
+            return first;
+        }
+    }
+    vec![]
+}
+
 fn route(p: Pos, q: Pos, tick: u64, step_free: bool, closed: &[Pos]) -> Vec<Pos> {
     if step_free || p.dist(q) > 150. {
         return regional::regional(p, q, closed);
@@ -1197,10 +1225,9 @@ pub(super) fn journey(
             }
             Guide::Rail => rail_board(g, id, v.stop),
             Guide::Ferry => ferry_board(g, id, v.stop),
-            Guide::Walk if let Some((name, q)) = regional::door(v.stop) => (
-                Some(q),
-                format!("{name} · Ridge X{:+.0} street entrance", q.x),
-            ),
+            Guide::Walk if let Some((name, q)) = regional::walk_target(g, v.stop) => {
+                (Some(q), format!("{name} · Ridge X{:+.0}", q.x))
+            }
             Guide::Walk => (
                 site.map(|s| s.1),
                 site.map_or("Select street entrance or job", |s| s.0).into(),
@@ -1263,7 +1290,7 @@ pub(super) fn journey(
         } else if riding.is_some() || g.players[id].car.is_some() {
             "Alight before walking".into()
         } else {
-            path = route(p, q, g.tick, !v.stairs, &closed);
+            path = live_route(g, p, q, !v.stairs, &closed);
             if path.is_empty()
                 && let Some(exit) = urban::street_exit(p)
                 && !closed.iter().any(|&c| regional::blocked(&exit, c))

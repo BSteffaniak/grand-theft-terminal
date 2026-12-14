@@ -139,3 +139,42 @@ fn garden_belt_release() {
         4,
     );
 }
+
+#[test]
+fn garden_market_delivery() {
+    shift(
+        420,
+        [(-956.22, 550.68), (-954.06, 548.6), (-958.5, 543.99)],
+        "Garden Belt",
+        "farm delivery",
+        5,
+    );
+}
+
+#[test]
+fn campus_weekend_game_and_return() {
+    let mut initial = fresh(2);
+    initial.tick = (5 * 1440 + 840 - 350) * 450 - 120;
+    let (x, z) = (777.09, 244.74);
+    initial.players[0].pos = Pos::new(x, world::height(x, z), z);
+    let mut t = Trip {
+        game: initial.clone(),
+        script: vec![],
+    };
+    // Same spine as the weekday class entrance, then across the court.
+    t.walk_to(773.32, 240.91);
+    assert!(
+        !districts::prompt(&t.game, 0)
+            .unwrap()
+            .contains("shuttle run")
+    );
+    t.idle(initial.tick + 191 - t.game.tick);
+    let cue = districts::prompt(&t.game, 0).unwrap();
+    assert!(cue.contains("tag goal"), "{cue}");
+    t.game = round_trip(&t.game);
+    t.walk_to(772.86, 254.70);
+    t.idle(42);
+    assert_eq!(t.game.players[0].cash, initial.players[0].cash + 5);
+    t.walk_to(x, z);
+    t.replay(initial);
+}

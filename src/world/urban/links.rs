@@ -7,6 +7,14 @@ fn strip(x: f32, z: f32, a: f32, b: f32, c: f32, d: f32) -> bool {
 
 pub(super) fn path(x: f32, z: f32) -> bool {
     if (-32.0..=95.).contains(&z) {
+        // Boxcar's public receiving apron joins the central aisle outside
+        // the moving scaffold. The live route also checks the current fence.
+        if (x + 2856.).abs() < 7.
+            && (strip(x, z, -2860.85, 12., -2856., 12.)
+                || strip(x, z, -2860.85, 12., -2860.85, 15.75))
+        {
+            return true;
+        }
         // Mid-block walks between rows. Skirt the courtyard seat wall.
         if x.abs() < 65. && (strip(x, z, -59., 39., -7., 39.) || strip(x, z, 7., 38., 59., 38.)) {
             return true;

@@ -3,6 +3,7 @@ use super::*;
 const MINUTE: u64 = 450;
 const COMMUTE: u32 = 1808; // 90.4 m at 20 ticks/metre
 const LUNCH: u32 = 184; // 9.2 m from vestibule to kiosk
+pub(super) const REPAIRER: u32 = 315_001;
 const PROJECT: &str = "service/district/workshop";
 const COLLECTION: &str = "service/district/collection";
 const DELIVERY: &str = "service/district/tea";
@@ -256,9 +257,9 @@ impl Program {
                     "hoist lowering"
                 }
             }
-            (Workshop, _) => {
-                ["fenced plot", "scaffold", "fit-out", "workshop open"][self.stage as usize]
-            }
+            (Workshop, Trade) => "workshop open · repairer inside",
+            (Workshop, _) if self.stage == 3 => "workshop closed · 08:00–18:00",
+            (Workshop, _) => ["fenced plot", "scaffold", "fit-out"][self.stage as usize],
             (Italy, Dinner) => "family bakery · courtyard supper",
             (Marble, Lunch) => "shaded terrace · cafe lunch",
             (Campus, Study) => "library · reading room open",
@@ -365,7 +366,15 @@ impl Program {
         // During building work the delivery enters along the outer edge;
         // occupants take the clear central entrance once the shop opens.
         let route = if a == Build {
-            [(side * 8., 5.5), (side * 8., 3.), (x, 3.), (x, d)]
+            // Keep both the turn and the wet-weather destination outside
+            // the growing scaffold/pallet exclusion, level with receiving.
+            let lane = [2.25, 2.94, 3.65][self.stage as usize];
+            [
+                (side * 8., 5.5),
+                (side * 8., lane),
+                (x, lane),
+                (x, d.max(lane)),
+            ]
         } else {
             [(0., start_d), (0., 3.), (x, 3.), (x, d)]
         };
@@ -439,6 +448,21 @@ impl Program {
     // from the exact end of each trip, then leave the aisle for the counter
     // or the desk. Sample backwards before the next departure, even on load.
     pub fn indoor(&self) -> Option<Visit> {
+        if self.site.kind == Workshop && self.activity() == Trade {
+            // Staff the west face of the long motor bench. Leave the
+            // centre aisle free for customers entering from the apron.
+            return Some(Visit {
+                id: REPAIRER,
+                p: self.site.point(1.55, -4.25),
+                yaw: -FRAC_PI_2,
+                moving: false,
+                goods: false,
+                performs: false,
+                sweeping: false,
+                sheltered: true,
+                seated: false,
+            });
+        }
         if self.site.kind != Rise || self.time.weekend() || self.worker().is_some() {
             return None;
         }

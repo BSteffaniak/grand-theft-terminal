@@ -32,6 +32,16 @@ pub(super) fn door(n: usize) -> Option<Place> {
     (n > 0 && n <= DOORS.len()).then(|| DOORS[(start + n - 1) % DOORS.len()])
 }
 
+pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
+    let (name, door) = door(n)?;
+    if name == "Boxcar Row"
+        && let Some(bay) = crate::people::receiving_bay(g)
+    {
+        return Some(("Boxcar Row · receiving bay", bay));
+    }
+    Some((name, door))
+}
+
 pub(super) fn count(mode: Guide) -> usize {
     match mode {
         Guide::Walk => DOORS.len(),
@@ -284,6 +294,9 @@ pub(in crate::client) fn street_hint(
                 .as_ref()
                 .filter(|t| t.seat == seat && t.choice == choice(v))?;
             if plan.closed != closures(g)
+                || (v.guide == Guide::Walk
+                    && v.stop != 0
+                    && walk_target(g, v.stop).is_some_and(|(_, q)| q != plan.goal))
                 || (v.guide == Guide::Ferry && !piers(g.tick).iter().any(|s| s.1 == plan.goal))
                 || (v.guide == Guide::Walk
                     && v.stop == 0
@@ -736,6 +749,40 @@ mod tests {
                     .join(" ")
                     .contains(label)
             );
+        }
+    }
+
+    #[test]
+    fn boxcar_walk_follows_receiving_then_entrance() {
+        let mut g = crate::fresh(1);
+        let stop = (1..=DOORS.len())
+            .find(|&n| door(n).unwrap().0 == "Boxcar Row")
+            .unwrap();
+        let v = View {
+            guide: Guide::Walk,
+            stop,
+            ..Default::default()
+        };
+        let mut last = None;
+        for phase in 0..=3 {
+            g.changes
+                .insert("service/district/workshop".into(), 24 + phase);
+            let (_, q) = walk_target(&g, stop).unwrap();
+            assert_eq!(q == door(stop).unwrap().1, phase == 3);
+            if let Some(prev) = last {
+                assert_ne!(q, prev);
+                assert!(street_hint(&g, 0, 0, v).unwrap().contains("replan"));
+            }
+            let start = Pos::new(-2856., 0., 12.);
+            g.players[0].pos = start;
+            let path = super::super::live_route(&g, start, q, true, &[]);
+            assert_eq!(path.last(), Some(&q), "{phase}: {q:?}");
+            assert!(
+                path.windows(2)
+                    .all(|w| !crate::people::blocked(&g, w[0], w[1]))
+            );
+            remember(0, 0, v, &path, Some(q), &[]);
+            last = Some(q);
         }
     }
 
