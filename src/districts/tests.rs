@@ -195,6 +195,109 @@ fn one_worker_both_thresholds_and_lunch() {
     }
 }
 #[test]
+fn pedestrian_alone_opens_the_rendered_leaf_on_both_sides() {
+    let s = site(Rise);
+    for (x, tick) in [
+        (80., at(0, 370) + 24),
+        (0., at(0, 370) + 1784),
+        (0., at(0, 720) + 24),
+        (0., at(0, 750) + 160),
+        (0., at(0, 930) + 24),
+        (80., at(0, 930) + 1784),
+    ] {
+        let mut g = scene(Rise, tick);
+        let door = s.point(x, 0.);
+        let closed = |blocks: &[Block]| {
+            blocks.iter().any(|b| {
+                b.pos.dist(door) < 0.1
+                    && b.size.y > 2.
+                    && b.size.z < 0.2
+                    && (b.pos.y - door.y).abs() < 2.
+            })
+        };
+        for d in [-5., 6.] {
+            g.players[0].pos = s.point(x, d);
+            let mut out = Vec::new();
+            world::blocks(&g, 0, &mut out);
+            assert!(closed(&out));
+            let eye = g.players[0].pos;
+            approach(&mut out, eye, door, s.point(x + 3., 0.));
+            let upstairs = Pos::new(door.x, door.y + 3.6, door.z);
+            approach(&mut out, eye, door, upstairs);
+            assert!(!approach(&mut out, s.point(x, 30.), door, door));
+            assert!(closed(&out));
+            let before = out.len();
+            blocks(&g, 0, &mut out);
+            assert!(!closed(&out), "closed at {tick} from {d}");
+            assert_eq!(
+                out[before..]
+                    .iter()
+                    .filter(|b| b.shape == Shape::Face && b.pos.dist(door) < 0.5)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn indoor_dwell_and_street_are_one_continuous_shift() {
+    let mut g = scene(Rise, 0);
+    let s = site(Rise);
+    for (minute, duration) in [(370, 1808), (720, 184), (750, 184), (930, 1808)] {
+        let start = at(0, minute);
+        let mut last: Option<Pos> = None;
+        for tick in start - 110..=start + duration + 110 {
+            g.tick = tick;
+            let program = Program::new(&g, s);
+            let mut roster = visits(&program);
+            roster.extend(program.indoor());
+            let mut worker = roster.iter().filter(|v| v.id == 315_000);
+            let p = worker.next().unwrap().p;
+            assert!(worker.next().is_none());
+            if let Some(q) = last {
+                assert!(p.dist(q) < 0.051, "jump at {tick}");
+                let reached = world::walk(q, p.x - q.x, p.z - q.z, tick);
+                assert!(reached.dist(p) < 0.01, "blocked at {tick}: {q:?} -> {p:?}");
+            }
+            last = Some(p);
+        }
+    }
+    g.tick = at(0, 400);
+    let clerk = Program::new(&g, s).indoor().unwrap();
+    assert!(world::inside(clerk.p) && !clerk.moving);
+    g.tick = at(5, 400);
+    assert!(Program::new(&g, s).indoor().is_none());
+}
+
+#[test]
+fn evening_cleanup_uses_the_same_door_and_a_work_pass() {
+    let s = site(Exchange);
+    let mut g = scene(Exchange, at(0, 1220));
+    let mut previous: Option<Pos> = None;
+    for dt in 0..=800 {
+        g.tick = at(0, 1220) + dt;
+        let p = Program::new(&g, s);
+        let v = visits(&p)[0];
+        if dt == 0 {
+            assert!(world::inside(v.p));
+        }
+        if dt == 50 {
+            assert!(v.p.dist(s.door) < 0.001);
+        }
+        if dt > 500 {
+            assert!(v.sweeping && !world::inside(v.p));
+        }
+        if let Some(last) = previous {
+            assert!(last.dist(v.p) < 0.09);
+            let next = world::walk(last, v.p.x - last.x, v.p.z - last.z, g.tick);
+            assert!(next.dist(v.p) < 0.01, "{dt}: {last:?} -> {:?}", v.p);
+        }
+        previous = Some(v.p);
+    }
+}
+
+#[test]
 fn dry_wet_and_split_lod_keep_reservations() {
     let s = site(Guild);
     let mut g = scene(Guild, at(5, 602));

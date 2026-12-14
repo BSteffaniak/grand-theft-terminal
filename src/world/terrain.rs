@@ -1,5 +1,6 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
 use super::{Pos, cell, nearby, street};
+mod hillside;
 mod layers;
 mod port;
 mod structures;
@@ -13,9 +14,15 @@ pub(super) fn deck(x: f32) -> f32 {
 pub(super) fn emit(eye: Pos, out: &mut Vec<crate::model::Block>) {
     port::emit(eye, out);
     structures::emit(eye, out);
+    hillside::emit(eye, out);
 }
 mod network;
 pub use network::road_routes;
+
+/// Layered routes for the regional lane compiler, never parcel generators.
+pub fn port_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
+    port::routes()
+}
 #[cfg(test)]
 mod crossings;
 #[cfg(test)]

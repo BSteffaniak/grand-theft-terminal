@@ -20,6 +20,63 @@ fn e() -> Input {
 }
 
 #[test]
+fn timed_ferry_to_bus_and_back_on_foot() {
+    use crate::buses;
+    let mut g = game(Steps, 1);
+    g.tick = LEG;
+    assert!(ride(&mut g, 0, e()));
+    g.tick = 2 * LEG;
+    assert!(ride(&mut g, 0, e()));
+    assert_eq!(g.players[0].pos, crane_quay());
+    assert!(prompt(&g, 0).unwrap().contains("catch Quay 6"));
+    let walk = |g: &mut Game, target: Pos| {
+        for _ in 0..1100 {
+            let p = g.players[0].pos;
+            if p.dist(target) < 0.01 {
+                return;
+            }
+            g.tick += 1;
+            let dx = (target.x - p.x).clamp(-0.1, 0.1);
+            let dz = (target.z - p.z).clamp(-0.1, 0.1);
+            g.players[0].pos = world::walk(p, dx, dz, g.tick);
+        }
+        panic!("blocked at {:?}", g.players[0].pos);
+    };
+    walk(&mut g, buses::quay_bay());
+    eprintln!("quay walk: {} ticks", g.tick - 2 * LEG);
+    assert!(buses::prompt(&g, 0).unwrap().starts_with("E board Quay 6"));
+    assert!(buses::ride(&mut g, 0, e()));
+    g.tick = 3 * LEG + 495;
+    assert!(buses::ride(&mut g, 0, Input::default()));
+    assert!(buses::prompt(&g, 0).unwrap().contains("Freight Yard"));
+    g.tick = 4 * LEG;
+    assert!(buses::ride(&mut g, 0, e()));
+    assert_eq!(g.players[0].pos, buses::quay_bay());
+    walk(&mut g, crane_quay());
+    assert!(!ride(&mut g, 0, e()));
+    g.tick = 5 * LEG;
+    assert!(ride(&mut g, 0, e()));
+    assert!(ticket(&g, 0).is_some());
+}
+
+#[test]
+fn late_ferry_rider_misses_bus_without_disrupting_next_departure() {
+    use crate::buses;
+    let mut g = game(Works, 1);
+    g.tick = DWELL - 1;
+    assert!(prompt(&g, 0).unwrap().contains("next Quay 6"));
+    g.tick = LEG - 60;
+    g.players[0].pos = buses::quay_bay();
+    assert!(buses::ride(&mut g, 0, e()));
+    assert!(buses::prompt(&g, 0).unwrap().starts_with("Queued"));
+    g.tick = 2 * LEG;
+    buses::advance(&mut g);
+    assert!(buses::prompt(&g, 0).unwrap().starts_with("E board"));
+    assert!(buses::ride(&mut g, 0, e()));
+    assert!(buses::prompt(&g, 0).unwrap().contains("E leave"));
+}
+
+#[test]
 fn excursion_and_return() {
     let mut g = game(Steps, 1);
     for (leg, to) in [Works, Mouth, Steps].into_iter().enumerate() {
@@ -99,6 +156,8 @@ fn full_launch_reload_and_maintenance() {
 #[test]
 fn crane_quay_to_east_ridge_and_back() {
     let mut g = game(Works, 1);
+    assert!(ridge_connection(0).contains("train 120s"));
+    assert!(ridge_connection(911).contains("train 150s"));
     let mut p = Works.gate();
     // Detour around the east end of the freight viaduct's solid approach.
     for (x, z) in [

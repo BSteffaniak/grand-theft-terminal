@@ -4,6 +4,10 @@ use crate::{buses, env::minutes, ferry, places};
 
 pub(super) const MARKET: &str = "Market setup";
 pub(super) const NIGHT: &str = "Night food";
+pub(super) const HARBOR: &str = "Harbor post";
+const MAIL: &str = "Quay mail";
+const ABOARD: &str = "Mail aboard";
+const SIGN: &str = "Quay receipt";
 pub(super) const ROOF: &str = "Roof to quay";
 const CRATES: &str = "Market crates";
 const SETUP: &str = "Raise stall";
@@ -47,8 +51,26 @@ fn excursion(i: usize) -> String {
     format!("jobs:{i}:quay")
 }
 pub(super) fn active(job: &str) -> bool {
-    matches!(job, ROOF | QUAY | RETURN) || order(job).is_some()
+    matches!(job, ROOF | QUAY | RETURN | HARBOR | MAIL | ABOARD | SIGN) || order(job).is_some()
 }
+// Only a successful ticket transition can stamp the manifest. Moving to
+// the other bank by road, or pressing E on a full boat, is not a sailing.
+pub(crate) fn ferry_call(g: &mut Game, i: usize, boarding: bool, gate: Pos) {
+    let p = &mut g.players[i];
+    if boarding && p.job == MAIL && gate == ferry::landing() {
+        stage(p, ABOARD, ferry::crane_quay(), g.tick);
+        p.say(g.tick, "Mail aboard • E at Crane Quay");
+    } else if !boarding && p.job == ABOARD {
+        if gate == ferry::crane_quay() {
+            stage(p, SIGN, gate, g.tick);
+            p.say(g.tick, "Crane Quay • F sign receipt");
+        } else {
+            stage(p, MAIL, ferry::landing(), g.tick);
+            p.say(g.tick, "Wrong pier • reboard at Basin Steps");
+        }
+    }
+}
+
 fn at(p: &Player, a: Pos) -> bool {
     p.car.is_none()
         && p.train.is_none()
@@ -109,12 +131,24 @@ pub(super) fn interact(g: &mut Game, i: usize) {
         let hint = super::prompt(g, i);
         return g.players[i].say(t, hint);
     }
+    if matches!(job, HARBOR | SIGN) && claimed(g, &format!("jobs:{i}:harbor")) {
+        cancel(&mut g.players[i]);
+        return g.players[i].say(t, "Mail run complete today");
+    }
     if job == QUAY && claimed(g, &excursion(i)) {
         return cancel(&mut g.players[i]);
     }
     let day = places::day(t);
     let p = &mut g.players[i];
     match p.job.as_str() {
+        HARBOR => {
+            stage(p, MAIL, ferry::landing(), t);
+            p.say(t, "Mail loaded • E board at Basin Steps");
+        }
+        SIGN => {
+            g.changes.insert(format!("jobs:{i}:harbor"), day);
+            pay(g, i, 145);
+        }
         MARKET | NIGHT => {
             p.job_start = t;
             if p.job == MARKET {
@@ -174,6 +208,10 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
     };
     let task = match p.job.as_str() {
         ROOF => "Market roof/street or jump to front rim",
+        HARBOR => "Collect mail at Basin Steps",
+        MAIL => return "E board at Basin Steps • carry mail to Crane Quay".into(),
+        ABOARD => return "E leave at Crane Quay • keep mail dry".into(),
+        SIGN => "Sign at Crane Quay",
         QUAY => "Basin Steps ferry",
         RETURN => "Lantern return • unpaid",
         MARKET => "Lantern crates",

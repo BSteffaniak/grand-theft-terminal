@@ -170,9 +170,63 @@ struct Walk {
     role: Role,
     path: Vec<Pos>,
     facing: [f32; 2],
+    // Optional branch from fixture A through the actual ground-floor entry.
+    errand: Vec<Pos>,
 }
 
 impl Walk {
+    fn scheduled(&self, tick: u64) -> (Pos, f32, bool) {
+        if self.errand.is_empty() {
+            return self.pose(tick);
+        }
+        let weekend = crate::places::day(tick) % 7 >= 5;
+        let minute = match self.role {
+            Role::Staff | Role::Scholar if weekend => return self.pose(tick),
+            Role::Scholar => 960,
+            Role::Staff => 720,
+            Role::Porter => 830,
+            Role::Clerk => 600,
+            Role::Tenant if weekend => 510,
+            Role::Tenant => 450,
+            Role::Visitor => 1080,
+            Role::Medic | Role::Housekeeping => 690,
+        };
+        let (_, step, [a, b]) = self.role.pattern();
+        let period = a + b + 2 * (self.path.len() - 1) as u64 * step;
+        let start = (minute + u64::from(self.id % 8)) * 450;
+        let now = u64::from(crate::env::minutes(tick)) * 450 + tick % 450;
+        // Branch only at the next fixture-A dwell. Rejoin on the same
+        // phase of a later cycle, not wherever the indoor loop moved to.
+        if now < start {
+            return self.pose(tick);
+        }
+        let elapsed = now - start;
+        let phase = ((tick - elapsed) % period + u64::from(self.id)) % period;
+        let Some(t) = elapsed.checked_sub((period - phase) % period) else {
+            return self.pose(tick);
+        };
+        let leg = (self.errand.len() - 1) as u64 * step;
+        let duration = (2 * leg + 450).div_ceil(period) * period;
+        if t >= duration {
+            return self.pose(tick);
+        }
+        let progress = t.min(duration - t);
+        if progress >= leg {
+            let last = self.errand.len() - 1;
+            let (p, q) = (self.errand[last], self.errand[last - 1]);
+            return (p, (q.x - p.x).atan2(q.z - p.z), false);
+        }
+        let i = (progress / step) as usize;
+        let (p, q) = (self.errand[i], self.errand[i + 1]);
+        let k = (progress % step) as f32 / step as f32;
+        let (dx, dz) = (q.x - p.x, q.z - p.z);
+        (
+            Pos::new(p.x + dx * k, p.y + (q.y - p.y) * k, p.z + dz * k),
+            dx.atan2(dz) + if t > progress { PI } else { 0. },
+            true,
+        )
+    }
+
     fn pose(&self, tick: u64) -> (Pos, f32, bool) {
         let (_, step, [a, b]) = self.role.pattern();
         let last = self.path.len() - 1;
@@ -204,6 +258,38 @@ impl Walk {
             true,
         )
     }
+}
+
+// Reuse the room flood rather than assuming the counter has line of sight
+// to the entrance. The short last leg leaves the raster; check it against
+// player collision in both directions. Reject the whole branch on failure.
+fn errand(h: House, grid: &Grid, parent: &[usize], origin: usize) -> Option<Vec<Pos>> {
+    let entry = h.layout().entry;
+    let front = -h.d() * 0.5;
+    let mut i = grid.cell(entry, grid.z0)?;
+    let mut path = Vec::new();
+    while i != origin {
+        if parent[i] == usize::MAX || path.len() >= 80 {
+            return None;
+        }
+        let (x, z) = grid.point(i);
+        path.push(h.point(x, h.y(0), z));
+        i = parent[i];
+    }
+    let (x, z) = grid.point(origin);
+    path.push(h.point(x, h.y(0), z));
+    path.reverse();
+    for n in -1..=5 {
+        let p = *path.last()?;
+        let q = h.point(entry, h.y(0), front - STEP * n as f32);
+        let next = walk(p, q.x - p.x, q.z - p.z, 0);
+        let back = walk(next, p.x - next.x, p.z - next.z, 0);
+        if next.dist(q) > 0.005 || back.dist(p) > 0.005 || (back.y - p.y).abs() > 0.05 {
+            return None;
+        }
+        path.push(next);
+    }
+    Some(path)
 }
 
 fn routes(h: House, f: i32) -> Vec<Walk> {
@@ -248,6 +334,7 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
     stops.retain(|s| !grid.blocked[s.cell]);
     let count = (1 + (w * d / 220.) as usize).min(MAX_PEOPLE);
     let mut walks = Vec::new();
+    let mut entry_available = f == 0;
     let purpose = h.purpose(f);
     for slot in 0..count {
         let role = Role::for_floor(plan.family, f, purpose, slot);
@@ -299,7 +386,13 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
             continue;
         }
         path.reverse();
+        let mut errand_path = Vec::new();
+        if entry_available && let Some(branch) = errand(h, &grid, &parent, a.cell) {
+            errand_path = branch;
+            entry_available = false;
+        }
         walks.push(Walk {
+            errand: errand_path,
             id,
             role,
             path,
@@ -352,14 +445,19 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
             if !walk.role.present(minute) {
                 continue;
             }
-            let (p, yaw, moving) = walk.pose(g.tick);
+            let (p, yaw, moving) = walk.scheduled(g.tick);
             let distance = p.dist(eye);
             if !(1.5..38.).contains(&distance)
                 || g.players
                     .iter()
                     .any(|player| (player.pos.y - p.y).abs() < 2. && player.pos.dist(p) < 1.5)
                 || drawn[..count].iter().any(|q| q.dist(p) < 0.85)
-                || support(h, p, g.tick).is_none_or(|y| (y - p.y).abs() >= 0.05)
+                || (if h.contains(p, 0.) {
+                    support(h, p, g.tick)
+                } else {
+                    contact(p, g.tick)
+                })
+                .is_none_or(|y| (y - p.y).abs() >= 0.05)
             {
                 continue;
             }
@@ -406,6 +504,43 @@ mod tests {
         assert_ne!(lobby.pattern(), rooms.pattern());
         assert!(Role::Tenant.present(350));
         assert!(!Role::Visitor.present(350));
+    }
+
+    #[test]
+    fn scheduled_resident_leaves_a_fixture_crosses_the_entry_and_rejoins() {
+        // Use real rotated address geometry and its outdoor support, not a
+        // synthetic floor whose front door might be buried in a hill.
+        let (h, w) = sites()
+            .iter()
+            .find_map(|&h| {
+                routes(h, 0)
+                    .into_iter()
+                    .find(|w| !w.errand.is_empty())
+                    .map(|w| (h, w))
+            })
+            .expect("no reachable landmark entrance");
+        let entry = h.layout().entry;
+        let front = -h.d() * 0.5;
+        assert_eq!(w.errand[0], w.path[0]);
+        let mut crossings = 0;
+        let mut last = w.scheduled(0).0;
+        for tick in 1..1440 * 450 {
+            let (p, _, _) = w.scheduled(tick);
+            assert!(p.dist(last) < 0.09, "jump at {tick}");
+            let (x, z) = h.metric(p);
+            if (z < front) != (h.metric(last).1 < front) {
+                crossings += 1;
+                assert!(w.role.present(crate::env::minutes(tick)));
+                assert!((x - entry).abs() < 0.1);
+                let arrived = walk(last, p.x - last.x, p.z - last.z, tick);
+                assert!(arrived.dist(p) < 0.01);
+                let rebuilt = routes(h, 0);
+                let same = rebuilt.iter().find(|r| r.id == w.id).unwrap();
+                assert_eq!(same.scheduled(tick).0, p);
+            }
+            last = p;
+        }
+        assert_eq!(crossings, 2);
     }
 
     #[test]

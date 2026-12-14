@@ -35,6 +35,8 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
         "Doors open · wait"
     } else if get(g, BOARDED) == 0 {
         "E board before moving"
+    } else if stop_line(g, r).is_some() {
+        "Red · automatic brake · wait for green"
     } else {
         "W power · S brake · E unload"
     };
@@ -48,6 +50,9 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
 }
 
 pub(super) fn available(g: &Game, r: &Route) -> bool {
+    if r.quay() {
+        return false;
+    }
     let wait = r.arrivals(0, g.tick)[0];
     get(g, OWNER) == 0 && wait >= 300 && g.tick % DAY + wait < DAY && g.tick % DAY >= r.boards[0][0]
 }
@@ -81,6 +86,8 @@ pub(super) fn bus(g: &Game) -> Option<(&'static Route, Pose, bool, usize)> {
         end: 100000,
         delay: 0,
         last: false,
+        bypass: 0,
+        hold: 0,
     };
     let mut n = get(g, BOARDED) as usize;
     if n == 0 && get(g, OPEN) > 0 {
@@ -105,6 +112,12 @@ fn finish(g: &mut Game, i: usize, r: &Route, served: bool) {
     for key in [OWNER, LINE, DIST, SPEED, OPEN, AGE, ROUGH, BOARDED] {
         g.changes.remove(key);
     }
+}
+
+fn stop_line(g: &Game, r: &Route) -> Option<f32> {
+    let (d, north) = r.approach(0)?;
+    let gap = d - get(g, DIST) as f32 / 1000.;
+    ((0.0..32.).contains(&gap) && (!green(g.tick, north) || reserved(g))).then_some(gap)
 }
 
 pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
@@ -149,7 +162,15 @@ pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
         if (input.handbrake && v > 500) || (v > 3000 && left(g, r) < 2.) {
             g.changes.insert(ROUGH.into(), 1);
         }
-        let speed = (v + dv).clamp(0, 11500);
+        let mut speed = (v + dv).clamp(0, 11500);
+        if let Some(gap) = stop_line(g, r) {
+            speed = speed.min(((6. * gap).sqrt() * 1000.) as i32);
+            speed = speed.min((gap * 30000.) as i32);
+            if speed < 30 {
+                speed = 0;
+                g.changes.insert(AGE.into(), age - 1);
+            }
+        }
         g.changes.insert(SPEED.into(), speed);
         *g.changes.entry(DIST.into()).or_default() += speed / 30;
         if left(g, r) < 0. || (get(g, DIST) > 0 && get(g, BOARDED) == 0) {

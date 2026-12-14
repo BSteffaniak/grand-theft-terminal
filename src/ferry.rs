@@ -5,7 +5,7 @@ use crate::model::{Block, Game, Input, Pos};
 #[cfg(test)]
 mod tests;
 
-const LEG: u64 = 40 * 30;
+pub(crate) const LEG: u64 = 40 * 30;
 const DWELL: u64 = 8 * 30;
 const SEATS: usize = 6;
 const COLORS: [u32; 3] = [0xe06039, 0x138d8b, 0xd59b29];
@@ -55,6 +55,10 @@ impl Stop {
         p.z -= self.inland() * (self.ramp() + 2.);
         p
     }
+}
+
+pub(crate) fn crane_quay() -> Pos {
+    Works.gate()
 }
 
 pub fn landing() -> Pos {
@@ -126,6 +130,47 @@ fn alongside(stop: Stop, tick: u64) -> Option<usize> {
     (0..3).find(|&id| call(id, tick / LEG) == stop && tick % LEG < DWELL)
 }
 
+// At normal walking speed allow ten simulation ticks per metre. Select a
+// reachable sailing, not simply the hull nearest the quay right now.
+pub(crate) fn connection(g: &Game) -> String {
+    let p = crate::buses::quay_bay();
+    let q = Works.gate();
+    let walk = (p.x - q.x).abs() + (p.z - q.z).abs();
+    let ready = g.tick + (walk * 10.).ceil() as u64;
+    let mut slot = ready / LEG + u64::from(ready % LEG >= DWELL);
+    let mut id = alongside(Works, slot * LEG).unwrap();
+    if slot == g.tick / LEG && vacant(g, id).is_none() {
+        slot += 1;
+        id = alongside(Works, slot * LEG).unwrap();
+    }
+    format!(
+        "Ferry {} → {} · {:.0}m east along water · closes {}s",
+        id + 1,
+        call(id, slot + 1).name(),
+        walk,
+        (slot * LEG + DWELL - g.tick).div_ceil(30)
+    )
+}
+
+// The verified step-free path rounds the viaduct's eastern fill. Use the
+// next actual terminal arrival after walking, not a guessed train phase.
+fn ridge_connection(tick: u64) -> String {
+    use crate::transit::{LEG as RAIL, TRAIN_COUNT, ridge_event};
+    let ready = tick + 2690;
+    let arrival = ready.div_ceil(RAIL) * RAIL;
+    for t in [arrival, arrival + RAIL] {
+        if (0..TRAIN_COUNT).any(|id| {
+            ridge_event(t - RAIL, id).is_some_and(|(_, _, x, end)| x == 4800. && end == t)
+        }) {
+            return format!(
+                "East Ridge 269m via east end · train {}s",
+                (t - tick).div_ceil(30)
+            );
+        }
+    }
+    "East Ridge 269m via east end · check platform".into()
+}
+
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let slot = g.tick / LEG;
     let elapsed = g.tick % LEG;
@@ -149,8 +194,13 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         } else {
             "Full"
         };
+        let transfer = if stop == Works {
+            format!(" · {}", crate::buses::quay_connection(g, stop.gate()))
+        } else {
+            String::new()
+        };
         return Some(format!(
-            "{action} ferry {} → {} · closes {}s",
+            "{action} ferry {} → {} · closes {}s{transfer}",
             id + 1,
             call(id, slot + 1).name(),
             (DWELL - elapsed).div_ceil(30)
@@ -158,6 +208,11 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     }
     let next = slot + u64::from(elapsed >= DWELL);
     Some(match stop {
+        Works => format!(
+            "Ramp shut · ferry {}s · {}",
+            (LEG - elapsed).div_ceil(30),
+            crate::buses::quay_connection(g, stop.gate())
+        ),
         Steps if next % 8 == 7 => "Closed · West Pier 44m west via promenade".into(),
         Relief if next % 8 != 7 => "Relief only · Basin Steps 44m east via promenade".into(),
         _ => format!(
@@ -174,22 +229,18 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         if e && g.tick % LEG < DWELL {
             let stop = call(n / SEATS, g.tick / LEG);
             g.changes.remove(&key(i));
+            let transfer = (stop == Works).then(|| crate::buses::quay_connection(g, stop.gate()));
             let p = &mut g.players[i];
             p.pos = stop.gate();
-            if stop == Works {
-                p.say(
-                    g.tick,
-                    format!(
-                        "East Ridge rail · 269m via east end of viaduct · {}",
-                        crate::buses::board(g.tick, p.pos)
-                    ),
-                );
+            if let Some(bus) = transfer {
+                p.say(g.tick, format!("{bus} · {}", ridge_connection(g.tick)));
             } else {
                 p.say(
                     g.tick,
                     format!("{} · promenade straight inland", stop.name()),
                 );
             }
+            crate::jobs::ferry_call(g, i, false, stop.gate());
             return true;
         }
         if e {
@@ -212,6 +263,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         };
         g.changes.insert(key(i), n as i32);
         g.players[i].say(g.tick, "Harbor loop · E to leave at a landing");
+        crate::jobs::ferry_call(g, i, true, stop.gate());
         n
     };
     let mut p = boat(n / SEATS, g.tick);

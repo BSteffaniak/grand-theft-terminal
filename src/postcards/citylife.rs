@@ -150,6 +150,34 @@ fn matched_cameras_and_weather_controls() {
 }
 
 #[test]
+#[ignore = "street-level integration review: portals, layered freight, service and pedestrians"]
+fn regional_sheets() {
+    let area = Rect::new(0, 0, 160, 56);
+    let views = [
+        (4644., 390., PI / 2., 0., 120),
+        (4694., 390., PI / 2., 0., 200),
+        (4680., 414., PI / 2., 7.2, 160),
+        (4680., 78., 0., 0., 200),
+        (4680., 100., PI / 2., 5.8, 180),
+        (4772., 185., 0., 0., 150),
+        (24., 12., 0., 0., 10784),
+        (104., 12., 0., 0., 9024),
+        (2., 26., 0., 0., 13590),
+    ];
+    sheet("regional", area, 3, 3, |i, cx| {
+        let (x, z, yaw, y, tick) = views[i];
+        let mut g = crate::fresh(1);
+        g.tick = tick - 120;
+        for _ in 0..120 {
+            crate::advance(&mut g, &[]);
+        }
+        g.players[0].pos = Pos::new(x, y, z);
+        g.players[0].yaw = yaw;
+        paint(cx, area, &g, 0., false);
+    });
+}
+
+#[test]
 #[ignore = "blind solid contact sheets and truecolor terminal frames"]
 fn recognition_sheets() {
     let mut key = String::from("case\tpanel\tname\ttick\tclock\tx\ty\tz\tyaw\tpitch\train\n");

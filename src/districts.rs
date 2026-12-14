@@ -192,6 +192,33 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     ))
 }
 
+// world::view draws the original station-row front leaf before the crowds.
+// Slide just that leaf into its pocket, never a jamb, upper floor, locked
+// utility door or wall. Multiple approaches may request the same opening.
+pub(crate) fn approach(out: &mut [Block], eye: Pos, door: Pos, feet: Pos) -> bool {
+    // Beyond the room LOD the whole ground floor is one sealed mass.
+    // Occlude the last step instead of drawing limbs through that proxy.
+    let center = Pos::new(door.x, door.y, door.z + 9.);
+    if eye.dist(center) >= 24. || (eye.y - door.y).abs() >= 5.4 {
+        return feet.z < door.z - 0.4;
+    }
+    if (feet.y - door.y).abs() >= 1.
+        || (feet.x - door.x).abs() >= 1.2
+        || (feet.z - door.z).abs() >= 2.5
+    {
+        return true;
+    }
+    if let Some(leaf) = out.iter_mut().find(|b| {
+        b.size == Pos::new(3., 2.7, 0.1)
+            && b.color == 0x405064
+            && b.pos.dist(door) < 0.01
+            && (b.pos.y - door.y - 1.35).abs() < 0.01
+    }) {
+        leaf.pos.x += 3.;
+    }
+    true
+}
+
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(player) = g.players.get(seat) else {
         return;
@@ -208,6 +235,9 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
         if distance < 76. {
             program.visitors(|visit| view::actor(&program, visit, eye, out));
+            if let Some(visit) = program.indoor() {
+                view::actor(&program, visit, eye, out);
+            }
         }
     }
 }

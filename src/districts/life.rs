@@ -1,6 +1,8 @@
 use super::*;
 
 const MINUTE: u64 = 450;
+const COMMUTE: u32 = 1808; // 90.4 m at 20 ticks/metre
+const LUNCH: u32 = 184; // 9.2 m from vestibule to kiosk
 const PROJECT: &str = "service/district/workshop";
 const COLLECTION: &str = "service/district/collection";
 const DELIVERY: &str = "service/district/tea";
@@ -317,12 +319,28 @@ impl Program {
         let edge = self.tick / 90 * 90;
         let old = rain(edge.saturating_sub(90));
         let wet = old + (rain(edge) - old) * (self.tick % 90) as f32 / 90.;
-        let d = 4.6 - 2.65 * wet;
         let busker = a == Fair && slot == 1;
+        // The same reserved lane serves a quick browse before a purchase,
+        // the cleaners' repeated passes and a longer study/meal stop. Keep
+        // the cross-aisle clear until this party has filed in, and restore
+        // the departure pose before anyone needs it on the return walk.
+        let dwell = elapsed.min(remaining).saturating_sub(500);
+        let cycle = match a {
+            Sweep | Clean => 150,
+            Load | Build => 240,
+            Trade if dwell < 300 => 300,
+            _ => 0,
+        };
+        let pass = if cycle > 0 {
+            1. - (2. * (dwell % cycle) as f32 / cycle as f32 - 1.).abs()
+        } else {
+            0.
+        };
+        let d = 4.6 - (2.65 * wet + (1. - wet) * 2.5 * pass);
         let start_d = if matches!(self.site.kind, Marble | Italy | Garden) {
             5.8
         } else {
-            -1.
+            -2.5
         };
         // During building work the delivery enters along the outer edge;
         // occupants take the clear central entrance once the shop opens.
@@ -332,11 +350,15 @@ impl Program {
             [(0., start_d), (0., 3.), (x, 3.), (x, d)]
         };
         let progress = elapsed.min(remaining) as f32 / 20.;
-        let (u, v, yaw, moving) = path(&route, progress, remaining < elapsed);
+        let (u, v, yaw, mut moving) = path(&route, progress, remaining < elapsed);
         let eating = matches!(a, Dinner | Lunch) && matches!(self.site.kind, Marble | Italy);
         let mut pos = self.site.point(u, v);
         let mut yaw = self.site.yaw + yaw;
-        let mut moving = moving || (wet > 0. && wet < 1.);
+        if pass > 0. && wet == 0. {
+            let inward = (dwell % cycle < cycle / 2) == (elapsed < remaining);
+            yaw = self.site.yaw + if inward { 0. } else { PI };
+            moving = true;
+        }
         if !moving {
             yaw = if eating {
                 self.site.yaw + PI
@@ -346,12 +368,14 @@ impl Program {
             if busker {
                 yaw = self.site.yaw + FRAC_PI_2;
             }
-            if a == Games && wet == 0. {
+            if a == Games {
                 let phase = (self.tick % 180) as f32 * TAU / 180. + i;
-                pos = self.site.point(u, v + phase.sin() * 0.65);
-                moving = true;
+                let stride = (dwell as f32 / 30.).min(1.) * (1. - wet);
+                pos = self.site.point(u, v + phase.sin() * 0.65 * stride);
+                moving = stride > 0.;
             }
         }
+        moving |= wet > 0. && wet < 1.;
         // A batch has a distinct address within the day; do not alias the
         // next hour's visitors to the same seat IDs. Stay below avatar IDs.
         let id = 400_000 + self.site.kind as u32 * 15_000 + (start / 450) * 10 + slot;
@@ -361,25 +385,61 @@ impl Program {
             yaw,
             moving,
             goods: !busker
-                && matches!(a, Load | Trade | Dinner | Fair | Build)
-                && remaining < elapsed,
+                && match a {
+                    Load | Build => pass > 0.5,
+                    Trade | Dinner | Fair => remaining < elapsed,
+                    _ => false,
+                },
             performs: busker && !moving,
-            sweeping: a == Sweep && !moving,
+            sweeping: matches!(a, Sweep | Clean) && dwell > 0,
             sheltered: v <= 2.5 && u.abs() > 2.,
             seated: eating && !moving && wet == 0.,
         }
     }
+    // The indoor half is not part of the public forecourt count. Continue
+    // from the exact end of each trip, then leave the aisle for the counter
+    // or the desk. Sample backwards before the next departure, even on load.
+    pub fn indoor(&self) -> Option<Visit> {
+        if self.site.kind != Rise || self.time.weekend() || self.worker().is_some() {
+            return None;
+        }
+        let now = self.time.now;
+        let (arrive, leave, x) = match self.time.minute {
+            0..=369 => (0, 370 * 450, 80.),
+            370..=719 => (370 * 450 + COMMUTE, 720 * 450, 0.),
+            750..=929 => (750 * 450 + LUNCH, 930 * 450, 0.),
+            930.. => (930 * 450 + COMMUTE, 1440 * 450, 80.),
+            _ => return None,
+        };
+        let since = if arrive == 0 { u32::MAX } else { now - arrive };
+        let until = if leave == 1440 * 450 {
+            u32::MAX
+        } else {
+            leave - now
+        };
+        let route = [(x, -1.2), (x, -4.25), (x + 1.8, -4.25)];
+        let (u, d, yaw, moving) = path(&route, since.min(until) as f32 / 20., since > until);
+        Some(Visit {
+            id: 315_000,
+            p: self.site.point(u, d),
+            yaw: if moving { yaw } else { PI },
+            moving,
+            goods: moving && since < until && self.stock > 0 && arrive >= 750 * 450,
+            performs: false,
+            sweeping: false,
+            sheltered: true,
+            seated: false,
+        })
+    }
     // Alley Flats -> First Rise -> lunch on the apron -> First Rise -> home.
-    // One identity crosses both doors. Away from a doorway indoor occupancy
-    // is aggregate, never another copy of this walker in the street roster.
+    // The street roster owns the exact handoff tick at each end.
     fn worker(&self) -> Option<Visit> {
         if self.site.kind != Rise || self.time.weekend() {
             return None;
         }
         let (start, back, lunch) = match self.time.minute {
             370..=374 => (370, false, false),
-            720..=721 => (720, false, true),
-            722..=749 => (722, false, true),
+            720..=749 => (720, false, true),
             750..=751 => (750, true, true),
             930..=934 => (930, true, false),
             _ => return None,
@@ -387,16 +447,13 @@ impl Program {
         let travel = [(80., -1.2), (80., 4.), (0., 4.), (0., -1.2)];
         let break_path = [(0., -1.2), (0., 3.), (-5., 3.)];
         let route: &[(f32, f32)] = if lunch { &break_path } else { &travel };
-        let length = if lunch { 9.2 } else { 90.4 };
-        let meters = if start == 722 {
-            length
-        } else {
-            (self.time.now - start * 450) as f32 / 20.
-        };
-        if meters > length && (!lunch || back) {
+        let length = if lunch { LUNCH } else { COMMUTE };
+        let ticks = self.time.now - start * 450;
+        if ticks > length && (!lunch || back) {
             return None;
         }
-        let (x, d, yaw, moving) = path(route, if back { length - meters } else { meters }, back);
+        let distance = if back { length - ticks } else { ticks };
+        let (x, d, yaw, moving) = path(route, distance as f32 / 20., back);
         Some(Visit {
             id: 315_000,
             p: self.site.point(x, d),

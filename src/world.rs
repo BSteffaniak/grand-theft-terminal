@@ -140,7 +140,9 @@ pub fn neighborhood(p: Pos) -> &'static str {
 }
 #[cfg(test)]
 pub use terrain::surface;
-pub use terrain::{drive_height, height, road_distance, road_routes, solid, wet_surface};
+pub use terrain::{
+    drive_height, height, port_routes, road_distance, road_routes, solid, wet_surface,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct House {

@@ -1,6 +1,8 @@
 //! Meridian pilot. Public counters travel with service snapshots. Positions of
 //! guided vehicles are derived from integer progress, never from a render clock.
 use super::*;
+pub(crate) mod curb;
+mod response;
 #[cfg(test)]
 mod tests;
 mod traffic;
@@ -182,7 +184,7 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
             "E request crossing".into()
         }
     } else {
-        return None;
+        return curb::prompt(p, g.tick);
     })
 }
 fn lock_key(i: usize, axis: char) -> String {
@@ -303,8 +305,10 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
             g.players[i].yaw = -PI / 2.;
         }
     } else if near(p, PAPER) {
-        let text = if get(g, INCIDENT) > 0 {
-            "Meridian incident · use west side"
+        let text = if response::treating(g) {
+            "Medics on scene · Meridian northbound restricted"
+        } else if get(g, INCIDENT) > 0 {
+            "Meridian incident · emergency access · use west sidewalk"
         } else {
             "Morning edition · flour to First Rise · Jade 1 at north curb"
         };
@@ -325,6 +329,8 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
         }
     } else if near(p, CALL) {
         request(g);
+    } else {
+        curb::use_site(g, i);
     }
     true
 }

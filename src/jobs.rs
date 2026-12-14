@@ -3,6 +3,7 @@ use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
 mod rounds;
+pub(crate) use rounds::ferry_call;
 
 const HZ: u64 = 30;
 const PRICE: i32 = 350;
@@ -20,6 +21,7 @@ const MENU: &[&str] = &[
     rounds::MARKET,
     rounds::NIGHT,
     rounds::ROOF,
+    rounds::HARBOR,
     "Duel",
 ];
 
@@ -231,6 +233,17 @@ fn exit_point(g: &Game, i: usize, n: usize) -> Option<Pos> {
 }
 fn delivery(g: &Game, i: usize, ignore: Option<usize>) -> Option<(Pos, f32)> {
     let p = &g.players[i];
+    if let Some((a, yaw)) = crate::city::curb::garage(p.pos) {
+        return (g
+            .cars
+            .iter()
+            .enumerate()
+            .all(|(k, c)| Some(k) == ignore || !near(c.pos, a, 5.5))
+            && g.players.iter().all(|q| !near(q.pos, a, 2.9))
+            && reachable(p.pos, a)
+            && clear_footprint(a, yaw))
+        .then_some((a, yaw));
+    }
     // Search beside the caller, including open ground far from any road.
     for turn in [0., 1., 2., 3., 0.5, 1.5, 2.5, 3.5] {
         let yaw = p.yaw + turn * std::f32::consts::FRAC_PI_2;
@@ -242,6 +255,7 @@ fn delivery(g: &Game, i: usize, ignore: Option<usize>) -> Option<(Pos, f32)> {
                 .enumerate()
                 .any(|(k, c)| Some(k) != ignore && near(c.pos, a, 5.5))
                 && !g.players.iter().any(|q| near(q.pos, a, 2.9))
+                && !crate::city::curb::restricted(a, g.tick)
                 && reachable(p.pos, a)
                 && clear_footprint(a, yaw)
             {
@@ -432,6 +446,7 @@ fn cycle(g: &mut Game, i: usize) {
         "Lantern Drive" => Some(lantern(0)),
         rounds::MARKET | rounds::NIGHT => Some(crate::buses::lantern()),
         rounds::ROOF => Some(crate::places::market_roof()),
+        rounds::HARBOR => Some(crate::ferry::landing()),
         "Crew" | "Duel" | "Boost" => None,
         "Pixel Pop" => Some(leg(p.pos, 10.)),
         _ => Some(closest_road(p.pos).ground()),

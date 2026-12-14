@@ -8,6 +8,15 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
     if r > 62. || (eye.y - v.p.y).abs() > 40. {
         return;
     }
+    if matches!(program.site.kind, Rise | School | Workshop | Arcade) {
+        let mut door = program.site.door;
+        if program.site.kind == Rise && v.p.x > door.x + 40. {
+            door = program.site.point(80., 0.);
+        }
+        if !approach(out, eye, door, v.p) {
+            return;
+        }
+    }
     let phase = (program.tick % 30) as f32 * TAU / 30. + (v.id % 31) as f32;
     let first = out.len();
     people::person(out, v.p, v.yaw, v.id, phase, v.moving, r < 22. || v.seated);
@@ -100,7 +109,7 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
             0.,
         ));
     }
-    if !v.sheltered && env::rain_at(program.tick, v.p.x, v.p.z) {
+    if !v.sheltered && env::rain_at(program.tick, v.p.x, v.p.z) && !world::inside(v.p) {
         out.push(
             Block::part(
                 v.p,

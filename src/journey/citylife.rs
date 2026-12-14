@@ -30,6 +30,44 @@ impl Trip {
 }
 
 #[test]
+fn harbor_post_needs_the_actual_sailing_and_survives_reload() {
+    let mut initial = fresh(2);
+    initial.players[0].pos = crate::ferry::landing();
+    initial.players[0].job = "Roof to quay".into();
+    let mut t = Trip {
+        game: initial.clone(),
+        script: vec![],
+    };
+    let key = |action| Input {
+        action,
+        ..Default::default()
+    };
+    t.step(key('j'));
+    assert_eq!(t.game.players[0].job, "Harbor post");
+    let cash = t.game.players[0].cash;
+    t.step(key('f'));
+    assert_eq!(t.game.players[0].job, "Quay mail");
+    let mut shortcut = t.game.clone();
+    shortcut.players[0].pos = crate::ferry::crane_quay();
+    advance(&mut shortcut, &[key('f')]);
+    assert_eq!(shortcut.players[0].cash, cash);
+    t.interact();
+    assert_eq!(t.game.players[0].job, "Mail aboard");
+    t.idle(600);
+    t.game = round_trip(&t.game);
+    t.interact(); // at sea
+    assert_eq!(t.game.players[0].job, "Mail aboard");
+    t.idle(600);
+    t.interact();
+    assert_eq!(t.game.players[0].job, "Quay receipt");
+    t.step(key('f'));
+    assert_eq!(t.game.players[0].cash, cash + 145);
+    t.step(key('f'));
+    assert_eq!(t.game.players[0].cash, cash + 145);
+    t.replay(initial);
+}
+
+#[test]
 fn bakery_before_work_and_home_after_reload() {
     let mut t = downstairs(0);
     let cash = t.game.players[0].cash;

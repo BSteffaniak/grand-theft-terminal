@@ -125,7 +125,7 @@ fn survey(stations: &[Station]) -> Vec<Pos> {
     points.push(Pos::new(x, 0., z));
     points
 }
-struct Network {
+pub(super) struct Network {
     root: Node,
     links: Vec<Link>,
     routes: Vec<(&'static str, Vec<Pos>)>,
@@ -142,6 +142,12 @@ fn network() -> &'static Network {
             let stations: Vec<_> = (0..points.len()).map(|i| tangent(points, i)).collect();
             routes.push((name, survey(&stations)));
         }
+        Network::index(routes)
+    })
+}
+
+impl Network {
+    pub(super) fn index(routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
         let mut links = Vec::new();
         for (_, points) in &routes {
             for p in points.windows(2) {
@@ -160,21 +166,25 @@ fn network() -> &'static Network {
             links,
             routes,
         }
-    })
+    }
+    pub(super) fn routes(&self) -> impl Iterator<Item = (&'static str, &[Pos])> {
+        self.routes
+            .iter()
+            .map(|(name, points)| (*name, points.as_slice()))
+    }
+    pub(super) fn nearest(&self, x: f32, z: f32, limit: f32) -> f32 {
+        let mut best = (limit * limit, 1.);
+        self.root.search(&self.links, x, z, &mut best);
+        best.0.sqrt() * best.1
+    }
 }
 /// Unrelated lists are never joined. X/Z in metres, Y=0; safe to use
 /// when compiling parcels, before any elevation query is possible.
 pub fn road_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
-    network()
-        .routes
-        .iter()
-        .map(|(name, points)| (*name, points.as_slice()))
+    network().routes()
 }
 pub(super) fn nearest(x: f32, z: f32, limit: f32) -> f32 {
-    let net = network();
-    let mut best = (limit * limit, 1.);
-    net.root.search(&net.links, x, z, &mut best);
-    best.0.sqrt() * best.1
+    network().nearest(x, z, limit)
 }
 #[cfg(test)]
 pub(super) fn brute(x: f32, z: f32) -> f32 {

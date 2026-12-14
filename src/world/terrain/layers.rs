@@ -7,6 +7,7 @@ use crate::world::R;
 pub(super) enum Kind {
     Legacy,
     Freight,
+    Ridge,
     Arch,
     Harbor,
     Rail,
@@ -76,7 +77,7 @@ pub(super) const SPANS: [Span; 4] = [
 
 impl Span {
     pub fn along_x(self) -> bool {
-        matches!(self.kind, Kind::Legacy | Kind::Freight)
+        matches!(self.kind, Kind::Legacy | Kind::Freight | Kind::Ridge)
     }
     pub fn point(self, u: f32, y: f32, v: f32) -> Pos {
         if self.along_x() {
@@ -120,7 +121,7 @@ impl Span {
     pub fn guard(self) -> f32 {
         if self.kind == Kind::Legacy { 1. } else { 1.5 }
     }
-    fn section(self, x: f32, z: f32, pad: f32) -> Option<Section> {
+    pub(super) fn section(self, x: f32, z: f32, pad: f32) -> Option<Section> {
         let (a, b) = (x - self.x, z - self.z);
         let (u, v) = if self.along_x() { (a, b) } else { (b, a) };
         if u.abs() > self.end() || v.abs() > self.half_width + 0.1 + pad {
@@ -128,7 +129,8 @@ impl Span {
         }
         let top = self.top(u);
         let pier = self.kind == Kind::Freight && (u.abs() - 18.).abs() <= 0.8 + pad;
-        let fill = u.abs() + pad >= self.opening || pier || self.kind == Kind::Rail;
+        let fill =
+            u.abs() + pad >= self.opening || pier || matches!(self.kind, Kind::Rail | Kind::Ridge);
         let side = v.abs() >= self.half_width - 0.1 - pad;
         let divider = self.kind == Kind::Harbor && (v - 5.).abs() <= 0.15 + pad;
         // The masonry soffit is built in two-metre voussoirs. Clearance
@@ -155,12 +157,12 @@ impl Span {
 }
 
 #[derive(Clone, Copy)]
-struct Section {
-    top: f32,
-    soffit: f32,
-    fill: bool,
-    rail: f32,
-    foot_only: bool,
+pub(super) struct Section {
+    pub top: f32,
+    pub soffit: f32,
+    pub fill: bool,
+    pub rail: f32,
+    pub foot_only: bool,
 }
 fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
     if x.abs() <= 30. {
@@ -168,6 +170,12 @@ fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
     }
     if x < 2565. || (2571.0..4400.).contains(&x) {
         return None;
+    }
+    if x >= 4560.
+        && z >= 350.
+        && let Some(s) = super::hillside::section(x, z, pad)
+    {
+        return Some(s);
     }
     SPANS.iter().find_map(|s| s.section(x, z, pad))
 }

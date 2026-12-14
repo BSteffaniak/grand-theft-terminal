@@ -15,10 +15,168 @@ pub(super) struct Call {
     pub end: u64,
     pub delay: u64,
     pub last: bool,
+    // Runtime fields projected from the authority's public movement record.
+    pub bypass: i32,
+    pub hold: u64,
+}
+
+// The third survey crossing in city/drive_streets is Jade (axis 0) /
+// Meridian (axis 1). Keep the phase tied to the actual lamps in tests.
+const JADE_PHASE: u64 = 2 * 137;
+fn phase(t: u64, north: bool) -> u64 {
+    (t % 600 + JADE_PHASE + 300 * u64::from(north)) % 600
+}
+
+pub(super) fn green(t: u64, north: bool) -> bool {
+    phase(t, north) < 234
+}
+
+pub(super) fn reserved(g: &Game) -> bool {
+    let get = |key: &str| g.changes.get(key).copied().unwrap_or_default();
+    get("service/street/walk") > 0 || (157..=235).contains(&get("service/street/cab"))
+}
+
+fn movement(id: usize) -> String {
+    format!("service/bus/{id}/movement")
 }
 
 impl Route {
+    // Only the approach to Jade / Meridian has a pedestrian/taxi override.
+    // Measure from the centre of the coach; leave six metres for its nose.
+    pub fn approach(&self, k: usize) -> Option<(f32, bool)> {
+        let s = &self.stops[k];
+        let p = offset(s.p, s.yaw, -3.3, -3.75);
+        let north = s.yaw.cos() > 0.95 && p.x.abs() < 6. && (0.0..60.).contains(&p.z);
+        let d = if north {
+            80. - p.z
+        } else if (p.z - 80.).abs() < 7. && p.x.abs() < 180. && s.yaw.sin().abs() > 0.95 {
+            -p.x * s.yaw.sin().signum()
+        } else {
+            return None;
+        };
+        (d > 16. && d < self.distance(k)).then_some((d - 16., north))
+    }
+
+    pub fn signal(&self, c: Call) -> Option<(f32, u64, u64)> {
+        if c.last || c.start == c.close {
+            return None;
+        }
+        let (line, north) = self.approach(c.k)?;
+        let run = c.end - c.close - if self.turning(c.k) { 180 } else { 0 };
+        let arrive = c.close + (line * 3.5).ceil() as u64;
+        // For short approaches the bay itself is the holding point. On
+        // longer ones use a separate braking segment before the stop line.
+        let (line, arrive) = if line < 20. {
+            (0., c.close)
+        } else {
+            (line, arrive)
+        };
+        let release = arrive + c.hold;
+        let phase = phase(release, north);
+        let go = release + if phase < 234 { 0 } else { 600 - phase };
+        (go < c.close + run).then_some((line, arrive, go))
+    }
+
+    pub fn live(&self, g: &Game, id: usize, mut c: Call) -> Call {
+        if !self.circular && self.approach(c.k).is_none() {
+            return c;
+        }
+        if let Some(&value) = g.changes.get(&movement(id)) {
+            c.bypass = value & 63;
+            c.hold = (value >> 6).max(0) as u64;
+        }
+        c
+    }
+
+    pub fn update(&self, g: &mut Game, id: usize, base: Call) -> Call {
+        let t = g.tick % DAY;
+        let mut c = self.live(g, id, base);
+        if t <= c.close {
+            if t == c.start || c.hold != 0 || c.bypass != 0 {
+                g.changes.remove(&movement(id));
+            }
+            return base;
+        }
+        if !self.circular && self.approach(c.k).is_none() {
+            return base;
+        }
+        let old = (c.bypass, c.hold);
+        if reserved(g)
+            && let Some((_, arrive, go)) = self.signal(c)
+            && (arrive..=go + 1).contains(&t)
+        {
+            let held = Call {
+                hold: t - arrive + 1,
+                ..c
+            };
+            // Do not drop back onto the unconstrained path part-way
+            // through a hold if a reservation outlasts recovery time.
+            if let Some((line, _, release)) = self.signal(held) {
+                let recovery = ((self.distance(c.k) - line) * 2.).ceil() as u64;
+                if release + recovery < c.end {
+                    c = held;
+                }
+            }
+        }
+        if self.circular
+            && c.k == 0
+            && c.bypass == 0
+            && g.changes
+                .get("service/street/incident")
+                .is_some_and(|&v| v > 0)
+            && let Some(&site) = g.changes.get("service/street/site")
+            && (22..=58).contains(&site)
+        {
+            let (p, yaw) = self.horizontal(c, t);
+            if yaw.cos() > 0.94
+                && (0.0..5.6).contains(&p.x)
+                && (17.0..=34.).contains(&(site as f32 - p.z))
+            {
+                c.bypass = site;
+            }
+        }
+        if old != (c.bypass, c.hold) {
+            g.changes
+                .insert(movement(id), c.bypass | ((c.hold as i32) << 6));
+        }
+        c
+    }
+    pub fn quay(&self) -> bool {
+        self.name == "Quay 6"
+    }
+
+    // A round trip spans two actual launch slots. A long quay layover
+    // covers both walks: inbound from this pulse, outbound to the next.
+    fn shuttle(&mut self) {
+        let pulse = crate::ferry::LEG;
+        self.boards = vec![vec![], vec![]];
+        let mut runs = Vec::new();
+        for slot in (0..DAY / pulse).step_by(2) {
+            let t = slot * pulse;
+            for (k, start, close, end) in [
+                (0, t, t + pulse - 60, t + pulse + 495),
+                (1, t + pulse + 495, t + pulse + 645, t + 2 * pulse),
+            ] {
+                runs.push(Call {
+                    k,
+                    start,
+                    close,
+                    end,
+                    delay: 0,
+                    last: false,
+                    bypass: 0,
+                    hold: 0,
+                });
+                self.boards[k].push(start);
+            }
+        }
+        self.calls.push(runs);
+    }
+
     pub fn schedule(&mut self) {
+        if self.quay() {
+            return self.shuttle();
+        }
         let jade = self.first == 0;
         let night = self.circular;
         let (begin, finish) = if night {
@@ -78,6 +236,8 @@ impl Route {
                     end: if last { start + DWELL } else { end },
                     delay: late,
                     last,
+                    bypass: 0,
+                    hold: 0,
                 });
                 if last {
                     break;
@@ -149,7 +309,7 @@ pub(super) fn times(r: &Route, k: usize, tick: u64) -> String {
         .doors(k, (tick % DAY + a) % DAY)
         .map_or(0, |(_, c)| c.delay);
     let alternative = if a > 3600 && !r.circular && tick % DAY + a >= NIGHT - 9000 {
-        let night = ROUTES.last().unwrap();
+        let night = ROUTES.iter().find(|line| line.circular).unwrap();
         let p = r.stops[k].p;
         let s = night
             .stops

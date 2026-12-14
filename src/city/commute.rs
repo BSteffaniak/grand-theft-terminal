@@ -45,7 +45,9 @@ impl Shift {
         let now = t % DAY;
         let start = self.board(false);
         let end = self.board(true);
-        let dx = self.slot as f32 * 1.3;
+        // Keep both lanes inside the 3 m opening, including body clearance.
+        // Offset the start too so the scheduled 39 m drop stays exact.
+        let dx = self.slot as f32 - 0.5;
         let home = self.station(false);
         let work = self.station(true);
         let to_home = [(home + dx, -6.), (home + dx, -8.), (home + 27. + dx, -8.)];
@@ -96,7 +98,7 @@ impl Shift {
             let arriving = walk(&to_job, now - start - LEG, false);
             if matches!(arriving, Location::Away) && self.home == -1 && self.slot == 0 {
                 return Location::Street(Walker {
-                    x: 24.,
+                    x: work + 24. + dx,
                     z: 21.,
                     yaw: 0.,
                     walking: false,
@@ -216,7 +218,13 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
         if eye.dist(p) > 90. {
             continue;
         }
-        let id = ((s.home + 1).rem_euclid(8) as u32 * 2) + s.slot;
+        if matches!(loc, Location::Street(_))
+            && p.z > 15.5
+            && !crate::districts::approach(out, eye, ground(s.station(true) + 24., 18.), p)
+        {
+            continue;
+        }
+        let id = 320_000 + (s.home + 9) as u32 * 2 + s.slot;
         pedestrian(
             out,
             p,
@@ -277,6 +285,36 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn both_bakery_arrivals_fit_the_real_door_and_return() {
+        use crate::world;
+        for slot in 0..2 {
+            let shift = Shift { home: -1, slot };
+            let point = |tick| {
+                let Location::Street(w) = shift.location(tick) else {
+                    panic!("lost slot {slot} at {tick}");
+                };
+                ground(w.x, w.z)
+            };
+            let crossing = 2 * LEG + 36 * WALK_TICKS;
+            let leaving = shift.board(true) - 52 * WALK_TICKS;
+            for (tick, direction) in [(crossing, 1.), (leaving, -1.)] {
+                let p = point(tick);
+                assert_eq!(p.z, 18.);
+                let outside = ground(p.x, 17.);
+                assert!((world::walk(outside, 0., 2., tick).z - 19.).abs() < 0.001);
+                for t in tick - 30..tick + 30 {
+                    let a = point(t);
+                    let b = point(t + 1);
+                    assert!((b.z - a.z) * direction > 0.);
+                    assert!(world::walk(a, b.x - a.x, b.z - a.z, t).dist(b) < 0.001);
+                }
+            }
+        }
+        // Old parcel offset was outside the jamb clearance.
+        assert!(world::walk(ground(25.3, 17.), 0., 2., 0).z < 18.);
+    }
+
     #[test]
     fn clerk_and_parcel_follow_train_then_stock_is_persistent() {
         let clerk = Shift { home: -1, slot: 0 };

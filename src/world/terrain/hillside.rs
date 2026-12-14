@@ -1,0 +1,110 @@
+//! North-bank cut. The original pass doubles back above the new freight bore.
+//! Keep the floor at quay datum; the rock mass is a second support, NOT a
+//! height-field edit (which would also raise the wheels inside the tunnel).
+use super::Pos;
+use super::layers::{Kind, Section, Span};
+use crate::model::Block;
+
+pub(super) const RIDGE: Span = Span {
+    kind: Kind::Ridge,
+    x: 4708.,
+    z: 414.,
+    opening: 48.,
+    ramp: 96.,
+    half_width: 6.,
+    rise: 7.2,
+};
+pub(super) const BORE: f32 = 390.;
+const CLEAR: f32 = 5.;
+const SOUTH: f32 = 374.;
+const STEPS: usize = 36;
+const TREAD: f32 = 0.5;
+const FOOT: f32 = SOUTH - TREAD * STEPS as f32;
+const WIDTH: f32 = 2.;
+
+fn step(n: usize) -> f32 {
+    RIDGE.rise * n as f32 / STEPS as f32
+}
+
+pub(super) fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
+    let u = (x - RIDGE.x).abs();
+    if u <= WIDTH + pad && (FOOT..SOUTH).contains(&z) {
+        let n = ((z - FOOT) / TREAD) as usize + 1;
+        return Some(Section {
+            top: step(n),
+            soffit: 0.,
+            fill: true,
+            rail: if u >= WIDTH - 0.1 - pad { 1.5 } else { 0. },
+            foot_only: true,
+        });
+    }
+    // The crest has an open south shoulder leading out onto the lookout.
+    // Only the portal lintel carries a rail; there is no wall across the bore.
+    if u <= RIDGE.opening + pad && (SOUTH - pad..=RIDGE.z).contains(&z) {
+        let edge = u >= RIDGE.opening - 0.2 - pad && z <= 408.1 + pad
+            || z <= SOUTH + 0.2 + pad && u >= WIDTH - 0.1 - pad;
+        return Some(Section {
+            top: RIDGE.rise,
+            soffit: CLEAR,
+            fill: (z - BORE).abs() >= 8. - pad,
+            rail: if edge { 1.5 } else { 0. },
+            foot_only: false,
+        });
+    }
+    RIDGE.section(x, z, pad)
+}
+
+pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    let range = (eye.x - RIDGE.x).hypot(eye.z - BORE);
+    if range > 1400. {
+        return;
+    }
+    let length = RIDGE.opening * 2.;
+    let mut slab = |u, y, z, w, h, d, color| {
+        out.push(Block::new(Pos::new(RIDGE.x + u, y, z), w, h, d, color));
+    };
+    let cap = RIDGE.rise - CLEAR;
+    slab(0., CLEAR + cap / 2., 391., length, cap, 34., 0x796859);
+    // Horizontal strata flanking the opening and backing the summit road.
+    for (i, color) in [0x504849, 0x715947, 0x987656, 0x695447, 0x896d54]
+        .into_iter()
+        .enumerate()
+    {
+        slab(0., i as f32 + 0.5, 378., length, 1., 8., color);
+        slab(0., i as f32 + 0.5, 403., length, 1., 10., color);
+    }
+    slab(0., 3.2, 414., length, 6.4, 12., 0x695447);
+    for sign in [-1., 1.] {
+        slab(sign * 47.9, 7.95, 391., 0.2, 1.5, 34., 0x39454a);
+        slab(sign * 25., 7.95, 374.1, 46., 1.5, 0.2, 0x39454a);
+        // Flush concrete portal and amber clearance band above daylight.
+        let end = sign * 48.02;
+        slab(end, 5.75, BORE, 0.06, 1.5, 19., 0xb3ab94);
+        slab(end + sign * 0.04, 5.18, BORE, 0.04, 0.36, 16., 0xffb33c);
+        for side in [-1., 1.] {
+            slab(end, 2.5, BORE + side * 8.75, 0.06, 5., 1.5, 0xb3ab94);
+        }
+    }
+    if range > 350. {
+        return;
+    }
+    for i in 1..=STEPS {
+        let h = step(i);
+        let z = FOOT + (i as f32 - 0.5) * TREAD;
+        slab(0., h / 2., z, 4., h, TREAD, 0xb4a188);
+        for side in [-1., 1.] {
+            slab(side * 1.95, h + 0.75, z, 0.1, 1.5, TREAD, 0x39454a);
+        }
+    }
+    for side in [-1., 1.] {
+        slab(0., 0.035, BORE + side * 6.5, length, 0.04, 3., 0xa49f8f);
+        slab(0., 0.06, BORE + side * 5., length, 0.02, 0.15, 0xffc153);
+        for i in -6..6 {
+            let u = i as f32 * 8. + 4.;
+            let z = BORE + side * 7.98;
+            slab(u, 3.7, z, 3., 0.32, 0.06, 0xffebaa);
+            slab(u, 1., z, 2., 0.22, 0.06, 0x6ddbd0);
+            slab(u, 0.035, BORE + side * 2.5, 3., 0.02, 4.7, 0x777468);
+        }
+    }
+}

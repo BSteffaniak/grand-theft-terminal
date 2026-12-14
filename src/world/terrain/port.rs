@@ -15,7 +15,9 @@ const REACHES: [(f32, f32, f32); 4] = [
 ];
 
 pub(in crate::world) fn reserved(x: f32, z: f32) -> bool {
-    x >= 4460. && (48.0..=440.).contains(&z) || (x - 2568.).abs() < 5. && z.abs() < 20.
+    x >= 4460. && (48.0..=442.).contains(&z)
+        || (4790.0..=4890.).contains(&x) && (-22.0..48.).contains(&z)
+        || (x - 2568.).abs() < 5. && z.abs() < 20.
 }
 
 fn width(x: f32) -> Option<f32> {
@@ -97,10 +99,140 @@ pub(in crate::world) fn rescue(p: Pos) -> Option<Pos> {
     Some(Pos::new(x, y, z))
 }
 
-// The lower service road is a separate ground surface, not a second
-// entry in the planar road network (which would spawn lots in the cut).
+use super::hillside::{BORE, RIDGE};
+use super::layers::SPANS;
+use super::network::Network;
+use std::sync::OnceLock;
+
+// Do not add these to road_routes: parcels, the planar junction compiler and
+// grade() must not see a through junction at the viaduct or grade the river.
+// Each run includes intermediate stakes for the regional traffic compiler.
+fn roads() -> &'static Network {
+    static ROADS: OnceLock<Network> = OnceLock::new();
+    ROADS.get_or_init(|| {
+        let mut routes = Vec::new();
+        let [freight, arch, harbor, _] = SPANS;
+        let ground = |x, z| Pos::new(x, 0., z);
+        let mut line = |name: &'static str, count: i32, sample: &dyn Fn(f32) -> Pos| {
+            routes.push((name, (0..=count).map(|i| sample(i as f32)).collect()));
+        };
+        line("Quay bypass", 180, &|i| {
+            let u = 2. * i - 180.;
+            freight.point(u, freight.top(u), 0.)
+        });
+        line("Quay service", 77, &|i| ground(freight.x, 56. + i * 2.));
+        // Two pairs of independent collector lanes. The first 40 m of
+        // divergence must clear the rail before the raised approach begins.
+        for (name, side, bank) in [
+            ("West yard slip", -1., -1.),
+            ("West quay slip", -1., 1.),
+            ("East yard slip", 1., -1.),
+            ("East quay slip", 1., 1.),
+        ] {
+            line(name, 90, &|i| {
+                let d = i * 2.;
+                ground(
+                    freight.x + side * (180. - d),
+                    freight.z + bank * 28. * smooth(d / 80.),
+                )
+            });
+        }
+        // Go around the end of the Ridge tracks, not through the station.
+        line("Ridge terminal link", 30, &|i| ground(4800. + 2. * i, -16.));
+        line("East haul road", 58, &|i| ground(4860., -16. + i * 2.));
+        line("Harbor approach", 10, &|i| ground(4860. + i * 2., 44.));
+        line("Harbor crossing", 196, &|i| {
+            let u = i * 2. - 196.;
+            harbor.point(u, harbor.top(u), 0.)
+        });
+        line("Creek approach", 22, &|i| ground(4500., 100. + i * 2.));
+        line("Mill approach", 22, &|i| ground(4500. + i * 2., 144.));
+        line("Mill crossing", 123, &|i| {
+            let u = i * 2. - 96.;
+            arch.point(u, arch.top(u), 0.)
+        });
+        line("North bank", 23, &|i| ground(4544., BORE + i * 2.));
+        line("Lookout lane", 168, &|i| ground(4544. + i * 2., 436.));
+        line("Cut road", 10, &|i| ground(4544. + i * 2., BORE));
+        line("Stonecut tunnel", 144, &|i| {
+            ground(RIDGE.x - RIDGE.end() + i * 2., BORE)
+        });
+        line("Stonecut summit", 144, &|i| {
+            let u = i * 2. - RIDGE.end();
+            RIDGE.point(u, RIDGE.top(u), 0.)
+        });
+        for (name, side) in [("West hairpin", -1.), ("East hairpin", 1.)] {
+            line(name, 20, &|i| {
+                let (s, c) = (std::f32::consts::PI * i / 20.).sin_cos();
+                ground(
+                    RIDGE.x + side * (RIDGE.end() + 12. * s),
+                    BORE + 12. * (1. - c),
+                )
+            });
+        }
+        Network::index(routes)
+    })
+}
+
+pub(super) fn routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
+    roads().routes()
+}
+
 pub(super) fn paved(x: f32, z: f32) -> bool {
-    (x - 4680.).abs() <= 5. && (56.0..=210.).contains(&z)
+    x >= 4495. && (-21.0..=441.).contains(&z) && roads().nearest(x, z, 6.).abs() <= 5.
+}
+
+// Coalesce collinear stakes before drawing. Never lay an extra ribbon at
+// datum beneath an elevated route: the spans emit their own angled panels.
+fn draw_roads(eye: Pos, out: &mut Vec<Block>) {
+    for (name, route) in super::port_routes() {
+        let mut a = 0;
+        while a + 1 < route.len() {
+            let p = route[a];
+            let mut b = a + 1;
+            if p.y != 0. || route[b].y != 0. {
+                a = b;
+                continue;
+            }
+            let (dx, dz) = (route[b].x - p.x, route[b].z - p.z);
+            while b + 1 < route.len() && b - a < 12 {
+                let q = route[b + 1];
+                if q.y != 0. || ((q.x - p.x) * dz - (q.z - p.z) * dx).abs() > 0.01 {
+                    break;
+                }
+                b += 1;
+            }
+            let q = route[b];
+            a = b;
+            let x = (p.x + q.x) * 0.5;
+            let z = (p.z + q.z) * 0.5;
+            let range = (x - eye.x).hypot(z - eye.z);
+            if range > 440. {
+                continue;
+            }
+            let bend = dx != 0. && dz != 0.;
+            let mut road = Block::new(
+                Pos::new(x, 0., z),
+                10.,
+                if bend { 0.036 } else { 0.04 },
+                p.dist(q) + if bend { 0.85 } else { 0. },
+                0x565b63,
+            );
+            road.yaw = (q.x - p.x).atan2(q.z - p.z);
+            let yaw = road.yaw;
+            out.push(road);
+            if range < 180. && (!bend || a.is_multiple_of(3)) {
+                let color = if name.ends_with("slip") {
+                    0xffce71
+                } else {
+                    0xece4c7
+                };
+                let mut stripe = Block::new(Pos::new(x, 0.03, z), 0.15, 0.02, 1.6, color);
+                stripe.yaw = yaw;
+                out.push(stripe);
+            }
+        }
+    }
 }
 
 // Footprints used by walking, jumps, vehicles and the scene. Keep the
@@ -237,13 +369,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
     if (eye.x - 4720.).hypot(eye.z - 150.) > 600. {
         return;
     }
-    out.push(Block::new(
-        Pos::new(4680., 0., 133.),
-        10.,
-        0.04,
-        154.,
-        0x636674,
-    ));
+    draw_roads(eye, out);
     for f in &QUAY {
         out.push(Block::new(
             Pos::new(f.x, f.h * 0.5, f.z),

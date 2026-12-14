@@ -6,6 +6,14 @@ use std::{collections::BTreeMap, sync::LazyLock};
 mod audit;
 mod faces;
 pub(crate) mod streets;
+mod walks;
+
+/// Ground-level feet, including both endpoints. No snap to a different deck.
+/// Marked crossings are legal links; callers still handle signals and traffic.
+#[allow(dead_code)] // Also built by the headless authority without atlas navigation.
+pub(crate) fn accessible_walk(from: Pos, to: Pos) -> Option<Vec<Pos>> {
+    walks::route(from, to)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Finish {
@@ -143,6 +151,7 @@ struct Plot {
     house: House,
     entry: f32,
     run: f32,
+    bypass: std::sync::OnceLock<Option<(f32, f32)>>,
     district: &'static str,
     sin: f32,
     cos: f32,
@@ -175,10 +184,46 @@ impl Plot {
             house: h,
             entry,
             run,
+            bypass: std::sync::OnceLock::new(),
             district: neighborhood(h.c),
             sin,
             cos,
         }
+    }
+    // Survey only physical support, never ground() or streets::section(),
+    // while reserving land. Flare the path locally around a trunk or a
+    // steep foundation transition; leave intact gardens elsewhere.
+    fn bypass(&self, u: f32, front: f32) -> bool {
+        let half = self.house.w() * 0.5;
+        let lateral = (u - self.entry).abs();
+        let side = u.abs() - half;
+        let flank =
+            (0.0..=4. * self.house.sx + 2.5).contains(&side) && front >= -self.house.d() - 2.;
+        if front > self.run || (!flank && (front <= 0. || (lateral > 5. && side > 3.))) {
+            return false;
+        }
+        let Some((start, end)) = *self.bypass.get_or_init(|| walks::obstruction(self)) else {
+            return false;
+        };
+        if lateral <= 5. && (start..=end).contains(&front) {
+            return true;
+        }
+        // A house bench is flat to 1.4 * sz, then blends back into the hill
+        // by 4 * sz. Take the walk along the bench to the contour crossing
+        // rather than trying to descend the steepest part in front of the
+        // door. Return via a level-side collector or take a flank to the
+        // road. Leave the intervening garden unpaved.
+        if start > 1. || self.house.landmark().is_some() {
+            return false;
+        }
+        let outer = 4. * self.house.sz + 2.5;
+        // Some doors face directly downhill. Continue around the corner
+        // to the elevation of the house centre, where the side transition
+        // may be flush even when the entire front is too steep.
+        if flank && front <= outer {
+            return true;
+        }
+        front > 0. && (front <= outer || (-3.3..=4.8).contains(&side))
     }
     fn sample(&self, x: f32, z: f32) -> Option<(u8, f32, Ground)> {
         use Finish::*;
@@ -224,6 +269,9 @@ impl Plot {
             } else {
                 claim(1, Approach, Walk)
             };
+        }
+        if self.bypass(u, front) {
+            return claim(2, Passage, Stone);
         }
         if dist > 18. * 18. {
             return None;
@@ -367,7 +415,24 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     if d > streets::REACH + 1.5 {
         return (hinterland(x, z, d), None);
     }
-    let section = streets::section(x, z, d);
+    let mut section = streets::section(x, z, d);
+    // Carry the same widened landing across the drainage strip on a
+    // culvert. Do not change the carriageway, curb, or cycle reservation.
+    let (_, margin) = &mut section.strips[4];
+    if margin.usage == Use::Ditch
+        && !terrain::park(x, z)
+        && let Some(ids) = LAND.index.get(&bin(x, z))
+        && let Some(plot) = ids.iter().map(|&i| &LAND.plots[i]).find(|p| {
+            let (u, v) = p.house.metric(Pos::new(x, 0., z));
+            p.bypass(u, -v - p.house.d() * 0.5)
+        })
+    {
+        *margin = Ground {
+            usage: Use::Approach,
+            material: Finish::Gravel,
+            owner: Some(plot.house.seed),
+        };
+    }
     let g = section.at(d).unwrap_or_else(|| hinterland(x, z, d));
     (g, Some(section))
 }

@@ -240,3 +240,177 @@ fn turnover_skips_full_bays_and_incident_expires() {
     assert_eq!(get(&g, INCIDENT), 0);
     assert_eq!(get(&g, "service/street/completed"), 1);
 }
+
+#[test]
+fn port_fleet_crosses_above_and_below_on_real_wheels() {
+    let mut g = at(PAPER);
+    g.cars = cars();
+    let count = g.cars.len();
+    g.tick = 1;
+    super::super::tick(&mut g, &[]);
+    let start = g.cars.clone();
+    let mut crossed = [false; 6];
+    for t in 2..=260 {
+        g.tick = t;
+        super::super::tick(&mut g, &[]);
+        for (slot, &(id, _, _)) in traffic::PORT.iter().enumerate() {
+            let p = g.cars[id].pos;
+            let y = world::drive_height(p.x, p.z, p.y);
+            assert!((y - p.y).abs() < 0.45, "{id} tick {t}: {p:?}, support {y}");
+            let (axis, center, height) = match slot {
+                0 => (p.x, 4680., 5.8),
+                1 => (p.z, 100., 0.),
+                2 => (p.z, 240., 6.),
+                3 => (p.z, 240., 3.6),
+                4 => (p.x, 4708., 0.),
+                _ => (p.x, 4708., 7.2),
+            };
+            if (axis - center).abs() < 1. {
+                assert!((p.y - height).abs() < 0.4, "{id}: {p:?}");
+                crossed[slot] = true;
+            }
+        }
+    }
+    assert_eq!(g.cars.len(), count);
+    for (slot, &(id, _, _)) in traffic::PORT.iter().enumerate() {
+        let c = &g.cars[id];
+        eprintln!("port {id}: {:?} -> {:?}", start[id].pos, c.pos);
+        assert!(crossed[slot], "{id}: {:?} -> {:?}", start[id], c);
+        assert_eq!(c.color, start[id].color);
+    }
+    g.players[0].pos = g.cars[135].pos;
+    let mut out = Vec::new();
+    super::super::blocks(&g, 0, &mut out);
+    let car = &g.cars[135];
+    assert_eq!(
+        out.iter()
+            .filter(|b| matches!(b.shape, crate::model::Shape::Chassis)
+                && b.pos.dist(car.pos) < 1.
+                && b.color == car.color)
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "regional endurance and per-handle motion ledger; run serially with --nocapture"]
+fn port_return_loops_keep_contact_and_clear_their_turns() {
+    let mut g = at(PAPER);
+    g.cars = cars();
+    let mut distance = [0.; 6];
+    let mut gap = [0.; 6];
+    for tick in 1..=4500 {
+        let previous = traffic::PORT.map(|(id, _, _)| g.cars[id].pos);
+        g.tick = tick;
+        super::super::tick(&mut g, &[]);
+        for (i, &(id, _, _)) in traffic::PORT.iter().enumerate() {
+            let p = g.cars[id].pos;
+            if tick > 1 {
+                let step = p.dist(previous[i]);
+                assert!(step < 1., "{tick}: {id} {step} m discontinuity");
+                distance[i] += step;
+            }
+            let error = (p.y - world::drive_height(p.x, p.z, p.y)).abs();
+            gap[i] = f32::max(gap[i], error);
+            assert!(error < 0.5, "{id} tick {tick} lost support: {p:?}");
+        }
+    }
+    eprintln!("port 4500 ticks: metres {distance:?}, peak support error {gap:?}");
+    assert!(distance.into_iter().all(|d| d > 650.));
+}
+
+#[test]
+fn port_preserves_seats_and_rejects_wrong_layer() {
+    let mut g = at(RANK);
+    g.cars = cars();
+    g.players[0].owned.push(135);
+    g.players[0].car = Some(117);
+    let before = g.cars.clone();
+    run(&mut g, 1);
+    assert_eq!(g.cars[135].pos, before[135].pos);
+    assert_eq!(g.cars[117].pos, before[117].pos);
+    let mut car = parked(4678., 98.);
+    car.yaw = PI / 2.;
+    car.pos.y = 5.8;
+    car.speed = 6.;
+    g.cars[135] = car;
+    g.cars[117] = parked(4682., 98.);
+    assert!(!govern(&g, 135, Input::default()).handbrake);
+    g.cars[117].pos.y = 5.8;
+    assert!(govern(&g, 135, Input::default()).handbrake);
+    g.cars[135].pos.y = 0.;
+    let stopped = Input {
+        handbrake: true,
+        ..Default::default()
+    };
+    assert!(govern(&g, 135, stopped).handbrake);
+}
+
+#[test]
+fn medic_waits_treats_once_and_leaves_no_phantom() {
+    let mut g = at(PAPER);
+    let mut roof = ground(2., 35.);
+    roof.y += 6.;
+    incident(&mut g.changes, g.tick, roof);
+    assert_eq!(get(&g, INCIDENT), 0);
+    incident(&mut g.changes, g.tick, ground(2., 35.));
+    g.cars.push(parked(-2.2, 66.));
+    run(&mut g, 30);
+    assert!(response::medic(&g).is_none());
+    g.cars[0].pos.y += 6.;
+    run(&mut g, 165);
+    let unit = response::medic(&g).unwrap();
+    assert!(response::treating(&g));
+    assert_eq!(unit.pos, ground(-2.2, 35.));
+    assert!(service_obstacle(&g, unit.pos));
+    let mut out = Vec::new();
+    blocks(&g, g.players[0].pos, &mut out);
+    assert_eq!(
+        out.iter()
+            .filter(|b| b.color == unit.color && matches!(b.shape, crate::model::Shape::Chassis))
+            .count(),
+        1
+    );
+    let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    run(&mut loaded, 150);
+    assert_eq!(get(&loaded, INCIDENT), 0);
+    assert_eq!(get(&loaded, "service/street/assisted"), 1);
+    run(&mut loaded, 130);
+    assert!(response::medic(&loaded).is_none());
+    assert!(!service_obstacle(&loaded, unit.pos));
+    assert_eq!(get(&loaded, SITE), 0);
+    assert_eq!(get(&loaded, "service/street/assisted"), 1);
+}
+
+#[test]
+fn parking_headway_inside_collection_window_defers_truck_until_exit() {
+    let mut g = at(METER);
+    g.tick = 14_399; // 06:22, both services eligible on the next tick.
+    run(&mut g, 1);
+    assert!(get(&g, PARK) > 0);
+    assert!(response::collector(&g).is_none());
+    run(&mut g, 800);
+    assert_eq!(get(&g, "service/street/completed"), 1);
+    assert!(response::collector(&g).is_some());
+    run(&mut g, 400);
+    assert_eq!(get(&g, "service/street/emptied"), 1);
+}
+
+#[test]
+fn collection_waits_for_clear_bay_and_rolls_over() {
+    let mut g = at(METER);
+    g.tick = 13_499;
+    g.cars.push(parked(-4.7, 60.));
+    run(&mut g, 100);
+    assert_eq!(response::lifting(&g), 0.);
+    assert_eq!(get(&g, "service/street/emptied"), 0);
+    g.cars.clear();
+    run(&mut g, 55);
+    assert!(response::lifting(&g) > 0.);
+    run(&mut g, 430);
+    assert!(response::collector(&g).is_none());
+    assert_eq!(get(&g, "service/street/emptied"), 1);
+    g.tick = DAY + 13_499;
+    run(&mut g, 140);
+    assert_eq!(get(&g, "service/street/emptied"), 2);
+}

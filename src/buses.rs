@@ -15,6 +15,13 @@ use dispatch::*;
 use routes::{Pose, ROUTES, Route, offset};
 pub use view::blocks;
 
+pub(crate) fn near_stop(p: Pos) -> bool {
+    ROUTES
+        .iter()
+        .flat_map(|r| &r.stops)
+        .any(|s| s.p.dist(p) < 14.)
+}
+
 pub fn lantern() -> Pos {
     ROUTES[0].stops[1].p
 }
@@ -54,6 +61,33 @@ fn bay(r: &Route, k: usize) -> usize {
     1 + r.first * 16 + k
 }
 
+// Quay 6 is on the lower service road, not the freight deck. Follow the
+// clear strip at z=199 past both cranes, then cross to the west curb.
+pub(crate) fn quay_bay() -> Pos {
+    ROUTES.iter().find(|r| r.quay()).unwrap().stops[0].p
+}
+
+pub(crate) fn quay_connection(g: &Game, gate: Pos) -> String {
+    let r = ROUTES.iter().find(|r| r.quay()).unwrap();
+    let p = r.stops[0].p;
+    let walk = (p.x - gate.x).abs() + (p.z - gate.z).abs();
+    let ready = g.tick + (walk * 10.).ceil() as u64;
+    let mut wait = r.arrivals(0, ready)[0];
+    let (id, c) = r.doors(0, ready + wait).unwrap();
+    if r.doors(0, g.tick).is_some() && load(g, id) >= CAPACITY && wait == 0 {
+        wait = r.arrivals(0, ready)[1];
+    }
+    let close =
+        ready + wait + (c.close - c.start) - if wait == 0 { ready % DAY - c.start } else { 0 };
+    let status = if wait > 0 { "next" } else { "catch" };
+    format!(
+        "{status} {} · {:.0}m west along water · closes {}s",
+        r.name,
+        walk,
+        (close - g.tick).div_ceil(30)
+    )
+}
+
 pub fn board(tick: u64, p: Pos) -> String {
     let (r, k) = nearest(p);
     let s = &r.stops[k];
@@ -69,6 +103,18 @@ pub fn board(tick: u64, p: Pos) -> String {
     )
 }
 
+fn movement_hint(r: &Route, c: Call, tick: u64) -> &'static str {
+    if let Some((_, arrive, go)) = r.signal(c)
+        && (arrive..go).contains(&(tick % DAY))
+    {
+        " · Signal hold"
+    } else if c.bypass > 0 {
+        " · Meridian incident · shoulder detour"
+    } else {
+        ""
+    }
+}
+
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let player = g.players.get(i)?;
     if let Some(text) = shift::prompt(g, i) {
@@ -76,8 +122,11 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     }
     if let Some(&id) = g.changes.get(&key(i)) {
         let r = route(id as usize)?;
-        let c = r.call(id as usize, g.tick)?;
+        let c = r.live(g, id as usize, r.call(id as usize, g.tick)?);
         if g.tick % DAY < c.close {
+            if r.quay() && c.k == 0 {
+                return Some(format!("E leave · {}", crate::ferry::connection(g)));
+            }
             return Some(format!("E leave · {}", r.stops[c.k].name));
         }
         let next = r.stops[r.next(c.k)].name;
@@ -95,6 +144,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 c.delay / 30
             );
         }
+        cue += movement_hint(r, c, g.tick);
         return Some(cue);
     }
     let (r, k) = nearby(player.pos)?;
@@ -106,13 +156,23 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         None if read(g, i, "queue") != 0 => "Queued · E when open",
         None => "E queue",
     };
+    let incident = if r.circular
+        && k == 0
+        && g.changes
+            .get("service/street/incident")
+            .is_some_and(|&t| t > 0)
+    {
+        " · Meridian incident · shoulder detour"
+    } else {
+        ""
+    };
     let shift = if k == 0 && shift::available(g, r) {
         " · J drive relief"
     } else {
         ""
     };
     Some(format!(
-        "{status} {} → {next} · {}{shift}",
+        "{status} {} → {next}{incident} · {}{shift}",
         r.name,
         times(r, k, g.tick)
     ))
@@ -149,6 +209,11 @@ fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
         g.changes.remove(&field(i, f));
     }
     change_load(g, id, -1);
+    if r.quay() && k == 0 {
+        let text = crate::ferry::connection(g);
+        g.players[i].say(g.tick, text);
+        return;
+    }
     // Ridge interchanges served by these routes (stations() is client-only).
     if let Some((q, name)) = [
         (Pos::new(0., 0., 0.), "Salt Exchange"),
@@ -251,7 +316,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     } else if t < c.close && g.changes.remove(&field(i, "bell")).is_some() {
         g.players[i].say(g.tick, "Requested stop · E to leave");
     }
-    let pose = r.pose(c, t);
+    let pose = r.pose(r.live(g, id, c), t);
     let (sin, cos) = (g.players[i].yaw - pose.yaw).sin_cos();
     let x = (read(g, i, "x") + ((sin * input.forward + cos * input.strafe) * 6.).round() as i32)
         .clamp(-75, 75);
@@ -294,6 +359,7 @@ pub fn advance(g: &mut Game) {
             let Some(c) = r.call(id, g.tick) else {
                 continue;
             };
+            let c = r.update(g, id, c);
             let (p, yaw) = r.horizontal(c, g.tick % DAY);
             let mut height = None;
             for car in &mut g.cars {

@@ -23,11 +23,66 @@ fn bike(out: &mut Vec<Block>, p: Pos, yaw: f32) {
     part(0.94, 0.52, 0.58, 0.06, 0.08, IRON);
 }
 fn services(g: &Game, eye: Pos, out: &mut Vec<Block>) {
-    let n = get(g, VAN);
-    if n > 0 {
-        let mut c = van(n);
+    let [taxi, flour, parked, medic, collector] = vehicles(g);
+    if let Some((c, class)) = medic {
+        drive::vehicle(out, &c, class, eye.dist(c.pos) < 55.);
+        for x in [-0.5, 0.5] {
+            let lit = (g.tick % 18 < 9) == (x < 0.);
+            let color = if !lit {
+                IRON
+            } else if x < 0. {
+                0xff372a
+            } else {
+                0x42caff
+            };
+            out.push(Block::part(
+                c.pos,
+                Pos::new(x, 2.36, 0.7),
+                Pos::new(0.77, 0.2, 0.33),
+                color,
+                c.yaw,
+                0.,
+                0.,
+            ));
+            for (y, h, d) in [(0.77, 0.22, 4.6), (1.54, 0.22, 0.87), (1.54, 0.87, 0.22)] {
+                out.push(Block::part(
+                    c.pos,
+                    Pos::new(x * 1.92, y, if y > 1. { -1.15 } else { 0. }),
+                    Pos::new(0.06, h, d),
+                    0xdc392b,
+                    c.yaw,
+                    0.,
+                    0.,
+                ));
+            }
+        }
+        if response::treating(g) {
+            let p = ground(-0.65, c.pos.z);
+            let w = Walker {
+                x: p.x,
+                z: p.z,
+                yaw: PI / 2.,
+                walking: false,
+            };
+            draw_person(out, p, w, 103, g.tick, true, true);
+        }
+    }
+    if let Some((c, class)) = collector {
+        drive::vehicle(out, &c, class, eye.dist(c.pos) < 55.);
+        out.push(Block::part(
+            c.pos,
+            Pos::new(0., 2.36, 0.6),
+            Pos::new(1.3, 0.23, 0.35),
+            if g.tick % 30 < 15 { GOLD } else { IRON },
+            c.yaw,
+            0.,
+            0.,
+        ));
+    }
+    if let Some((mut c, class)) = flour {
+        let n = get(g, VAN);
         c.color = 0xf0cf91;
-        drive::vehicle(out, &c, 1, eye.dist(c.pos) < 55.);
+        drive::vehicle(out, &c, class, eye.dist(c.pos) < 55.);
         if (80..=260).contains(&n) {
             // Unload on the sidewalk side and take the apron to the bakery.
             let u = (n - 80) as f32 / 180.;
@@ -47,11 +102,10 @@ fn services(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             }
         }
     }
-    let n = get(g, TAXI);
-    if get(g, RIDER) > 0 || !occupied(g, ground(4.7, 40.), 3.) {
-        let mut c = cab(n);
+    if let Some((mut c, class)) = taxi {
+        let n = get(g, TAXI);
         c.color = GOLD;
-        drive::vehicle(out, &c, 0, eye.dist(c.pos) < 55.);
+        drive::vehicle(out, &c, class, eye.dist(c.pos) < 55.);
         out.push(Block::part(
             c.pos,
             Pos::new(0., 1.61, 0.),
@@ -62,11 +116,9 @@ fn services(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             0.,
         ));
     }
-    let n = get(g, PARK);
-    if n > 0 {
-        let mut c = parking(g, n);
+    if let Some((mut c, class)) = parked {
         c.color = 0x993b45;
-        drive::vehicle(out, &c, 2, eye.dist(c.pos) < 55.);
+        drive::vehicle(out, &c, class, eye.dist(c.pos) < 55.);
     }
 }
 pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
@@ -80,6 +132,7 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             bike(out, q, 0.);
         }
     }
+    curb::draw(g, eye, out);
     if eye.dist(Pos::new(8., 0., 47.)) > 125. {
         return;
     }
@@ -115,7 +168,16 @@ pub(in crate::city) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             add(b.x, b.z + dz, 0.035, 1.72, 0.03, 0.12, color);
         }
         if b.role == Use::Bins {
-            add(b.x.signum() * 6.65, b.z, 0.43, 0.48, 0.86, 0.68, TEAL);
+            let lift = if b.x < 0. { response::lifting(g) } else { 0. };
+            add(
+                b.x.signum() * (6.65 - lift * 0.65),
+                b.z,
+                0.43 + lift * 1.6,
+                0.48,
+                0.86,
+                0.68,
+                TEAL,
+            );
         }
     }
     for (x, z) in [METER, RANK, CALL] {

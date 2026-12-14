@@ -33,9 +33,15 @@ In solo local play, C simulates an hour of waiting. Use forward/back to scroll t
 
 ### City services
 
-Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. The five lines follow timetables, not live traffic detours. At an available origin bay, **J** starts a guided relief shift: **E** loads, **W/S** accelerate and brake, **J** quits.
+Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. At an available origin bay, **J** starts a guided relief shift: **E** loads, **W/S** accelerate and brake, **J** quits.
 
-Open **M** for the atlas. **Q** changes layers, **R** cycles trip guidance, and **3** toggles access guidance (second seat: **[**, **]**, **8**). Walking checks are local, not a guarantee of a continuous accessible route. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
+Open **M** for the atlas. **Q** changes layers, **R** cycles trip guidance, and **3** toggles access guidance (second seat: **[**, **]**, **8**). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
+
+### Harbor post and street services
+
+Select **Harbor post** with **J**. At Basin Steps (4780, 263), press **F** to collect mail and **E** to board. Leave at Crane Quay with **E** and sign with **F** for $145 base pay once daily. Follow the waterfront west for Quay 6. North of the port, try the Stonecut tunnel (4708, 390) and the summit road (4708, 414). Start a fresh world to see the new freight circuits.
+
+Look for water points beside marked bays: **E** restores up to 5 HP with a 60-second refill. At a covered motor court, stand at the kiosk and use **K** to recall an owned car into the bay. Occupied courts refuse delivery.
 
 ### Jumping and health
 

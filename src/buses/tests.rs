@@ -17,6 +17,119 @@ fn action(action: char) -> Input {
 }
 
 #[test]
+fn jade_signal_matches_lamps_holds_and_releases() {
+    let mut g = game(1);
+    let r = &ROUTES[0];
+    let c = r.calls[0][0];
+    let (_, arrive, go) = r.signal(c).unwrap();
+    assert!(go > arrive);
+    assert!(ride(&mut g, 0, action('e')));
+    let mut before = None;
+    for t in [arrive, go - 1, go, go + 90] {
+        g.tick = t;
+        advance(&mut g);
+        assert!(ride(&mut g, 0, Input::default()));
+        let p = g.players[0].pos;
+        let mut scene = Vec::new();
+        crate::city::blocks(&g, 0, &mut scene);
+        // The westbound signal stands eight metres east of Meridian.
+        let lamp = scene.iter().find(|b| {
+            (b.pos.x - 8.).abs() < 1.
+                && (b.pos.z - 86.6).abs() < 1.
+                && matches!(b.color, 0x42ff87 | 0xffbd27 | 0xff2924)
+        });
+        assert_eq!(lamp.unwrap().color == 0x42ff87, green(t, false));
+        if t < go {
+            assert!(prompt(&g, 0).unwrap().contains("Signal hold"));
+            assert!(before.get_or_insert(p).dist(p) < 0.001);
+        } else if t > go {
+            assert!(p.x < before.unwrap().x - 3.);
+        }
+    }
+    eprintln!("Jade red: {arrive}..{go}, {} ticks", go - arrive);
+}
+
+#[test]
+fn walk_request_holds_a_green_departure_without_changing_other_buses() {
+    let mut g = game(1);
+    let r = &ROUTES[0];
+    let c = r.calls[0][0];
+    let (_, _, go) = r.signal(c).unwrap();
+    g.changes.insert("service/street/walk".into(), 120);
+    for t in go..go + 90 {
+        g.tick = t;
+        advance(&mut g);
+    }
+    let actual = r.live(&g, 0, c);
+    assert!(actual.hold > 0);
+    assert_eq!(r.horizontal(actual, g.tick), r.horizontal(c, go));
+    assert!(r.horizontal(c, g.tick).0.x < r.horizontal(actual, g.tick).0.x - 3.);
+    assert_eq!(r.live(&g, 1, r.calls[1][0]).hold, 0);
+    g.changes.remove("service/street/walk");
+    g.tick += 90;
+    advance(&mut g);
+    assert!(r.horizontal(r.live(&g, 0, c), g.tick).0.x < r.horizontal(c, go).0.x - 3.);
+}
+
+#[test]
+fn meridian_incident_detours_only_the_affected_run() {
+    let mut g = game(1);
+    let r = ROUTES.iter().find(|r| r.circular).unwrap();
+    let c = r.calls[0][0];
+    g.tick = c.start;
+    g.players[0].pos = r.stops[0].p;
+    assert!(ride(&mut g, 0, action('e')));
+    let mut control = g.clone();
+    g.changes.insert("service/street/incident".into(), 630);
+    g.changes.insert("service/street/site".into(), 48);
+    let mut passed = false;
+    for t in c.close..=c.end {
+        g.tick = t;
+        control.tick = t;
+        advance(&mut g);
+        advance(&mut control);
+        assert!(ride(&mut g, 0, Input::default()));
+        assert!(ride(&mut control, 0, Input::default()));
+        let clear = r.live(&control, r.first, c);
+        assert_eq!(clear.bypass, 0);
+        if !passed && (r.horizontal(c, t).0.z - 48.).abs() < 0.3 {
+            let p = r.horizontal(r.live(&g, r.first, c), t).0;
+            assert!((p.x - 4.65).abs() < 0.1);
+            #[cfg(feature = "client")]
+            {
+                assert!(atlas::vehicles(&g).any(|q| q.dist(p) < 0.01));
+                assert!(!atlas::vehicles(&control).any(|q| q.dist(p) < 0.01));
+            }
+            assert!(g.players[0].pos.x > control.players[0].pos.x + 1.5);
+            assert!(prompt(&g, 0).unwrap().contains("detour"));
+            assert!(!prompt(&control, 0).unwrap().contains("detour"));
+            g.changes.remove("service/street/incident");
+            g.changes.remove("service/street/site");
+            g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+            assert_eq!(r.horizontal(r.live(&g, r.first, c), t).0, p);
+            passed = true;
+        }
+    }
+    assert!(passed);
+    assert_eq!(g.players[0].pos, control.players[0].pos);
+    assert_eq!(g.changes, control.changes);
+}
+
+#[test]
+fn jade_late_green_leaves_room_for_the_terminal_turn() {
+    let r = &ROUTES[0];
+    let c = r.call(1, 8144).unwrap();
+    let (_, _, go) = r.signal(c).unwrap();
+    let passenger = |t| r.pose(c, t).local(-0.52, 0.47, 3.1);
+    let mut prev = passenger(go);
+    for t in go + 1..=c.end {
+        let p = passenger(t);
+        assert!(prev.dist(p) < 0.8, "jump at {t}");
+        prev = p;
+    }
+}
+
+#[test]
 fn jade_round_trip() {
     let mut g = game(1);
     let r = &ROUTES[0];
@@ -124,7 +237,7 @@ fn service_day_doors_and_recovery() {
                 assert!(r.doors(c.k, c.close).is_none());
                 let next = r.call(id, c.end).unwrap();
                 assert_eq!(next.k, r.next(c.k));
-                assert!(r.pose(*c, c.end - 1).p.dist(r.pose(next, c.end).p) < 0.2);
+                assert!(r.pose(*c, c.end - 1).p.dist(r.pose(next, c.end % DAY).p) < 0.2);
                 if c.delay > 0 && next.delay == 0 {
                     delays += 1;
                 }
@@ -140,7 +253,7 @@ fn service_day_doors_and_recovery() {
             assert_eq!(r.arrivals(k, DAY - 1), [times[0] + 1, times[1] + 1]);
             assert_eq!(board(0, r.stops[k].p), board(DAY, r.stops[k].p));
         }
-        if r.first != 0 {
+        if r.first != 0 && !r.quay() {
             assert!(delays > 0, "{} did not recover", r.name);
         }
     }
@@ -210,7 +323,7 @@ fn after_hours_and_last_run_leave_on_the_curb() {
     assert!(ride(&mut g, 0, e));
     assert!(prompt(&g, 0).unwrap().contains("Night 4"));
     assert!(!g.changes.contains_key(&key(0)));
-    let night = ROUTES.last().unwrap();
+    let night = ROUTES.iter().find(|line| line.circular).unwrap();
     g.players[0].pos = night.stops[0].p;
     g.tick += night.arrivals(0, g.tick)[0];
     advance(&mut g);

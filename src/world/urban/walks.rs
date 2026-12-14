@@ -1,0 +1,333 @@
+//! Local ground routing. The lattice proposes edges, never grants passage.
+//! In particular, neither an atlas colour nor a clear endpoint implies that
+//! the player can traverse the intervening ground.
+use super::*;
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+const GRID: f32 = 0.5;
+const HALF: f32 = 0.9 - R;
+const EPS: f32 = 0.002;
+
+pub(super) fn obstruction(plot: &Plot) -> Option<(f32, f32)> {
+    let h = plot.house;
+    let mut first = f32::INFINITY;
+    let mut last = 0_f32;
+    for side in [0., -HALF, HALF] {
+        let mut prev = h.point(plot.entry + side, h.c.y, -h.d() * 0.5);
+        for i in 1..=(plot.run / GRID).ceil() as usize {
+            let d = i as f32 * GRID;
+            let mut p = h.point(plot.entry + side, h.c.y, -h.d() * 0.5 - d);
+            if road_distance(p.x, p.z) < 7. {
+                break;
+            }
+            p.y = height(p.x, p.z);
+            if !gentle(prev, p) || contact(p, 0).is_none() {
+                first = first.min(d);
+                last = last.max(d);
+            }
+            prev = p;
+        }
+    }
+    first.is_finite().then_some((first - 4., last + 4.))
+}
+
+fn surface_point(x: f32, z: f32) -> Pos {
+    Pos::new(x, height(x, z), z)
+}
+
+fn public(p: Pos) -> bool {
+    match ground(p.x, p.z).usage {
+        Use::Sidewalk
+        | Use::Drop
+        | Use::Crossing
+        | Use::Shoulder
+        | Use::Threshold
+        | Use::Approach
+        | Use::Forecourt
+        | Use::Passage => true,
+        // The exact door plane belongs to the building polygon. Accept only
+        // the opening on that plane, not interior points or the rear wall.
+        Use::Building => nearby(p).is_some_and(|h| {
+            let (u, v) = h.metric(p);
+            let entry = if h.modern() { h.layout().entry } else { 0. };
+            (v + h.d() * 0.5).abs() <= EPS && (u - entry).abs() < 0.88
+        }),
+        _ => false,
+    }
+}
+
+fn supported(p: Pos) -> bool {
+    p.x.abs() <= 5000.
+        && p.z.abs() <= 4000.
+        && p.y.is_finite()
+        && public(p)
+        && (height(p.x, p.z) - p.y).abs() <= EPS
+        && contact(p, 0).is_some_and(|y| (y - p.y).abs() <= EPS)
+}
+
+fn reaches(a: Pos, b: Pos) -> bool {
+    let q = walk(a, b.x - a.x, b.z - a.z, 0);
+    q.dist(b) <= EPS && (q.y - b.y).abs() <= EPS
+}
+
+fn gentle(a: Pos, b: Pos) -> bool {
+    (a.y - b.y).abs() <= a.dist(b) / 12. + 0.0001
+}
+
+// Check the two wheel lines as well as feet. Player contact adds R to
+// collision bounds, including at turns. Check both orders because walk
+// splits motion on X then Z and can slide along obstructions.
+fn clear(a: Pos, b: Pos) -> bool {
+    let length = a.dist(b);
+    if length <= EPS {
+        return supported(a) && supported(b) && gentle(a, b);
+    }
+    let (dx, dz) = ((b.x - a.x) / length, (b.z - a.z) / length);
+    let n = (length / 0.25).ceil() as usize;
+    // Body contact expands hard obstacles by R, but it does not know
+    // about legal boundaries. Keep the full width off unmarked traffic.
+    for side in [-0.9, 0.9] {
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let x = a.x + (b.x - a.x) * t + dz * side;
+            let z = a.z + (b.z - a.z) * t - dx * side;
+            if matches!(
+                ground(x, z).usage,
+                Use::Road | Use::Gutter | Use::Curb | Use::ChannelBed | Use::RailCut
+            ) {
+                return false;
+            }
+        }
+    }
+    for side in [0., -HALF, HALF] {
+        let mut prev = surface_point(a.x + dz * side, a.z - dx * side);
+        if !supported(prev) {
+            return false;
+        }
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let p = surface_point(
+                a.x + (b.x - a.x) * t + dz * side,
+                a.z + (b.z - a.z) * t - dx * side,
+            );
+            if !gentle(prev, p) || !public(p) || !reaches(prev, p) || !reaches(p, prev) {
+                return false;
+            }
+            prev = p;
+        }
+    }
+    true
+}
+
+// Limit the length of a single walk command (and floating-point drift).
+fn line(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    let n = (a.dist(b) / GRID).ceil().max(1.) as usize;
+    let mut path = vec![a];
+    let mut prev = a;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let p = if i == n {
+            b
+        } else {
+            surface_point(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t)
+        };
+        if !clear(prev, p) || !reaches(prev, p) || !reaches(p, prev) {
+            return None;
+        }
+        path.push(p);
+        prev = p;
+    }
+    Some(path)
+}
+
+// Validate on removal, not insertion: if the cheapest incoming diagonal
+// clips a corner, the other directions are still in the queue. Stable tie
+// breaks and a finite search budget keep failed player requests bounded.
+fn search(
+    from: Pos,
+    axes: (f32, f32),
+    estimate: impl Fn(Pos) -> f32,
+    finish: impl Fn(Pos) -> Option<Vec<Pos>>,
+    limit: usize,
+) -> Option<Vec<Pos>> {
+    let mut queue = BinaryHeap::new();
+    let mut candidates = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let origin = (0_i32, 0_i32);
+    let (s, c) = axes;
+    let horizontal = |(i, j): Bin| {
+        let (u, v) = (i as f32 * GRID, j as f32 * GRID);
+        Pos::new(from.x + (u * c + v * s), 0., from.z + (v * c - u * s))
+    };
+    let point = |key| {
+        if key == origin {
+            from
+        } else {
+            let p = horizontal(key);
+            surface_point(p.x, p.z)
+        }
+    };
+    queue.push(Reverse((0, 0, origin, origin)));
+    while let Some(Reverse((_, cost, node, parent))) = queue.pop() {
+        if parents.contains_key(&node) {
+            continue;
+        }
+        let p = point(node);
+        if node != origin {
+            let a = point(parent);
+            if !gentle(a, p) || !clear(a, p) || !reaches(a, p) || !reaches(p, a) {
+                continue;
+            }
+        }
+        parents.insert(node, parent);
+        if let Some(mut path) = finish(p) {
+            path.reverse();
+            let mut key = node;
+            while key != origin {
+                key = parents[&key];
+                path.push(point(key));
+            }
+            path.reverse();
+            return Some(path);
+        }
+        if parents.len() >= limit {
+            break;
+        }
+        for i in -1..=1 {
+            for j in -1..=1 {
+                let next = (node.0 + i, node.1 + j);
+                if parents.contains_key(&next) {
+                    continue;
+                }
+                let priority = candidates.entry(next).or_insert_with(|| {
+                    let q = horizontal(next);
+                    public(q).then(|| (estimate(q) * 125.) as i32)
+                });
+                if let Some(h) = *priority {
+                    let g = cost + if i * j == 0 { 50 } else { 71 };
+                    queue.push(Reverse((g + h, g, next, node)));
+                }
+            }
+        }
+    }
+    None
+}
+
+// Leave the door perpendicular to the wall before turning onto the grid.
+// Otherwise even a small rotation puts one wheel inside the facade.
+fn lead(p: Pos) -> Option<Vec<Pos>> {
+    if let Some(h) = nearby(p) {
+        let (u, v) = h.metric(p);
+        let entry = if h.modern() { h.layout().entry } else { 0. };
+        if (v + h.d() * 0.5).abs() < 0.6 && (u - entry).abs() < 0.88 {
+            let q = h.point(u, p.y, -h.d() * 0.5 - 1.);
+            return line(p, surface_point(q.x, q.z));
+        }
+    }
+    Some(vec![p])
+}
+
+pub(super) fn route(from: Pos, to: Pos) -> Option<Vec<Pos>> {
+    if !supported(from) || !supported(to) {
+        return None;
+    }
+    if let Some(path) = line(from, to) {
+        return Some(path);
+    }
+    let mut path = lead(from)?;
+    let mut tail = lead(to)?;
+    let goal = tail.pop()?;
+    let start = path.pop()?;
+    let find = |axes| {
+        search(
+            start,
+            axes,
+            |p| p.dist(goal),
+            |p| (p.dist(goal) <= 1.).then(|| line(p, goal)).flatten(),
+            12_000,
+        )
+    };
+    let middle = find((0., 1.)).or_else(|| {
+        let h = nearby(from).or_else(|| nearby(to))?;
+        (h.yaw != 0.).then(|| find(h.yaw.sin_cos())).flatten()
+    })?;
+    path.extend(middle);
+    path.extend(tail.into_iter().rev());
+    Some(path)
+}
+
+#[cfg(test)]
+fn verge(p: Pos) -> bool {
+    matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder)
+}
+
+// Require an actual turn and at least three metres of onward travel on
+// the same verge. A single sidewalk-coloured pixel is not a destination.
+#[cfg(test)]
+fn onward(p: Pos) -> Option<Vec<Pos>> {
+    if !verge(p) {
+        return None;
+    }
+    let dx = road_distance(p.x + 0.2, p.z) - road_distance(p.x - 0.2, p.z);
+    let dz = road_distance(p.x, p.z + 0.2) - road_distance(p.x, p.z - 0.2);
+    let angle = dx.atan2(-dz);
+    for turn in [0., 0.12, -0.12, 0.25, -0.25] {
+        let (s, c) = (angle + turn).sin_cos();
+        for d in [3., -3.] {
+            let end = surface_point(p.x + d * c, p.z + d * s);
+            if verge(end)
+                && let Some(path) = line(p, end)
+                && path.iter().copied().all(verge)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn connection(plot: &Plot) -> Option<Vec<Pos>> {
+    let h = plot.house;
+    let door = h.point(plot.entry, h.c.y, -h.d() * 0.5);
+    if !supported(door) {
+        return None;
+    }
+    // Most lots face the road. Prefer the exact survey normal, particularly
+    // on rotated narrow thresholds, before searching for a detour.
+    for i in 1..=96 {
+        let d = i as f32 * GRID;
+        let p = surface_point(door.x - d * plot.sin, door.z - d * plot.cos);
+        if !public(p) {
+            break;
+        }
+        if verge(p) && road_distance(p.x, p.z) <= 7.75 {
+            if let Some(mut path) = line(door, p)
+                && let Some(next) = onward(p)
+            {
+                path.pop();
+                path.extend(next);
+                return Some(path);
+            }
+            break;
+        }
+    }
+    let mut path = lead(door)?;
+    // Use the same edge checks as player navigation for every detour.
+    let start = path.pop()?;
+    let find = |axes| {
+        search(
+            start,
+            axes,
+            |p| (road_distance(p.x, p.z) - 8.).max(0.),
+            onward,
+            2_000,
+        )
+    };
+    // Keep the original grid too: an oblique contour may be easier to
+    // traverse in world coordinates. Neither basis changes the sweep.
+    let detour = find((plot.sin, plot.cos))
+        .or_else(|| if plot.sin == 0. { None } else { find((0., 1.)) })?;
+    path.extend(detour);
+    Some(path)
+}

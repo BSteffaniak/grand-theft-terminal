@@ -15,11 +15,11 @@ pub fn stops(tick: u64) -> impl Iterator<Item = (Pos, bool)> {
     })
 }
 
-pub fn vehicles(tick: u64) -> impl Iterator<Item = Pos> {
+pub fn vehicles(g: &Game) -> impl Iterator<Item = Pos> + '_ {
     ROUTES.iter().flat_map(move |r| {
         (r.first..r.first + r.fleet).filter_map(move |id| {
-            let call = r.call(id, tick)?;
-            Some(r.horizontal(call, tick % DAY).0)
+            let call = r.live(g, id, r.call(id, g.tick)?);
+            Some(r.horizontal(call, g.tick % DAY).0)
         })
     })
 }
@@ -27,7 +27,7 @@ pub fn vehicles(tick: u64) -> impl Iterator<Item = Pos> {
 pub fn onboard(g: &Game, seat: usize) -> Option<String> {
     let id = usize::try_from(*g.changes.get(&key(seat))?).ok()?;
     let r = route(id)?;
-    let c = r.call(id, g.tick)?;
+    let c = r.live(g, id, r.call(id, g.tick)?);
     let next = r.stops[r.next(c.k)].name;
     let action = if g.tick % DAY < c.close {
         format!("E leave {}", r.stops[c.k].name)
@@ -38,11 +38,12 @@ pub fn onboard(g: &Game, seat: usize) -> Option<String> {
     };
     let destination = if c.last { "Last stop" } else { next };
     Some(format!(
-        "{action} → {destination} · {}/{} +{}s · {}",
+        "{action} → {destination} · {}/{} +{}s · {}{}",
         load(g, id),
         CAPACITY,
         c.delay / 30,
-        r.name
+        r.name,
+        movement_hint(r, c, g.tick)
     ))
 }
 
@@ -56,7 +57,11 @@ mod tests {
         let c = r.calls[0][0];
         let t = c.close + 1;
         let p = r.pose(c, t).p;
-        assert!(vehicles(DAY + t).any(|q| q.dist(p) < 0.001));
+        let g = Game {
+            tick: DAY + t,
+            ..Default::default()
+        };
+        assert!(vehicles(&g).any(|q| q.dist(p) < 0.001));
         let bay = r.stops[c.k].p;
         assert!(stops(c.start).any(|(p, open)| open && p.dist(bay) < 0.01));
         assert!(stop(bay).dist(bay) < 0.01);

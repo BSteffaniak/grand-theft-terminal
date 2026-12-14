@@ -963,7 +963,16 @@ fn draw(
                 id,
                 local,
                 v,
-                site.or_else(|| p.goal.map(|q| ("Goal", q))),
+                // The compass uses a moving flank waypoint. The street map
+                // needs a stable destination at the actual public entrance.
+                site.map(|(name, waypoint)| {
+                    let entrance = crate::world::landmarks()
+                        .get(v.site - 1)
+                        .and_then(|&(_, center, ..)| Floor::at(center))
+                        .map_or(waypoint, Floor::entry);
+                    (name, entrance)
+                })
+                .or_else(|| p.goal.map(|q| ("Goal", q))),
                 w,
                 h,
             );

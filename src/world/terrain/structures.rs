@@ -68,6 +68,9 @@ impl Span {
             ));
         }
         for v in [-self.half_width, self.half_width] {
+            if self.kind == Kind::Ridge && v < 0. && !ramp {
+                continue;
+            }
             let h = self.guard();
             self.beam(
                 out,
@@ -159,7 +162,7 @@ impl Span {
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
-    for span in SPANS {
+    for span in SPANS.into_iter().chain([super::hillside::RIDGE]) {
         let range = (eye.x - span.x).hypot(eye.z - span.z) - span.end();
         if range < 1200. {
             span.draw(out, range < 180.);

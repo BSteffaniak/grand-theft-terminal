@@ -242,3 +242,133 @@ fn regional_approaches() {
         LAND.plots.len()
     );
 }
+
+// Replay from the actual preceding result, not a reset to each waypoint.
+fn replay(path: &[Pos]) -> bool {
+    let mut p = path[0];
+    for &q in &path[1..] {
+        if p.dist(q) > 0.72 || (q.y - p.y).abs() > p.dist(q) / 12. + 0.001 {
+            return false;
+        }
+        p = walk(p, q.x - p.x, q.z - p.z, 0);
+        if p.dist(q) > 0.002 || (p.y - q.y).abs() > 0.002 {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn player_walk_uses_drop_not_traffic() {
+    let at = |x, z| Pos::new(x, height(x, z), z);
+    let a = at(7.7, 71.);
+    let b = at(-7.7, 71.);
+    let mut path = accessible_walk(a, b).expect("marked crossing");
+    assert!(path.iter().any(|p| ground(p.x, p.z).usage == Use::Drop));
+    assert!(path.iter().any(|p| ground(p.x, p.z).usage == Use::Crossing));
+    assert!(replay(&path));
+    path.reverse();
+    assert!(replay(&path));
+    for bad in [
+        at(0., 40.),
+        at(6.2, 40.),
+        at(24., 27.),
+        at(-360., 0.),
+        at(4750., 240.),
+        Pos { y: a.y + 5., ..a },
+    ] {
+        assert!(accessible_walk(a, bad).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn regional_ridge_street_between_station_doors() {
+    // Two historic ground-floor entrances along the north side of Ridge.
+    // A straight bearing would clip the other buildings' front walls.
+    let a = Pos::new(24., 0., 18.);
+    let b = Pos::new(184., 0., 18.);
+    assert!(a.dist(b) > 150.);
+    let mut path = accessible_walk(a, b).expect("Ridge Street north walk");
+    assert_eq!(path.first(), Some(&a));
+    assert_eq!(path.last(), Some(&b));
+    assert!(path.iter().any(|p| ground(p.x, p.z).usage == Use::Sidewalk));
+    assert!(replay(&path));
+    path.reverse();
+    assert!(replay(&path));
+}
+
+#[test]
+fn player_turns_from_first_rise_onto_avenue() {
+    let door = Pos::new(24., 0., 18.);
+    let mut path = accessible_walk(door, Pos::new(7.7, 0., 40.)).expect("via front walk");
+    assert!(replay(&path));
+    path.reverse();
+    assert!(replay(&path));
+}
+
+#[test]
+#[ignore = "regional bidirectional player sweep; run serially with --nocapture"]
+fn regional_accessible_walks() {
+    let mut counts = BTreeMap::new();
+    let mut failed = 0;
+    let mut metres = 0.;
+    let mut longest = 0_f32;
+    let mut detours = 0;
+    let mut repaired = 0;
+    for plot in &LAND.plots {
+        let h = plot.house;
+        let door = approach(plot, 0., 0.);
+        let Some(mut path) = walks::connection(plot) else {
+            failed += 1;
+            eprintln!(
+                "no verified connection {:08x} {} door={door:?} face={:?} run={:.1}",
+                h.seed,
+                plot.district,
+                ground(door.x, door.z),
+                plot.run
+            );
+            continue;
+        };
+        assert!(path[0].dist(door) < 0.002);
+        let end = *path.last().unwrap();
+        let usage = ground(end.x, end.z).usage;
+        let mut before_verge = path
+            .iter()
+            .take_while(|p| !matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder));
+        if before_verge
+            .clone()
+            .any(|&p| (h.metric(p).0 - plot.entry).abs() > 0.1)
+        {
+            detours += 1;
+        }
+        if before_verge.any(|&p| {
+            let (u, v) = h.metric(p);
+            (u - plot.entry).abs() > 1.6 && plot.bypass(u, -v - h.d() * 0.5)
+        }) {
+            repaired += 1;
+        }
+        assert!(matches!(usage, Use::Sidewalk | Use::Shoulder));
+        assert!(replay(&path), "outbound {:08x} {door:?}", h.seed);
+        path.reverse();
+        assert!(replay(&path), "inbound {:08x} {door:?}", h.seed);
+        let length = path.windows(2).map(|w| w[0].dist(w[1])).sum::<f32>();
+        metres += length;
+        longest = longest.max(length);
+        *counts.entry(usage).or_insert(0_usize) += 1;
+    }
+    let total = LAND.plots.len();
+    eprintln!(
+        "verified {}/{total} by destination {counts:?}; failed={failed}; one-way metres={metres:.1} max={longest:.1}",
+        total - failed
+    );
+    eprintln!("pre-verge detours={detours}; using widened reservation={repaired}");
+    assert_eq!(total, 1601);
+    assert!(counts.contains_key(&Use::Sidewalk));
+    assert!(counts.contains_key(&Use::Shoulder));
+    let verified = counts.values().sum::<usize>();
+    assert_eq!(verified + failed, total);
+    assert!(
+        verified >= 1420,
+        "regressed below wave 2: {verified}/{total}"
+    );
+}

@@ -57,6 +57,7 @@ struct Route {
 }
 static ROUTES: std::sync::LazyLock<Vec<Route>> = std::sync::LazyLock::new(|| {
     world::road_routes()
+        .chain(world::port_routes())
         .map(|(name, points)| {
             let parts = (0..points.len())
                 .step_by(128)
@@ -608,7 +609,7 @@ pub(super) fn map(
         for (q, open) in buses::atlas::stops(g.tick) {
             mark(q, 'b', if open { MINT } else { ROAD });
         }
-        for q in buses::atlas::vehicles(g.tick) {
+        for q in buses::atlas::vehicles(g) {
             mark(q, 'B', GOLD);
         }
         mark(ferry::landing(), 'P', COAST);
@@ -869,8 +870,37 @@ fn leg(
 }
 
 fn route(p: Pos, q: Pos, tick: u64, step_free: bool, closed: Option<Pos>) -> Vec<Pos> {
-    if p.dist(q) > 150. {
-        return vec![];
+    // Regional paths are static survey data. Keep the last few requests on
+    // this render thread (including failures) so split seats do not evict one
+    // another every frame. Never cache a closure or live service information.
+    if step_free || p.dist(q) > 150. {
+        struct Trip {
+            start: Pos,
+            end: Pos,
+            points: Vec<Pos>,
+        }
+        thread_local! {
+            static TRIPS: RefCell<Vec<Trip>> = const { RefCell::new(Vec::new()) };
+        }
+        return TRIPS.with_borrow_mut(|trips| {
+            if !trips.iter().any(|t| t.start == p && t.end == q) {
+                if trips.len() >= 4 {
+                    trips.remove(0);
+                }
+                trips.push(Trip {
+                    start: p,
+                    end: q,
+                    points: urban::accessible_walk(p, q).unwrap_or_default(),
+                });
+            }
+            let trip = trips.iter().find(|t| t.start == p && t.end == q).unwrap();
+            if let Some(c) = closed
+                && trip.points.iter().any(|a| a.dist(c) < 4.)
+            {
+                return vec![];
+            }
+            trip.points.clone()
+        });
     }
     let mut path = Vec::new();
     let mut bends = vec![
@@ -911,6 +941,29 @@ fn route(p: Pos, q: Pos, tick: u64, step_free: bool, closed: Option<Pos>) -> Vec
         }
     }
     vec![]
+}
+
+// The route may contain densely sampled approaches or longer straight
+// links. Give a physical lookahead without pointing past the next corner.
+fn directions(mut p: Pos, path: &[Pos]) -> (Pos, f32) {
+    let mut next = p;
+    let mut total = 0.;
+    let mut heading = None;
+    let mut turn = false;
+    for &q in path {
+        let d = p.dist(q);
+        if d > 0.01 && !turn && total < 8. {
+            let (x, z) = ((q.x - p.x) / d, (q.z - p.z) / d);
+            let (dx, dz) = *heading.get_or_insert((x, z));
+            turn = total > 0.5 && x * dx + z * dz < 0.7;
+            if !turn {
+                next = q;
+            }
+        }
+        total += d;
+        p = q;
+    }
+    (next, total)
 }
 
 pub(super) fn journey(
@@ -987,9 +1040,11 @@ pub(super) fn journey(
             if path.is_empty() {
                 format!("{mode} unverified · bearing {bearing}")
             } else {
+                let (next, metres) = directions(p, &path);
                 format!(
-                    "{mode} {} · target {bearing}",
-                    super::bearing(p, path[path.len().min(10) - 1])
+                    "{mode} {} · {:.0}m via route · target {bearing}",
+                    super::bearing(p, next),
+                    metres
                 )
             }
         }
@@ -1025,6 +1080,35 @@ mod tests {
     fn upper_deck_and_canal_are_different_plates() {
         assert_eq!(surface(4544., 240., Layer::Deck).unwrap().ch, '╬');
         assert_ne!(surface(4544., 240., Layer::Ground).map(|i| i.ch), Some('╬'));
+    }
+
+    #[test]
+    fn regional_guide_uses_the_player_path_and_invalidates_on_closure() {
+        let mut g = crate::fresh(2);
+        let a = Pos::new(24., 0., 18.);
+        let b = Pos::new(184., 0., 18.);
+        g.players[0].pos = a;
+        let v = super::super::View {
+            guide: Guide::Walk,
+            stairs: false,
+            ..Default::default()
+        };
+        let trip = journey(&g, 0, 0, v, Some(("Ridge", b)), 40, 12).unwrap();
+        assert_eq!(trip.path.last(), Some(&b));
+        assert!(trip.hint.contains("via route"));
+        let middle = trip.path[trip.path.len() / 2];
+        assert!(route(a, b, g.tick, true, Some(middle)).is_empty());
+        assert_eq!(route(a, b, g.tick, true, None), trip.path);
+    }
+
+    #[test]
+    fn directions_stop_before_corner_and_measure_both_legs() {
+        let p = Pos::new(0., 0., 0.);
+        let elbow = Pos::new(3., 0., 0.);
+        assert_eq!(
+            directions(p, &[p, elbow, Pos::new(3., 0., 4.)]),
+            (elbow, 7.)
+        );
     }
 
     #[test]

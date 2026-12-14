@@ -10,6 +10,7 @@ use crate::{
 };
 pub use commute::passengers;
 use drive_streets::streets;
+pub(crate) use life::curb;
 pub use life::{street_prompt, street_ride};
 use std::f32::consts::{PI, TAU};
 

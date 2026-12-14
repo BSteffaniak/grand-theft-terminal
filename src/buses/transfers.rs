@@ -140,7 +140,7 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             }
             n if n >= 0 => {
                 if let Some(c) = r.call(n as usize, g.tick) {
-                    let b = r.pose(c, g.tick % DAY);
+                    let b = r.pose(r.live(g, n as usize, c), g.tick % DAY);
                     let p = b.local(-0.75, 0.47, -2. + (id % 4) as f32);
                     if eye.dist(p) < 45. {
                         crate::people::person(out, p, b.yaw, id, 0., false, true);

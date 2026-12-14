@@ -115,6 +115,14 @@ pub(super) static ROUTES: LazyLock<Vec<Route>> = LazyLock::new(|| {
             ],
             true,
         ),
+        Route::new(
+            "Quay 6",
+            0x2478a8,
+            1,
+            &[("Quay service", (4680., 210.), (4680., 56.))],
+            &[("Crane Quay", 4680., 196.), ("Freight Yard", 4680., 70.)],
+            false,
+        ),
     ];
     let mut first = 0;
     for route in &mut routes {
@@ -159,7 +167,10 @@ impl Route {
     ) -> Self {
         let mut path: Vec<(f32, Pos)> = Vec::new();
         for &(street, from, to) in segments {
-            let (_, points) = world::road_routes().find(|r| r.0 == street).expect(street);
+            let (_, points) = world::road_routes()
+                .chain(world::port_routes())
+                .find(|r| r.0 == street)
+                .expect(street);
             let (a, b) = (nearest(points, from), nearest(points, to));
             for n in 0..=a.abs_diff(b) {
                 let p = points[if a < b { a + n } else { a - n }];
@@ -278,7 +289,18 @@ impl Route {
     pub fn horizontal(&self, call: Call, tick: u64) -> (Pos, f32) {
         let k = call.k;
         let stop = &self.stops[k];
-        let turn = if self.turning(k) { 180 } else { 0 };
+        let signal = self.signal(call);
+        // A late green can leave too little time to reach the turning circle.
+        // Reserve three ticks per metre after release (smoothstep peaks at
+        // 0.5 m/tick), borrowing from the turn but keeping at least 110 ticks.
+        let turn = if !self.turning(k) {
+            0
+        } else if let Some((line, _, go)) = signal {
+            let approach = ((self.distance(k) - line) * 3.).ceil() as u64;
+            (call.end - go).saturating_sub(approach).clamp(110, 180)
+        } else {
+            180
+        };
         let run = if call.last {
             1
         } else {
@@ -287,9 +309,30 @@ impl Route {
         let elapsed = tick.saturating_sub(call.close);
         let u = (elapsed as f32 / run as f32).min(1.);
         let distance = self.distance(k);
-        let travel = distance * smooth(u);
+        let travel = if tick <= call.close {
+            0.
+        } else if let Some((line, arrive, go)) = signal {
+            if tick < arrive {
+                line * smooth(elapsed as f32 / (arrive - call.close) as f32)
+            } else {
+                let after = tick.saturating_sub(go) as f32 / (call.close + run - go) as f32;
+                line + (distance - line) * smooth(after.min(1.))
+            }
+        } else {
+            distance * smooth(u)
+        };
         let merge = smooth((travel.min(distance - travel) / 32.).clamp(0., 1.));
         let (mut p, mut yaw) = self.at(stop.d + travel * stop.dir, stop.dir, 4.3 - 2.1 * merge);
+        if call.bypass != 0 && yaw.cos() > 0.94 && p.x.abs() < 6. {
+            // The street authority opens the east shoulder around a crash.
+            // Retain the selected path until the tail has cleared, even if
+            // the cones disappear or the player reloads during the merge.
+            let dz = p.z - call.bypass as f32;
+            let u = ((23. - dz.abs()) / 16.).clamp(0., 1.);
+            let shift = 4.65 - p.x;
+            p.x += shift * smooth(u);
+            yaw -= (shift * dz.signum() * 6. * u * (1. - u) / 16.).atan();
+        }
         if elapsed > run {
             let angle = PI * smooth(((elapsed - run) as f32 / turn as f32).min(1.));
             p = offset(p, yaw, 4.3 * (angle.cos() - 1.), 4.3 * angle.sin());

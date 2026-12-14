@@ -77,6 +77,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             let Some(c) = r.call(id, g.tick) else {
                 continue;
             };
+            let c = r.live(g, id, c);
             if eye.dist(r.horizontal(c, g.tick % DAY).0) < 145. {
                 let b = r.pose(c, g.tick % DAY);
                 vehicle(out, r, &b, g.tick % DAY < c.close);

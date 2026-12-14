@@ -3,7 +3,10 @@ use crate::world::{contact, walk};
 
 #[test]
 fn crossings_preserve_the_approach_in_both_directions() {
-    for span in layers::SPANS.into_iter().chain([layers::LEGACY]) {
+    for span in layers::SPANS
+        .into_iter()
+        .chain([layers::LEGACY, hillside::RIDGE])
+    {
         let end = span.end();
         for direction in [-1., 1.] {
             let mut p = span.point(-direction * (end + 1.), 0., 0.);
@@ -44,6 +47,85 @@ fn crossings_preserve_the_approach_in_both_directions() {
         assert_eq!(contact(wall, 0), None);
         assert!(solid(Pos { y: 0.62, ..wall }));
         assert_eq!(drive_height(wall.x, wall.z, 0.), height(wall.x, wall.z));
+    }
+}
+
+#[test]
+fn stonecut_portals_stairs_and_roof_keep_their_layer() {
+    let ridge = hillside::RIDGE;
+    let floor = Pos::new(ridge.x, 0., hillside::BORE);
+    let roof = Pos {
+        y: ridge.rise,
+        ..floor
+    };
+    assert_eq!(contact(floor, 0), Some(0.));
+    assert_eq!(contact(roof, 0), Some(roof.y));
+    assert_eq!(drive_height(floor.x, floor.z, 0.), 0.);
+    assert_eq!(drive_height(roof.x, roof.z, roof.y), roof.y);
+    assert_eq!(ceiling(floor), Some(5. - layers::BODY));
+    assert_eq!(ceiling(roof), None);
+    assert!(solid(Pos { y: 5.1, ..floor }));
+    assert!(solid(Pos::new(ridge.x, 0.62, 416.)));
+    assert!(solid(Pos::new(ridge.x, 0.62, 365.)));
+    for sign in [-1., 1.] {
+        let start = Pos::new(ridge.x - sign * 60., 0., floor.z + sign * 6.);
+        let end = walk(start, sign * 120., 0., 0);
+        assert!(
+            (end.x - ridge.x - sign * 60.).abs() < 0.25 && end.y == 0.,
+            "{end:?}"
+        );
+        let wall = walk(floor, 0., sign * 12., 0);
+        assert!((7.4..7.7).contains(&((wall.z - floor.z) * sign)));
+        let edge = walk(roof, sign * 55., 0., 0);
+        assert!((edge.x - ridge.x).abs() < 48. && edge.y == roof.y);
+    }
+    let up = walk(Pos::new(ridge.x, 0., 354.), 0., 36., 0);
+    assert!((up.z - floor.z).abs() < 0.1 && up.y == roof.y, "{up:?}");
+    let down = walk(up, 0., -36., 0);
+    assert!((down.z - 354.).abs() < 0.1 && down.y == 0., "{down:?}");
+    let mut blocks = Vec::new();
+    hillside::emit(floor, &mut blocks);
+    assert!(blocks.iter().any(|b| {
+        b.pos.x == ridge.x && b.size.x == 96. && (b.pos.y - b.size.y * 0.5 - 5.).abs() < 0.001
+    }));
+}
+
+#[test]
+fn port_stakes_follow_support_in_both_directions() {
+    let roads: std::collections::BTreeMap<_, _> = port_routes().collect();
+    for (name, road) in &roads {
+        for reverse in [false, true] {
+            let at = |i: usize| road[if reverse { road.len() - 1 - i } else { i }];
+            let mut axle = at(0).y;
+            for i in 0..road.len() {
+                let p = at(i);
+                axle = drive_height(p.x, p.z, axle);
+                assert!((axle - p.y).abs() < 0.01, "{name}: {p:?} got {axle}");
+                assert!(
+                    !solid(Pos {
+                        y: axle + 0.62,
+                        ..p
+                    }),
+                    "{name}: {p:?}"
+                );
+                assert_eq!(surface(p.x, p.z).0, 1., "{name}: {p:?}");
+                if i > 0 {
+                    let q = at(i - 1);
+                    assert!((p.y - q.y).abs() <= 0.08 * p.dist(q), "{name}: {p:?}");
+                }
+            }
+        }
+    }
+    for (side, end) in [("West hairpin", 0), ("East hairpin", 144)] {
+        assert_eq!(roads[side][0], roads["Stonecut tunnel"][end]);
+        assert_eq!(roads[side][20], roads["Stonecut summit"][end]);
+    }
+    for (name, slip) in roads.iter().filter(|(name, _)| name.ends_with("slip")) {
+        assert!(roads["Quay bypass"].contains(&slip[0]), "{name}");
+        assert!(
+            roads["Quay service"].contains(slip.last().unwrap()),
+            "{name}"
+        );
     }
 }
 
