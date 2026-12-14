@@ -1,0 +1,344 @@
+mod city;
+#[cfg(feature = "client")]
+mod client;
+mod env;
+mod jobs;
+#[cfg(test)]
+mod journey;
+mod model;
+mod net;
+mod places;
+#[cfg(feature = "client")]
+mod render;
+mod scene;
+mod store;
+mod transit;
+mod world;
+use model::*;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+use store::save;
+
+fn new_player(index: usize) -> Player {
+    let mut pos = world::spawn();
+    if index % 2 == 1 {
+        pos = world::walk(pos, 0.65, 0., 0);
+    }
+    Player {
+        pos,
+        yaw: std::f32::consts::PI,
+        cash: 350,
+        hp: 100,
+        msg: "PORT MERIDIAN  •  Tab guide   M map   E interact".into(),
+        until: 160,
+        ..Default::default()
+    }
+}
+fn fresh(count: usize) -> Game {
+    Game {
+        players: (0..count).map(new_player).collect(),
+        cars: city::cars(),
+        ..Default::default()
+    }
+}
+fn clean(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-1., 1.) } else { 0. }
+}
+fn advance(g: &mut Game, inputs: &[Input]) {
+    let controls: Vec<_> = (0..g.players.len())
+        .map(|i| {
+            let mut cmd = inputs.get(i).copied().unwrap_or_default();
+            cmd.turn = clean(cmd.turn);
+            cmd.forward = clean(cmd.forward);
+            cmd.strafe = clean(cmd.strafe);
+            cmd
+        })
+        .collect();
+    g.tick += 1;
+    for (i, cmd) in controls.iter().copied().enumerate() {
+        let p = &mut g.players[i];
+        if p.car.is_none() {
+            p.yaw = (p.yaw + cmd.turn * 0.076).rem_euclid(std::f32::consts::TAU);
+        }
+        let mut action = cmd.action;
+        if p.car.is_none() {
+            let riding = transit::ride(g, i, cmd);
+            if riding {
+                if action == 'e' {
+                    action = '\0';
+                }
+            } else {
+                let p = &mut g.players[i];
+                let (s, c) = p.yaw.sin_cos();
+                let speed =
+                    if cmd.run { 6.0 } else { 3.1 } / 30. / cmd.forward.hypot(cmd.strafe).max(1.);
+                p.pos = world::walk(
+                    p.pos,
+                    (s * cmd.forward + c * cmd.strafe) * speed,
+                    (c * cmd.forward - s * cmd.strafe) * speed,
+                    g.tick,
+                );
+                if action == 'e' {
+                    // A closed door must not turn a boarding attempt into car theft.
+                    if let Some(board) = transit::prompt(g, i) {
+                        g.players[i].say(g.tick, board);
+                        action = '\0';
+                    } else if world::interact(g, i) {
+                        action = '\0';
+                    }
+                }
+            }
+        }
+        jobs::act(g, i, action);
+        if action == 'l' {
+            places::select(g, i);
+        }
+    }
+    city::tick(g, &controls);
+    if g.tick.is_multiple_of(6) {
+        for seat in 0..g.players.len() {
+            places::visit(g, seat);
+        }
+    }
+}
+#[cfg(feature = "client")]
+fn prompt(g: &Game, i: usize) -> String {
+    let p = &g.players[i];
+    if p.car.is_none() {
+        if let Some(text) = transit::prompt(g, i).or_else(|| world::prompt(g, i)) {
+            return text;
+        }
+    }
+    let hint = jobs::prompt(g, i);
+    if hint.is_empty() {
+        places::guide(g, i)
+    } else {
+        hint
+    }
+}
+#[cfg(feature = "client")]
+struct Session {
+    game: Game,
+    seats: Vec<usize>,
+    remote: Option<net::Remote>,
+    dir: PathBuf,
+}
+#[cfg(feature = "client")]
+impl Session {
+    fn step(&mut self, mut inputs: Vec<Input>) -> io::Result<()> {
+        if let Some(link) = &mut self.remote {
+            if let Some(game) = link.step(inputs)? {
+                self.game = game;
+            }
+            return Ok(());
+        }
+        if self.seats.len() == 1 && inputs.first().is_some_and(|c| c.action == 'c') {
+            inputs[0].action = '\0';
+            // Wait in place rather than teleporting a moving support out from under a rider.
+            for _ in 0..27000 {
+                advance(&mut self.game, &[]);
+            }
+        }
+        let previous: Vec<_> = self.game.players.iter().map(|p| p.cash).collect();
+        advance(&mut self.game, &inputs);
+        if self.game.tick.is_multiple_of(300)
+            || self
+                .game
+                .players
+                .iter()
+                .zip(previous)
+                .any(|(p, before)| p.cash != before)
+            || inputs.iter().any(|c| c.action == 'e')
+        {
+            save(&self.dir, &self.game)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "client")]
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.remote.is_none() {
+            if let Err(e) = save(&self.dir, &self.game) {
+                eprintln!("Could not save on close: {e}");
+            }
+        }
+    }
+}
+
+fn script(t: u64, i: usize) -> Input {
+    Input {
+        forward: 1.,
+        turn: if (t + i as u64 * 17) % 180 < 25 {
+            0.8
+        } else {
+            0.
+        },
+        run: t % 500 < 170,
+        action: if t % 270 == 30 { 'e' } else { '\0' },
+        ..Default::default()
+    }
+}
+fn hash(g: &Game) -> u64 {
+    serde_json::to_vec(g)
+        .unwrap()
+        .into_iter()
+        .fold(0xcbf29ce484222325, |v, b| {
+            (v ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+}
+fn bench(ticks: u64, n: usize) {
+    let mut g = fresh(n);
+    let mut samples = Vec::new();
+    let started = Instant::now();
+    for t in 0..ticks {
+        let input: Vec<_> = (0..n).map(|i| script(t, i)).collect();
+        let t0 = Instant::now();
+        advance(&mut g, &input);
+        samples.push(t0.elapsed().as_nanos());
+    }
+    samples.sort_unstable();
+    let scene = scene::blocks(&g, 0);
+    println!(
+        "{ticks} ticks · {n} seats · {:?} elapsed · p95 {} ns · p99 {} ns · {} visible blocks · {} · {:016x}",
+        started.elapsed(),
+        samples[samples.len() * 95 / 100],
+        samples[samples.len() * 99 / 100],
+        scene.len(),
+        env::clock(g.tick),
+        hash(&g)
+    );
+}
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("play");
+    let arg = |i: usize| {
+        args.get(i)
+            .map(String::as_str)
+            .filter(|s| !s.starts_with("--"))
+    };
+    let dir = if let Some(index) = args.iter().position(|s| s == "--world") {
+        PathBuf::from(arg(index + 1).ok_or_else(|| io::Error::other("missing --world directory"))?)
+    } else {
+        PathBuf::from(if cmd == "server" || cmd == "host" {
+            ".gtt/server"
+        } else {
+            ".gtt/local"
+        })
+    };
+    match cmd {
+        "play" | "join" => {
+            #[cfg(feature = "client")]
+            {
+                let n = if args.iter().any(|a| a == "--split") {
+                    2
+                } else {
+                    1
+                };
+                let session = if cmd == "join" {
+                    let (remote, game, seats) =
+                        net::Remote::connect(arg(1).unwrap_or("127.0.0.1:4410"), n)?;
+                    Session {
+                        game,
+                        seats,
+                        remote: Some(remote),
+                        dir,
+                    }
+                } else {
+                    let mut game = store::load(&dir)?.unwrap_or_else(|| fresh(n));
+                    while game.players.len() < n {
+                        game.players.push(new_player(game.players.len()));
+                    }
+                    Session {
+                        game,
+                        seats: (0..n).collect(),
+                        remote: None,
+                        dir,
+                    }
+                };
+                client::run(session)
+            }
+            #[cfg(not(feature = "client"))]
+            {
+                Err(io::Error::other("rebuild with --features client"))
+            }
+        }
+        "server" | "host" => {
+            let mut game = store::load(&dir)?.unwrap_or_else(|| fresh(0));
+            game.pvp = args.iter().any(|a| a == "--pvp");
+            net::serve(arg(1).unwrap_or("127.0.0.1:4410"), &dir, game)
+        }
+        "verify-world" => {
+            world::validate().map_err(io::Error::other)?;
+            println!("Port Meridian: world validation passed");
+            Ok(())
+        }
+        "bench" | "--headless" => {
+            bench(
+                arg(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(7200u64)
+                    .clamp(1, 2000000),
+                arg(2)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1usize)
+                    .clamp(1, 128),
+            );
+            Ok(())
+        }
+        "backup" | "restore" => {
+            let path = Path::new(arg(1).ok_or_else(|| io::Error::other("specify backup file"))?);
+            if cmd == "backup" {
+                store::backup(&dir, path)
+            } else {
+                store::restore(&dir, path)
+            }
+        }
+        "help" | "--help" | "-h" => {
+            println!(
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS]"
+            );
+            Ok(())
+        }
+        _ => Err(io::Error::other("Unknown command. Try gtt --help")),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replay_is_not_affected_by_observers() {
+        let mut a = fresh(2);
+        let mut b = a.clone();
+        for t in 0..600 {
+            let inputs = [script(t, 0), script(t, 1)];
+            advance(&mut a, &inputs);
+            advance(&mut b, &inputs);
+            if t % 30 == 0 {
+                for i in 0..2 {
+                    assert!(!scene::blocks(&b, i).is_empty());
+                }
+            }
+        }
+        assert_eq!(hash(&a), hash(&b));
+        assert_ne!(hash(&a), hash(&fresh(2)));
+    }
+    #[test]
+    fn invalid_axes_are_idle() {
+        let mut a = fresh(1);
+        let mut b = a.clone();
+        advance(
+            &mut a,
+            &[Input {
+                turn: f32::INFINITY,
+                forward: f32::NAN,
+                ..Default::default()
+            }],
+        );
+        advance(&mut b, &[]);
+        assert_eq!(hash(&a), hash(&b));
+    }
+}

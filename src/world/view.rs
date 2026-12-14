@@ -1,0 +1,278 @@
+use super::*;
+
+const STEEL: u32 = 0x405064;
+const BRASS: u32 = 0xe7ad50;
+const WALL: [u32; 10] = [
+    0x876957, 0x58767c, 0xad745a, 0xc08162, 0x7999ae, 0x79927a, 0xc7b095, 0x998477, 0x59768d,
+    0x8b8899,
+];
+
+pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    let eye = g.players[seat].pos;
+    let radius = if inside(eye) { 110. } else { 160. };
+    for i in cell(eye.x - radius)..=cell(eye.x + radius) {
+        for j in cell(eye.z - radius)..=cell(eye.z + radius) {
+            houses(i, j, |h| {
+                let d = eye.dist(h.c);
+                if d > radius {
+                    return;
+                }
+                let paint = WALL[zone(h.c.x, h.c.z)] + (h.seed % 4) * 0x090909;
+                if d < 24. {
+                    interior(g, eye, h, paint, out);
+                    return;
+                }
+                let total = h.floors as f32 * STOREY;
+                let Pos { x, y, z } = h.c;
+                out.push(Block::new(
+                    Pos::new(x, y + total / 2., z),
+                    24.,
+                    total,
+                    18.,
+                    paint,
+                ));
+                if d > 95. {
+                    return;
+                }
+                out.push(Block::new(
+                    Pos::new(x, y + total, z),
+                    24.5,
+                    0.5,
+                    18.5,
+                    STEEL,
+                ));
+                out.push(Block::new(
+                    Pos::new(x - 5., y + total + 1., z + 3.),
+                    5.,
+                    2.,
+                    5.,
+                    0x777578,
+                ));
+                if eye.z < z {
+                    out.push(Block::new(
+                        Pos::new(x, y + 1.35, z - 9.),
+                        3.,
+                        2.7,
+                        0.18,
+                        STEEL,
+                    ));
+                    out.push(Block::new(
+                        Pos::new(x, y + 2.8, z - 9.6),
+                        6.,
+                        0.3,
+                        1.5,
+                        BRASS,
+                    ));
+                }
+                for f in 0..h.floors {
+                    let y = h.y(f) + 1.8;
+                    let glass = if h.seed.wrapping_add(f as u32).is_multiple_of(5) {
+                        0xffd785
+                    } else {
+                        0x344b61
+                    };
+                    if (eye.x - x).abs() > 12. {
+                        out.push(Block::new(
+                            Pos::new(x + 12. * (eye.x - x).signum(), y, z),
+                            0.1,
+                            1.55,
+                            14.,
+                            glass,
+                        ));
+                    }
+                    if (eye.z - z).abs() > 9. && (f != 0 || eye.z > z) {
+                        out.push(Block::new(
+                            Pos::new(x, y, z + 9. * (eye.z - z).signum()),
+                            20.,
+                            1.55,
+                            0.1,
+                            glass,
+                        ));
+                    }
+                }
+            });
+            street(i, j, |Rect(x, z, w, d), dy, color| {
+                let y = height(x, z);
+                if eye.dist(Pos::new(x, y, z)) > 75. {
+                    return;
+                }
+                out.push(Block::new(Pos::new(x, y + dy / 2., z), w, dy, d, color));
+                match dy as i32 {
+                    4 => out.push(Block::new(
+                        Pos::new(x - 0.7, y + 4., z),
+                        1.8,
+                        0.25,
+                        0.6,
+                        0xffde91,
+                    )),
+                    3 => out.push(Block::new(Pos::new(x, y + 3.6, z), 3.8, 2.8, 3.8, 0x437158)),
+                    0 => out.push(Block::new(
+                        Pos::new(x + 0.3, y + 0.9, z),
+                        0.12,
+                        0.6,
+                        3.,
+                        color,
+                    )),
+                    _ => (),
+                }
+            });
+        }
+    }
+    if eye.dist(Pos::new(0., 0., 120.)) < 115. {
+        for n in -30..30 {
+            let x = n as f32 + 0.5;
+            if x.abs() < 10. {
+                continue;
+            }
+            let bottom = height(x, 120.);
+            let rise = deck(x) - bottom;
+            out.push(Block::new(
+                Pos::new(x, bottom + rise / 2., 120.),
+                1.,
+                rise,
+                5.,
+                0x737a83,
+            ));
+            for z in [117.5, 122.5] {
+                out.push(Block::new(
+                    Pos::new(x, deck(x) + 0.5, z),
+                    1.,
+                    1.,
+                    0.16,
+                    BRASS,
+                ));
+            }
+        }
+        out.push(Block::new(
+            Pos::new(0., deck(0.) - 0.25, 120.),
+            20.,
+            0.5,
+            5.,
+            STEEL,
+        ));
+        for z in [117.5, 122.5] {
+            out.push(Block::new(
+                Pos::new(0., deck(0.) + 0.5, z),
+                20.,
+                1.,
+                0.16,
+                BRASS,
+            ));
+        }
+    }
+}
+
+fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
+    // Coordinates relative to the centre of this building; Y is the bottom.
+    let mut add = |x: f32, y: f32, z: f32, w: f32, dy: f32, d: f32, c: u32| {
+        out.push(Block::new(
+            Pos::new(h.c.x + x, y + dy / 2., h.c.z + z),
+            w,
+            dy,
+            d,
+            c,
+        ))
+    };
+    let top = h.y(h.floors);
+    let (lift, docked) = h.cabin(g.tick);
+    add(9., lift - 0.15, -1., 4., 0.15, 4., BRASS);
+    add(9., lift + 2.9, -1., 4., 0.15, 4., BRASS);
+    add(0., top - 0.15, 0., 24., 0.2, 18., STEEL);
+    add(0., h.c.y + 2.8, -9.6, 6., 0.3, 1.5, BRASS);
+    let f0 = h.floor(eye.y);
+    for f in 0..h.floors {
+        let y = h.y(f);
+        let near = (f - f0).abs() <= 1;
+        if !near {
+            add(0., y, 0., 24., STOREY, 18., paint);
+            for s in [-1., 1.] {
+                add(0., y + 1., s * 9., 20., 1.5, 0.12, STEEL)
+            }
+            continue;
+        }
+        let floor = if f == 0 { 0xbba694 } else { 0x8e6a54 };
+        // Slabs leave independent openings for the west stairs and east lift.
+        for (x, z, w, d) in [
+            (-0.5, 0., 15., 18.),
+            (-10., -7., 4., 4.),
+            (-10., 7., 4., 4.),
+            (9., -6., 4., 6.),
+            (9., 5., 4., 8.),
+            (11.5, 0., 1., 18.),
+        ] {
+            add(x, y - 0.14, z, w, 0.16, d, floor)
+        }
+        for s in [-1., 1.] {
+            add(s * 12., y, 0., 0.2, STOREY, 18., paint);
+            let z = s * 9.;
+            for a in [-1., 1.] {
+                add(a * 6.75, y, z, 10.5, STOREY, 0.2, paint);
+            }
+            add(0., y + 2.7, z, 3., 0.9, 0.2, paint);
+            if f > 0 || s > 0. {
+                add(0., y, z, 3., 0.95, 0.2, paint);
+            }
+            // Sliding leaves withdraw behind the frame when anyone approaches.
+            let open = |z: f32| {
+                g.players.iter().any(|p| {
+                    (p.pos.y - y).abs() < 1.
+                        && (p.pos.x - h.c.x).abs() < 2.4
+                        && (p.pos.z - h.c.z - z).abs() < 2.5
+                })
+            };
+            if f == 0 && s < 0. && !open(z) {
+                add(0., y, z, 3., 2.7, 0.1, STEEL)
+            }
+            if !open(s * 2.) {
+                add(0., y, s * 2., 2.6, 2.6, 0.11, 0x577378)
+            }
+            add(0., y + 2.6, s * 2., 2.6, 1., 0.17, STEEL);
+            let on = g.changes.get(&h.light(f, s as i32)) == Some(&1);
+            add(
+                0.,
+                y + 3.1,
+                s * 5.,
+                1.5,
+                0.25,
+                1.5,
+                if on { 0xffea95 } else { 0x616269 },
+            );
+            add(
+                0.,
+                y + 0.025,
+                s * 5.,
+                3.,
+                0.04,
+                3.,
+                if on { 0xda944e } else { 0x835362 },
+            );
+            add(9. + 2. * s, y, -1., 0.14, STOREY, 4., STEEL);
+        }
+        rooms(h, f, |Rect(x, z, w, d), dy, c| add(x, y, z, w, dy, d, c));
+        add(9., y, 1., 4., STOREY, 0.15, STEEL);
+        if !docked || (y - lift).abs() > 0.1 {
+            add(9., y, -3., 4., STOREY, 0.15, 0x637587);
+        }
+        add(9., y + 2.95, -3.1, 4., 0.5, 0.18, BRASS);
+        add(-8., y, 0., 0.16, STOREY, 10., STEEL);
+        if f < h.floors - 1 {
+            for step in 0..20 {
+                let n = step as f32;
+                add(
+                    -10.,
+                    y + STOREY * (n + 1.) / 20. - 0.22,
+                    -4.75 + n * 0.5,
+                    4.,
+                    0.22,
+                    0.5,
+                    if step % 2 == 0 { 0xa6a9ab } else { 0x95989a },
+                )
+            }
+        } else {
+            add(-10., y, -5., 4., 1., 0.15, BRASS)
+        }
+        if f == 0 {
+            add(-10., y, 5., 4., 1., 0.15, BRASS)
+        }
+    }
+}
