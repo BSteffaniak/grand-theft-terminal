@@ -33,6 +33,8 @@ In solo local play, C simulates an hour of waiting. Use forward/back to scroll t
 
 ### City services
 
+At an active district court, stand on amber for two seconds, cross to mint and stay for the displayed time. Try Marble Arch lunch at 12:30 or weekend Garden Belt sports at 14:20. The place is shared; a completed turn pays once per player per day. For a night ride back from Jade Arcade, cross to the gold taxi sign at (40, 87.4). Press **E** for Meridian West or hold **W** and press **E** for First Rise West ($6).
+
 Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. At an available origin bay, **J** starts a guided relief shift: **E** loads, **W/S** accelerate and brake, **J** quits.
 
 Open **M** for the atlas. **Q** changes layers, **R** cycles trip guidance, and **3** toggles access guidance (second seat: **[**, **]**, **8**). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
