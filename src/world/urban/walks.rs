@@ -227,6 +227,43 @@ fn lead(p: Pos) -> Option<Vec<Pos>> {
     Some(vec![p])
 }
 
+// Follow a bending rural shoulder in short sections. Project proposals
+// onto its centre using the local distance gradient, never by snapping feet.
+// A fork, a cut, or a change to the opposite verge may invalidate the chain.
+fn shoulder(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    let road = |p: Pos| ground(p.x, p.z).usage == Use::Shoulder;
+    if !road(a) || !road(b) {
+        return None;
+    }
+    let mut path = vec![a];
+    let mut p = a;
+    for _ in 0..64 {
+        let d = p.dist(b);
+        if d <= 5. {
+            path.extend(line(p, b)?.into_iter().skip(1));
+            return Some(path);
+        }
+        let (x, z) = (p.x + 4. * (b.x - p.x) / d, p.z + 4. * (b.z - p.z) / d);
+        let offset = 7. - road_distance(x, z);
+        if offset.abs() > 2.5 {
+            return None;
+        }
+        let dx = road_distance(x + 0.2, z) - road_distance(x - 0.2, z);
+        let dz = road_distance(x, z + 0.2) - road_distance(x, z - 0.2);
+        let norm = dx.hypot(dz);
+        if norm < 0.2 {
+            return None;
+        }
+        let q = surface_point(x + offset * dx / norm, z + offset * dz / norm);
+        if !road(q) || q.dist(b) > d - 1. {
+            return None;
+        }
+        path.extend(line(p, q)?.into_iter().skip(1));
+        p = q;
+    }
+    None
+}
+
 // A tangent that clears the doorstep can end against a bend or the
 // opposite edge of the walk. Try the two kerb turns and shallow offsets
 // around the chord before spending the local lattice search budget.
@@ -235,7 +272,19 @@ fn link(a: Pos, b: Pos) -> Option<Vec<Pos>> {
         return Some(path);
     }
     let d = a.dist(b);
-    if !(2. ..=150.).contains(&d) {
+    if !(2. ..=240.).contains(&d) {
+        return None;
+    }
+    if let Some(path) = shoulder(a, b) {
+        return Some(path);
+    }
+    // The first turn can be tight at only one end. Every line is swept
+    // in both directions, so the reverse proposal is safe to replay.
+    if let Some(mut path) = shoulder(b, a) {
+        path.reverse();
+        return Some(path);
+    }
+    if d > 150. {
         return None;
     }
     let (nx, nz) = ((b.z - a.z) / d, (a.x - b.x) / d);
@@ -482,7 +531,7 @@ mod destinations {
             let mut nearby: Vec<_> = exits
                 .iter()
                 .enumerate()
-                .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 100.)
+                .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 240.)
                 .collect();
             nearby.sort_by(|(_, x), (_, y)| a.dist(x.1).total_cmp(&a.dist(y.1)));
             candidates += usize::from(!nearby.is_empty());
@@ -519,6 +568,6 @@ mod destinations {
             unresolved.len(),
             &unresolved[..unresolved.len().min(12)]
         );
-        assert!(reached >= 484 && reached + unresolved.len() == exits.len());
+        assert!(reached >= 1174 && reached + unresolved.len() == exits.len());
     }
 }
