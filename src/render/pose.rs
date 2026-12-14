@@ -67,6 +67,36 @@ pub(super) fn hit(start: Pos, delta: Pos, b: &Block, clearance: f32) -> f32 {
     enter
 }
 
+// Render-only history. draw_look supplies a borrowed player rather than a seat
+// index. Its address is only an identity hint (never dereferenced); forget it on
+// cuts, mode changes and teleports. Bound storage even across network snapshots.
+#[derive(Clone, Copy)]
+struct Boom {
+    anchor: Pos,
+    indoor: f32,
+    distance: f32,
+    zoom: f32,
+    hidden: bool,
+}
+thread_local! {
+    static BOOMS: std::cell::RefCell<std::collections::VecDeque<(usize, Boom)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn previous(p: &Player) -> Option<Boom> {
+    BOOMS.with_borrow_mut(|list| {
+        let i = list
+            .iter()
+            .position(|(key, _)| *key == std::ptr::from_ref(p) as usize)?;
+        let (_, b) = list.remove(i)?;
+        (p.pos.dist(b.anchor) < 2.5 && (p.pos.y - b.anchor.y).abs() < 1.).then_some(b)
+    })
+}
+
+// Test-only observation of the actual pose returned to draw_look. Recomputing
+// it after paint would incorrectly advance damping twice per presented frame.
+#[cfg(test)]
+thread_local! { pub(crate) static LAST_POSE: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((0., false)) }; }
+
 pub(super) fn camera(
     p: &Player,
     blocks: &[Block],
@@ -117,16 +147,23 @@ pub(super) fn camera(
     };
     let yaw = p.yaw + look.yaw;
     let zoom = look.zoom.clamp(0.35, 3.);
+    let last = previous(p).filter(|b| b.zoom == zoom);
+    let indoor = if inside { 1. } else { 0. };
+    let indoor = last.map_or(indoor, |b| b.indoor + (indoor - b.indoor) * 0.24);
     let (length, down) = if driving {
         (8.65, 0.30)
-    } else if inside {
-        (2.65, 0.16)
     } else {
-        (4.55, 0.255)
+        (4.55 - indoor * 1.4, 0.255 - indoor * 0.105)
     };
     let length = length * zoom;
     let pitch = (look.pitch + grade - down).clamp(-1.42, 1.42);
     let mut delta = Pos::new(0., 0., -length).rotated(yaw, pitch, 0.);
+    // Sweep the whole diagonal including the shoulder, not a final lateral
+    // nudge that could put the lens through the jamb. Keep the gaze parallel.
+    if !driving {
+        delta.x += yaw.cos() * 0.56 * indoor;
+        delta.z -= yaw.sin() * 0.56 * indoor;
+    }
     let mut t = if first { 0f32 } else { 1. };
     if !first {
         // Lift a low orbit above the grade instead of collapsing the boom into
@@ -143,37 +180,62 @@ pub(super) fn camera(
         }
         for b in blocks {
             // The local avatar is omitted by the caller; do not ignore nearby walls.
-            let reach = length + 0.5 * (b.size.x + b.size.y + b.size.z) + 0.2;
+            let reach = length
+                + if driving { 0. } else { 0.56 }
+                + 0.5 * (b.size.x + b.size.y + b.size.z)
+                + 0.2;
             if (b.pos.x - eye.x).abs() > reach || (b.pos.z - eye.z).abs() > reach {
                 continue;
             }
             t = t.min(hit(eye, delta, b, 0.19));
         }
     }
-    let at_eye = t * length < 0.85;
+    let mut at_eye = t * length < 0.85;
+    if !first && !driving {
+        // Retract immediately; damp only recovery, and keep the avatar hidden
+        // until its head is safely out of the near field. A deliberately short
+        // zoom must still be able to recover from a wall.
+        let mut distance = length * t;
+        if let Some(b) = last {
+            if distance > b.distance {
+                distance = (b.distance + (distance - b.distance) * 0.26 + 0.01).min(distance);
+            }
+            at_eye = distance < if b.hidden { length.min(1.18) } else { 0.85 };
+        }
+        BOOMS.with_borrow_mut(|list| {
+            list.truncate(15);
+            list.push_front((
+                std::ptr::from_ref(p) as usize,
+                Boom {
+                    anchor: p.pos,
+                    indoor,
+                    distance,
+                    zoom,
+                    hidden: at_eye,
+                },
+            ));
+        });
+        t = distance / length;
+    }
     let (angle, fov) = if at_eye {
         (
             (look.pitch + grade - 0.10).clamp(-1.45, 1.45),
-            (59. * zoom.sqrt()).clamp(32., 90.),
+            if first || driving {
+                (59. * zoom.sqrt()).clamp(32., 90.)
+            } else {
+                59.
+            },
         )
     } else {
         eye.x += delta.x * t;
         eye.y += delta.y * t;
         eye.z += delta.z * t;
         let angle = (-delta.y).atan2(delta.x.hypot(delta.z));
-        (
-            angle
-                + if driving {
-                    0.065
-                } else if inside {
-                    -0.085
-                } else {
-                    0.
-                },
-            59.,
-        )
+        (angle + if driving { 0.065 } else { -0.035 * indoor }, 59.)
     };
     let dir = point(Pos::new(0., 0., 1.).rotated(yaw, angle, 0.));
+    #[cfg(test)]
+    LAST_POSE.set((eye.dist(p.pos), at_eye));
     let eye = point(eye);
     (
         Camera::new(eye, eye.add_scaled(dir, 1.))
@@ -181,6 +243,108 @@ pub(super) fn camera(
             .clip(0.08, 155.),
         at_eye,
     )
+}
+
+// Non-shipping fixture: go through the same BMUX mesh, depth, lighting and
+// cell conversion paths as play, without inserting a room into the world.
+#[cfg(test)]
+pub(crate) fn calibration(
+    cx: &mut bmux_tui::paint::PaintCx<'_, '_>,
+    area: bmux_tui::geometry::Rect,
+    glyph: bool,
+    first: bool,
+    step: u16,
+) {
+    use super::{Environment, Instance, Pass, View, Weather};
+    let p = Player {
+        pos: Pos::new(0., 0., f32::from(step) * 3.1 / 30.),
+        ..Default::default()
+    };
+    let mut blocks = vec![];
+    let mut slab =
+        |x, y, z, w, h, d, color| blocks.push(Block::new(Pos::new(x, y, z), w, h, d, color));
+    // Seven-metre gallery; 4 m and 9 m deep rooms, with 1 x 2.2 m doors.
+    slab(0., -0.09, 5., 12., 0.18, 20., 0x617384);
+    slab(0., 7.1, 1., 12., 0.2, 12., 0xb3c5c9);
+    for x in [-6., 6.] {
+        slab(x, 3.5, 1., 0.1, 7., 12., 0x85b0b5);
+    }
+    for i in -5..=14 {
+        slab(0., 0.005, i as f32, 12., 0.01, 0.045, 0xc1d2da);
+    }
+    for i in -5..=5 {
+        slab(i as f32, 0.006, 5., 0.045, 0.01, 20., 0xc1d2da);
+    }
+    slab(0., 3.5, 6., 2., 7., 0.15, 0x466275);
+    for i in 1..7 {
+        slab(0., i as f32, 5.9, 0.45, 0.06, 0.04, 0xffd567);
+    }
+    for (side, depth) in [(-1., 4.), (1., 9.)] {
+        let x = side * 1.5;
+        slab(side * 4., 3.5, 6., 4., 7., 0.15, 0x468083);
+        slab(x, 4.6, 6., 1., 4.8, 0.15, 0x468083);
+        for dx in [-0.56, 0.56] {
+            slab(x + dx, 1.1, 5.9, 0.12, 2.2, 0.1, 0xe49c50);
+        }
+        slab(x, 2.26, 5.9, 1.24, 0.12, 0.1, 0xffcb77);
+        slab(side * 3., 1.5, 6. + depth, 6., 3., 0.1, 0xba7761);
+        slab(side * 3., 3., 6. + depth / 2., 6., 0.1, depth, 0xe8d9b4);
+    }
+    slab(0., 1.5, 10.5, 0.1, 3., 9., 0x995c4c);
+    let resident = blocks.len();
+    crate::people::person(
+        &mut blocks,
+        Pos::new(0., 0., 4.5),
+        std::f32::consts::PI,
+        1_000_001,
+        0.,
+        false,
+        true,
+    );
+    let height = blocks[resident..]
+        .iter()
+        .map(|b| b.pos.y + b.size.y / 2.)
+        .fold(0., f32::max);
+    for b in &mut blocks[resident..] {
+        b.pos.y *= 1.8 / height;
+        b.size.y *= 1.8 / height;
+    }
+    let (lens, hidden) = camera(&p, &blocks, first, true, Look::default(), None);
+    if !hidden {
+        crate::people::person(
+            &mut blocks,
+            p.pos,
+            0.,
+            1_000_000,
+            f32::from(step) * 0.35,
+            step > 0,
+            true,
+        );
+    }
+    let view = View::new(&lens, area.size(), 2.).unwrap();
+    let mut pass = Pass::default();
+    let env = Environment::default();
+    pass.frame.resize(area.size());
+    pass.raster.begin(&mut pass.frame, &view, &env);
+    for b in blocks {
+        if !crate::mesh::emit(&b, &mut pass.raster, &mut pass.frame, &view, &env) {
+            pass.raster.draw(
+                &mut pass.frame,
+                &view,
+                &env,
+                &pass.cube,
+                &Instance::new(transform(&b)).tinted(rgb(b.color).rgb().unwrap()),
+            );
+        }
+    }
+    pass.raster.finish(&mut pass.frame, &env);
+    pass.paint(
+        cx,
+        area,
+        &view,
+        glyph,
+        Weather::new(157500, 1., 0xb8a0ff, false, false),
+    );
 }
 
 #[cfg(test)]
@@ -237,6 +401,54 @@ mod tests {
             }
         }
         assert!(rim >= 40);
+    }
+
+    #[test]
+    fn indoor_boom_sweeps_shoulder_and_recovers_only_with_clearance() {
+        let p = Player::default();
+        let view = |blocks: &[Block]| camera(&p, blocks, false, true, Look::default(), None);
+        let (clear, _) = view(&[]);
+        assert!(clear.eye.x > 0.5 && clear.eye.z > 3.);
+        let jamb = Block::new(Pos::new(0.44, 2., -2.), 0.12, 4., 0.12, 0);
+        assert!(view(&[jamb]).0.eye.z < 1.8);
+        let wall = |z| Block::new(Pos::new(0., 2., z), 5., 4., 0.1, 0);
+        assert!(view(&[wall(-0.95)]).1);
+        for _ in 0..10 {
+            assert!(view(&[wall(-1.23)]).1);
+        }
+        let (released, hidden) = view(&[]);
+        assert!(!hidden && released.eye.z < 2.);
+        for _ in 0..20 {
+            view(&[]);
+        }
+        assert_eq!(view(&[]).0.eye, clear.eye);
+    }
+
+    #[test]
+    fn square_metres_and_near_clip_match_the_bmux_lens() {
+        use bmux_tui_components::raster3d::View;
+        let p = Player::default();
+        for zoom in [0.35, 1., 3.] {
+            let look = Look {
+                pitch: 0.1,
+                zoom,
+                ..Default::default()
+            };
+            let (lens, _) = camera(&p, &[], true, true, look, None);
+            assert!((lens.eye.y - 1.63).abs() < 1e-6);
+            let fov = (59. * zoom.sqrt()).clamp(32., 90.);
+            assert!((lens.fov_y.to_degrees() - f64::from(fov)).abs() < 1e-5);
+            for (w, h) in [(80, 24), (120, 40), (200, 64), (60, 40)] {
+                let view = View::new(&lens, bmux_tui::geometry::Size::new(w, h), 2.).unwrap();
+                let project = |x, y, d: f64| view.project(Vec3::new(x, lens.eye.y + y, -d));
+                assert!(project(0., 0., 0.079).is_none());
+                assert!(project(0., 0., 0.081).is_some());
+                let a = project(0., 0., 5.).unwrap();
+                let b = project(1., 1., 5.).unwrap();
+                assert!(((b[0] - a[0]) - (a[1] - b[1])).abs() < 1e-6);
+                assert!((b[0] - a[0] - f64::from(h) / (5. * (lens.fov_y / 2.).tan())).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

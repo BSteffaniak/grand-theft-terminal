@@ -204,12 +204,14 @@ impl Plate {
         let z1 = -(top * 2 * scale) as f32;
         let x1 = x0 + w as f32 * s;
         let z0 = z1 - h as f32 * s * 2.;
+        let sites = world::landmarks();
+        // Query even if only a wing enters the panning margin.
         if scale <= 20 {
             world::buildings(
-                x0 - 48.,
-                z0 - 48.,
-                x1 + 48.,
-                z1 + 48.,
+                x0 - 84.,
+                z0 - 84.,
+                x1 + 84.,
+                z1 + 84.,
                 |p, floors, purpose| {
                     let (x, y) = plate.xy(p);
                     let tone = if floors >= 7 {
@@ -219,6 +221,12 @@ impl Plate {
                     };
                     let Some((center, yaw, sx, sz)) = world::building_pose(p) else {
                         return;
+                    };
+                    let landmark = sites.iter().any(|site| site.1 == center);
+                    let court = if landmark {
+                        world::AtlasFloor::at(center).and_then(|f| f.court())
+                    } else {
+                        None
                     };
                     let (half_x, half_z) = (12. * sx, 9. * sz);
                     let (sin, cos) = yaw.sin_cos();
@@ -237,6 +245,11 @@ impl Plate {
                             {
                                 continue;
                             }
+                            if court.is_some_and(|(cx, cz, w, d)| {
+                                (offset.x - cx).abs() < w / 2. && (offset.z - cz).abs() < d / 2.
+                            }) {
+                                continue;
+                            }
                             if let Some(t) = plate.at((x + i, y + j)) {
                                 t.ink = Ink {
                                     ch: if i == 0 && j == 0 { '▪' } else { '░' },
@@ -246,7 +259,7 @@ impl Plate {
                             }
                         }
                     }
-                    if scale <= 5 && !purpose.is_empty() {
+                    if scale <= 5 && !landmark && !purpose.is_empty() {
                         plate.labels.push(Label {
                             at: (x, y),
                             text: purpose,
@@ -256,6 +269,30 @@ impl Plate {
                     }
                 },
             );
+        }
+        for (name, center, ..) in sites {
+            let at = plate.xy(center);
+            if plate.at(at).is_some() {
+                plate.labels.push(Label {
+                    at,
+                    text: name,
+                    color: GOLD,
+                    rank: 1,
+                });
+            }
+            if scale <= 5
+                && let Some(f) = world::AtlasFloor::at(center)
+            {
+                let door = plate.xy(f.entry());
+                if let Some(t) = plate.at(door) {
+                    t.ink = Ink {
+                        ch: 'X',
+                        fg: INK,
+                        bg: MINT,
+                    };
+                    t.fixed = true;
+                }
+            }
         }
         for &(name, x, z) in world::neighborhood_centers() {
             let at = plate.xy(Pos::new(x, 0., z));
@@ -412,6 +449,7 @@ pub(super) fn draw(
     id: usize,
     local: usize,
     scale: u16,
+    site: Option<(&'static str, Pos)>,
 ) {
     let p = &g.players[id];
     // Keep one bounded static plate per local seat even on very large displays.
@@ -549,7 +587,7 @@ pub(super) fn draw(
     if let Some(q) = p.home {
         mark(q, 'H', MINT);
     }
-    if let Some(q) = p.goal {
+    if let Some(q) = site.map(|(_, q)| q).or(p.goal) {
         let (qx, qy) = project(q, s);
         let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
         let factor = ((w / 2 - 1) as f32 / dx.abs())
@@ -611,6 +649,22 @@ mod tests {
     }
 
     #[test]
+    fn landmark_entries_and_courts_are_surveyed() {
+        for (name, center, ..) in world::landmarks() {
+            let floor = world::AtlasFloor::at(center).unwrap();
+            let (x, y) = project(center, 2);
+            let mut plate = Plate::new(x - 48, y - 24, 96, 48, 2);
+            assert!(plate.labels.iter().any(|l| l.text == name));
+            let door = plate.xy(floor.entry());
+            assert_eq!(plate.at(door).unwrap().ink.ch, 'X', "{name}");
+            if let Some((u, v, ..)) = floor.court() {
+                let at = plate.xy(floor.point(u, v));
+                assert_ne!(plate.at(at).unwrap().ink.fg, ROOF, "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn rotated_floor_and_survey_agree() {
         use super::super::{DIR, Floor, navigation};
         let (center, yaw) = rotated_house();
@@ -618,9 +672,15 @@ mod tests {
         g.players[0].pos = center;
         g.players[0].yaw = yaw;
         let f = Floor::at(center).unwrap();
-        let exit = navigation(&g, 0, Some(f), false).unwrap().1.unwrap();
+        // Use the real approach rather than assuming the centre of a
+        // rotated home is free or that its entrance is centred.
+        let door = f.local(f.entry());
+        g.players[0].pos = f.point(door.x, door.z + 1.);
+        let exit = navigation(&g, 0, Some(f), false, None).unwrap().1.unwrap();
         let d = Pos::new(exit.x - center.x, 0., exit.z - center.z).unrotated(yaw, 0., 0.);
-        assert!(d.x.abs() < 0.001 && (d.z + 12. * f.sz).abs() < 0.001);
+        assert!((d.x - door.x).abs() < 0.001 && d.z < door.z);
+        assert!((door.z + f.size().1 / 2.).abs() < 0.001);
+        g.players[0].pos = center;
         let local = f.local(f.point(9., -4.));
         assert!((local.x - 9.).abs() < 0.001 && (local.z + 4.).abs() < 0.001);
         let text = capture(&g, Rect::new(0, 0, 81, 28), 0);
@@ -631,7 +691,7 @@ mod tests {
         assert_eq!(text.lines().nth(13).unwrap().chars().nth(40), Some('↑'));
         let plan = text.lines().skip(1).take(25).collect::<String>();
         assert!(
-            plan.contains('L') && plan.contains('S') && plan.contains('X'),
+            plan.contains('X') && plan.contains('#') && plan.contains('·'),
             "{text}"
         );
         let (x, y) = project(center, 2);
@@ -642,10 +702,11 @@ mod tests {
                 let q = Pos::new(((x + i) * 2) as f32, center.y, (-(y + j) * 4) as f32);
                 let inside = world::building_pose(q).is_some_and(|(c, ..)| c == center);
                 let delta = Pos::new(q.x - center.x, 0., q.z - center.z);
-                if delta.dist(Pos::default()) > (12. * f.sx).hypot(9. * f.sz) {
+                if delta.dist(Pos::default()) > (f.size().0 * 0.5).hypot(f.size().1 * 0.5) {
                     continue;
                 }
-                different |= inside != (delta.x.abs() <= 12. * f.sx && delta.z.abs() <= 9. * f.sz);
+                different |= inside
+                    != (delta.x.abs() <= f.size().0 * 0.5 && delta.z.abs() <= f.size().1 * 0.5);
                 let at = plate.xy(q);
                 assert_eq!(plate.at(at).unwrap().ink.fg == ROOF, inside, "{q:?}");
             }
@@ -685,7 +746,7 @@ mod tests {
             let start = std::time::Instant::now();
             {
                 let mut frame = Frame::new(&mut buffer);
-                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale);
+                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale, None);
             }
             let cold = start.elapsed();
             let mut text = String::new();
@@ -708,7 +769,7 @@ mod tests {
             let start = std::time::Instant::now();
             {
                 let mut frame = Frame::new(&mut buffer);
-                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale);
+                draw(&mut PaintCx::new(&mut frame), r, &g, 0, 0, scale, None);
             }
             println!(
                 "{scale}m/col · build+paint {cold:?} · cached paint {:?}\n{text}",

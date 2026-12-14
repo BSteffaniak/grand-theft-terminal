@@ -1,7 +1,27 @@
 //! Coordinates are metres; positions refer to feet. The same parcel recipe is
 //! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
+mod plan;
 mod view;
+#[cfg(feature = "client")]
+pub use plan::landmarks;
+use plan::*;
+mod circulation;
+mod errands;
+mod fitout;
+mod frontages;
+mod grand_rooms;
+mod modern;
+mod monuments;
+mod relocate;
+mod residents;
+pub(crate) use relocate::relocate;
+#[cfg(feature = "client")]
+mod atlas;
+#[cfg(feature = "client")]
+pub use atlas::*;
+#[cfg(test)]
+mod survey;
 pub use view::blocks;
 #[cfg(feature = "client")]
 pub(crate) use view::skyline;
@@ -202,15 +222,34 @@ pub fn roof(p: Pos) -> Option<f32> {
 }
 pub fn inside(p: Pos) -> bool {
     nearby(p).is_some_and(|h| {
-        h.contains(p, -0.0001) && p.y >= h.c.y - 0.2 && p.y < h.y(h.floors) - 0.001
+        h.contains(p, -0.0001)
+            && h.sheltered(p)
+            && p.y >= h.c.y - 0.2
+            && p.y < h.y(h.floors) - 0.001
     })
 }
 
 impl House {
     fn y(self, f: i32) -> f32 {
-        self.c.y + f as f32 * STOREY
+        if !self.modern() {
+            return self.c.y + f as f32 * STOREY;
+        }
+        if f == 0 {
+            self.c.y
+        } else {
+            self.c.y + self.rise(0) + (f - 1) as f32 * self.rise(1)
+        }
     }
     fn floor(self, y: f32) -> i32 {
+        if self.modern() {
+            let rel = y - self.c.y;
+            if rel < self.rise(0) * 0.5 {
+                return 0;
+            }
+            return (1 + ((rel - self.rise(0)) / self.rise(1)).round() as i32)
+                .clamp(1, self.floors.max(2) - 1)
+                .min(self.floors - 1);
+        }
         (((y - self.c.y) / STOREY).round() as i32).clamp(0, self.floors - 1)
     }
     fn on_roof(self, p: Pos) -> bool {
@@ -228,19 +267,21 @@ impl House {
     // Shuttle service, dwelling on every floor in both directions. There
     // is no mutable clock or client-side prediction needed for remote cabins.
     fn cabin(self, t: u64) -> (f32, bool) {
+        if self.floors <= 1 {
+            return (self.c.y, true);
+        }
         let top = (self.floors - 1) as u64;
         let phase = t % (2 * top * LEG);
         let n = phase / LEG;
         let dt = phase % LEG;
         let f = n as f32 + (dt.saturating_sub(STOP)) as f32 / (LEG - STOP) as f32;
-        (
-            self.c.y + (top as f32 - (top as f32 - f).abs()) * STOREY,
-            dt <= STOP,
-        )
+        let floor = top as f32 - (top as f32 - f).abs();
+        let k = floor.floor() as i32;
+        (self.y(k) + floor.fract() * self.rise(k), dt <= STOP)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect(f32, f32, f32, f32);
 impl Rect {
     fn hits(self, x: f32, z: f32) -> bool {
@@ -253,6 +294,9 @@ fn riding(x: f32, z: f32) -> bool {
     (x - 9.).abs() < 2. && (-3.0..1.).contains(&z)
 }
 fn support(h: House, p: Pos, t: u64) -> Option<f32> {
+    if h.modern() {
+        return circulation::floor_contact(h, p, t);
+    }
     let (x, z) = h.local(p);
     let f = h.floor(p.y);
     let y = h.y(f);
@@ -371,22 +415,11 @@ fn contact(p: Pos, t: u64) -> Option<f32> {
 
 pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
     // Update the support before lateral motion, even on idle ticks.
-    if let Some(h) = nearby(p)
-        && !h.on_roof(p)
-        && (h.local(p).0 - 9.).abs() < 1.61
-        && (h.local(p).1 + 3.).abs() < 0.41
-        && !h.cabin(tick).1
-    {
-        let (x, z) = h.local(p);
-        p = h.at(x, p.y, if z < -3. { -3.5 } else { -2.5 });
+    if let Some(h) = nearby(p) {
+        p = h.carry(p, tick);
     }
-    if let Some(h) = nearby(p)
-        && !h.on_roof(p)
-        && riding(h.local(p).0, h.local(p).1)
-    {
-        p.y = h.cabin(tick).0
-    } else if let Some(y) = contact(p, tick) {
-        p.y = y
+    if let Some(y) = contact(p, tick) {
+        p.y = y;
     }
     let n = ((dx.abs().max(dz.abs()) / 0.18).ceil() as usize).clamp(1, 65536);
     for _ in 0..n {
@@ -411,6 +444,7 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
 }
 
 enum Action {
+    Directory(&'static str),
     Lift(Pos, bool),
     Wait,
     Unlock(String),
@@ -426,6 +460,9 @@ fn action(g: &Game, i: usize) -> Option<Action> {
     let (x, z) = h.local(p);
     if h.on_roof(p) {
         return None;
+    }
+    if h.modern() {
+        return circulation::action_at(h, p, g.tick);
     }
     let f = h.floor(p.y);
     if f == 0 && x.abs() < 1.25 && (-7.5..-4.).contains(&z) {
@@ -476,10 +513,15 @@ fn action(g: &Game, i: usize) -> Option<Action> {
         .then(|| Action::Light(h.light(h.floor(p.y), z.signum() as i32)))
 }
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
+    if let Some(task) = errands::prompt(g, i) {
+        return Some(task);
+    }
     let p = g.players[i].pos;
     let h = nearby(p)?;
     let level = h.floor(p.y) + 1;
     Some(match action(g, i)? {
+        Action::Directory(name) => format!("E Directory • {name}"),
+        Action::Light(_) if h.modern() => format!("E Lights • F{level} • {}", h.purpose(level - 1)),
         Action::Counter(label, cost, hp) => format!("E {label} • ${cost} (+{hp} HP)"),
         Action::Forecast => "E Read the local weather report".into(),
         Action::Lift(_, true) => format!("E Exit lift • F{level}"),
@@ -495,9 +537,25 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     })
 }
 pub fn interact(g: &mut Game, i: usize) -> bool {
+    if errands::interact(g, i) {
+        return true;
+    }
     let Some(a) = action(g, i) else { return false };
     let p = &mut g.players[i];
     let msg = match a {
+        Action::Directory(name) => {
+            let h = nearby(p.pos).unwrap();
+            let l = h.layout();
+            let route = if let Some(r) = l.lift {
+                if r.0 > 0. { "lift right" } else { "lift left" }
+            } else if l.stair.is_some() {
+                "stairs"
+            } else {
+                "ground floor"
+            };
+            p.say(g.tick, format!("{name} • {} floors • {route}", h.floors));
+            return true;
+        }
         Action::Counter(label, cost, hp) => {
             if p.hp >= 100 {
                 "Already at full health"
@@ -599,11 +657,33 @@ pub fn validate() -> Result<(), String> {
         }
     }
     terrain::verify_drive()?;
+    if sites().len() != 6 {
+        return Err(format!("missing commissions: {} of 6", sites().len()));
+    }
     for i in -62..62 {
         for j in -50..50 {
             let mut good = true;
             houses(i, j, |h| {
                 let Pos { x, y, z } = h.c;
+                if h.modern() {
+                    let l = h.layout();
+                    let door = h.point(l.entry, y, -h.d() * 0.5);
+                    good &= h.floors >= 1
+                        && support(h, door, 0) == Some(y)
+                        && (height(door.x, door.z) - y).abs() < 0.01;
+                    for f in 0..h.floors {
+                        good &= h.floor(h.y(f)) == f && h.rise(f) > 2.5;
+                        if let Some(r) = l.stair {
+                            let q = h.point(r.0, h.y(f) + h.rise(f) * 0.5, r.1);
+                            good &= support(h, q, 0).is_some_and(|s| (s - q.y).abs() < 0.01);
+                        }
+                        if let Some(r) = l.lift {
+                            let q = h.point(r.0, h.y(f), r.1);
+                            good &= support(h, q, f as u64 * LEG) == Some(q.y);
+                        }
+                    }
+                    return;
+                }
                 good &= z.abs() >= 25.
                     && h.floors >= 2
                     && height(h.at(-12., y, -9.).x, h.at(-12., y, -9.).z) == y

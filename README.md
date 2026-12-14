@@ -29,13 +29,19 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
-In solo local play, C simulates an hour of waiting. Use forward/back in a panel to scroll the phone or change map scale. M shows the floor plan indoors; zoom out for the rail network. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+
+### Find a landmark
+
+Open the atlas with **M** (player 2: **.**). Tap **W/S** (↑/↓) to zoom in/out. Outdoors, north is up. Indoors the closest view is your current floor, aligned to the building; the legend tells you which compass direction is up. Zoom out to see streets and rail again.
+
+With the map open, tap **A/D** (←/→) to cycle backward/forward through six landmarks and off. Try **D** once from off for Tidal Crown. Close the map to walk. The selection stays with that local seat and takes priority over the usual goal cue without changing the job. It guides you around the building to the front and toward the ground-floor service point, not through every street or errand step.
+
+For a first [landmark errand](PLACES.md), select Lantern Court, enter from Silk Exchange and walk past the tea counter. Follow the task bearing and press **E** (Enter) when the action appears. These one-time errands are separate from the **L** stamp tour and **J** jobs.
 
 ### Beyond downtown
 
-Press **M** and use **W/S** to change scale. Outdoors the survey shows relief, roads, trains and, at close range, buildings and their uses. Indoors it aligns the floor plan to the building. For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass and Cloud Road to **Cloudline Inn (−4487, 3371)**. Walk in from the road and press **E** in the front room for a hot meal. See [the other cliff stops](TERRAIN.md).
-
-Checkpoint v4 migrates older saves and archives the previous checkpoint on replacement. Back up first; people in removed buildings can be relocated. Multiplayer requires protocol v5 on both ends.
+For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass and Cloud Road to **Cloudline Inn (−4487, 3371)**. Walk in from the road and press **E** in the front room for a hot meal. See [the other cliff stops](TERRAIN.md).
 
 ### Try the hills
 
@@ -43,7 +49,7 @@ Take a car to **X−480 Z80** and head north onto [Lantern Drive](TERRAIN.md). T
 
 Press **5** to look around, scroll to zoom and **Esc** to release. On foot A/D now strafe; while driving they steer independently of the camera. Ordinary terminals report absolute positions, so try **Z** for continuous turning at a screen edge. See [mouse modes](src/client/MOUSE.md). For true relative motion on supported desktops, run `cargo run --release --locked --features native -- play --native` and click inside the [native BMUX window](NATIVE.md).
 
-See [architecture](ARCHITECTURE.md) for the twelve authored exteriors and [rail](RAIL.md) for the three services.
+See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets and twelve historic elevations, and [rail](RAIL.md) for the three services.
 
 ### Your first ride
 
@@ -53,6 +59,8 @@ See [architecture](ARCHITECTURE.md) for the twelve authored exteriors and [rail]
 - Explore [all three rail lines](RAIL.md), [the ten-stop stamp tour](PLACES.md), [jobs, pursuits and crew play](JOBS.md), or [host a private server](NET.md).
 
 ## Saves and self-hosting
+
+**Checkpoint v5 · network protocol v6.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 
@@ -79,10 +87,10 @@ cargo run --locked --release -- bench 7200 4
 cargo run --locked --release -- bench 7200 100 --spread
 ```
 
-For a visual check, `cargo test --release --locked postcards -- --ignored` exports eight 200×64-cell views to `target/postcards.ppm`. Each cell contributes two vertical samples, as in terminal solid mode.
+For the twelve-view 200×64-cell contact sheet, run `cargo test --release --locked postcards::postcards -- --ignored --exact` and open `target/postcards.ppm`. For the six landmark inspections use `cargo test --release --locked postcards::inspections -- --ignored --exact`. These are visual review aids, not acceptance scores.
 
 The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). Building uses and furnishings vary, but the stairs, lifts and main circulation still share a common plan. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Modern interiors vary by use, but repeat layouts and share stair and lift designs. Ambient occupants follow short local routines. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

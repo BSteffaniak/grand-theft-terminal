@@ -51,6 +51,22 @@ const DINER: Plan = ("Canteen", Dining, Kitchen);
 
 impl House {
     pub(super) fn purpose(self, f: i32) -> &'static str {
+        if self.modern() {
+            if let Some(site) = self.landmark() {
+                return site.name();
+            }
+            // A single storey always has the Home layout, even on a
+            // commercial street with no upper residential tenancy.
+            if self.floors == 1 {
+                return if neighborhood(self.c) == "Garden Belt" {
+                    "Farmhouse"
+                } else {
+                    "Single-storey home"
+                };
+            }
+        }
+        // The street tenancy selects the building family. Upper tenancies
+        // supply fitout's per-floor specializations, not a second layout lookup.
         self.plan(f).0
     }
 
@@ -324,6 +340,13 @@ impl House {
 #[derive(Clone, Copy)]
 enum Finish {
     Plain,
+    Hearth,
+    BreadRack,
+    Basin,
+    Coverlet,
+    Banquette,
+    Globe,
+    Hopper,
     Quilt,
     Bread,
     Leaves,
@@ -338,11 +361,12 @@ enum Finish {
 }
 use Finish::*;
 
+const WOOD: u32 = 0x95623f;
+const IRON: u32 = 0x485961;
+const LINEN: u32 = 0xd7c6a7;
+const TILE: u32 = 0x88aba8;
+
 fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
-    const WOOD: u32 = 0x95623f;
-    const IRON: u32 = 0x485961;
-    const LINEN: u32 = 0xd7c6a7;
-    const TILE: u32 = 0x88aba8;
     if h.service(f) {
         // Jambs, lock cabinet and return wall. Never allow a shortcut around
         // the locked door, even when the adjacent bay is an open hall.
@@ -350,13 +374,14 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         put(Rect(11., 4.5, 2., 0.16), STOREY, 0x72848a, Plain);
         put(Rect(6.5, 7.5, 1.8, 1.), 1.35, 0x698a8b, Plain);
     }
-    let (_, front, rear) = h.plan(f);
+    let (name, front, rear) = h.plan(f);
     for (s, room) in [(-1., front), (1., rear)] {
         let mut part = |x, z, w, d, y, c, finish| put(Rect(x, s * z, w, d), y, c, finish);
         // The central sliding doors always have a pocket on either side.
         // Enclosed rooms have long returns; public halls spill out to the
         // stair aisle, and the workshops have a short sound baffle instead.
         let (west, east, paint) = match room {
+            Oven if name == "First Rise Bakery" => (3., 1.96, 0xa64b32),
             TeaHouse | Apothecary => (5., 7., 0x934337),
             Guildhall | Printworks => (2.6, 5., 0xa9845d),
             Clinic | Boardroom => (7., 7., 0x93a8a8),
@@ -391,7 +416,7 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         // The bays beyond the lift are not part of the main through route.
         // Give public buildings a side destination and quiet floors a snug.
         // On service floors the entire rear bay belongs to the lock cabinet.
-        if s < 0. || !h.service(f) {
+        if (s < 0. || !h.service(f)) && name != "First Rise Bakery" {
             match room {
                 Workshop | Garage | Freight | Freezer | Printworks => {
                     part(10.5, 7., 1.6, 3., 1.3, IRON, Motor);
@@ -433,6 +458,9 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                     part(10.4, 5.7, 0.7, 1.6, 1., WOOD, Plain);
                 }
             }
+        }
+        if !h.modern() && h.c.z == 27. && historic_bay(h.c.x as i32, f, s > 0., room, &mut part) {
+            continue;
         }
         match room {
             TeaHouse => {
@@ -637,6 +665,160 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
     }
 }
 
+// The twelve preserved elevations on Bakery Row share door pockets and
+// service returns but replace the standard furniture inside selected bays.
+fn historic_bay(
+    address: i32,
+    f: i32,
+    rear: bool,
+    room: Room,
+    mut part: impl FnMut(f32, f32, f32, f32, f32, u32, Finish),
+) -> bool {
+    match (address, rear) {
+        (24, false) if f == 0 => {
+            // The oven faces the street; its peel shelf runs into the
+            // bread counter. The east opening leads to window booths.
+            part(-2.55, 3.2, 2.45, 2.1, 0.89, 0x963f29, Hearth);
+            part(-2.55, 4.6, 2.45, 0.7, 0.85, IRON, Bread);
+            part(-1.67, 6.34, 0.69, 2.78, 0.96, WOOD, Plain);
+            part(2.82, 5.7, 3.38, 0.82, 0.91, 0x98442e, BreadRack);
+            part(4.42, 3.05, 0.8, 1.85, 1.23, TILE, Jars);
+            for x in [7.15, 10.15] {
+                part(x, 8.18, 2.1, 0.68, 0.41, WOOD, Banquette);
+                part(x, 7.24, 1.58, 0.82, 0.74, WOOD, TeaSet);
+                part(x, 6.47, 0.49, 0.49, 0.46, 0xcc5833, Plain);
+            }
+        }
+        (24, true) if f == 0 => {
+            // Dough benches and cooling shelves face the scullery.
+            part(-2.55, 2.55, 2.56, 0.8, 0.91, TILE, Basin);
+            part(-3.43, 5.54, 0.78, 5.16, 0.92, TILE, Plain);
+            part(-1.6, 6.04, 0.76, 2.4, 0.86, WOOD, Jars);
+            part(3., 6.5, 3.1, 1.17, 0.88, WOOD, Bread);
+            part(3., 2.68, 3.1, 0.9, 0.57, IRON, BreadRack);
+            part(4.3, 8.19, 1., 1., 0.46, WOOD, Hopper);
+        }
+        (24, true) => {
+            // Stacked wet wall. A short return screens the sink from
+            // the landing; a half-height bookcase hides the bed foot.
+            part(-2.55, 2.55, 2.56, 0.8, 0.91, TILE, Basin);
+            part(-1.2, 2.62, 0.14, 1.08, STOREY, 0x54817e, Plain);
+            part(-2.56, 4.49, 2.48, 0.72, 0.91, WOOD, Jars);
+            part(3.08, 2.47, 3.45, 0.68, 2.19, 0x865338, Plain);
+            part(3.27, 4.75, 3.25, 0.46, 1.04, WOOD, Books);
+            part(2.78, 6.97, 1.74, 2.19, 0.37, WOOD, Coverlet);
+            part(1.49, 7.6, 0.66, 0.64, 0.55, WOOD, Lamp);
+            part(
+                -2.42,
+                8.09,
+                2.61,
+                0.84,
+                0.74,
+                WOOD,
+                if f == 5 { Monitor } else { TeaSet },
+            );
+            part(-2.47, 7.17, 0.49, 0.5, 0.45, 0x34635e, Plain);
+            part(-1.27, 5.53, 0.6, 0.61, 0.52, 0xad5338, Leaves);
+        }
+        (24, false) if f == 5 => {
+            part(-2.56, 2.55, 2.55, 0.8, 0.91, TILE, Basin);
+            part(-3.49, 5.22, 0.69, 4.52, 0.91, TILE, Jars);
+            part(-1.95, 6.96, 2.38, 0.78, 0.91, WOOD, Bread);
+            part(3., 8.11, 3.47, 0.72, 0.41, WOOD, Banquette);
+            part(3., 6.71, 1.86, 1., 0.74, WOOD, TeaSet);
+            for x in [2.42, 3.58] {
+                part(x, 5.76, 0.52, 0.52, 0.45, 0xbb583b, Plain);
+            }
+            part(4., 2.59, 1.62, 0.79, 2.04, LINEN, Plain);
+        }
+        (-456, false) if f == 0 => {
+            // Brine Hall ticket windows and paired waiting benches.
+            for x in [-2.56, 3.] {
+                part(x, 3.18, 2.49, 0.75, 1., 0x28575c, Monitor);
+                for z in [5.46, 7.58] {
+                    part(x, z, 2.58, 0.61, 0.43, IRON, Banquette);
+                }
+            }
+        }
+        (-376, false) => {
+            // Insulated chests in parallel banks, compressor at back.
+            for x in [-2.62, 2.86] {
+                for z in [5., 7.57] {
+                    part(x, z, 2.25, 1.55, 1.19, 0xb5d5de, Plain);
+                }
+                part(x, 2.78, 1.65, 1.04, 1.3, IRON, Motor);
+            }
+        }
+        (-536, false) => {
+            for z in [3.49, 5.61, 7.73] {
+                part(-2.52, z, 1.98, 1.92, 0.54, IRON, Hopper);
+            }
+            part(2.05, 5.42, 0.86, 4.95, 0.93, WOOD, Jars);
+            part(3.6, 7.62, 2.22, 0.55, 1.04, WOOD, Books);
+        }
+        (-296, false) => {
+            for x in [-2.61, 3.] {
+                part(x, 4., 2.42, 0.92, 1.03, TILE, Monitor);
+                part(x, 6.43, 0.16, 3.93, 1.1, 0x375561, Plain);
+            }
+        }
+        (504, false) if f == 0 => {
+            for (z, goods) in [(3.32, Fruit), (5.5, Jars), (7.68, Bread)] {
+                part(-2.58, z, 2.41, 1., 0.82, WOOD, goods);
+                part(3., z, 3., 1., 0.74, 0x366c65, goods);
+            }
+        }
+        (504, true) if room == Lab => {
+            part(3., 6.5, 1.76, 1.76, 0.72, IRON, Globe);
+            part(-2.66, 5.22, 1., 4.86, 0.87, TILE, Monitor);
+            part(3., 2.64, 3.36, 0.74, 1.09, WOOD, Books);
+        }
+        (424, false) if f == 0 => {
+            part(2., 4.46, 1., 4.53, 1.01, 0x703940, Monitor);
+            part(3.68, 6.27, 2.35, 0.91, 1.01, WOOD, Lamp);
+            part(-2.5, 7.99, 2.68, 0.79, 0.43, WOOD, Banquette);
+            part(-2.5, 6.73, 1.53, 0.77, 0.53, WOOD, TeaSet);
+            part(-3.22, 3., 1.11, 1.1, 0.89, 0xb99349, Leaves);
+        }
+        (584, true) => {
+            part(3., 6.51, 2.79, 1.59, 0.81, WOOD, Globe);
+            for z in [3., 4.66, 6.32, 7.98] {
+                part(-2.59, z, 2.03, 0.67, 0.75, WOOD, Books);
+                part(-1.31, z, 0.46, 0.46, 0.43, TILE, Plain);
+            }
+        }
+        (664, false) if room == Garage => {
+            for x in [-3.46, 3.93] {
+                part(x, 5.63, 0.42, 5.24, 0.18, 0xe0ac39, Plain);
+                part(x, 2.6, 0.84, 0.8, 1.29, IRON, Motor);
+            }
+        }
+        (104, false) => {
+            part(-2.32, 5.6, 2.93, 0.18, 2.25, 0x427370, Plain);
+            part(-2.33, 4.96, 2.72, 0.83, 0.4, WOOD, Banquette);
+            part(-2.33, 7.48, 1.66, 2.04, 0.39, WOOD, Coverlet);
+            part(3., 6.51, 2.32, 0.89, 0.78, WOOD, Monitor);
+        }
+        (-56, true) => {
+            for x in [-2.65, 3.] {
+                part(x, 6.75, 1.34, 2.16, 0.39, WOOD, Coverlet);
+                part(x, 5.28, 2.24, 0.42, 1.13, WOOD, Books);
+                part(x, 2.57, 2.27, 0.74, 0.77, WOOD, Lamp);
+            }
+        }
+        (184, true) => {
+            for z in [3.5, 6.5] {
+                for x in [-2.64, 3.] {
+                    part(x, z, 2.4, 0.92, 0.69, 0xaa603c, Leaves);
+                    part(x, z + 1.02, 1.8, 0.52, 0.44, WOOD, Plain);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub(super) fn rooms(h: House, f: i32, mut emit: impl FnMut(Rect, f32, u32)) {
     layout(h, f, |r, y, c, _| emit(r, y, c));
 }
@@ -656,6 +838,88 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
         };
         match finish {
             Plain => (),
+            Hearth => {
+                top(Vault, 0., 0., 0., w, 1.24, d, 0xb45531);
+                top(Vault, 0., 0., -0.48 * d, 1.55, 0.78, 0.14, 0x392227);
+                top(Vault, 0., 0., -0.49 * d, 1.24, 0.47, 0.14, 0xfc9036);
+                top(Drum, 0., 1.14, 0.32, 0.55, 1.35, 0.55, IRON);
+            }
+            BreadRack => {
+                for side in [-1., 1.] {
+                    top(
+                        Shape::Box,
+                        side * (w / 2. - 0.05),
+                        0.,
+                        0.,
+                        0.1,
+                        0.86,
+                        d,
+                        WOOD,
+                    );
+                }
+                for tier in [0., 0.39, 0.78] {
+                    top(Bevel, 0., tier, 0., w - 0.2, 0.08, d, 0x573537);
+                    for i in -2..=2 {
+                        top(
+                            Vault,
+                            i as f32 * w * 0.18,
+                            tier + 0.08,
+                            0.,
+                            w * 0.15,
+                            0.19,
+                            d * 0.78,
+                            if i % 2 == 0 { 0xe9b153 } else { 0xc57531 },
+                        );
+                    }
+                }
+            }
+            Basin => {
+                top(Bevel, 0., 0., 0., w, 0.06, d, 0xf7e4cd);
+                top(Bevel, 0., 0.06, 0., 0.77, 0.02, 0.46, IRON);
+                top(Column, 0., 0.06, -0.3, 0.06, 0.34, 0.06, IRON);
+                top(Bevel, 0., 0.35, -0.18, 0.07, 0.06, 0.28, IRON);
+            }
+            Coverlet => {
+                top(Bevel, 0., 0., 0., w, 0.18, d, 0xffefd4);
+                top(Bevel, 0., 0.18, -0.13 * d, w, 0.09, d * 0.74, 0x286765);
+                top(Bevel, 0., 0.27, -0.36 * d, w, 0.06, 0.32, 0xd96b3a);
+                for side in [-1., 1.] {
+                    top(
+                        Bevel,
+                        side * w * 0.24,
+                        0.18,
+                        d * 0.36,
+                        w * 0.43,
+                        0.16,
+                        0.44,
+                        0xfff7db,
+                    );
+                }
+            }
+            Banquette => {
+                top(Bevel, 0., 0., 0., w, 0.12, d, 0x347674);
+                top(
+                    Bevel,
+                    0.,
+                    0.12,
+                    z.signum() * (d / 2. - 0.1),
+                    w,
+                    0.53,
+                    0.2,
+                    0x215255,
+                );
+            }
+            Globe => {
+                top(Drum, 0., 0., 0., 0.84, 0.12, 0.84, 0xb48339);
+                top(Column, 0., 0.12, 0., 0.17, 0.43, 0.17, IRON);
+                top(Drum, 0., 0.55, 0., 1.28, 0.09, 1.28, 0xe0ac54);
+                top(Dome, 0., 0.64, 0., 1.12, 0.58, 1.12, 0x33818c);
+            }
+            Hopper => {
+                top(Drum, 0., 0., 0., w * 0.91, 1.38, d * 0.91, 0xd2a75f);
+                top(Drum, 0., 1.38, 0., w, 0.13, d, IRON);
+                top(Dome, 0., 1.51, 0., w * 0.94, 0.42, d * 0.94, 0xf5ca77);
+            }
             Quilt => {
                 top(Bevel, 0., 0., 0., w, 0.16, d, 0x6a969c);
                 top(
@@ -796,6 +1060,28 @@ mod tests {
     }
 
     #[test]
+    fn first_rise_furniture_and_side_routes() {
+        let h = nearby(spawn()).unwrap();
+        for f in 0..h.floors {
+            assert!(verify_plan(h, f), "First Rise floor {f}");
+        }
+        let clear = |f, x, z| {
+            let y = h.y(f);
+            super::super::support(h, h.at(x, y, z), 0) == Some(y)
+        };
+        // Walk from the central route to the sink, bedside and booths.
+        for i in 0..=80 {
+            let t = i as f32 / 80.;
+            assert!(clear(5, 1.35 * t, 6.));
+            assert!(clear(5, -2.6 * t, 3.72));
+            assert!(clear(0, 10. * t, -4.75));
+        }
+        assert!(!clear(5, 2.78, 6.97));
+        assert!(!clear(0, -2.55, -3.2));
+        assert!(!clear(0, 7.15, -7.24));
+    }
+
+    #[test]
     fn tenancy_tracks_frontage_and_floor() {
         let sample = |x, z| House {
             c: Pos::new(x, 0., z),
@@ -846,7 +1132,24 @@ mod tests {
                 houses(i, j, |h| {
                     for f in 0..h.floors {
                         let name = h.purpose(f);
-                        if checked.insert((name, f == 0, h.service(f))) {
+                        if !checked.insert((name, f == 0, h.service(f), h.modern())) {
+                            continue;
+                        }
+                        if h.modern() {
+                            // Metric layouts have a different entrance and cores.
+                            let l = h.layout();
+                            let y = h.y(f);
+                            let Rect(_, z, _, d) = h.plate(f);
+                            let lobby = h.point(l.entry, y, z - d * 0.5 + 2.);
+                            assert_eq!(
+                                super::super::support(h, lobby, 0),
+                                Some(y),
+                                "{name} {h:?} floor {f}"
+                            );
+                            if let Some(site) = h.landmark() {
+                                assert_eq!(name, site.name());
+                            }
+                        } else {
                             assert!(verify_plan(h, f), "{name} {h:?} floor {f}");
                         }
                     }
@@ -862,6 +1165,10 @@ mod tests {
         for i in -62..62 {
             for j in -50..50 {
                 houses(i, j, |h| {
+                    // Only historic floors use design-space rooms and details.
+                    if h.modern() {
+                        return;
+                    }
                     for f in 0..h.floors {
                         let name = h.purpose(f);
                         if !checked.insert((name, f == 0, h.service(f))) {

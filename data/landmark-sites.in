@@ -1,0 +1,10 @@
+// Surveyed centres (x,z), yaw toward the rear (+Z), footprint and storeys.
+// Order is part of the saved address: seed 0xfff00000 + row index.
+[
+    (432., -55.6, -0.20011, 85., 65., 56),       // Crown — Old Town High Street
+    (-848., -162.5, -2.05079, 140., 75., 1),     // Works — Railcut Road
+    (134.5, -124.35, 2.911325, 65., 44., 2),     // Guild — Old Town High Street
+    (-86., 120., 3.15, 90., 60., 3),             // Court — Silk Exchange
+    (735., 246.5, -1.60511, 110., 70., 1),       // Glass — Observatory Boulevard
+    (2358., 3240., -2.16814, 150., 32., 6),      // Hotel — High Divide
+]

@@ -2,18 +2,36 @@ use super::*;
 use crate::model::Shape;
 #[path = "architecture.rs"]
 mod architecture;
+#[cfg(feature = "client")]
+mod distant;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
 #[cfg(feature = "client")]
 pub(crate) fn skyline(eye: Pos, out: &mut Vec<Block>) {
     let near = if inside(eye) { 110. } else { 160. };
-    let radius = 1050.;
+    for &h in sites() {
+        let d = h.distance_to_edge(eye);
+        if (110.0..=4000.).contains(&d) {
+            monuments::emit(h, eye, out);
+        }
+    }
+    distant::emit(eye, out);
+    let radius = distant::DETAIL;
     for i in cell(eye.x - radius)..=cell(eye.x + radius) {
         for j in cell(eye.z - radius)..=cell(eye.z + radius) {
             houses(i, j, |h| {
                 let d = eye.dist(h.c);
-                if d > near && d < (340. + h.floors as f32 * 52.).min(radius) {
+                if h.modern() {
+                    if h.landmark().is_none()
+                        && d < distant::detail_radius(h)
+                        && h.distance_to_edge(eye) >= 110.
+                    {
+                        frontages::emit(h, eye, out);
+                    }
+                    return;
+                }
+                if d > near && d < distant::detail_radius(h) {
                     architecture::silhouette(h, out);
                 }
             });
@@ -23,15 +41,36 @@ pub(crate) fn skyline(eye: Pos, out: &mut Vec<Block>) {
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let eye = g.players[seat].pos;
     let radius = if inside(eye) { 110. } else { 160. };
-    for i in cell(eye.x - radius)..=cell(eye.x + radius) {
-        for j in cell(eye.z - radius)..=cell(eye.z + radius) {
+    let range = 205.;
+    for i in cell(eye.x - range)..=cell(eye.x + range) {
+        for j in cell(eye.z - range)..=cell(eye.z + range) {
             houses(i, j, |h| {
                 let d = eye.dist(h.c);
+                if h.modern() {
+                    let near = h.distance_to_edge(eye);
+                    if near < 110. {
+                        modern::emit(g, h, eye, out);
+                        if h.landmark().is_some() {
+                            monuments::emit(h, eye, out);
+                        } else {
+                            frontages::emit(h, eye, out);
+                        }
+                        if near < 24. {
+                            residents::emit(g, h, eye, out);
+                        }
+                    }
+                    return;
+                }
                 if d > radius {
                     return;
                 }
                 building(g, h, eye, d, out);
             });
+            if (i as f32 * 80. + 40. - eye.x).abs() > 170.
+                || (j as f32 * 80. + 40. - eye.z).abs() > 170.
+            {
+                continue;
+            }
             street(i, j, |Rect(x, z, w, d), dy, color| {
                 let y = height(x, z);
                 let range = eye.dist(Pos::new(x, y, z));

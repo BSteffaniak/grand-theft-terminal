@@ -19,7 +19,7 @@ use std::{
 };
 
 // Map coordinates, traffic routes and interior collision must match the host.
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 
@@ -118,6 +118,14 @@ struct Hello {
     count: usize,
 }
 
+impl Hello {
+    fn admitted(&self, password: &str) -> bool {
+        self.version == VERSION
+            && (1..=2).contains(&self.count)
+            && digest(self.token.as_bytes()) == digest(password.as_bytes())
+    }
+}
+
 fn receive<T: serde::de::DeserializeOwned>(stream: &mut impl Read, limit: usize) -> io::Result<T> {
     serde_json::from_slice(&receive_bytes(stream, limit)?).map_err(|_| invalid())
 }
@@ -204,10 +212,7 @@ fn worker(
     );
     let hello: Hello = receive(&mut tls, COMMAND)?;
     let count = hello.count;
-    if hello.version != VERSION
-        || !(1..=2).contains(&count)
-        || digest(hello.token.as_bytes()) != digest(password.as_bytes())
-    {
+    if !hello.admitted(password) {
         return Err(closed());
     }
     let (tx, commands) = mpsc::sync_channel(1);
@@ -942,6 +947,17 @@ mod tests {
 
     #[test]
     fn protocol_bounds_and_seat_ownership() -> io::Result<()> {
+        let mut hello = Hello {
+            version: 5,
+            count: 2,
+            token: "test".into(),
+            secret: [1; 32],
+        };
+        assert!(!hello.admitted("test"));
+        hello.version = VERSION;
+        assert!(hello.admitted("test"));
+        hello.version += 1;
+        assert!(!hello.admitted("test"));
         for look_yaw in [f32::NAN, f32::INFINITY, 3.15, -3.15] {
             assert!(
                 validate(

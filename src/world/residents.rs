@@ -1,0 +1,448 @@
+//! Ambient occupants. Only the short, reversible walks survive a cache miss;
+//! pose is a function of city time, never the order in which seats were drawn.
+use super::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+const STEP: f32 = 0.5;
+const MAX_PEOPLE: usize = 5;
+const SEARCH: usize = 2400;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Role {
+    Tenant,
+    Clerk,
+    Porter,
+    Medic,
+    Housekeeping,
+    Scholar,
+    Staff,
+    Visitor,
+}
+
+impl Role {
+    fn for_floor(family: Family, floor: i32, purpose: &str, slot: usize) -> Self {
+        use Family::*;
+        // Mixed-use floors can have a different tenant from the frontage.
+        let family = match (floor, purpose) {
+            (0, _) => family,
+            (_, "Guest suites" | "Guesthouse" | "Crew quarters" | "Climbers' bunks") => Hotel,
+            (
+                _,
+                "Merchant flat"
+                | "Courtyard apartment"
+                | "Garden apartment"
+                | "Student rooms"
+                | "Residence hall",
+            ) => Flats,
+            (_, "Consulting rooms") => Clinic,
+            (_, "Reading room" | "Research lab" | "Seminar rooms" | "Classrooms") => Campus,
+            (_, name) if name.ends_with("office") || name.ends_with("offices") => Office,
+            _ => family,
+        };
+        match family {
+            Home | Flats => Self::Tenant,
+            Shop if floor > 0 => Self::Tenant,
+            Industrial => Self::Porter,
+            Hotel if floor > 0 && slot % 2 == 1 => Self::Tenant,
+            Hotel if floor > 0 => Self::Housekeeping,
+            _ if slot % 2 == 1 => Self::Visitor,
+            Clinic => Self::Medic,
+            Campus => Self::Scholar,
+            Office if floor > 0 => Self::Staff,
+            _ => Self::Clerk,
+        }
+    }
+
+    fn present(self, minute: u32) -> bool {
+        let hour = minute / 60;
+        match self {
+            Self::Tenant => matches!(hour, 5..=8 | 17..=22),
+            Self::Clerk => (5..22).contains(&hour),
+            Self::Porter => (4..18).contains(&hour),
+            Self::Medic => true,
+            Self::Housekeeping => (7..16).contains(&hour),
+            Self::Scholar => (8..21).contains(&hour),
+            Self::Staff => matches!(hour, 7..=11 | 13..=18),
+            Self::Visitor => (9..20).contains(&hour),
+        }
+    }
+
+    // Preferred fixture tops (metres), ticks per half-metre and dwell times.
+    // E.g. housekeeping goes bed to trolley, clerks counter to shelving.
+    fn pattern(self) -> ([f32; 2], u64, [u64; 2]) {
+        match self {
+            Self::Tenant => ([0.48, 0.9], 14, [180, 120]),
+            Self::Clerk => ([1., 1.5], 12, [210, 60]),
+            Self::Porter => ([1.3, 0.65], 11, [50, 70]),
+            Self::Medic => ([0.7, 1.1], 10, [100, 45]),
+            Self::Housekeeping => ([0.5, 1.], 12, [140, 70]),
+            Self::Scholar => ([0.75, 1.7], 13, [240, 80]),
+            Self::Staff => ([0.75, 1.1], 11, [260, 60]),
+            Self::Visitor => ([1.2, 0.45], 15, [85, 100]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stop {
+    cell: usize,
+    fixture: usize,
+    top: f32,
+    facing: f32,
+}
+
+// Rasterize once, rather than re-running the full building collision query
+// for every expanded neighbour. With cardinal steps shorter than the width
+// of even a zero-thickness inflated wall, clear endpoints imply a clear edge.
+struct Grid {
+    width: usize,
+    x0: f32,
+    z0: f32,
+    blocked: Vec<bool>,
+}
+
+impl Grid {
+    fn new(Rect(x, z, w, d): Rect) -> Self {
+        let width = ((w - 1.6) / STEP).floor() as usize + 1;
+        let depth = ((d - 1.6) / STEP).floor() as usize + 1;
+        Self {
+            width,
+            x0: x - (width - 1) as f32 * STEP / 2.,
+            z0: z - (depth - 1) as f32 * STEP / 2.,
+            blocked: vec![false; width * depth],
+        }
+    }
+
+    fn point(&self, i: usize) -> (f32, f32) {
+        (
+            self.x0 + (i % self.width) as f32 * STEP,
+            self.z0 + (i / self.width) as f32 * STEP,
+        )
+    }
+
+    fn cell(&self, x: f32, z: f32) -> Option<usize> {
+        let col = ((x - self.x0) / STEP).round();
+        let row = ((z - self.z0) / STEP).round();
+        let i = row as usize * self.width + col as usize;
+        (col >= 0. && col < self.width as f32 && row >= 0. && i < self.blocked.len()).then_some(i)
+    }
+
+    fn exclude(&mut self, Rect(x, z, w, d): Rect, margin: f32) {
+        let bounds = |mid: f32, size: f32, start: f32, n: usize| {
+            let a = (mid - start) / STEP;
+            let r = (size * 0.5 + margin) / STEP;
+            ((a - r).ceil() as usize).min(n)..((a + r).floor() + 1.).min(n as f32) as usize
+        };
+        let cols = bounds(x, w, self.x0, self.width);
+        for row in bounds(z, d, self.z0, self.blocked.len() / self.width) {
+            let off = row * self.width;
+            self.blocked[off + cols.start..off + cols.end].fill(true);
+        }
+    }
+
+    fn flood(&self, start: usize) -> Vec<usize> {
+        let mut parent = vec![usize::MAX; self.blocked.len()];
+        let mut queue = VecDeque::from([start]);
+        parent[start] = start;
+        for _ in 0..SEARCH {
+            let Some(i) = queue.pop_front() else { break };
+            let col = i % self.width;
+            for j in [
+                i.wrapping_sub(self.width),
+                i + self.width,
+                i - usize::from(col > 0),
+                i + usize::from(col + 1 < self.width),
+            ] {
+                if j < parent.len() && !self.blocked[j] && parent[j] == usize::MAX {
+                    parent[j] = i;
+                    queue.push_back(j);
+                }
+            }
+        }
+        parent
+    }
+}
+
+struct Walk {
+    id: u32,
+    role: Role,
+    path: Vec<Pos>,
+    facing: [f32; 2],
+}
+
+impl Walk {
+    fn pose(&self, tick: u64) -> (Pos, f32, bool) {
+        let (_, step, [a, b]) = self.role.pattern();
+        let last = self.path.len() - 1;
+        let leg = last as u64 * step;
+        let period = a + b + 2 * leg;
+        let t = (tick % period + self.id as u64) % period;
+        if t < a {
+            return (self.path[0], self.facing[0], false);
+        }
+        if (a + leg..a + leg + b).contains(&t) {
+            return (self.path[last], self.facing[1], false);
+        }
+        let (u, reverse) = if t < a + leg {
+            (t - a, false)
+        } else {
+            (t - a - leg - b, true)
+        };
+        let i = (u / step) as usize;
+        let (p, q) = if reverse {
+            (self.path[last - i], self.path[last - i - 1])
+        } else {
+            (self.path[i], self.path[i + 1])
+        };
+        let k = (u % step) as f32 / step as f32;
+        let (dx, dz) = (q.x - p.x, q.z - p.z);
+        (
+            Pos::new(p.x + dx * k, p.y, p.z + dz * k),
+            dx.atan2(dz),
+            true,
+        )
+    }
+}
+
+fn routes(h: House, f: i32) -> Vec<Walk> {
+    let plan = h.layout();
+    let plate @ Rect(cx, cz, w, d) = h.plate(f);
+    let mut grid = Grid::new(plate);
+    for core in [plan.stair, plan.lift, plan.court].into_iter().flatten() {
+        grid.exclude(core, 0.85);
+    }
+    let mut stops = Vec::new();
+    fitout::visit(h, f, |item| {
+        let top = item.base + item.height;
+        if !item.solid || item.base >= 1.95 || top <= 0. {
+            return;
+        }
+        grid.exclude(item.rect, 0.4);
+        let Rect(x, z, w, d) = item.rect;
+        // Low plinths also support shelving and beds; omitting them would
+        // leave some shop floors with only their checkout as a destination.
+        if !(0.15..=1.95).contains(&top) || w.min(d) < 0.24 {
+            return;
+        }
+        let fixture = stops.len();
+        let dx = w * 0.5 + 0.72;
+        let dz = d * 0.5 + 0.72;
+        for (x, z, facing) in [
+            (x - dx, z, FRAC_PI_2),
+            (x + dx, z, -FRAC_PI_2),
+            (x, z - dz, 0.),
+            (x, z + dz, PI),
+        ] {
+            if let Some(cell) = grid.cell(x, z) {
+                stops.push(Stop {
+                    cell,
+                    fixture,
+                    top,
+                    facing: h.yaw + facing,
+                });
+            }
+        }
+    });
+    stops.retain(|s| !grid.blocked[s.cell]);
+    let count = (1 + (w * d / 220.) as usize).min(MAX_PEOPLE);
+    let mut walks = Vec::new();
+    let purpose = h.purpose(f);
+    for slot in 0..count {
+        let role = Role::for_floor(plan.family, f, purpose, slot);
+        let id =
+            (h.seed.wrapping_mul(2654435761) ^ (f as u32 * 997) ^ (slot as u32 * 173)) % 1_000_000;
+        let [first, second] = role.pattern().0;
+        let (x, z) = if slot == 0 && f == 0 && role == Role::Clerk {
+            plan.service
+        } else {
+            (
+                cx + w * ((slot as f32 + 0.5) / count as f32 - 0.5) * 0.8,
+                cz + d * ((id % 101) as f32 / 100. - 0.5) * 0.55,
+            )
+        };
+        let Some(&a) = stops.iter().min_by_key(|s| {
+            let (u, v) = grid.point(s.cell);
+            (100. * ((u - x).hypot(v - z) + 5. * (s.top - first).abs())) as u32
+        }) else {
+            break;
+        };
+        let parent = grid.flood(a.cell);
+        let (x, z) = grid.point(a.cell);
+        let Some(&b) = stops
+            .iter()
+            .filter(|s| {
+                s.fixture != a.fixture && parent[s.cell] != usize::MAX && {
+                    let (u, v) = grid.point(s.cell);
+                    (u - x).abs() + (v - z).abs() >= 3. * STEP
+                }
+            })
+            .min_by_key(|s| {
+                let (u, v) = grid.point(s.cell);
+                (100. * (((u - x).hypot(v - z) - 5.).abs() + 4. * (s.top - second).abs())) as u32
+            })
+        else {
+            continue;
+        };
+        let mut path = Vec::new();
+        let mut i = b.cell;
+        loop {
+            let (u, v) = grid.point(i);
+            path.push(h.point(u, h.y(f), v));
+            if i == a.cell {
+                break;
+            }
+            i = parent[i];
+        }
+        if path.len() < 4 || path.len() > 64 {
+            continue;
+        }
+        path.reverse();
+        walks.push(Walk {
+            id,
+            role,
+            path,
+            facing: [a.facing, b.facing],
+        });
+        stops.retain(|s| s.fixture != a.fixture && s.fixture != b.fixture);
+    }
+    walks
+}
+
+struct Floor {
+    center: Pos,
+    seed: u32,
+    floor: i32,
+    walks: Vec<Walk>,
+}
+thread_local! {
+    static CACHE: RefCell<VecDeque<Floor>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
+    if !h.modern() || h.distance_to_edge(eye) > 16. {
+        return;
+    }
+    let f = h.floor(eye.y);
+    if !(0..h.floors).contains(&f) || (eye.y - h.y(f)).abs() > 2.0 {
+        return;
+    }
+    CACHE.with_borrow_mut(|cache| {
+        let floor = if let Some(i) = cache
+            .iter()
+            .position(|r| r.center == h.c && r.seed == h.seed && r.floor == f)
+        {
+            cache.remove(i).unwrap()
+        } else {
+            if cache.len() >= 32 {
+                cache.pop_back();
+            }
+            Floor {
+                center: h.c,
+                seed: h.seed,
+                floor: f,
+                walks: routes(h, f),
+            }
+        };
+        let minute = crate::env::minutes(g.tick);
+        let mut drawn = [Pos::default(); MAX_PEOPLE];
+        let mut count = 0;
+        for walk in &floor.walks {
+            if !walk.role.present(minute) {
+                continue;
+            }
+            let (p, yaw, moving) = walk.pose(g.tick);
+            let distance = p.dist(eye);
+            if !(1.5..38.).contains(&distance)
+                || g.players
+                    .iter()
+                    .any(|player| (player.pos.y - p.y).abs() < 2. && player.pos.dist(p) < 1.5)
+                || drawn[..count].iter().any(|q| q.dist(p) < 0.85)
+                || support(h, p, g.tick).is_none_or(|y| (y - p.y).abs() >= 0.05)
+            {
+                continue;
+            }
+            drawn[count] = p;
+            count += 1;
+            let phase = (g.tick % 30) as f32 * TAU / 30. + (walk.id % 31) as f32;
+            crate::people::person(out, p, yaw, walk.id, phase, moving, distance < 18.);
+        }
+        cache.push_front(floor);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_turns_around_a_partition_and_respects_a_closed_room() {
+        let mut grid = Grid::new(Rect(0., 0., 10., 10.));
+        let a = grid.cell(-2., 0.).unwrap();
+        let b = grid.cell(2., 0.).unwrap();
+        grid.exclude(Rect(0., 0., 0.08, 5.), 0.4);
+        let parent = grid.flood(a);
+        let mut i = b;
+        let mut detour = false;
+        while i != a {
+            assert_ne!(parent[i], usize::MAX);
+            let (x, z) = grid.point(i);
+            assert!(x.abs() > 0.44 || z.abs() > 2.9);
+            detour |= z.abs() > 2.9;
+            i = parent[i];
+        }
+        assert!(detour);
+        grid.exclude(Rect(0., 0., 0.08, 10.), 0.4);
+        assert_eq!(grid.flood(a)[b], usize::MAX);
+    }
+
+    #[test]
+    fn shifts_and_dwell_differ_by_floor() {
+        let lobby = Role::for_floor(Family::Hotel, 0, "Hotel lobby", 0);
+        let rooms = Role::for_floor(Family::Hotel, 1, "Guest suites", 0);
+        assert!(lobby.present(18 * 60));
+        assert!(!rooms.present(18 * 60));
+        assert_ne!(lobby.pattern(), rooms.pattern());
+        assert!(Role::Tenant.present(350));
+        assert!(!Role::Visitor.present(350));
+    }
+
+    #[test]
+    fn rotated_floor_routes_are_supported_through_both_legs_and_avoid_players() {
+        let h = House {
+            sx: 1.3,
+            sz: 1.1,
+            yaw: 0.71,
+            c: Pos::new(10., 3., -17.),
+            floors: 1,
+            seed: 57,
+        };
+        let walks = routes(h, 0);
+        assert!(!walks.is_empty() && walks.len() <= MAX_PEOPLE);
+        let mut g = Game::default();
+        for w in walks {
+            let (_, step, [a, b]) = w.role.pattern();
+            let period = a + b + 2 * step * (w.path.len() - 1) as u64;
+            let mut prev = w.pose(0).0;
+            for tick in 1..=period {
+                let p = w.pose(tick).0;
+                assert!(prev.dist(p) <= STEP / step as f32 + 0.001);
+                assert_eq!(support(h, p, tick), Some(h.y(0)));
+                prev = p;
+            }
+            assert_eq!(prev, w.pose(0).0);
+            g.players.push(crate::model::Player {
+                pos: prev,
+                ..Default::default()
+            });
+        }
+        let eye = h.point(0., h.y(0), 0.);
+        let mut out = Vec::new();
+        emit(&g, h, eye, &mut out);
+        assert!(out.is_empty());
+        g.players.clear();
+        emit(&g, h, h.point(0., h.y(0), -h.d() / 2.), &mut out);
+        assert!(!out.is_empty());
+    }
+}

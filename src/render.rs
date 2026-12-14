@@ -886,9 +886,11 @@ mod tests {
         if cfg!(debug_assertions) {
             panic!("run with --release");
         }
-        println!("median us: scene size views solid(draw/cells) ascii(draw/cells)");
+        println!("us: scene size views solid(median/cells/p95/max) ascii(median/cells/p95/max)");
         for (name, tick) in [
             ("ridge", 170100),
+            ("crown", 170100),
+            ("works", 170100),
             ("indoor", 0),
             ("street", 170100),
             ("night", 437400),
@@ -899,7 +901,16 @@ mod tests {
                     let area = Rect::new(0, 0, w, h);
                     let mut output = Buffer::empty(area);
                     let mut game = crate::fresh(seats);
-                    if name != "indoor" {
+                    if matches!(name, "works" | "crown") {
+                        let (_, center, yaw, _, depth) =
+                            world::landmarks()[usize::from(name == "works")];
+                        let (s, c) = yaw.sin_cos();
+                        for (i, p) in game.players.iter_mut().enumerate() {
+                            let front = depth / 2. - 5. - i as f32;
+                            p.pos = Pos::new(center.x - s * front, center.y, center.z - c * front);
+                            p.yaw = yaw;
+                        }
+                    } else if name != "indoor" {
                         for (i, p) in game.players.iter_mut().enumerate() {
                             let x = 3. - 6. * i as f32;
                             let z = if name == "ridge" { 240. } else { 42. };
@@ -942,7 +953,7 @@ mod tests {
                         }
                         total.sort_unstable();
                         cells.sort_unstable();
-                        print!(" {}/{}", total[15], cells[15]);
+                        print!(" {}/{}/{}/{}", total[15], cells[15], total[29], total[30]);
                     }
                     println!();
                 }

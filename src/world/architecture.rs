@@ -1564,74 +1564,120 @@ mod tests {
             h.c
         );
     }
-    fn check_assembly(h: House) {
-        let (s, c) = h.yaw.sin_cos();
-        let mut blocks = Vec::new();
-        let eye = h.at(0., h.c.y, -10.);
-        let g = Game {
+    fn visitor(pos: Pos) -> Game {
+        Game {
             players: vec![crate::model::Player {
-                pos: eye,
+                pos,
                 ..Default::default()
             }],
             ..Default::default()
-        };
-        super::building(&g, h, eye, 10., &mut blocks);
-        for b in &blocks {
-            let (x, z) = h.local(b.pos);
-            let angle = b.yaw - h.yaw;
-            for j in 0..8 {
-                let half = |bit| if j & bit == 0 { -0.5 } else { 0.5 };
-                let v = Pos::new(half(1) * b.size.x, half(2) * b.size.y, half(4) * b.size.z)
-                    .rotated(angle, b.pitch, b.roll);
-                assert!(
-                    (x + v.x / h.sx).abs() < 15.5 && (z + v.z / h.sz).abs() < 12.9,
-                    "out of bounds {h:?} {b:?}"
-                );
-            }
         }
-        // Probe the door at body height, after applying the parcel transform.
+    }
+
+    fn approach(h: House, distance: f32) -> Pos {
+        let x = if h.modern() { h.layout().entry } else { 0. };
+        h.point(x, h.y(0), -h.d() * 0.5 - distance)
+    }
+
+    // Isolate one address from neighbours, trees and moving residents. Return
+    // just its street elevation for the monochrome district comparison.
+    fn check_assembly(h: House) -> Vec<Block> {
+        let eye = approach(h, 1.);
+        let g = visitor(eye);
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        if h.modern() {
+            modern::emit(&g, h, eye, &mut blocks);
+            start = blocks.len();
+            assert!(start > 0);
+            if h.landmark().is_some() {
+                monuments::emit(h, eye, &mut blocks);
+            } else {
+                frontages::emit(h, eye, &mut blocks);
+            }
+        } else {
+            super::building(&g, h, eye, h.c.dist(eye), &mut blocks);
+        }
+        assert!(blocks.len() > start, "empty elevation {h:?}");
+        let (entry, front) = h.metric(approach(h, 0.));
+        let (overhang, apron) = match (h.modern(), h.landmark()) {
+            (false, _) => (3.5, 3.9),
+            (_, Some(_)) => (8., 8.),
+            _ => (1.5, 3.),
+        };
         for b in &blocks {
-            let q = h.at(0., h.c.y + 1.2, -9.);
-            let local = Pos::new(q.x - b.pos.x, q.y - b.pos.y, q.z - b.pos.z)
-                .unrotated(b.yaw, b.pitch, b.roll);
             assert!(
-                local.x.abs() >= b.size.x / 2.
-                    || local.y.abs() >= b.size.y / 2.
-                    || local.z.abs() >= b.size.z / 2.,
-                "blocked door {b:?}"
+                b.size.x > 0. && b.size.y > 0. && b.size.z > 0.,
+                "invalid size {h:?} {b:?}"
+            );
+            let (x, z) = h.metric(b.pos);
+            // Project all three block axes into the parcel frame. Sum the
+            // absolute half-extents to bound all eight transformed corners.
+            let axis = |v: Pos| v.rotated(b.yaw - h.yaw, b.pitch, b.roll);
+            let a = axis(Pos::new(b.size.x, 0., 0.));
+            let c = axis(Pos::new(0., b.size.y, 0.));
+            let d = axis(Pos::new(0., 0., b.size.z));
+            let rx = (a.x.abs() + c.x.abs() + d.x.abs()) * 0.5;
+            let ry = (a.y.abs() + c.y.abs() + d.y.abs()) * 0.5;
+            let rz = (a.z.abs() + c.z.abs() + d.z.abs()) * 0.5;
+            assert!(
+                x.abs() + rx < h.w() * 0.5 + overhang && z.abs() + rz < h.d() * 0.5 + apron,
+                "out of bounds {h:?} {b:?}: {x}±{rx}, {z}±{rz}"
+            );
+            let y = b.pos.y - h.y(0);
+            // Historic finish floors stand 2 cm above the datum.
+            assert!(
+                y + ry <= 0.03
+                    || y - ry >= 2.1
+                    || (x - entry).abs() - rx >= 0.9
+                    || (z - front).abs() - rz >= 0.35,
+                "blocked threshold {h:?} {b:?}"
             );
         }
-        assert!(
-            (eye.x - h.c.x + 10. * h.sz * s).abs() < 0.001
-                && (eye.z - h.c.z + 10. * h.sz * c).abs() < 0.001
-        );
+        blocks.drain(..start);
+        blocks
     }
+
     #[test]
     fn citywide_coverage_and_clearance() {
-        let mut count = 0usize;
+        let mut counts = [0; 3];
         let mut variants = BTreeSet::new();
         let mut out = Vec::new();
         for i in -63..63 {
             for j in -50..50 {
                 houses(i, j, |h| {
-                    count += 1;
                     check_assembly(h);
-                    variants.insert(infill(h));
-                    out.clear();
-                    emit(h, 0., 0, &mut out);
-                    let s = Style::for_house(h);
-                    shell(h, 0., s.wall, &mut out).body(s, false);
-                    for b in &out[1..] {
-                        clear(h, b);
+                    if h.modern() {
+                        counts[1 + usize::from(h.landmark().is_some())] += 1;
+                    } else {
+                        counts[0] += 1;
+                        // Also exercise the closed, roomless historic proxy.
+                        out.clear();
+                        let eye = approach(h, 30.);
+                        super::building(&visitor(eye), h, eye, h.c.dist(eye), &mut out);
+                        for b in &out {
+                            assert!(
+                                b.size.x > 0. && b.size.y > 0. && b.size.z > 0.,
+                                "invalid historic proxy {h:?} {b:?}"
+                            );
+                        }
+                        variants.insert(infill(h));
+                        out.clear();
+                        let s = Style::for_house(h);
+                        emit(h, 0., s.wall, &mut out);
+                        shell(h, 0., s.wall, &mut out).body(s, false);
+                        // The first block is the collidable roof plant.
+                        for b in &out[1..] {
+                            clear(h, b);
+                        }
                     }
                 });
             }
         }
-        eprintln!(
-            "{count} parcels, {} infill",
-            count.saturating_sub(HEROES.len())
-        );
-        assert!(variants.len() > 1);
+        eprintln!("historic/modern/landmark: {counts:?}");
+        assert!(counts[0] >= HEROES.len() && variants.len() > 1);
+        assert!(counts[1] > 1000);
+        assert_eq!(counts[2], 6);
     }
     #[test]
     fn body_varies_without_roofs_or_colour_and_stays_clear() {
@@ -1649,7 +1695,7 @@ mod tests {
                     c: Pos::new(x, y, 118.),
                     seed,
                     floors,
-                    yaw: 0.73,
+                    yaw: 0.,
                     sx: 1.,
                     sz: 1.,
                 };
@@ -1698,20 +1744,17 @@ mod tests {
             floors: 4,
         };
         assert_eq!(neighborhood(h.c), "Old Town");
-        check_assembly(h);
-        let mut mesh = Vec::new();
-        let eye = h.at(0., 0., -30.);
-        super::building(&Game::default(), h, eye, h.c.dist(eye), &mut mesh);
-        let ridge = mesh
+        let mesh = check_assembly(h);
+        let canopy = mesh
             .iter()
-            .find(|b| b.shape == Hip && (b.yaw - h.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.001)
+            .find(|b| {
+                let (_, z) = h.metric(b.pos);
+                z < -h.d() * 0.5 - 0.5 && b.size.z > 1. && b.size.x > 3. && b.pos.y < h.y(1)
+            })
             .unwrap();
-        let n = bays(h.sx * 24., 7.6).min(4) as f32;
-        assert!((ridge.size.x - 19. * h.sz).abs() < 0.001);
-        assert!((ridge.size.z - (24. / n + 0.18) * h.sx).abs() < 0.001);
-        let (x, z) = h.local(ridge.pos);
-        assert!((x - (12. / n - 12.)).abs() < 0.001 && z.abs() < 0.001);
-        assert!((ridge.pos.y - ridge.size.y / 2. - h.y(h.floors) - 3.1).abs() < 0.001);
+        let (_, z) = h.metric(canopy.pos);
+        assert!((canopy.yaw - h.yaw).abs() < 0.001);
+        assert!((z + canopy.size.z * 0.5 + h.d() * 0.5).abs() < 0.01);
     }
 
     #[test]
@@ -1736,40 +1779,133 @@ mod tests {
                 floors: 4,
             };
             assert_eq!(neighborhood(h.c), area);
-            check_assembly(h);
-            let mut parts = Vec::new();
-            shell(h, 10., 0, &mut parts).street_order(h, Style::for_house(h), true);
-            let geometry: Vec<_> = parts
-                .iter()
-                .filter(|b| b.pos.y - b.size.y * 0.5 < h.y(h.floors))
-                .map(|b| {
-                    (
-                        (b.pos.x - x) * 10.,
-                        (b.pos.z - z) * 10.,
-                        b.size.x * 10.,
-                        b.size.y * 10.,
-                    )
+            let geometry: Vec<_> = [22, 23, 24, 25]
+                .into_iter()
+                .map(|seed| {
+                    let h = House { seed, ..h };
+                    let mut parts: Vec<_> = check_assembly(h)
+                        .into_iter()
+                        .filter(|b| b.pos.y < h.y(h.floors) && h.metric(b.pos).1 < -h.d() * 0.5)
+                        .map(|b| {
+                            let (x, z) = h.metric(b.pos);
+                            [x, b.pos.y - y, z, b.size.x, b.size.y, b.size.z]
+                                .map(|u| (u * 10.).round() as i32)
+                        })
+                        .collect();
+                    assert!(!parts.is_empty());
+                    parts.sort_unstable();
+                    parts
                 })
-                .map(|(x, z, w, h)| (x as i32, z as i32, w as i32, h as i32))
                 .collect();
-            assert!(!geometry.is_empty() && profiles.insert(geometry), "{area}");
+            assert!(profiles.insert(geometry), "{area}");
         }
     }
 
     #[test]
     fn street_scene_budget() {
-        for pos in [spawn(), Pos::default(), Pos::new(480., 0., 120.)] {
+        // Measured blocks (near / skyline including distant roads and masses):
+        // spawn 2841/3925, centre 2775/3957, Exchange 6626/3964. Site entrances
+        // peak at 5586/4018. Allow roughly 15% growth in each stream.
+        let sample = |pos: Pos, limit: usize| {
             let mut out = Vec::new();
-            let g = Game {
-                players: vec![crate::model::Player {
-                    pos,
-                    ..Default::default()
-                }],
-                ..Default::default()
+            super::blocks(&visitor(pos), 0, &mut out);
+            let near = out.len();
+            eprintln!("{pos:?}: {near} near blocks");
+            assert!((1..=limit).contains(&near), "near {pos:?}: {near}");
+            #[cfg(feature = "client")]
+            {
+                out.clear();
+                super::skyline(pos, &mut out);
+                eprintln!("{pos:?}: {} skyline blocks", out.len());
+                assert!(
+                    (1..=4600).contains(&out.len()),
+                    "skyline {pos:?}: {}",
+                    out.len()
+                );
+            }
+        };
+        sample(spawn(), 3300);
+        sample(Pos::default(), 3200);
+        sample(Pos::new(480., 0., 120.), 7600);
+        for &h in sites() {
+            let limit = match h.landmark().unwrap() {
+                Landmark::Crown => 6400,
+                Landmark::Court => 3800,
+                Landmark::Hotel => 1900,
+                Landmark::Works | Landmark::Guild | Landmark::Glass => 2750,
             };
-            super::blocks(&g, 0, &mut out);
-            eprintln!("{pos:?}: {} blocks", out.len());
-            assert!(!out.is_empty() && out.len() < 2000);
+            sample(approach(h, 1.), limit);
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn stream_handoff_has_one_shell() {
+        let historic = parcel(&HEROES[0]);
+        assert!(!historic.modern());
+        let ordinary = (-62..62)
+            .flat_map(|i| settlement::lots(i, 0))
+            .copied()
+            .find(|h| h.modern() && h.landmark().is_none())
+            .unwrap();
+        for h in [historic, ordinary]
+            .into_iter()
+            .chain(sites().iter().copied())
+        {
+            // The historic cutoff is from centre. Modern cutoffs are from
+            // the footprint: even a long hall must not vanish near its end.
+            let cutoff = if h.modern() { 110. } else { 160. - h.d() * 0.5 };
+            // Keep the camera outdoors even if the probe overlaps a neighbouring
+            // building (the historic indoor cutoff would otherwise be 110 m).
+            let camera = |delta| Pos {
+                y: 400.,
+                ..approach(h, cutoff + delta)
+            };
+            let mut detail = Vec::new();
+            let mut proxy = Vec::new();
+            let eye = camera(-1.);
+            if !h.modern() {
+                super::building(&visitor(eye), h, eye, h.c.dist(eye), &mut detail);
+                silhouette(h, &mut proxy);
+            } else {
+                modern::emit(&visitor(eye), h, eye, &mut detail);
+                if h.landmark().is_some() {
+                    monuments::emit(h, camera(1.), &mut proxy);
+                } else {
+                    frontages::emit(h, camera(1.), &mut proxy);
+                }
+            }
+            // Identify the detailed shell and the distant solid independently:
+            // neither an overlap nor a hole can pass by matching the other LOD.
+            for delta in [-1., 1.] {
+                let eye = camera(delta);
+                let mut near = Vec::new();
+                let mut sky = Vec::new();
+                super::blocks(&visitor(eye), 0, &mut near);
+                super::skyline(eye, &mut sky);
+                let count = |stream: &[Block], marker: Block| {
+                    stream
+                        .iter()
+                        .filter(|b| {
+                            b.pos == marker.pos && b.size == marker.size && b.shape == marker.shape
+                        })
+                        .count()
+                };
+                assert_eq!(
+                    (
+                        count(&near, detail[0]),
+                        count(&near, proxy[0]),
+                        count(&sky, detail[0]),
+                        count(&sky, proxy[0])
+                    ),
+                    if delta < 0. {
+                        (1, 0, 0, 0)
+                    } else {
+                        (0, 0, 0, 1)
+                    },
+                    "{h:?} {delta}"
+                );
+            }
         }
     }
     #[test]

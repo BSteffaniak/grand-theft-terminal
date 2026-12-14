@@ -201,7 +201,8 @@ fn no_terrace_steps_or_inaccessible_approaches() {
     for (i, j) in [(-18, -16), (2, 4), (10, 8), (27, 18), (40, -30)] {
         houses(i, j, |h| {
             let y = h.c.y;
-            let mut start = h.at(0., y, -13.);
+            let entry = if h.modern() { h.layout().entry } else { 0. };
+            let mut start = h.point(entry, y, -h.d() / 2. - 4.);
             start.y = height(start.x, start.z);
             let (s, c) = h.yaw.sin_cos();
             let at = walk(start, s * 8., c * 8., 0);
@@ -304,8 +305,11 @@ fn parcels_and_stream_budget() {
     for p in [spawn(), Pos::default(), Pos::new(480., 0., 120.)] {
         let mut b = vec![];
         blocks(&game(p), 0, &mut b);
-        assert!(!b.is_empty() && b.len() < 2000, "{}", b.len());
-        assert!(b.iter().all(|v| v.pos.dist(p) < 180.));
+        let radius = b.iter().map(|v| v.pos.dist(p)).fold(0., f32::max);
+        eprintln!("near stream {p:?}: {} blocks within {radius} m", b.len());
+        assert!(!b.is_empty() && b.len() < 7500, "{}", b.len());
+        // A 150 m elevation can begin just inside the 110 m detail boundary.
+        assert!(radius < 280.);
     }
 }
 

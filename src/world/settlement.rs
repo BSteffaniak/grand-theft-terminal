@@ -3,18 +3,42 @@
 use super::*;
 use std::sync::OnceLock;
 
+const SITES: [(f32, f32, f32, f32, f32, i32); 6] = include!("../../data/landmark-sites.in");
+const FORECOURT: f32 = 18.;
+const MARGIN: f32 = 8.;
+
 impl House {
-    pub(super) fn local(self, p: Pos) -> (f32, f32) {
+    pub(super) fn w(self) -> f32 {
+        24. * self.sx
+    }
+    pub(super) fn d(self) -> f32 {
+        18. * self.sz
+    }
+    pub(super) fn metric(self, p: Pos) -> (f32, f32) {
         let (s, c) = self.yaw.sin_cos();
         let (x, z) = (p.x - self.c.x, p.z - self.c.z);
-        ((x * c - z * s) / self.sx, (x * s + z * c) / self.sz)
+        (x * c - z * s, x * s + z * c)
+    }
+    pub(super) fn local(self, p: Pos) -> (f32, f32) {
+        let (x, z) = self.metric(p);
+        (x / self.sx, z / self.sz)
     }
     pub(super) fn at(self, x: f32, y: f32, z: f32) -> Pos {
+        self.point(x * self.sx, y, z * self.sz)
+    }
+    pub(super) fn point(self, x: f32, y: f32, z: f32) -> Pos {
         let (s, c) = self.yaw.sin_cos();
-        let (x, z) = (x * self.sx, z * self.sz);
         Pos::new(self.c.x + (x * c + z * s), y, self.c.z + (z * c - x * s))
     }
     pub(super) fn contains(self, p: Pos, pad: f32) -> bool {
+        if self.landmark().is_some() {
+            let (x, z) = self.metric(p);
+            // The grove exclusion (pad 5) also protects the public approach.
+            let front = if pad >= 5. { FORECOURT } else { pad };
+            return x.abs() <= self.w() / 2. + pad
+                && z <= self.d() / 2. + pad
+                && z >= -self.d() / 2. - front;
+        }
         let (x, z) = self.local(p);
         x.abs() <= 12. + pad && z.abs() <= 9. + pad
     }
@@ -33,16 +57,31 @@ struct Sector {
 struct Region(Vec<Sector>);
 // Separating axes of both plots, including a setback for eaves and the
 // foundation transition. Close row houses are possible on parallel streets.
+// Plot centre and half extents. A landmark's extra land is in front, not
+// a scaled-up residential setback cutting through adjacent streets.
+fn plot(h: House) -> (Pos, f32, f32) {
+    if h.landmark().is_some() {
+        let shift = (FORECOURT - MARGIN) / 2.;
+        (
+            h.point(0., h.c.y, -shift),
+            h.w() / 2. + MARGIN,
+            h.d() / 2. + MARGIN + shift,
+        )
+    } else {
+        (h.c, 16. * h.sx, 13. * h.sz)
+    }
+}
 fn overlaps(a: House, b: House) -> bool {
+    let (pa, aw, ad) = plot(a);
+    let (pb, bw, bd) = plot(b);
     [a.yaw, b.yaw].into_iter().all(|angle| {
-        let span = |h: House| {
+        let span = |h: House, w: f32, d: f32| {
             let (s, c) = (angle - h.yaw).sin_cos();
-            let (w, d) = (16. * h.sx, 13. * h.sz);
             (c.abs() * w + s.abs() * d, c.abs() * d + s.abs() * w)
         };
-        let (u, v) = span(a);
-        let (w, d) = span(b);
-        let delta = Pos::new(a.c.x - b.c.x, 0., a.c.z - b.c.z).unrotated(angle, 0., 0.);
+        let (u, v) = span(a, aw, ad);
+        let (w, d) = span(b, bw, bd);
+        let delta = Pos::new(pa.x - pb.x, 0., pa.z - pb.z).unrotated(angle, 0., 0.);
         delta.x.abs() < u + w - 0.001 && delta.z.abs() < v + d - 0.001
     })
 }
@@ -71,16 +110,28 @@ impl Region {
         let Some(n) = index(cell(p.x), cell(p.z)) else {
             return;
         };
-        if self.0[n].overlap.iter().any(|other| overlaps(*other, h)) {
+        // Search and register the same rotated envelope. A compound can
+        // intersect another plot without either containing the other's centre.
+        let (centre, w, d) = plot(h);
+        let (s, c) = h.yaw.sin_cos();
+        // Include the tree clearance (17 × 14 in legacy half-extents)
+        // even at the corners of a diagonally oriented lot.
+        let w = w + h.sx;
+        let d = d + h.sz;
+        let dx = c.abs() * w + s.abs() * d;
+        let dz = s.abs() * w + c.abs() * d;
+        let cells = (cell(centre.x - dx)..=cell(centre.x + dx)).flat_map(|i| {
+            (cell(centre.z - dz)..=cell(centre.z + dz)).filter_map(move |j| index(i, j))
+        });
+        if cells
+            .clone()
+            .any(|k| self.0[k].overlap.iter().any(|other| overlaps(*other, h)))
+        {
             return;
         }
         self.0[n].lots.push(h);
-        for i in cell(p.x - 84.)..=cell(p.x + 84.) {
-            for j in cell(p.z - 84.)..=cell(p.z + 84.) {
-                if let Some(k) = index(i, j) {
-                    self.0[k].overlap.push(h);
-                }
-            }
+        for k in cells {
+            self.0[k].overlap.push(h);
         }
     }
     fn compile() -> Self {
@@ -120,6 +171,18 @@ impl Region {
                 sz: 1.,
                 seed: 0xa119_3471u32.wrapping_mul(id as u32 + 1),
                 floors: [3, 4, 5, 2][id],
+            });
+        }
+        // Historic addresses have priority. Only use the bare survey here:
+        // height(), sites() and street furniture all depend on this index.
+        for (id, (x, z, yaw, w, d, floors)) in SITES.into_iter().enumerate() {
+            r.add(House {
+                c: Pos::new(x, terrain::grade(x, z), z),
+                yaw,
+                sx: w / 24.,
+                sz: d / 18.,
+                floors,
+                seed: 0xfff0_0000 + id as u32,
             });
         }
         // Return for narrow infill sites between the larger anchor lots.
@@ -232,10 +295,35 @@ impl Region {
                             let q = h.at(u, y, v);
                             (terrain::grade(q.x, q.z) - y).abs() < 3.8
                         });
-                        if sound {
+                        if sound && h.landmark().is_none() {
                             r.add(h);
                         }
                     }
+                }
+            }
+        }
+        // Shrink only after fitting all plots. Otherwise a newly available
+        // gap can displace a whole sequence of established addresses.
+        for sector in &mut r.0 {
+            for h in sector.lots.iter_mut().chain(&mut sector.overlap) {
+                if !h.modern() || h.landmark().is_some() {
+                    continue;
+                }
+                // Keep the surveyed centre and key. Vary the depth of
+                // the garden and the width of the side passage.
+                if h.floors == 2
+                    && matches!(
+                        neighborhood(h.c),
+                        "Garden Belt" | "Countryside" | "Hill Country"
+                    )
+                    && (h.seed >> 4).is_multiple_of(3)
+                {
+                    h.floors = 1;
+                    h.sx = 0.65 + 0.04 * ((h.seed >> 8) % 7) as f32;
+                    h.sz = 0.72 + 0.05 * ((h.seed >> 16) % 5) as f32;
+                } else if h.sx < 1.1 && h.sz <= 1.1 {
+                    h.sx -= 0.04 * ((h.seed >> 8) % 4) as f32;
+                    h.sz -= 0.05 * ((h.seed >> 16) % 4) as f32;
                 }
             }
         }
@@ -255,11 +343,80 @@ pub(super) fn close(x: f32, z: f32) -> &'static [House] {
 }
 pub(super) fn foundation(x: f32, z: f32, natural: f32) -> f32 {
     for &h in close(x, z) {
-        let (u, v) = h.local(Pos::new(x, natural, z));
-        let t = ((u.abs() - 12.6) / 3.4).max((v.abs() - 10.4) / 2.6).max(0.);
+        let p = Pos::new(x, natural, z);
+        let t = if h.landmark().is_some() {
+            let (u, v) = h.metric(p);
+            // Level thresholds and side walks, then ease back into the
+            // original hill. Never grade the carriageway or its shoulders.
+            let edge = (u.abs() - h.w() / 2.).max(v.abs() - h.d() / 2.);
+            if edge <= 1. {
+                return h.c.y;
+            }
+            if edge >= MARGIN {
+                continue;
+            }
+            ((edge - 1.) / (MARGIN - 1.)).max((8. - road_distance(x, z)) / 2.)
+        } else {
+            let (u, v) = h.local(p);
+            ((u.abs() - 12.6) / 3.4).max((v.abs() - 10.4) / 2.6).max(0.)
+        };
         if t < 1. {
             return h.c.y + (natural - h.c.y) * (t * t * (3. - 2. * t));
         }
     }
     natural
+}
+
+#[test]
+fn surveyed_compounds_reach_the_street() {
+    let sites = sites();
+    assert_eq!(sites.len(), SITES.len());
+    for (id, &h) in sites.iter().enumerate() {
+        assert_eq!(h.seed, 0xfff0_0000 + id as u32);
+        assert_eq!(
+            neighborhood(h.c),
+            [
+                "Exchange",
+                "Docklands",
+                "Old Town",
+                "Chinatown",
+                "University",
+                "Hill Country"
+            ][id]
+        );
+        // One metre grid across the whole plot, not just the centre sector.
+        let (w, d) = (h.w().round() as i32, h.d().round() as i32);
+        for i in 0..=w {
+            for j in 0..=d {
+                let p = h.point(i as f32 - h.w() / 2., h.c.y, j as f32 - h.d() / 2.);
+                assert_eq!(nearby(p).map(|lot| lot.seed), Some(h.seed));
+                assert_eq!(height(p.x, p.z), h.c.y);
+                assert!(
+                    !terrain::park(p.x, p.z) && road_distance(p.x, p.z) > 9.,
+                    "{p:?}"
+                );
+                assert!((terrain::grade(p.x, p.z) - h.c.y).abs() < 4.1);
+            }
+        }
+        // Walk from the actual carriageway, including the offset hotel door.
+        let front = -h.d() / 2.;
+        let door = h.point(h.layout().entry, h.c.y, front);
+        let mut p = h.point(h.layout().entry, h.c.y, front - 22.);
+        assert!(road_distance(p.x, p.z) < 5., "{p:?}");
+        p.y = height(p.x, p.z);
+        assert_eq!(p.y, terrain::grade(p.x, p.z));
+        for t in 0..220 {
+            let n = (220 - t) as f32;
+            let q = walk(p, (door.x - p.x) / n, (door.z - p.z) / n, t);
+            assert!((q.y - p.y).abs() < 0.02, "{p:?} -> {q:?}");
+            p = q;
+        }
+        assert!(
+            p.dist(door) < 0.01 && (p.y - door.y).abs() < 0.01,
+            "{p:?} {door:?}"
+        );
+    }
+    let hotel = sites[5];
+    let rim = hotel.point(0., hotel.c.y, 110.);
+    assert!(hotel.c.y - height(rim.x, rim.z) > 100.);
 }
