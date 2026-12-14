@@ -72,7 +72,7 @@ fn ridge_to_north_to_coast_on_foot() {
     walk_to(&mut g, -474., 32.);
     board(&mut g, Line::North, "South");
     let id = g.players[0].train.unwrap();
-    for _ in 0..300 {
+    for _ in 0..360 {
         g.tick += 1;
         assert!(ride(
             &mut g,
@@ -100,7 +100,7 @@ fn ridge_to_north_to_coast_on_foot() {
 
 #[test]
 fn each_new_berth_has_a_train_platform_and_return_service() {
-    assert_eq!(TRAIN_COUNT, 33);
+    assert_eq!(TRAIN_COUNT, 66);
     for line in [Line::North, Line::Coast] {
         let mut g = Game {
             players: vec![Player::default()],

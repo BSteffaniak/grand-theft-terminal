@@ -1,0 +1,26 @@
+// Port Meridian survey, metres. Each row: centre X,Z; radii X,Z;
+// lean (eastward drift per metre north); signed relief.
+// Contributions taper to zero at the ellipse boundary.
+[
+    // Quay, west cut and the lower bowl above Switchback.
+    (-630., 280., 600., 480., -0.22, -1.8),
+    (115., 455., 440., 470., 0.32, 12.),
+    (298., 430., 250., 405., -0.12, -4.),
+    // The ridge crosses the road obliquely. A saddle divides its two heads.
+    (641., 690., 770., 805., 0.14, 18.),
+    (957., 1020., 510., 560., -0.3, 7.),
+    (523., 863., 420., 260., 0.35, -6.),
+    // Reservoir rim, drainage fan, western floodplain and northern bluff.
+    (2250., 1910., 2140., 1760., 0.36, 76.),
+    (2410., 2060., 1040., 923., 0.18, -28.),
+    (3880., 2830., 1440., 2100., -0.17, 48.),
+    (-2380., 1970., 3080., 2020., -0.4, -14.),
+    (-3350., 3240., 1900., 1630., 0.45, 44.),
+    // South Circuit basin and the coastal headlands.
+    (1500., -1920., 2620., 2130., -0.32, 42.),
+    (1870., -1450., 1160., 790., 0.21, -18.),
+    (-1250., -1830., 1520., 2240., 0.42, 29.),
+    (-3030., -2630., 1630., 1650., -0.3, -16.),
+    (-4090., -1510., 1330., 1730., -0.32, 24.),
+    (4000., -2750., 1980., 2330., 0.37, 62.),
+]

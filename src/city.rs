@@ -1,5 +1,6 @@
 //! Street simulation. Car indices are save/seat handles; never compact the fleet.
 mod commute;
+mod drive;
 use crate::{
     env,
     model::{Block, Car, Game, Input, Pos},
@@ -28,6 +29,7 @@ pub fn cars() -> Vec<Car> {
             speed: if traffic { 7. } else { 0. },
             traffic,
             color: PAINT[fleet.len() * 3 % 8],
+            ..Default::default()
         })
     };
     for n in [16., 32., 48., 64.] {
@@ -57,6 +59,9 @@ pub fn cars() -> Vec<Car> {
         let z = (i % 16 * 6 - 45) as f32 * 80.;
         put(x + 6., z + 34., 0., false);
     }
+    for (i, c) in fleet.iter_mut().enumerate() {
+        drive::settle(c, i);
+    }
     fleet
 }
 
@@ -77,84 +82,6 @@ fn light(t: u64, x: f32, z: f32, along_z: bool) -> Light {
 fn approach(v: f32, target: f32, step: f32) -> f32 {
     v + (target - v).clamp(-step, step)
 }
-fn drive(c: &mut Car, input: Input, grip: f32) {
-    let gas = input.forward.clamp(-1., 1.);
-    let target = if gas < 0. {
-        8. * gas
-    } else {
-        gas * if input.run { 36. } else { 26. }
-    };
-    let accel = if gas == 0. {
-        4.
-    } else if gas * c.speed < 0. {
-        20.
-    } else {
-        10.
-    };
-    c.speed = approach(c.speed, target, accel * grip * DT);
-    let turn = (input.turn + input.strafe).clamp(-1., 1.);
-    c.yaw = (c.yaw + turn * (c.speed / 5.).clamp(-1., 1.) * 1.95 * grip * DT).rem_euclid(TAU);
-    let (s, k) = c.yaw.sin_cos();
-    c.pos = ground(c.pos.x + s * c.speed * DT, c.pos.z + k * c.speed * DT);
-}
-
-// Right turns around each block; derive the next corner from the pose alone.
-fn autopilot(c: &mut Car, t: u64, grip: f32) {
-    let (s, k) = c.yaw.sin_cos();
-    let (s, k) = (s.round(), k.round());
-    let d = (-(s * c.pos.x + k * c.pos.z)).rem_euclid(80.);
-    let (x, z) = (grid(c.pos.x + s * d), grid(c.pos.z + k * d));
-    let mut target: f32 = if d < 13. { 6. } else { 12. };
-    let stop = d >= 9. && light(t, x, z, k != 0.) != Light::Green;
-    if stop {
-        target = target.min(((d - 9.) * 14. * grip).sqrt());
-    }
-    c.speed = approach(
-        c.speed,
-        target,
-        DT * grip * if c.speed > target { 9. } else { 4. },
-    );
-    if stop {
-        c.speed = c.speed.min((d - 9.) / DT);
-    }
-    let step = c.speed * DT;
-    if d <= 2. + step {
-        c.yaw = (c.yaw + FRAC_PI_2).rem_euclid(TAU);
-        let extra = 2. + step - d;
-        c.pos = ground(x - s * 2. + k * (2. + extra), z - k * 2. - s * (2. + extra));
-    } else {
-        c.pos = ground(c.pos.x + s * step, c.pos.z + k * step);
-    }
-}
-
-// Test both vehicles' local axes (oriented rectangles, half extents 0.95 x 2.1).
-fn overlaps(a: &Car, b: &Car) -> bool {
-    let dx = b.pos.x - a.pos.x;
-    let dz = b.pos.z - a.pos.z;
-    if dx * dx + dz * dz > 22. {
-        return false;
-    }
-    let (s, k) = (a.yaw - b.yaw).sin_cos();
-    [a, b].iter().all(|car| {
-        let (u, v) = car.yaw.sin_cos();
-        (dx * v - dz * u).abs() < 0.95 * (1. + k.abs()) + 2.1 * s.abs()
-            && (dx * u + dz * v).abs() < 2.1 * (1. + k.abs()) + 0.95 * s.abs()
-    })
-}
-fn on_street(c: &Car) -> bool {
-    let (s, k) = c.yaw.sin_cos();
-    [-2.1, 2.1].into_iter().all(|a| {
-        [-0.95, 0.95].into_iter().all(|b| {
-            let x = c.pos.x + a * s + b * k;
-            let z = c.pos.z + a * k - b * s;
-            x.abs() <= 4960.
-                && z.abs() <= 3920.
-                && !crate::transit::trench(x, z)
-                && (x - grid(x)).abs().min((z - grid(z)).abs()) < 8.85
-        })
-    })
-}
-
 // Only low trains block roads. On the Ridge the elevated segments are
 // driveable underneath. North runs along Z, Ridge and Coast along X.
 fn rail_conflict(c: &Car, trains: &[Pos]) -> bool {
@@ -166,7 +93,7 @@ fn rail_conflict(c: &Car, trains: &[Pos]) -> bool {
     let w = 2.1 * s.abs() + 0.95 * k.abs();
     let d = 2.1 * k.abs() + 0.95 * s.abs();
     trains.iter().enumerate().any(|(id, r)| {
-        let (rx, rz) = if (20..25).contains(&id) {
+        let (rx, rz) = if (20..25).contains(&(id % (crate::transit::TRAIN_COUNT / 2))) {
             (1.85, 9.2)
         } else {
             (9.2, 1.85)
@@ -183,69 +110,7 @@ pub fn tick(g: &mut Game, inputs: &[Input]) {
     // Sample train bounds once, outside the per-car loop.
     let trains: [Pos; crate::transit::TRAIN_COUNT] =
         std::array::from_fn(|id| crate::transit::train_pos(g.tick, id));
-    // Stable index order also breaks ties when two cars want the same space.
-    for i in 0..g.cars.len() {
-        let driver = g.players.iter().position(|p| p.car == Some(i));
-        let mut next = g.cars[i].clone();
-        if driver.is_none() && !next.traffic {
-            g.cars[i].speed = 0.;
-            continue;
-        }
-        let grip = 1. - 0.34 * env::wet(g.tick, next.pos.x, next.pos.z);
-        if let Some(id) = driver {
-            next.traffic = false;
-            drive(&mut next, inputs.get(id).copied().unwrap_or_default(), grip);
-        } else {
-            autopilot(&mut next, g.tick, grip);
-        }
-        if !on_street(&next)
-            || rail_conflict(&next, &trains)
-            || g.cars
-                .iter()
-                .enumerate()
-                .any(|(j, b)| i != j && overlaps(&next, b))
-        {
-            next.pos = g.cars[i].pos;
-            next.yaw = g.cars[i].yaw;
-            next.speed = 0.;
-        }
-        if let Some(p) = driver {
-            g.players[p].pos = next.pos;
-            g.players[p].yaw = next.yaw;
-        }
-        g.cars[i] = next;
-    }
-}
-
-fn vehicle(out: &mut Vec<Block>, c: &Car, near: bool) {
-    let (s, k) = c.yaw.sin_cos();
-    let mut part = |x: f32, y: f32, z: f32, w, h, d, color| {
-        let mut b = Block::new(
-            Pos::new(
-                c.pos.x + k * x + s * z,
-                c.pos.y + y,
-                c.pos.z - s * x + k * z,
-            ),
-            w,
-            h,
-            d,
-            color,
-        );
-        b.yaw = c.yaw;
-        out.push(b);
-    };
-    part(0., 0.64, 0., 1.86, 0.72, 4.1, c.color);
-    part(0., 1.23, -0.17, 1.58, 0.53, 2.3, 0x264156);
-    if near {
-        part(0., 1.52, -0.17, 1.59, 0.11, 2.32, c.color);
-        for side in [-1., 1.] {
-            part(side * 0.63, 0.74, 2.06, 0.43, 0.19, 0.05, 0xfff1b2);
-            part(side * 0.63, 0.74, -2.06, 0.45, 0.2, 0.05, 0xff3727);
-            for axle in [-1.31, 1.31] {
-                part(side * 0.86, 0.34, axle, 0.25, 0.65, 0.69, 0x20202a);
-            }
-        }
-    }
+    drive::step(g, inputs, &trains);
 }
 
 fn signals(out: &mut Vec<Block>, t: u64, x: f32, z: f32) {
@@ -457,10 +322,10 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     };
     let eye = player.pos;
     commute::blocks(g, eye, out);
-    for c in &g.cars {
+    for (id, c) in g.cars.iter().enumerate() {
         let d = eye.dist(c.pos);
         if d < 155. {
-            vehicle(out, c, d < 65.);
+            drive::vehicle(out, c, id, d < 65.);
         }
     }
     let cx = (eye.x / 80.).floor() as i32;
@@ -518,7 +383,7 @@ mod tests {
         );
     }
     #[test]
-    fn seat_follows_turn_and_stops_for_parked_car() {
+    fn seat_follows_turn_and_transfers_momentum_to_parked_car() {
         let mut g = Game {
             cars: vec![
                 Car {
@@ -543,8 +408,8 @@ mod tests {
         for _ in 0..75 {
             tick(&mut g, &[gas]);
         }
-        assert!((25.0..25.81).contains(&g.cars[0].pos.z));
-        assert!(!overlaps(&g.cars[0], &g.cars[1]));
+        assert!(g.cars[1].pos.z > 30.);
+        assert!(g.cars[1].pos.z - g.cars[0].pos.z > 4.4);
         gas.forward = -1.;
         gas.turn = 1.;
         for _ in 0..15 {
@@ -553,23 +418,6 @@ mod tests {
         assert_ne!(g.players[0].yaw, 0.);
         assert_eq!(g.players[0].pos, g.cars[0].pos);
         assert_eq!(g.players[0].yaw, g.cars[0].yaw);
-    }
-    #[test]
-    fn red_holds_then_releases() {
-        let mut c = Car {
-            pos: ground(2., -9.),
-            traffic: true,
-            ..Default::default()
-        };
-        for t in 300..600 {
-            autopilot(&mut c, t, 1.);
-            assert_eq!(c.pos.z, -9.);
-        }
-        for t in 600..690 {
-            autopilot(&mut c, t, 1.);
-        }
-        assert!(c.pos.x > 2.);
-        assert_eq!(c.yaw, FRAC_PI_2);
     }
     #[test]
     fn trains_block_grade_crossings_but_not_overpasses() {

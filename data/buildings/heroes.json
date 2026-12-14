@@ -1,0 +1,14 @@
+[
+ {"id":"Alley","x":104,"z":27,"rise":5.0,"span":10,"use":"Split-level flats / staggered landings above the alley"},
+ {"id":"FirstRise","x":24,"z":27,"rise":4.2,"span":7,"use":"Bakery and opening apartment / flared corner oven and loading court"},
+ {"id":"Gallery","x":-56,"z":27,"rise":4.5,"span":5,"use":"Tenement / paired wings with a gallery across the rear"},
+ {"id":"Gardens","x":184,"z":27,"rise":3.8,"span":6,"use":"Terrace houses / linked garden boxes below four ridges"},
+ {"id":"Hall","x":-456,"z":27,"rise":8.2,"span":6,"use":"Train hall / arched ribs and daylight clerestory"},
+ {"id":"Ice","x":-376,"z":27,"rise":3.7,"span":8,"use":"Canal cold store / northlight sawtooth sheds"},
+ {"id":"Silo","x":-536,"z":27,"rise":6.5,"span":5,"use":"Grain conversion / round core with winding fins"},
+ {"id":"Customs","x":-296,"z":27,"rise":7.2,"span":10,"use":"Customs offices / tapering prow facing the street"},
+ {"id":"Market","x":504,"z":27,"rise":3.6,"span":8,"use":"Observatory / setback loggias under the rooftop market"},
+ {"id":"Hotel","x":424,"z":27,"rise":9.5,"span":7,"use":"Fork hotel / blade tower with an asymmetric peak"},
+ {"id":"School","x":584,"z":27,"rise":4.2,"span":6,"use":"School / two galleries around an open playing terrace"},
+ {"id":"Spiral","x":664,"z":27,"rise":6.4,"span":9,"use":"Parking and lookout / raking decks around the corner"}
+]

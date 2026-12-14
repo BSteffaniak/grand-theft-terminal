@@ -6,6 +6,8 @@ mod jobs;
 #[cfg(test)]
 mod journey;
 mod model;
+#[cfg(feature = "native")]
+mod native;
 mod net;
 mod places;
 #[cfg(feature = "client")]
@@ -52,6 +54,12 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         .map(|i| {
             let mut cmd = inputs.get(i).copied().unwrap_or_default();
             cmd.turn = clean(cmd.turn);
+            cmd.look_yaw = if cmd.look_yaw.is_finite() {
+                cmd.look_yaw
+                    .clamp(-std::f32::consts::PI, std::f32::consts::PI)
+            } else {
+                0.
+            };
             cmd.forward = clean(cmd.forward);
             cmd.strafe = clean(cmd.strafe);
             cmd
@@ -61,7 +69,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
     for (i, cmd) in controls.iter().copied().enumerate() {
         let p = &mut g.players[i];
         if p.car.is_none() {
-            p.yaw = (p.yaw + cmd.turn * 0.076).rem_euclid(std::f32::consts::TAU);
+            p.yaw = (p.yaw + cmd.turn * 0.076 + cmd.look_yaw).rem_euclid(std::f32::consts::TAU);
         }
         let mut action = cmd.action;
         if p.car.is_none() {
@@ -305,6 +313,14 @@ fn main() -> io::Result<()> {
                         dir,
                     }
                 };
+                if args.iter().any(|a| a == "--native") {
+                    #[cfg(feature = "native")]
+                    return native::run(session);
+                    #[cfg(not(feature = "native"))]
+                    return Err(io::Error::other(
+                        "rebuild with --features native for BTerm pointer lock",
+                    ));
+                }
                 client::run(session)
             }
             #[cfg(not(feature = "client"))]
@@ -346,7 +362,7 @@ fn main() -> io::Result<()> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
             );
             Ok(())
         }
@@ -407,6 +423,27 @@ mod tests {
             advance(&mut g, &[]);
         }
         assert_eq!(g.players[0].cash, paid);
+    }
+    #[test]
+    fn mouse_delta_is_per_seat_and_not_a_held_turn() {
+        let mut g = fresh(2);
+        let before = g.players[1].yaw;
+        advance(
+            &mut g,
+            &[Input {
+                look_yaw: 0.43,
+                ..Default::default()
+            }],
+        );
+        advance(
+            &mut g,
+            &[Input {
+                look_yaw: f32::NAN,
+                ..Default::default()
+            }],
+        );
+        assert!((g.players[0].yaw - before - 0.43).abs() < 1e-5);
+        assert_eq!(g.players[1].yaw, before);
     }
     #[test]
     fn invalid_axes_are_idle() {

@@ -6,6 +6,10 @@ pub struct Input {
     pub strafe: f32,
     pub run: bool,
     pub action: char,
+    #[serde(default)]
+    pub look_yaw: f32,
+    #[serde(default)]
+    pub handbrake: bool,
 }
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pos {
@@ -16,6 +20,27 @@ pub struct Pos {
 impl Pos {
     pub fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
+    }
+    /// Body-local right/up/forward to world. Roll raises the right side, pitch raises the nose.
+    pub fn rotated(self, yaw: f32, pitch: f32, roll: f32) -> Self {
+        let (s, c) = roll.sin_cos();
+        let x = c * self.x - s * self.y;
+        let y = s * self.x + c * self.y;
+        let (s, c) = pitch.sin_cos();
+        let z = c * self.z - s * y;
+        let y = s * self.z + c * y;
+        let (s, c) = yaw.sin_cos();
+        Self::new(c * x + s * z, y, c * z - s * x)
+    }
+    pub fn unrotated(self, yaw: f32, pitch: f32, roll: f32) -> Self {
+        let (s, c) = yaw.sin_cos();
+        let x = c * self.x - s * self.z;
+        let z = s * self.x + c * self.z;
+        let (s, c) = pitch.sin_cos();
+        let y = c * self.y - s * z;
+        let z = s * self.y + c * z;
+        let (s, c) = roll.sin_cos();
+        Self::new(c * x + s * y, c * y - s * x, z)
     }
     pub fn dist(self, b: Self) -> f32 {
         (self.x - b.x).hypot(self.z - b.z)
@@ -48,7 +73,16 @@ impl Player {
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Car {
+    pub pitch: f32,
+    pub roll: f32,
+    pub lateral: f32,
+    pub yaw_rate: f32,
+    pub steer: f32,
+    pub vertical: f32,
+    pub spin: f32,
+    pub suspension: [f32; 4],
     pub pos: Pos,
     pub yaw: f32,
     pub speed: f32,
@@ -63,20 +97,63 @@ pub struct Game {
     pub pvp: bool,
     pub changes: std::collections::BTreeMap<String, i32>,
 }
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+}
+#[cfg(feature = "client")]
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
+    pub pitch: f32,
+    pub roll: f32,
+    pub wheel: bool,
     pub pos: Pos,
     pub size: Pos,
     pub color: u32,
     pub yaw: f32,
 }
 impl Block {
+    pub fn part(
+        origin: Pos,
+        local: Pos,
+        size: Pos,
+        color: u32,
+        yaw: f32,
+        pitch: f32,
+        roll: f32,
+    ) -> Self {
+        let d = local.rotated(yaw, pitch, roll);
+        Self {
+            pos: Pos::new(origin.x + d.x, origin.y + d.y, origin.z + d.z),
+            size,
+            color,
+            yaw,
+            pitch,
+            roll,
+            wheel: false,
+        }
+    }
     pub fn new(pos: Pos, x: f32, y: f32, z: f32, color: u32) -> Self {
         Self {
             pos,
             size: Pos::new(x, y, z),
             color,
             yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+            wheel: false,
         }
     }
 }

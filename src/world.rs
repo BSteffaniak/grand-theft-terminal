@@ -52,28 +52,10 @@ pub fn district(p: Pos) -> &'static str {
     DISTRICTS[zone(p.x, p.z)]
 }
 
-// Terrace breaks fall within the street easement. Linear ramps meet
-// identical level pads on both sides, including the entire railway strip.
-pub fn height(x: f32, z: f32) -> f32 {
-    fn terrace(a: f32) -> f32 {
-        let n = (a / 80.).round();
-        (n + ((a - n * 80.) / 20. + 0.5).clamp(0., 1.) - 1.).max(0.)
-    }
-    if z.abs() <= 70. {
-        return 0.;
-    }
-    let t = terrace(z.abs());
-    // A second ridge to the east and a low western basin. Evaluate on
-    // terrace coordinates so a parcel never straddles a change of grade.
-    let u = terrace(x.abs());
-    let ridge = (u * 0.11).sin() * 12.
-        + if x > 0. {
-            (u * 1.4).min(22.)
-        } else {
-            -(u * 0.65).min(11.)
-        };
-    (t * 0.105).sin() * 23. + ridge * (t / 20.).min(1.)
-}
+mod terrain;
+#[cfg(feature = "client")]
+pub use terrain::lantern_route;
+pub use terrain::{drive_height, height, road_distance, solid, surface};
 
 #[derive(Clone, Copy, Debug)]
 struct House {
@@ -85,44 +67,53 @@ fn cell(a: f32) -> i32 {
     (a / 80.).floor() as i32
 }
 fn houses(i: i32, j: i32, mut visit: impl FnMut(House)) {
-    if !(-62..62).contains(&i) || !(-50..50).contains(&j) {
-        return;
-    }
     for k in 0..4 {
-        let x = i as f32 * 80. + if k & 1 == 0 { 24. } else { 56. };
-        let z = j as f32 * 80. + if k < 2 { 27. } else { 53. };
-        let d = zone(x, z);
-        let mut seed = ((i + 62) * 400 + (j + 50) * 4 + k) as u32;
-        seed = seed.wrapping_mul(0x9e3779b9);
-        seed ^= seed >> 16;
-        if k != 0 && (seed.is_multiple_of(6) || ((d == 5 || d == 6) && !seed.is_multiple_of(3))) {
-            continue;
+        if let Some(h) = house(i, j, k) {
+            visit(h);
         }
-        let floors = if (i, j, k) == (0, 0, 0) {
-            6
-        } else {
-            match d {
-                4 | 8 => 7 + (seed % 9) as i32,
-                3 => 4 + (seed % 5) as i32,
-                0 | 1 | 5 | 6 => 2 + (seed % 3) as i32,
-                _ => 3 + (seed % 5) as i32,
-            }
-        };
-        visit(House {
-            c: Pos::new(x, height(x, z), z),
-            floors,
-            seed,
-        });
     }
 }
-fn nearby(p: Pos) -> Option<House> {
-    let mut found = None;
-    houses(cell(p.x), cell(p.z), |h| {
-        if (p.x - h.c.x).abs() < 13. && (p.z - h.c.z).abs() < 10. {
-            found = Some(h)
+fn house(i: i32, j: i32, k: i32) -> Option<House> {
+    if !(-62..62).contains(&i) || !(-50..50).contains(&j) {
+        return None;
+    }
+    let x = i as f32 * 80. + if k & 1 == 0 { 24. } else { 56. };
+    let z = j as f32 * 80. + if k < 2 { 27. } else { 53. };
+    let d = zone(x, z);
+    let mut seed = ((i + 62) * 400 + (j + 50) * 4 + k) as u32;
+    seed = seed.wrapping_mul(0x9e3779b9);
+    seed ^= seed >> 16;
+    if k != 0 && (seed.is_multiple_of(6) || ((d == 5 || d == 6) && !seed.is_multiple_of(3))) {
+        return None;
+    }
+    // Reserve the full foundation blend plus the road and shoulders.
+    if terrain::lantern(x, z) < 30. {
+        return None;
+    }
+    let floors = if (i, j, k) == (0, 0, 0) {
+        6
+    } else {
+        match d {
+            4 | 8 => 7 + (seed % 9) as i32,
+            3 => 4 + (seed % 5) as i32,
+            0 | 1 | 5 | 6 => 2 + (seed % 3) as i32,
+            _ => 3 + (seed % 5) as i32,
         }
-    });
-    found
+    };
+    Some(House {
+        c: Pos::new(x, terrain::grade(x, z), z),
+        floors,
+        seed,
+    })
+}
+fn nearby(p: Pos) -> Option<House> {
+    let (i, j) = (cell(p.x), cell(p.z));
+    let (x, z) = (p.x - i as f32 * 80., p.z - j as f32 * 80.);
+    if !(11.0..69.).contains(&x) || !(17.0..63.).contains(&z) {
+        return None;
+    }
+    let k = i32::from(x >= 40.) + 2 * i32::from(z >= 40.);
+    house(i, j, k).filter(|h| (p.x - h.c.x).abs() < 13. && (p.z - h.c.z).abs() < 10.)
 }
 pub fn spawn() -> Pos {
     Pos::new(24., 5. * STOREY, 33.)
@@ -232,7 +223,7 @@ fn support(h: House, p: Pos, t: u64) -> Option<f32> {
     let f = h.floor(p.y);
     let y = h.y(f);
     if x.abs() > 12. + R + 0.1 || z.abs() > 9. + R + 0.1 {
-        return Some(h.c.y);
+        return Some(height(p.x, p.z));
     }
     if x.abs() > 12. - R - 0.1 || z.abs() > 9. - R - 0.1 {
         return (f == 0 && z < 0. && x.abs() < 1.5 - R).then_some(h.c.y);
@@ -280,11 +271,22 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
         (70., 32., 0.65, 0.65, 3., 0x835b3c),
         (70., 57., 1., 1., 1.3, 0x44756e),
     ] {
-        emit(Rect(x + u, z + v, w, d), y, c)
+        if terrain::lantern(x + u, z + v) > 10. {
+            emit(Rect(x + u, z + v, w, d), y, c)
+        }
     }
 }
 fn deck(x: f32) -> f32 {
-    height(0., 120.) + 5. * ((30. - x.abs()) / 20.).clamp(0., 1.)
+    // Two-metre vertical curves at each end of a short legacy ramp.
+    let d = (30. - x.abs()).clamp(0., 20.);
+    let rise = if d < 2. {
+        d * d / 4.
+    } else if d > 18. {
+        18. - (20. - d).powi(2) / 4.
+    } else {
+        d - 1.
+    };
+    height(0., 120.) + 5. * rise / 18.
 }
 fn contact(p: Pos, t: u64) -> Option<f32> {
     if crate::transit::trench(p.x, p.z) {
@@ -480,21 +482,21 @@ pub fn validate() -> Result<(), String> {
     if !inside(spawn()) {
         return Err("missing apartment".into());
     }
-    // Street centre lines and the four boundaries of each level pad.
-    // These sample the steepest part of the linear approaches and catch
-    // a discontinuity at either end, including the railway plateau.
+    // Sample a 1 m longitudinal chord every 8 m on both axes of the
+    // retained street network. This excludes the separate upper bridge.
+    terrain::verify_drive()?;
     for i in -62..=62 {
         for j in -50..=50 {
             let x = i as f32 * 80.;
             let z = j as f32 * 80.;
-            for a in [-10., 0., 10.] {
-                for b in [-10., 0., 10.] {
-                    let (u, v) = (x + a, z + b);
-                    if (height(u + 0.5, v) - height(u - 0.5, v)).abs() > 0.2
-                        || (height(u, v + 0.5) - height(u, v - 0.5)).abs() > 0.22
-                    {
-                        return Err(format!("excess road grade at {u},{v}"));
-                    }
+            for k in 0..10 {
+                let d = k as f32 * 8.;
+                let along_x = (height(x + d + 0.5, z) - height(x + d - 0.5, z)).abs();
+                let along_z = (height(x, z + d + 0.5) - height(x, z + d - 0.5)).abs();
+                if along_x.max(along_z) > 0.10 {
+                    return Err(format!(
+                        "excess street grade at {x},{z} +{d}: {along_x:.4}/{along_z:.4}"
+                    ));
                 }
             }
         }
@@ -507,7 +509,9 @@ pub fn validate() -> Result<(), String> {
                 good &= z.abs() >= 25.
                     && h.floors >= 2
                     && height(x - 12., z - 9.) == y
-                    && height(x + 12., z + 9.) == y;
+                    && height(x + 12., z + 9.) == y
+                    && height(x, z - 10.) == y
+                    && support(h, Pos::new(x, y, z - 9.), 0) == Some(y);
                 good &= roof(h.c) == Some(h.y(h.floors)) && !inside(Pos::new(x, h.y(h.floors), z));
                 for f in 0..h.floors {
                     let kind = h.seed.wrapping_add(f as u32);

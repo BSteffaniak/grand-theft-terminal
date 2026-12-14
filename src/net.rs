@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 
@@ -118,6 +118,10 @@ struct Hello {
 }
 
 fn receive<T: serde::de::DeserializeOwned>(stream: &mut impl Read, limit: usize) -> io::Result<T> {
+    serde_json::from_slice(&receive_bytes(stream, limit)?).map_err(|_| invalid())
+}
+
+fn receive_bytes(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let n = u32::from_be_bytes(header) as usize;
@@ -126,7 +130,7 @@ fn receive<T: serde::de::DeserializeOwned>(stream: &mut impl Read, limit: usize)
     }
     let mut body = vec![0; n];
     stream.read_exact(&mut body)?;
-    serde_json::from_slice(&body).map_err(|_| invalid())
+    Ok(body)
 }
 
 fn send(stream: &mut impl Write, body: &[u8], limit: usize) -> io::Result<()> {
@@ -138,12 +142,33 @@ fn send(stream: &mut impl Write, body: &[u8], limit: usize) -> io::Result<()> {
     stream.flush()
 }
 
+#[cfg(any(feature = "client", test))]
+fn wrap_yaw(delta: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let angle = delta % TAU;
+    if angle > PI {
+        angle - TAU
+    } else if angle < -PI {
+        angle + TAU
+    } else {
+        angle
+    }
+}
+
+fn sample_held(cmd: &mut Input) -> Input {
+    let sample = *cmd;
+    cmd.action = '\0';
+    cmd.look_yaw = 0.;
+    sample
+}
+
 fn validate(inputs: &[Input], count: usize) -> io::Result<()> {
     if inputs.len() != count
         || inputs.iter().any(|i| {
             ![i.forward, i.strafe, i.turn]
                 .iter()
                 .all(|v| (-1.0..=1.0).contains(v))
+                || !(-std::f32::consts::PI..=std::f32::consts::PI).contains(&i.look_yaw)
                 || !"\0efbkhjxl".contains(i.action)
         })
     {
@@ -239,12 +264,45 @@ struct Public {
     tick: u64,
     pvp: bool,
     poses: Vec<Pose>,
-    cars: Vec<Car>,
     world: BTreeMap<String, i32>,
 }
 struct Observation {
     public: Arc<Vec<u8>>,
     private: Vec<u8>,
+}
+// V3: car count, fixed-size car records, then the public JSON object.
+// Preserve every float exactly without repeating field names per car.
+const CAR_BYTES: usize = 16 * 4 + 4 + 1;
+fn write_car(out: &mut Vec<u8>, c: &Car) -> io::Result<()> {
+    let Car {
+        pos,
+        yaw,
+        speed,
+        pitch,
+        roll,
+        lateral,
+        yaw_rate,
+        steer,
+        vertical,
+        spin,
+        suspension,
+        color,
+        traffic,
+    } = *c;
+    for value in [
+        pos.x, pos.y, pos.z, yaw, speed, pitch, roll, lateral, yaw_rate, steer, vertical, spin,
+    ]
+    .into_iter()
+    .chain(suspension)
+    {
+        if !value.is_finite() {
+            return Err(invalid());
+        }
+        out.extend(value.to_be_bytes());
+    }
+    out.extend(color.to_be_bytes());
+    out.push(traffic.into());
+    Ok(())
 }
 fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
     let public = Public {
@@ -255,7 +313,6 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
             .iter()
             .map(|p| (p.pos, p.yaw, p.car, p.train))
             .collect(),
-        cars: game.cars.clone(),
         world: game
             .changes
             .iter()
@@ -267,7 +324,16 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
     };
-    encode(&public, SNAPSHOT).map(Arc::new)
+    if game.cars.len() > (SNAPSHOT - 4) / CAR_BYTES {
+        return Err(invalid());
+    }
+    let mut body = Vec::with_capacity(4 + CAR_BYTES * game.cars.len());
+    body.extend((game.cars.len() as u32).to_be_bytes());
+    for car in &game.cars {
+        write_car(&mut body, car)?;
+    }
+    body.extend(encode(&public, SNAPSHOT - body.len())?);
+    Ok(Arc::new(body))
 }
 fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result<Observation> {
     let mut players = Vec::new();
@@ -384,8 +450,7 @@ fn run(
             }
             if peer.last.elapsed() < STALE {
                 for (&seat, cmd) in peer.seats.iter().zip(&mut peer.held) {
-                    inputs[seat] = *cmd;
-                    cmd.action = '\0';
+                    inputs[seat] = sample_held(cmd);
                 }
             }
             true
@@ -445,18 +510,77 @@ mod client {
     };
 
     use crate::model::Player;
+    fn read_car(bytes: &[u8; CAR_BYTES]) -> io::Result<Car> {
+        let mut f = [0f32; 16];
+        for (value, chunk) in f.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *value = f32::from_be_bytes(*chunk);
+            if !value.is_finite() {
+                return Err(invalid());
+            }
+        }
+        let [
+            x,
+            y,
+            z,
+            yaw,
+            speed,
+            pitch,
+            roll,
+            lateral,
+            yaw_rate,
+            steer,
+            vertical,
+            spin,
+            a,
+            b,
+            c,
+            d,
+        ] = f;
+        let color = u32::from_be_bytes(bytes[64..68].try_into().unwrap());
+        let traffic = match bytes[68] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        Ok(Car {
+            pos: Pos::new(x, y, z),
+            yaw,
+            speed,
+            pitch,
+            roll,
+            lateral,
+            yaw_rate,
+            steer,
+            vertical,
+            spin,
+            suspension: [a, b, c, d],
+            color,
+            traffic,
+        })
+    }
     pub(super) fn read_frame(stream: &mut impl Read) -> io::Result<(Game, Vec<usize>)> {
-        let mut limited = stream.take((SNAPSHOT + 8) as u64);
-        let public: Public = receive(&mut limited, SNAPSHOT)?;
+        let body = receive_bytes(stream, SNAPSHOT)?;
+        let (count, rest) = body.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let size = (u32::from_be_bytes(*count) as usize)
+            .checked_mul(CAR_BYTES)
+            .ok_or_else(invalid)?;
+        let (records, json) = rest.split_at_checked(size).ok_or_else(invalid)?;
+        let public: Public = serde_json::from_slice(json).map_err(|_| invalid())?;
+        let cars = records
+            .as_chunks::<CAR_BYTES>()
+            .0
+            .iter()
+            .map(read_car)
+            .collect::<io::Result<Vec<_>>>()?;
         if public.poses.len() > MAX_CAP {
             return Err(invalid());
         }
         type Private = (Vec<(usize, Player)>, BTreeMap<String, i32>);
-        let (owners, changes): Private = receive(&mut limited, SNAPSHOT)?;
+        let (owners, changes): Private = receive(stream, SNAPSHOT - body.len())?;
         let mut game = Game {
             tick: public.tick,
             pvp: public.pvp,
-            cars: public.cars,
+            cars,
             changes: public.world,
             players: public
                 .poses
@@ -479,11 +603,70 @@ mod client {
         Ok((game, seats))
     }
 
+    // One stop-and-wait request can be in flight. Deltas received while
+    // it travels belong to the next request, not to its acknowledgement.
+    struct Mailbox {
+        held: Vec<Input>,
+        actions: Vec<VecDeque<(Instant, char)>>,
+        last: Instant,
+        in_flight: [f32; 2],
+        latest: Option<Game>,
+        disconnected: bool,
+    }
+    impl Mailbox {
+        fn new(count: usize) -> Self {
+            Self {
+                held: vec![Input::default(); count],
+                actions: vec![VecDeque::new(); count],
+                last: Instant::now(),
+                in_flight: [0.; 2],
+                latest: None,
+                disconnected: false,
+            }
+        }
+        fn submit(&mut self, inputs: &[Input]) {
+            self.last = Instant::now();
+            for ((held, q), cmd) in self.held.iter_mut().zip(&mut self.actions).zip(inputs) {
+                if cmd.action != '\0' && q.len() < 8 {
+                    q.push_back((self.last, cmd.action));
+                }
+                let look_yaw = wrap_yaw(held.look_yaw + cmd.look_yaw);
+                *held = Input {
+                    look_yaw,
+                    action: '\0',
+                    ..*cmd
+                };
+            }
+        }
+        fn take_batch(&mut self) -> Vec<Input> {
+            let stale = self.last.elapsed() > STALE;
+            let mut batch = Vec::with_capacity(self.held.len());
+            for (i, (held, q)) in self.held.iter_mut().zip(&mut self.actions).enumerate() {
+                let mut cmd = sample_held(held);
+                if stale {
+                    cmd = Input {
+                        look_yaw: cmd.look_yaw,
+                        ..Default::default()
+                    };
+                }
+                q.retain(|(at, _)| at.elapsed() < STALE);
+                cmd.action = q.pop_front().map_or('\0', |(_, key)| key);
+                self.in_flight[i] = cmd.look_yaw;
+                batch.push(cmd);
+            }
+            batch
+        }
+        fn acknowledge(&mut self, game: Game) {
+            self.latest = Some(game);
+            self.in_flight = [0.; 2];
+        }
+    }
     pub struct Remote {
         socket: TcpStream,
-        updates: SyncSender<(Instant, Vec<Input>)>,
-        latest: Arc<Mutex<Option<Game>>>,
-        count: usize,
+        mailbox: Arc<Mutex<Mailbox>>,
+        seats: Vec<usize>,
+        base: Game,
+        deferred: [f32; 2],
     }
     impl Drop for Remote {
         fn drop(&mut self) {
@@ -575,19 +758,22 @@ mod client {
             {
                 return Err(invalid());
             }
-            let (updates, rx) = mpsc::sync_channel(8);
-            let latest = Arc::new(Mutex::new(None));
-            let output = latest.clone();
+            let mailbox = Arc::new(Mutex::new(Mailbox::new(count)));
+            let output = mailbox.clone();
             let assigned = seats.clone();
             thread::Builder::new().spawn(move || {
-                let _ = exchange(&mut tls, rx, output, assigned);
+                let _ = exchange(&mut tls, &output, assigned);
+                if let Ok(mut state) = output.lock() {
+                    state.disconnected = true;
+                }
             })?;
             Ok((
                 Self {
                     socket,
-                    updates,
-                    latest,
-                    count,
+                    mailbox,
+                    seats: seats.clone(),
+                    base: game.clone(),
+                    deferred: [0.; 2],
                 },
                 game,
                 seats,
@@ -601,48 +787,105 @@ mod client {
                     input.action = '\0';
                 }
             }
-            validate(&inputs, self.count)?;
-            match self.updates.try_send((Instant::now(), inputs)) {
-                Ok(()) | Err(mpsc::TrySendError::Full(_)) => (),
-                Err(mpsc::TrySendError::Disconnected(_)) => return Err(closed()),
+            for input in &mut inputs {
+                input.look_yaw = wrap_yaw(input.look_yaw);
             }
-            Ok(self.latest.try_lock().ok().and_then(|mut slot| slot.take()))
+            validate(&inputs, self.seats.len())?;
+            for (cmd, delta) in inputs.iter_mut().zip(&mut self.deferred) {
+                *delta = wrap_yaw(*delta + cmd.look_yaw);
+                cmd.look_yaw = *delta;
+            }
+            let mut state = match self.mailbox.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                Err(_) => return Err(closed()),
+            };
+            if state.disconnected {
+                return Err(closed());
+            }
+            state.submit(&inputs);
+            self.deferred = [0.; 2];
+            let frame = state.latest.take();
+            let mut pending = state.in_flight;
+            for (angle, cmd) in pending.iter_mut().zip(&state.held) {
+                *angle = wrap_yaw(*angle + cmd.look_yaw);
+            }
+            drop(state);
+            if let Some(frame) = frame {
+                self.base = frame;
+            } else if inputs.iter().all(|i| i.look_yaw == 0.) {
+                return Ok(None);
+            }
+            // Predict only the local unacknowledged camera turn, never feed
+            // an already predicted pose back into the next frame.
+            let mut view = self.base.clone();
+            for (&seat, angle) in self.seats.iter().zip(pending) {
+                let p = &mut view.players[seat];
+                if p.car.is_none() && angle != 0. {
+                    p.yaw = (p.yaw + angle).rem_euclid(std::f32::consts::TAU);
+                }
+            }
+            Ok(Some(view))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn coalesced_yaw_is_consumed_once_and_brake_expires() {
+        let mut state = Mailbox::new(2);
+        for _ in 0..32 {
+            state.submit(&[
+                Input {
+                    look_yaw: 0.125,
+                    handbrake: true,
+                    ..Default::default()
+                },
+                Input {
+                    look_yaw: -0.125,
+                    ..Default::default()
+                },
+            ]);
+        }
+        let mut batch = state.take_batch();
+        assert!((batch[0].look_yaw - (4. - std::f32::consts::TAU)).abs() < 1e-5);
+        assert_eq!(batch[0].look_yaw, -batch[1].look_yaw);
+        assert!(batch[0].handbrake && !batch[1].handbrake);
+        assert_ne!(sample_held(&mut batch[0]).look_yaw, 0.);
+        let repeat = sample_held(&mut batch[0]);
+        assert_eq!(repeat.look_yaw, 0.);
+        assert!(repeat.handbrake);
+        state.acknowledge(Game::default());
+        let repeat = state.take_batch();
+        assert_eq!(repeat[0].look_yaw, 0.);
+        assert!(repeat[0].handbrake);
+        state.submit(&[
+            Input {
+                look_yaw: 0.7,
+                handbrake: true,
+                ..Default::default()
+            },
+            Input::default(),
+        ]);
+        state.last -= STALE;
+        state.acknowledge(Game::default());
+        let expired = state.take_batch();
+        assert_eq!(expired[0].look_yaw, 0.7);
+        assert!(!expired[0].handbrake);
     }
 
     fn exchange(
         tls: &mut StreamOwned<ClientConnection, TcpStream>,
-        updates: Receiver<(Instant, Vec<Input>)>,
-        latest: Arc<Mutex<Option<Game>>>,
+        mailbox: &Mutex<Mailbox>,
         seats: Vec<usize>,
     ) -> io::Result<()> {
-        let count = seats.len();
-        let mut held = vec![Input::default(); count];
-        let mut actions = vec![VecDeque::new(); count];
-        let mut last = Instant::now();
         loop {
-            for (at, inputs) in updates.try_iter().take(8) {
-                last = at;
-                for (q, cmd) in actions.iter_mut().zip(&inputs) {
-                    if cmd.action != '\0' && q.len() < 8 {
-                        q.push_back((at, cmd.action));
-                    }
-                }
-                held = inputs;
-            }
-            if last.elapsed() > STALE {
-                held.fill(Input::default());
-            }
-            for (q, cmd) in actions.iter_mut().zip(&mut held) {
-                q.retain(|(at, _)| at.elapsed() < STALE);
-                cmd.action = q.pop_front().map_or('\0', |(_, key)| key);
-            }
-            send(tls, &serde_json::to_vec(&held)?, COMMAND)?;
+            let batch = mailbox.lock().map_err(|_| closed())?.take_batch();
+            send(tls, &serde_json::to_vec(&batch)?, COMMAND)?;
             let (frame, ids) = read_frame(tls)?;
             if ids != seats {
                 return Err(invalid());
             }
-            *latest.lock().map_err(|_| closed())? = Some(frame);
+            mailbox.lock().map_err(|_| closed())?.acknowledge(frame);
         }
     }
 }
@@ -655,7 +898,59 @@ mod tests {
     };
 
     #[test]
+    fn car_wire_round_trip_and_bounds() -> io::Result<()> {
+        let mut game = crate::fresh(1);
+        game.cars = vec![
+            Car {
+                pos: Pos::new(1., 2., 3.),
+                yaw: -2.1,
+                speed: 10.,
+                pitch: 0.1,
+                roll: -0.1,
+                lateral: 1.5,
+                yaw_rate: 0.6,
+                steer: 0.4,
+                vertical: 0.2,
+                spin: 0.9,
+                suspension: [0., 1., 2., 3.],
+                color: 0xaabbcc,
+                traffic: true,
+            },
+            Car::default(),
+        ];
+        let frame = observation(&game, &[0], public_frame(&game)?)?;
+        let mut wire = vec![];
+        send(&mut wire, &frame.public, SNAPSHOT)?;
+        send(&mut wire, &frame.private, SNAPSHOT)?;
+        let (view, _) = client::read_frame(&mut &wire[..])?;
+        assert_eq!(
+            serde_json::to_vec(&view.cars)?,
+            serde_json::to_vec(&game.cars)?
+        );
+        for (offset, bad) in [(4, u32::MAX), (8, f32::NAN.to_bits())] {
+            let mut corrupt = wire.clone();
+            corrupt[offset..offset + 4].copy_from_slice(&bad.to_be_bytes());
+            assert!(client::read_frame(&mut &corrupt[..]).is_err());
+        }
+        game.cars[1].suspension[3] = f32::INFINITY;
+        assert!(public_frame(&game).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn protocol_bounds_and_seat_ownership() -> io::Result<()> {
+        for look_yaw in [f32::NAN, f32::INFINITY, 3.15, -3.15] {
+            assert!(
+                validate(
+                    &[Input {
+                        look_yaw,
+                        ..Default::default()
+                    }],
+                    1
+                )
+                .is_err()
+            );
+        }
         let large = ((COMMAND + 1) as u32).to_be_bytes();
         assert_eq!(
             receive::<Hello>(&mut &large[..], COMMAND)
@@ -829,7 +1124,7 @@ mod tests {
             assert_eq!(saved.players.len(), n);
             let sample = observation(&saved, &[0], public_frame(&saved)?)?;
             eprintln!(
-                "Final seat 0 snapshot: {} bytes public + {} bytes private (JSON); full save JSON {} bytes",
+                "Final seat 0 snapshot: {} bytes public + {} bytes private (mixed binary/JSON); full save JSON {} bytes",
                 sample.public.len(),
                 sample.private.len(),
                 serde_json::to_vec(&saved)?.len()
@@ -882,8 +1177,13 @@ mod tests {
         for restart in [false, true] {
             let mut game = crate::store::load(&root)?.unwrap_or_else(|| crate::fresh(0));
             if !restart {
+                // The normal spawn is upstairs. Start the buyer and parked
+                // car on a street so vehicle gravity cannot separate them.
+                assert_eq!(assign(&mut game, &digest(&secret), 2, 3), Some(vec![0, 1]));
+                let pos = Pos::new(160., crate::world::height(160., 0.), 0.);
+                game.players[0].pos = pos;
                 game.cars = vec![Car {
-                    pos: crate::new_player(0).pos,
+                    pos,
                     ..Default::default()
                 }];
             }
@@ -912,6 +1212,29 @@ mod tests {
                 assert!(view.players[1].msg.is_empty());
                 assert!(view.players[2].cash > 0);
                 assert!(join(1, [34; 32]).is_err());
+                let expected = view.players[2].yaw + 0.375;
+                let prediction = single.step(vec![Input {
+                    look_yaw: std::f32::consts::TAU + 0.375,
+                    ..Default::default()
+                }])?;
+                if let Some(frame) = prediction {
+                    assert!((frame.players[2].yaw - expected).abs() < 1e-5);
+                }
+                let until = Instant::now() + TIMEOUT;
+                let mut confirmations = 0;
+                while confirmations < 4 {
+                    assert!(Instant::now() < until);
+                    if let Some(frame) = single.step(vec![Input::default()])? {
+                        assert!((frame.players[2].yaw - expected).abs() < 1e-5);
+                    }
+                    if let Some(frame) = split.step(vec![Input::default(); 2])?
+                        && frame.players[2].yaw != view.players[2].yaw
+                    {
+                        assert!((frame.players[2].yaw - expected).abs() < 1e-5);
+                        confirmations += 1;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
                 split.step(vec![
                     Input {
                         action: 'b',

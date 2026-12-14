@@ -3,11 +3,11 @@
 use super::{Walker, ground, pedestrian, trip};
 use crate::{
     model::{Block, Game, Input, Player, Pos},
-    transit::train_pos,
+    transit::{LEG, passenger, ridge_event},
 };
 
-const LEG: u64 = 720;
-const DAY: u64 = 1440 * 450; // starts at 05:50, exactly 900 service slots
+const DAY: u64 = 1440 * 450; // starts at 05:50, exactly 360 service slots
+const RETURN: u64 = DAY / 3;
 const WALK_TICKS: u64 = 22;
 const TO_SHOP: u64 = (2 + 24 + 13) * WALK_TICKS;
 const STOCK: &str = "city/first-rise/stock";
@@ -27,11 +27,16 @@ enum Location {
     Away,
 }
 impl Shift {
+    // Shift cohorts choose different calls. The same run lookup drives seats,
+    // walking, and the first shop delivery; no departure is inferred from X.
     fn board(self, back: bool) -> u64 {
-        // Even numbered stations have an eastbound train at the epoch; the
-        // return leg begins at the adjacent station, on the opposite parity.
+        // Stagger adjacent shifts by one call; a return is eight city hours later.
         let parity = self.home.rem_euclid(2) as u64;
-        LEG * if back { 300 + 1 - parity } else { parity }
+        if back {
+            RETURN + LEG * (1 - parity)
+        } else {
+            LEG * parity
+        }
     }
     fn station(self, back: bool) -> f32 {
         (self.home + i32::from(back)) as f32 * 480.
@@ -109,7 +114,7 @@ impl Shift {
     fn service(self, at: u64, back: bool) -> Option<usize> {
         // Use the public boarding gate on an isolated passenger. No observer or
         // player claim can displace these reserved seats. passengers() only reads
-        // train poses so the gate can safely call it without recursion.
+        // the run event so the gate can safely call it without recursion.
         let pos = ground(self.station(back), if back { -6. } else { 6. });
         let mut probe = Game {
             tick: at,
@@ -127,9 +132,10 @@ impl Shift {
                 ..Default::default()
             },
         );
-        probe.players[0]
-            .train
-            .filter(|&id| id < 20 && train_pos(at + LEG, id).x == self.station(!back))
+        probe.players[0].train.filter(|&id| {
+            ridge_event(at, id)
+                .is_some_and(|(start, _, to, _)| start == at && to == self.station(!back))
+        })
     }
 }
 fn roster() -> impl Iterator<Item = Shift> {
@@ -138,13 +144,13 @@ fn roster() -> impl Iterator<Item = Shift> {
 
 pub fn passengers(tick: u64, train: usize) -> usize {
     let now = tick % DAY;
-    if train >= 20 || !(now < 2 * LEG || (300 * LEG..302 * LEG).contains(&now)) {
+    if !(now < 2 * LEG || (RETURN..RETURN + 2 * LEG).contains(&now)) {
         return 0;
     }
-    let at = tick - tick % LEG;
-    let from = train_pos(at, train).x;
-    let to = train_pos(at + LEG, train).x;
-    let back = now >= 300 * LEG;
+    let Some((at, from, to, _)) = ridge_event(tick, train) else {
+        return 0;
+    };
+    let back = now >= RETURN;
     roster()
         .filter(|s| s.board(back) == at % DAY && s.station(back) == from && s.station(!back) == to)
         .count()
@@ -154,7 +160,7 @@ pub fn passengers(tick: u64, train: usize) -> usize {
 // Each morning customer collects one loaf on departure. The receipt high
 // water mark makes repeated simulation of an event tick harmless.
 pub(super) fn sale(id: u64) -> u64 {
-    3150 + id * 212
+    2 * LEG + TO_SHOP + 852 + id * 212
 }
 pub(super) fn trade(g: &mut Game) {
     let now = g.tick % DAY;
@@ -173,7 +179,7 @@ pub(super) fn trade(g: &mut Game) {
     } else {
         return;
     };
-    let event = ((g.tick / DAY) * 10 + if delta > 0 { 0 } else { (now - 3150) / 212 }) as i32;
+    let event = ((g.tick / DAY) * 10 + if delta > 0 { 0 } else { (now - sale(0)) / 212 }) as i32;
     if g.changes.get(RECEIPT).is_some_and(|&last| last >= event) {
         return;
     }
@@ -195,9 +201,7 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             Location::Away => continue,
             Location::Street(w) => (ground(w.x, w.z), w),
             Location::Carriage(id) => {
-                let mut p = train_pos(g.tick, id);
-                p.x += if s.slot == 0 { -2.6 } else { 2.6 };
-                p.z += 0.92;
+                let p = passenger(g.tick, id, if s.slot == 0 { -2.6 } else { 2.6 }, 0.92);
                 (
                     p,
                     Walker {
@@ -254,9 +258,9 @@ mod tests {
     #[test]
     fn reservations_match_actual_boardings_both_ways() {
         for day in [0, DAY, 2 * DAY] {
-            for leg in [0, 1, 2, 300, 301, 302] {
+            for leg in [0, 1, 2, 120, 121, 122] {
                 let t = day + leg * LEG + 410;
-                let mut onboard = [0; 20];
+                let mut onboard = [0; crate::transit::TRAIN_COUNT];
                 for s in roster() {
                     if let Location::Carriage(id) = s.location(t) {
                         onboard[id] += 1;
@@ -264,7 +268,7 @@ mod tests {
                 }
                 assert_eq!(
                     onboard.iter().sum::<usize>(),
-                    if leg % 300 == 2 { 0 } else { 18 }
+                    if leg % 120 == 2 { 0 } else { 18 }
                 );
                 for (id, n) in onboard.into_iter().enumerate() {
                     assert_eq!(crate::city::passengers(t, id), n);
@@ -280,19 +284,19 @@ mod tests {
         let Location::Carriage(id) = clerk.location(LEG + 480) else {
             panic!("missed bakery train")
         };
-        let p = train_pos(LEG + 480, id);
+        let p = crate::transit::train_pos(LEG + 480, id);
         let mut g = Game {
             tick: LEG + 480,
             ..Default::default()
         };
         let mut out = vec![];
         blocks(&g, p, &mut out);
-        assert_eq!(
-            out.iter()
-                .filter(|b| b.size.y == 0.76 && (b.pos.y - p.y - 1.03).abs() < 0.001)
-                .count(),
-            2
-        );
+        for along in [-2.6, 2.6] {
+            let feet = passenger(g.tick, id, along, 0.92);
+            assert!(out.iter().any(|b| b.size.y == 0.76
+                && b.pos.dist(feet) < 0.001
+                && (b.pos.y - feet.y - 1.03).abs() < 0.001));
+        }
         assert!(matches!(clerk.location(2 * LEG), Location::Street(_)));
         g.tick = 2 * LEG + 39 * 22 - 1;
         trade(&mut g);

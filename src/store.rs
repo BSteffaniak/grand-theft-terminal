@@ -11,7 +11,8 @@ use std::{
 
 const DB: &str = "world.sqlite3";
 // Bump for incompatible Game or world ID changes. Never use database-wide user_version.
-const MAGIC: &[u8; 4] = b"GTT\x01";
+const LEGACY: &[u8; 4] = b"GTT\x01";
+const MAGIC: &[u8; 4] = b"GTT\x02";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -21,7 +22,22 @@ fn invalid(reason: &'static str) -> io::Error {
 fn validate(game: &Game) -> io::Result<()> {
     let finite = |p: Pos| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     for car in &game.cars {
-        if !finite(car.pos) || !car.yaw.is_finite() || !car.speed.is_finite() {
+        if !finite(car.pos)
+            || ![
+                car.yaw,
+                car.speed,
+                car.pitch,
+                car.roll,
+                car.lateral,
+                car.yaw_rate,
+                car.steer,
+                car.vertical,
+                car.spin,
+            ]
+            .into_iter()
+            .chain(car.suspension)
+            .all(f32::is_finite)
+        {
             return Err(invalid("non-finite vehicle state"));
         }
     }
@@ -79,17 +95,75 @@ fn encode(game: &Game) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Frozen terrace profile from c42236b. Floors and job markers are stored as
+// absolute positions; retain their offset from the old surface, not absolute Y.
+fn legacy_height(x: f32, z: f32) -> f32 {
+    fn terrace(a: f32) -> f32 {
+        let n = (a / 80.).round();
+        (n + ((a - n * 80.) / 20. + 0.5).clamp(0., 1.) - 1.).max(0.)
+    }
+    if z.abs() <= 70. {
+        return 0.;
+    }
+    let t = terrace(z.abs());
+    let u = terrace(x.abs());
+    let ridge = (u * 0.11).sin() * 12.
+        + if x > 0. {
+            (u * 1.4).min(22.)
+        } else {
+            -(u * 0.65).min(11.)
+        };
+    (t * 0.105).sin() * 23. + ridge * (t / 20.).min(1.)
+}
+
+// Called only after validating references. Car's serde defaults initialize the
+// new dynamics to rest without losing forward speed or heading.
+fn migrate_v1(game: &mut Game) {
+    fn rebase(p: &mut Pos) {
+        let offset = p.y - legacy_height(p.x, p.z);
+        p.y = crate::world::height(p.x, p.z) + offset;
+    }
+    for car in &mut game.cars {
+        rebase(&mut car.pos);
+    }
+    for p in &mut game.players {
+        if let Some(home) = &mut p.home {
+            rebase(home);
+        }
+        if let Some(goal) = &mut p.goal {
+            rebase(goal);
+        }
+        if let Some(id) = p.car {
+            let car = &game.cars[id];
+            p.pos = car.pos;
+            p.yaw = car.yaw;
+        } else if let Some(id) = p.train {
+            p.pos = crate::transit::train_pos(game.tick, id);
+        } else {
+            rebase(&mut p.pos);
+        }
+    }
+}
+
 fn decode(bytes: &[u8]) -> io::Result<Game> {
-    if bytes.len() < MAGIC.len() + 8 || bytes.len() > MAX_BYTES || !bytes.starts_with(MAGIC) {
+    let legacy = bytes.starts_with(LEGACY);
+    if bytes.len() < MAGIC.len() + 8
+        || bytes.len() > MAX_BYTES
+        || !(legacy || bytes.starts_with(MAGIC))
+    {
         return Err(invalid("invalid or incompatible GTT checkpoint"));
     }
     let (body, sum) = bytes.split_at(bytes.len() - 8);
     if checksum(body) != sum {
         return Err(invalid("checkpoint checksum mismatch"));
     }
-    let game = serde_json::from_slice(&body[MAGIC.len()..])
+    let mut game = serde_json::from_slice(&body[MAGIC.len()..])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     validate(&game)?;
+    if legacy {
+        migrate_v1(&mut game);
+        validate(&game)?;
+    }
     Ok(game)
 }
 
@@ -150,12 +224,25 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     ) STRICT;",
     )
     .map_err(io::Error::other)?;
+    // Keep the original bytes for rollback in the same transaction as the upgrade.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gtt_before_migration (
+        version INTEGER PRIMARY KEY, data BLOB NOT NULL
+    ) STRICT;",
+    )
+    .map_err(io::Error::other)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO gtt_before_migration(version,data)
+        SELECT 1,data FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4)=?1",
+        [LEGACY.as_slice()],
+    )
+    .map_err(io::Error::other)?;
     // Prevent an older binary from silently downgrading a newer world.
     let changed = tx
         .execute(
             "INSERT INTO gtt_checkpoint(slot,data) VALUES(1,?1)
-        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4)=?2",
-            rusqlite::params![bytes, MAGIC.as_slice()],
+        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3)",
+            rusqlite::params![bytes, MAGIC.as_slice(), LEGACY.as_slice()],
         )
         .map_err(io::Error::other)?;
     if changed != 1 {
@@ -176,7 +263,7 @@ pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
     if to.try_exists()? {
         let mut magic = [0; 4];
         File::open(to)?.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        if &magic != MAGIC && &magic != LEGACY {
             return Err(invalid("not a GTT backup destination"));
         }
     }
@@ -219,8 +306,12 @@ pub fn restore(dir: &Path, from: &Path) -> io::Result<()> {
     File::open(from)?
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    decode(&bytes)?;
-    commit(dir, &bytes)
+    let game = decode(&bytes)?;
+    if bytes.starts_with(LEGACY) {
+        save(dir, &game)
+    } else {
+        commit(dir, &bytes)
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +353,115 @@ mod tests {
                 ..Player::default()
             }],
         }
+    }
+
+    fn legacy_checkpoint() -> Vec<u8> {
+        // (200, 280) sits on the second east / third north terrace at c42236b.
+        let floor = Pos::new(200., 7.938592 + 15., 280.);
+        let mut game = sold();
+        game.players.push(Player {
+            car: Some(0),
+            ..Player::default()
+        });
+        game.players.push(Player {
+            pos: floor,
+            home: Some(floor),
+            goal: Some(Pos::new(-20., 2., 40.)),
+            ..Player::default()
+        });
+        let mut json = serde_json::to_value(game).unwrap();
+        json["cars"][0] = serde_json::json!({"pos":{"x":200.,"y":7.938592,"z":280.},"yaw":1.5,"speed":12.,"traffic":false,"color":42});
+        let mut bytes = LEGACY.to_vec();
+        serde_json::to_writer(&mut bytes, &json).unwrap();
+        bytes.extend_from_slice(&checksum(&bytes));
+        bytes
+    }
+
+    #[test]
+    fn v1_upgrade_preserves_floor_assets_and_run() {
+        let Temp(ref dir) = Temp::new();
+        let bytes = legacy_checkpoint();
+        save(dir, &Game::default()).unwrap();
+        let db = Connection::open(dir.join(DB)).unwrap();
+        db.execute("UPDATE gtt_checkpoint SET data=?1", [&bytes])
+            .unwrap();
+        let game = load(dir).unwrap().unwrap();
+        assert_eq!(read_checkpoint(dir).unwrap().unwrap(), bytes);
+        let ground = crate::world::height(200., 280.);
+        let car = &game.cars[0];
+        assert!((car.pos.y - ground).abs() < 0.0001);
+        assert_eq!((car.yaw, car.speed, car.color), (1.5, 12., 42));
+        assert_eq!(car.suspension, [0.; 4]);
+        let rider = &game.players[0];
+        assert_eq!(rider.train, Some(2));
+        assert_eq!(rider.pos, crate::transit::train_pos(game.tick, 2));
+        assert_eq!(rider.cash, 150);
+        assert_eq!(rider.owned, [0]);
+        let driver = &game.players[1];
+        assert_eq!((driver.pos, driver.yaw), (car.pos, car.yaw));
+        let walker = &game.players[2];
+        assert!((walker.pos.y - ground - 15.).abs() < 0.0001);
+        assert_eq!(walker.home, Some(walker.pos));
+        assert_eq!(walker.goal.unwrap().y, crate::world::height(-20., 40.) + 2.);
+        let path = dir.join("legacy.gtt");
+        backup(dir, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let clean = dir.join("restored");
+        restore(&clean, &path).unwrap();
+        // Abort the upgrade after staging the archive; neither write may survive.
+        db.execute_batch("CREATE TRIGGER abort_upgrade BEFORE UPDATE ON gtt_checkpoint BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+        assert!(save(dir, &game).is_err());
+        assert_eq!(read_checkpoint(dir).unwrap().unwrap(), bytes);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM gtt_before_migration", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER abort_upgrade").unwrap();
+        save(dir, &game).unwrap();
+        let archive: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM gtt_before_migration WHERE version=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archive, bytes);
+        for dest in [dir, &clean] {
+            assert_eq!(
+                read_checkpoint(dest).unwrap().unwrap(),
+                encode(&game).unwrap()
+            );
+            assert_eq!(
+                encode(&load(dest).unwrap().unwrap()).unwrap(),
+                encode(&game).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn v2_retains_rider_offset_and_dynamics() {
+        let mut game = sold();
+        game.cars[0] = Car {
+            pitch: 0.25,
+            roll: 0.125,
+            lateral: 3.,
+            yaw_rate: 1.,
+            steer: -0.25,
+            vertical: 2.,
+            spin: 0.5,
+            suspension: [0., 1., 2., 3.],
+            ..Car::default()
+        };
+        let bytes = encode(&game).unwrap();
+        assert!(bytes.starts_with(b"GTT\x02"));
+        assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
+        game.cars[0].suspension[3] = f32::INFINITY;
+        assert!(encode(&game).is_err());
+        game.cars[0].suspension[3] = 0.;
+        game.cars[0].yaw_rate = f32::NAN;
+        assert!(encode(&game).is_err());
     }
 
     #[test]
@@ -316,7 +516,7 @@ mod tests {
             bytes[idx] ^= 1;
         }
         assert_eq!(load(dir).unwrap().unwrap().tick, sold().tick);
-        bytes[3] = 2;
+        bytes[3] = 3;
         Connection::open(dir.join(DB))
             .unwrap()
             .execute("UPDATE gtt_checkpoint SET data=?1", [bytes])

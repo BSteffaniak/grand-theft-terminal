@@ -1,6 +1,6 @@
 //! Authoritative street rules. Player.job is also the persisted contract stage.
 use crate::model::{Block, Car, Game, Player, Pos};
-use crate::world::{district, height, spawn};
+use crate::world::{district, drive_height, height, solid, spawn};
 
 const HZ: u64 = 30;
 const PRICE: i32 = 350;
@@ -14,9 +14,20 @@ const MENU: &[&str] = &[
     "Crew",
     "Pixel Pop",
     "Relay",
+    "Lantern Drive",
     "Duel",
 ];
 
+// Use the terrain author's actual Hermite stations, in route order.
+const LANTERN: &[(f32, f32, f32, f32)] = &include!("../data/terrain-lantern.in");
+fn lantern(index: usize) -> Pos {
+    let (x, z, _, _) = LANTERN[index];
+    street(x, z)
+}
+fn pilot_gate(job: &str) -> Option<usize> {
+    let k = job.strip_prefix("Lantern #")?.parse::<usize>().ok()?;
+    (1..LANTERN.len()).contains(&k).then_some(k)
+}
 fn street(x: f32, z: f32) -> Pos {
     Pos::new(x, height(x, z), z)
 }
@@ -39,7 +50,7 @@ fn nearest(g: &Game, i: usize) -> Option<usize> {
     g.cars
         .iter()
         .enumerate()
-        .filter(|(_, c)| near(p, c.pos, 5.5))
+        .filter(|(_, c)| near(p, c.pos, 5.5) && reachable(p, c.pos))
         .min_by(|(_, a), (_, b)| p.dist(a.pos).total_cmp(&p.dist(b.pos)))
         .map(|(n, _)| n)
 }
@@ -49,26 +60,129 @@ fn reserved(g: &Game, i: usize, n: usize) -> bool {
         .enumerate()
         .any(|(s, p)| s != i && (p.car == Some(n) || p.owned.contains(&n)))
 }
-fn park(c: &mut Car, pos: Pos) {
-    c.pos = pos;
+// Stop dynamics without changing the settled contact pose or the wheel phase.
+fn park(c: &mut Car) {
     c.speed = 0.;
+    c.lateral = 0.;
+    c.vertical = 0.;
+    c.yaw_rate = 0.;
+    c.steer = 0.;
     c.traffic = false;
+}
+fn support(p: Pos, yaw: f32, right: f32, forward: f32) -> Pos {
+    let (s, c) = yaw.sin_cos();
+    let x = p.x + c * right + s * forward;
+    let z = p.z - s * right + c * forward;
+    Pos::new(x, drive_height(x, z, p.y), z)
+}
+fn grade(p: Pos, yaw: f32) -> (f32, f32) {
+    let rise = |x, z| support(p, yaw, x, z).y - support(p, yaw, -x, -z).y;
+    let pitch = rise(0., 1.32).atan2(2.64);
+    (pitch, (rise(1., 0.) * pitch.cos()).atan2(2.))
+}
+// Reject different decks, cliffs and blocked approaches, not just blocked endpoints.
+fn reachable(from: Pos, to: Pos) -> bool {
+    if (drive_height(from.x, from.z, from.y) - from.y).abs() > 0.65 {
+        return false;
+    }
+    let count = (from.dist(to) / 0.25).ceil().max(1.) as usize;
+    let mut y = from.y;
+    for k in 0..=count {
+        let f = k as f32 / count as f32;
+        let x = from.x + (to.x - from.x) * f;
+        let z = from.z + (to.z - from.z) * f;
+        let h = drive_height(x, z, y);
+        if (h - y).abs() > 0.4 || solid(Pos::new(x, h, z)) {
+            return false;
+        }
+        y = h;
+    }
+    (to.y - y).abs() < 0.5
+}
+fn clear_footprint(a: Pos, yaw: f32) -> bool {
+    // Cover the longest fleet body, including narrow street posts between corners.
+    (-6..=6).all(|x| {
+        (-13..=13).all(|z| {
+            let b = support(a, yaw, x as f32 * 0.2, z as f32 * 0.2);
+            b.x.abs() <= 4960. && b.z.abs() <= 3920. && (b.y - a.y).abs() < 1.1 && !solid(b)
+        })
+    })
+}
+fn exit_point(g: &Game, i: usize, n: usize) -> Option<Pos> {
+    let c = &g.cars[n];
+    [
+        (2., 0.),
+        (-2., 0.),
+        (2., -1.),
+        (-2., -1.),
+        (0., -3.1),
+        (0., 3.1),
+    ]
+    .into_iter()
+    .map(|(x, z)| support(c.pos, c.yaw, x, z))
+    .find(|&a| {
+        reachable(c.pos, a)
+            && [-0.35, 0., 0.35].into_iter().all(|x| {
+                [-0.35, 0., 0.35]
+                    .into_iter()
+                    .all(|z| !solid(support(a, 0., x, z)))
+            })
+            && !g
+                .cars
+                .iter()
+                .enumerate()
+                .any(|(k, v)| k != n && near(a, v.pos, 2.8))
+            && !g
+                .players
+                .iter()
+                .enumerate()
+                .any(|(s, p)| s != i && near(a, p.pos, 0.8))
+    })
+}
+fn delivery(g: &Game, i: usize, ignore: Option<usize>) -> Option<(Pos, f32)> {
+    let p = &g.players[i];
+    // Search beside the caller, including open ground far from any road.
+    for turn in [0., 1., 2., 3., 0.5, 1.5, 2.5, 3.5] {
+        let yaw = p.yaw + turn * std::f32::consts::FRAC_PI_2;
+        for offset in [3.2, 5.] {
+            let a = support(p.pos, yaw, offset, 0.);
+            if !g
+                .cars
+                .iter()
+                .enumerate()
+                .any(|(k, c)| Some(k) != ignore && near(c.pos, a, 5.5))
+                && !g.players.iter().any(|q| near(q.pos, a, 2.9))
+                && reachable(p.pos, a)
+                && clear_footprint(a, yaw)
+            {
+                return Some((a, yaw));
+            }
+        }
+    }
+    None
+}
+fn place(c: &mut Car, a: Pos, yaw: f32) {
+    park(c);
+    c.pos = a;
+    c.yaw = yaw;
+    (c.pitch, c.roll) = grade(a, yaw);
+    c.suspension = [0.; 4];
 }
 fn enter_exit(g: &mut Game, i: usize) {
     let t = g.tick;
     if let Some(n) = g.players[i].car {
-        let c = &mut g.cars[n];
-        if c.speed.abs() > 4. {
-            return g.players[i].say(t, "Slow down to exit");
+        let c = &g.cars[n];
+        if c.speed.hypot(c.lateral) > 1.5 || c.vertical.abs() > 0.8 || c.yaw_rate.abs() > 0.6 {
+            return g.players[i].say(t, "Stop before exiting");
         }
-        c.speed = 0.;
+        let Some(exit) = exit_point(g, i, n) else {
+            return g.players[i].say(t, "No safe exit • move to open ground");
+        };
+        park(&mut g.cars[n]);
         let p = &mut g.players[i];
         p.car = None;
-        p.pos = street(c.pos.x + 2. * c.yaw.cos(), c.pos.z - 2. * c.yaw.sin());
-        if matches!(
-            p.job.as_str(),
-            "Fare" | "Gate 1" | "Gate 2" | "Finish" | "Getaway"
-        ) {
+        p.pos = exit;
+        if gate(&p.job) || matches!(p.job.as_str(), "Fare" | "Getaway") {
             cancel(p);
             p.say(t, "Ride abandoned • J for another shift");
         }
@@ -83,8 +197,7 @@ fn enter_exit(g: &mut Game, i: usize) {
     let c = &mut g.cars[n];
     let p = &mut g.players[i];
     let stolen = c.traffic && !p.owned.contains(&n);
-    c.traffic = false;
-    c.speed = 0.;
+    park(c);
     p.car = Some(n);
     p.pos = c.pos;
     p.yaw = c.yaw;
@@ -115,25 +228,26 @@ fn garage(g: &mut Game, i: usize, buy: bool) {
         {
             return g.players[i].say(t, "Already claimed");
         }
-        if target.is_none() && !near(p.pos, curb(p.pos), 6.) {
-            return g.players[i].say(t, "Find a street to receive your ride");
-        }
         if p.cash < PRICE {
             return g.players[i].say(t, format!("Need ${PRICE} • J for work"));
         }
-        let n = target.unwrap_or_else(|| {
-            g.cars.push(Car {
-                pos: curb(p.pos),
+        let n = if let Some(n) = target {
+            if p.car.is_none() {
+                park(&mut g.cars[n]);
+            }
+            n
+        } else {
+            let Some((a, yaw)) = delivery(g, i, None) else {
+                return g.players[i].say(t, "No clear delivery space");
+            };
+            let mut c = Car {
                 color: 0xffac35,
                 ..Car::default()
-            });
+            };
+            place(&mut c, a, yaw);
+            g.cars.push(c);
             g.cars.len() - 1
-        });
-        let c = &mut g.cars[n];
-        c.traffic = false;
-        if p.car.is_none() {
-            c.speed = 0.;
-        }
+        };
         let p = &mut g.players[i];
         p.cash -= PRICE;
         p.owned.push(n);
@@ -148,24 +262,16 @@ fn garage(g: &mut Game, i: usize, buy: bool) {
         if n >= g.cars.len() || reserved(g, i, n) {
             return g.players[i].say(t, "Ride unavailable");
         }
-        let pos = curb(p.pos);
-        if !near(p.pos, pos, 6.) {
-            return g.players[i].say(t, "Find a street for garage delivery");
-        }
-        if g.cars
-            .iter()
-            .enumerate()
-            .any(|(id, c)| id != n && near(c.pos, pos, 4.))
-        {
-            return g.players[i].say(t, "Curb blocked • move along street");
-        }
-        park(&mut g.cars[n], pos);
+        let Some((pos, yaw)) = delivery(g, i, Some(n)) else {
+            return g.players[i].say(t, "No clear space for recall");
+        };
+        place(&mut g.cars[n], pos, yaw);
         let p = &mut g.players[i];
         p.owned.rotate_left(1);
         p.say(
             t,
             format!(
-                "Ride #{} at curb • {:.0}m • K cycle",
+                "Ride #{} delivered • {:.0}m • K cycle",
                 n + 1,
                 p.pos.dist(pos)
             ),
@@ -233,7 +339,8 @@ fn cycle(g: &mut Game, i: usize) {
     p.job_start = g.tick;
     let a = junction(p.pos);
     p.goal = match p.job.as_str() {
-        "Rail mail" => Some(street((a.x / 480.).round() * 480., 8.)),
+        "Rail mail" => Some(street((p.pos.x / 480.).round().clamp(-10., 10.) * 480., 8.)),
+        "Lantern Drive" => Some(lantern(0)),
         "Crew" | "Duel" | "Boost" => None,
         "Pixel Pop" => Some(street(a.x + 10., a.z)),
         _ => Some(a),
@@ -247,12 +354,15 @@ fn stage(p: &mut Player, name: &str, goal: Pos, t: u64) {
 }
 fn limit(job: &str) -> u64 {
     match job {
-        "Ice run" | "Taxi" | "Circuit" | "Rail mail" => 90,
+        "Ice run" | "Taxi" | "Circuit" => 90,
+        "Rail mail" => 180,
+        "Lantern Drive" => 600,
+        j if pilot_gate(j).is_some() => 300,
         "Cold drop" => 55,
         "Fare" => 45,
         "Gate 1" | "Gate 2" | "Finish" => 40,
         "Getaway" => 30,
-        "Express" => 150,
+        "Express" => 240,
         "Pixel Pop" | "Pop 2" | "Pop 3" => 35,
         "Relay" | "Exchange" | "Anchor" => 90,
         _ => 0,
@@ -280,7 +390,7 @@ fn pay(g: &mut Game, i: usize, base: i32) {
     cancel(p);
 }
 fn gate(job: &str) -> bool {
-    matches!(job, "Gate 1" | "Gate 2" | "Finish")
+    matches!(job, "Gate 1" | "Gate 2" | "Finish") || pilot_gate(job).is_some()
 }
 fn checkpoint(g: &mut Game, i: usize) {
     let t = g.tick;
@@ -289,7 +399,10 @@ fn checkpoint(g: &mut Game, i: usize) {
     let dir = if p.score.is_multiple_of(2) { 1. } else { -1. };
     let elapsed = t.saturating_sub(p.job_start) / HZ;
     if p.car.is_none()
-        && (matches!(p.job.as_str(), "Taxi" | "Circuit" | "Fare" | "Getaway") || gate(&p.job))
+        && (matches!(
+            p.job.as_str(),
+            "Taxi" | "Circuit" | "Lantern Drive" | "Fare" | "Getaway"
+        ) || gate(&p.job))
     {
         return p.say(t, "Bring a car");
     }
@@ -297,6 +410,15 @@ fn checkpoint(g: &mut Game, i: usize) {
         p.job_start = t;
     }
     match p.job.as_str() {
+        "Lantern Drive" => stage(p, "Lantern #1", lantern(1), t),
+        j if pilot_gate(j).is_some() => {
+            let next = pilot_gate(j).unwrap() + 1;
+            if next == LANTERN.len() {
+                pay(g, i, if elapsed < 180 { 900 } else { 700 })
+            } else {
+                stage(p, &format!("Lantern #{next}"), lantern(next), t)
+            }
+        }
         "Relay" => stage(p, "Exchange", street(a.x, a.z + 80. * dir), t),
         "Exchange" => {
             let partner = g
@@ -323,7 +445,14 @@ fn checkpoint(g: &mut Game, i: usize) {
         }
         "Anchor" => pay(g, i, 360),
         "Ice run" => stage(p, "Cold drop", street(a.x + 80. * dir, a.z), t),
-        "Rail mail" => stage(p, "Express", street(a.x + 480. * dir, a.z), t),
+        "Rail mail" => {
+            let step = if a.x.abs() >= 4800. {
+                -a.x.signum()
+            } else {
+                dir
+            };
+            stage(p, "Express", street(a.x + 480. * step, a.z), t)
+        }
         "Taxi" => stage(p, "Fare", street(a.x + 160. * dir, a.z + 80.), t),
         "Circuit" => stage(p, "Gate 1", street(a.x + 160. * dir, a.z), t),
         "Gate 1" => stage(p, "Gate 2", street(a.x, a.z + 80.), t),
@@ -345,10 +474,12 @@ fn patrol(g: &Game, i: usize) -> Pos {
             .get(&format!("jobs:{i}:{axis}"))
             .map_or(default, |v| f32::from_bits(*v as u32))
     };
-    street(coord("x", p.x), coord("z", p.z - 22.))
+    let x = coord("x", p.x);
+    let z = coord("z", p.z - 22.);
+    Pos::new(x, drive_height(x, z, coord("y", p.y)), z)
 }
 fn store(g: &mut Game, i: usize, a: Pos) {
-    for (axis, value) in [("x", a.x), ("z", a.z)] {
+    for (axis, value) in [("x", a.x), ("y", a.y), ("z", a.z)] {
         g.changes
             .insert(format!("jobs:{i}:{axis}"), value.to_bits() as i32);
     }
@@ -365,7 +496,7 @@ fn recover(g: &mut Game, i: usize) {
     let fine = (p.heat as i32 * 35).min(p.cash.max(0));
     p.cash -= fine;
     if let Some(n) = p.car.take() {
-        park(&mut g.cars[n], curb(p.pos));
+        park(&mut g.cars[n]);
     }
     let busted = p.heat > 0;
     let duel = p.job == "Duel";
@@ -392,7 +523,7 @@ fn chase(g: &mut Game, i: usize) {
     let p = &mut g.players[i];
     let d = a.dist(p.pos);
     let step = ((5. + p.heat as f32) / HZ as f32 / d.max(0.01)).min(1.);
-    let b = street(a.x + (p.pos.x - a.x) * step, a.z + (p.pos.z - a.z) * step);
+    let b = support(a, 0., (p.pos.x - a.x) * step, (p.pos.z - a.z) * step);
     if p.train.is_none() && near(b, p.pos, 3.) && t.is_multiple_of(HZ) {
         p.hp -= 10 + p.heat as i32 * 2;
         p.say(t, "Patrol tag! F pulse or keep moving");
@@ -587,7 +718,7 @@ pub fn prompt(g: &Game, i: usize) -> String {
     if let Some(a) = p.goal {
         let left = limit(&p.job).saturating_sub(g.tick.saturating_sub(p.job_start) / HZ);
         let instruction = match p.job.as_str() {
-            "Taxi" | "Circuit" if p.car.is_none() => "Need car",
+            "Taxi" | "Circuit" | "Lantern Drive" if p.car.is_none() => "Need car",
             j if pop(j) => "F Prism ≤16m",
             "Exchange" => "F + Crew",
             j if gate(j) => "Drive through",
@@ -701,16 +832,18 @@ fn pixels(g: &Game, i: usize, out: &mut Vec<Block>) {
 }
 fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
     let yaw = (target.x - a.x).atan2(target.z - a.z);
-    let (s, c) = yaw.sin_cos();
-    let mut part = |x: f32, y: f32, z: f32, w, h, d, color| {
-        let mut b = Block::new(
-            Pos::new(a.x + c * x + s * z, a.y + y, a.z + c * z - s * x),
-            w,
-            h,
-            d,
+    let (pitch, roll) = grade(a, yaw);
+    let mut part = |x, y, z, w, h, d, color| {
+        let mut b = Block::part(
+            a,
+            Pos::new(x, y, z),
+            Pos::new(w, h, d),
             color,
+            yaw,
+            pitch,
+            roll,
         );
-        b.yaw = yaw;
+        b.wheel = color == 0x121224;
         out.push(b);
     };
     part(0., 0.62, 0., 2., 0.7, 4.2, 0x182449);
@@ -741,23 +874,37 @@ fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(p) = g.players.get(seat) else { return };
-    for (marker, color) in [(p.goal, 0xffdd45), (p.home, 0x55ffbf)] {
+    let pilot = if p.job == "Lantern Drive" {
+        Some(0)
+    } else {
+        pilot_gate(&p.job)
+    };
+    let heading = pilot.map_or(0., |index| {
+        let (_, _, dx, dz) = LANTERN[index];
+        dx.atan2(dz)
+    });
+    for (marker, color, yaw) in [(p.goal, 0xffdd45, heading), (p.home, 0x55ffbf, 0.)] {
         if let Some(a) = marker {
+            let (pitch, roll) = grade(a, yaw);
             for dx in [-4., 4.] {
-                out.push(Block::new(
-                    Pos::new(a.x + dx, a.y + 2.5, a.z),
-                    0.2,
-                    5.,
-                    0.2,
+                out.push(Block::part(
+                    a,
+                    Pos::new(dx, 2.5, 0.),
+                    Pos::new(0.2, 5., 0.2),
                     color,
+                    yaw,
+                    pitch,
+                    roll,
                 ));
             }
-            out.push(Block::new(
-                Pos::new(a.x, a.y + 5.1, a.z),
-                8.2,
-                0.3,
-                0.3,
+            out.push(Block::part(
+                a,
+                Pos::new(0., 5.1, 0.),
+                Pos::new(8.2, 0.3, 0.3),
                 color,
+                yaw,
+                pitch,
+                roll,
             ));
         }
     }
@@ -843,6 +990,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn offroad_recall_exit_and_recovery_keep_parked_contact() {
+        let mut g = game();
+        g.players[0].owned.push(0);
+        let ground = (10..70)
+            .flat_map(|z| (10..70).map(move |x| street(x as f32 + 320., z as f32 + 320.)))
+            .find(|&p| {
+                crate::world::road_distance(p.x, p.z) > 14.
+                    && clear_footprint(p, 0.)
+                    && clear_footprint(support(p, 0., 3.2, 0.), 0.)
+            })
+            .unwrap();
+        g.players[0].pos = ground;
+        act(&mut g, 0, 'k');
+        let pos = g.cars[0].pos;
+        assert!(pos.dist(ground) < 5.5);
+        assert!(clear_footprint(pos, g.cars[0].yaw));
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, Some(0));
+        g.cars[0].lateral = 4.;
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, Some(0));
+        g.cars[0].lateral = 0.1;
+        g.cars[0].suspension = [0.03; 4];
+        g.cars[0].yaw_rate = 0.2;
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, None);
+        assert!(!solid(g.players[0].pos));
+        assert_eq!(g.cars[0].pos, pos);
+        assert_eq!(g.cars[0].suspension, [0.03; 4]);
+        assert_eq!(g.cars[0].lateral, 0.);
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, Some(0));
+        g.players[0].hp = 0;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.cars[0].pos, pos);
+        assert_eq!(g.players[0].owned, vec![0]);
+    }
+    #[test]
+    fn blocked_delivery_and_cross_deck_entry_are_refused() {
+        let mut g = game();
+        g.players[0].owned.push(0);
+        let old = g.cars[0].pos;
+        g.players[0].pos = spawn();
+        act(&mut g, 0, 'k');
+        assert_eq!(g.cars[0].pos, old);
+        let below = street(0., 120.);
+        let upper = Pos::new(0., drive_height(0., 120., below.y + 5.), 120.);
+        assert!(!reachable(below, upper));
+        g.players[0].pos = below;
+        g.cars[0].pos = upper;
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, None);
+    }
+    #[test]
+    fn pilot_uses_every_terrain_station() {
+        let mut g = game();
+        g.players[0].pos = lantern(0);
+        g.cars[0].pos = lantern(0);
+        for _ in 0..9 {
+            act(&mut g, 0, 'j');
+        }
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, "Lantern Drive");
+        act(&mut g, 0, 'e');
+        act(&mut g, 0, 'f');
+        for index in 1..LANTERN.len() {
+            let a = lantern(index);
+            assert!(!solid(a));
+            assert_eq!(g.players[0].goal, Some(a));
+            g.tick += 10 * HZ;
+            g.players[0].pos = a;
+            g.cars[0].pos = a;
+            act(&mut g, 0, '\0');
+        }
+        assert_eq!(g.players[0].cash, 900);
+        assert!(g.players[0].job.is_empty());
+    }
+    #[test]
+    fn mail_allows_a_full_wait_and_leg_at_terminal() {
+        let mut g = game();
+        g.players[0].pos = street(4800., 8.);
+        for _ in 0..5 {
+            act(&mut g, 0, 'j');
+        }
+        act(&mut g, 0, 'f');
+        g.tick = 180 * HZ;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].goal, Some(street(4320., 8.)));
+        g.tick += 30 * HZ;
+        g.players[0].pos = street(4320., 8.);
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].cash, 315);
+    }
     #[test]
     fn exclusive_purchase_and_recall() {
         let mut g = game();

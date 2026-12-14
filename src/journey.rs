@@ -100,7 +100,8 @@ impl Trip {
     }
 
     fn wait_for(&mut self, cue: &str) {
-        for _ in 0..1800 {
+        // Allow two one-minute service slots and the full door cycle.
+        for _ in 0..(30 * 135) {
             if transit::prompt(&self.game, 0).is_some_and(|s| s.contains(cue)) {
                 return;
             }
@@ -112,6 +113,94 @@ impl Trip {
             transit::prompt(&self.game, 0)
         );
     }
+}
+
+#[test]
+fn drive_across_grass_with_a_parked_save() {
+    use crate::model::Pos;
+    let ground = |x, z| Pos::new(x, world::height(x, z), z);
+    let surface = |p: Pos| world::surface(p.x, p.z);
+    let asphalt = (1., 0.14);
+    let grass = (0.51, 1.05);
+
+    // Start beside a parked fleet car, facing +Z down the gap between parcels.
+    // From here on, only host ticks and the save round trip change state.
+    let mut g = fresh(1);
+    g.players[0].pos = ground(38., 6.);
+    g.cars[0].pos = ground(40., 6.);
+    g.cars[0].yaw = 0.;
+    let enter_exit = Input {
+        action: 'e',
+        ..Default::default()
+    };
+    advance(&mut g, &[enter_exit]);
+    assert_eq!(g.players[0].car, Some(0));
+    assert_eq!(surface(g.cars[0].pos), asphalt);
+
+    let drive = |g: &mut Game, forward| {
+        let prev = g.cars[0].pos;
+        advance(
+            g,
+            &[Input {
+                forward,
+                ..Default::default()
+            }],
+        );
+        let c = &g.cars[0];
+        assert_eq!(g.players[0].car, Some(0));
+        assert_eq!(g.players[0].pos, c.pos);
+        assert!(
+            c.speed >= 0. && c.pos.z >= prev.z,
+            "unexpected reversal at tick {}: {c:?}",
+            g.tick
+        );
+        assert!(
+            prev.dist(c.pos) < 1. && (prev.y - c.pos.y).abs() < 0.25,
+            "snap from {prev:?} to {:?}",
+            c.pos
+        );
+    };
+    for _ in 0..300 {
+        drive(&mut g, 1.);
+        if g.cars[0].pos.z >= 24. {
+            break;
+        }
+    }
+    assert!(g.cars[0].pos.z >= 24. && g.cars[0].speed > 4.);
+    // Opposite throttle brakes until stopped, then commands reverse. Release
+    // it while still rolling slowly enough for the normal exit action to park.
+    for _ in 0..180 {
+        if g.cars[0].speed < 0.8 {
+            break;
+        }
+        drive(&mut g, -1.);
+    }
+    let parked = g.cars[0].pos;
+    assert_eq!(surface(parked), grass);
+    advance(&mut g, &[enter_exit]);
+    assert_eq!(g.players[0].car, None);
+    assert_eq!(surface(g.players[0].pos), grass);
+    assert_eq!(g.cars[0].speed, 0.);
+    for _ in 0..30 {
+        advance(&mut g, &[Input::default()]);
+    }
+    g = round_trip(&g);
+    assert_eq!(g.cars[0].pos, parked);
+    advance(&mut g, &[enter_exit]);
+    assert_eq!(g.players[0].car, Some(0));
+    assert!(g.cars[0].pos.dist(parked) < 0.01);
+    for _ in 0..450 {
+        drive(&mut g, 1.);
+        if g.cars[0].pos.z >= 78. {
+            break;
+        }
+    }
+    let end = g.cars[0].pos;
+    assert!(
+        end.z >= 78. && (end.x - 40.).abs() < 2.,
+        "missed next road: {end:?}"
+    );
+    assert_eq!(surface(end), asphalt);
 }
 
 #[test]

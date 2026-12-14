@@ -149,6 +149,67 @@ fn sliding_panels_follow_the_approach_on_the_correct_floor() {
 }
 
 #[test]
+fn car_crossing_resolves_each_layer_and_rails() {
+    let y = height(0., 120.);
+    assert!(!solid(Pos::new(0., y + 0.6, 117.5)));
+    assert!(solid(Pos::new(0., y + 5.6, 117.5)));
+    assert!(solid(Pos::new(15., y + 0.6, 120.)));
+    let mut upper = height(-32., 120.);
+    for k in -128..=128 {
+        let x = k as f32 / 4.;
+        let next = drive_height(x, 120., upper);
+        assert!((next - upper).abs() < 0.08);
+        assert!(!solid(Pos::new(x, next + 0.6, 120.)));
+        if k == 0 {
+            assert_eq!(next, y + 5.)
+        }
+        upper = next;
+    }
+    assert_eq!(upper, height(32., 120.));
+    for z in 110..130 {
+        assert_eq!(drive_height(0., z as f32, y), y)
+    }
+}
+#[test]
+fn obstacle_not_road_membership() {
+    assert!(solid(Pos::new(24., 0.6, 27.)));
+    assert!(solid(Pos::new(10., 0.6, 24.)));
+    assert!(solid(Pos::new(70., 0.5, 32.)));
+    assert!(!solid(Pos::new(40., 0.6, 40.)));
+    assert!(road_distance(40., 40.) > 12.);
+    let asphalt = surface(0., 40.);
+    let gravel = surface(11., 40.);
+    let grass = surface(40., 40.);
+    assert!(
+        grass.0 < gravel.0 && gravel.0 < asphalt.0 && asphalt.1 < gravel.1 && gravel.1 < grass.1
+    );
+    assert!(road_distance(123., 356.) < 0.001);
+    assert_eq!(surface(123., 356.), asphalt);
+}
+#[test]
+fn no_terrace_steps_or_inaccessible_approaches() {
+    let mut nonflat = 0;
+    for z in (300..900).step_by(5) {
+        let z = z as f32;
+        let grade = height(640., z + 0.5) - height(640., z - 0.5);
+        assert!(grade.abs() < 0.1);
+        if grade.abs() > 0.003 {
+            nonflat += 1
+        }
+    }
+    assert!(nonflat > 80);
+    for (i, j) in [(-18, -16), (2, 4), (10, 8), (27, 18), (40, -30)] {
+        houses(i, j, |h| {
+            let Pos { x, y, z } = h.c;
+            let start = Pos::new(x, height(x, z - 13.), z - 13.);
+            let at = walk(start, 0., 8., 0);
+            assert!(inside(at) && (at.y - y).abs() < 0.001, "{at:?} {h:?}");
+            let end = walk(at, 0., -8., 0);
+            assert!(end.dist(start) < 0.02 && (end.y - start.y).abs() < 0.02);
+        });
+    }
+}
+#[test]
 fn parcels_and_stream_budget() {
     validate().unwrap();
     for i in -10..=10 {

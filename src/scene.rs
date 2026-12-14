@@ -52,7 +52,7 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
             for k in -3..=3 {
                 let x = ((eye.x / 10.).round() + j as f32) * 10.;
                 let z = ((eye.z / 10.).round() + k as f32) * 10.;
-                if x % 80. != 0. && z % 80. != 0. {
+                if crate::world::road_distance(x, z) > 4. || crate::transit::trench(x, z) {
                     continue;
                 }
                 let wet = env::wet(g.tick, x, z);

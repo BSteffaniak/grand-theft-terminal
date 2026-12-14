@@ -33,6 +33,7 @@ pub(super) enum Line {
 }
 impl Line {
     pub fn for_id(id: usize) -> Self {
+        let id = id % COUNT;
         if id < NORTH_FIRST {
             Self::Ridge
         } else if id < COAST_FIRST {
@@ -104,16 +105,13 @@ impl Line {
         let p = self.world(x, 0., z);
         crate::world::height(p.x, p.z)
     }
-    pub fn floor(self, x: f32) -> f32 {
-        if self == Self::Ridge {
-            height(x)
-        } else {
-            self.ground(x, 0.) + 0.45
-        }
+    pub fn ids(self) -> impl Iterator<Item = usize> {
+        let base = self.first()..self.first() + self.legs();
+        base.clone().chain(base.map(|id| id + COUNT))
     }
     pub fn track(self, x: f32) -> f32 {
         let distance = (x - self.start()).min(self.end() - x);
-        TRACK * smooth(((distance - 16.) / 80.).clamp(0., 1.))
+        TRACK * smooth(((distance - 18.) / 144.).clamp(0., 1.))
     }
     pub fn color(self) -> u32 {
         match self {

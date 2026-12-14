@@ -1,7 +1,7 @@
 //! Seat-local perspective raster. Only presentation state survives between paints.
 use crate::{
     env,
-    model::{Block, Game, Player, Pos},
+    model::{Block, Game, Look, Player, Pos},
     scene, world,
 };
 use bmux_tui::{
@@ -12,9 +12,9 @@ use bmux_tui::{
 use bmux_tui_components::{
     raster3d::{
         ColorHold, DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material, Mesh,
-        PointLight, Rasterizer, Transform, View,
+        PointLight, Rasterizer, View,
     },
-    world::{Camera, Vec3},
+    world::Vec3,
 };
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -34,94 +34,8 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-// Sweep the camera boom against expanded oriented boxes, including thin roofs.
-fn shorten(start: Pos, delta: Pos, b: &Block) -> f32 {
-    let mut end = 1f32;
-    let (s, c) = b.yaw.sin_cos();
-    let local = |x: f32, z: f32| (x * c - z * s, x * s + z * c);
-    let (x, z) = local(start.x - b.pos.x, start.z - b.pos.z);
-    let (dx, dz) = local(delta.x, delta.z);
-    let mut enter = 0f32;
-    for (o, d, size) in [
-        (x, dx, b.size.x),
-        (z, dz, b.size.z),
-        (start.y - b.pos.y, delta.y, b.size.y),
-    ] {
-        let r = size * 0.5 + 0.19;
-        if d.abs() < 1e-6 {
-            if o.abs() > r {
-                return 1.;
-            }
-            continue;
-        }
-        let a = (-r - o) / d;
-        let h = (r - o) / d;
-        enter = enter.max(a.min(h));
-        end = end.min(a.max(h));
-        if enter > end {
-            return 1.;
-        }
-    }
-    enter
-}
-
-fn camera(p: &Player, blocks: &[Block], first: bool, inside: bool) -> Camera {
-    let (s, c) = p.yaw.sin_cos();
-    let car = p.car.is_some();
-    let mut eye = p.pos;
-    eye.y += if car { 1.86 } else { 1.63 };
-    let (length, rise) = if car {
-        (8.3, 2.55)
-    } else if inside || p.train.is_some() {
-        (2.6, 0.42)
-    } else {
-        (4.4, 1.14)
-    };
-    let delta = Pos::new(-s * length, rise, -c * length);
-    let mut t: f32 = if first { 0. } else { 1. };
-    if !first {
-        for b in blocks {
-            // The boom starts inside the avatar's head (or the driver's vehicle).
-            if b.pos.dist(p.pos) < if car { 1.15 } else { 0.22 }
-                && b.size.y < 2.
-                && b.size.x < if car { 2.6 } else { 0.75 }
-            {
-                continue;
-            }
-            t = t.min(shorten(eye, delta, b));
-        }
-        for i in 1..=24 {
-            let f = i as f32 / 24.;
-            if f >= t {
-                break;
-            }
-            if p.train.is_none()
-                && world::height(eye.x + delta.x * f, eye.z + delta.z * f) + 0.25
-                    > eye.y + delta.y * f
-            {
-                t = f - 1. / 24.;
-                break;
-            }
-        }
-    }
-    if t * length < 0.85 {
-        t = 0.;
-    }
-    eye.x += t * delta.x;
-    eye.y += t * delta.y;
-    eye.z += t * delta.z;
-    let pitch = if t == 0. {
-        0.105
-    } else if car {
-        0.235
-    } else {
-        0.26
-    };
-    let target = Pos::new(eye.x + s, eye.y - pitch, eye.z + c);
-    Camera::new(point(eye), point(target))
-        .fov(59f64.to_radians())
-        .clip(0.08, 155.)
-}
+mod pose;
+use pose::camera;
 
 fn street(x: f32) -> f32 {
     (x - (x / 80.).round() * 80.).abs()
@@ -130,11 +44,12 @@ fn ground(x: i32, z: i32) -> Mesh {
     let mut mesh = Mesh::new();
     let marks = |tile: i32| {
         let mut v = Vec::new();
-        for i in 0..=10 {
-            v.push((tile * 40 + i * 4) as f32);
+        // Match tile edges exactly while resolving the crown and foundation cuts.
+        for i in 0..=20 {
+            v.push((tile * 40 + i * 2) as f32);
         }
         let axis = (tile + tile.rem_euclid(2)) * 40;
-        for d in [0.15, 4.5, 5.65, 6., 9., 10.] {
+        for d in [0.15, 4.5, 5.65, 9., 11.5, 13., 17.] {
             v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
         }
         v.sort_by(f32::total_cmp);
@@ -159,20 +74,30 @@ fn ground(x: i32, z: i32) -> Mesh {
             }
             let dx = street(a);
             let dz = street(b);
-            let d = dx.min(dz);
+            let d = world::road_distance(a, b);
+            let (grip, _) = world::surface(a, b);
             let along = if dx < dz { b } else { a };
-            let color = if d < 6. {
-                if dx.max(dz) > 9. && d < 0.15 && along.rem_euclid(8.) < 4. {
+            let grid = dx.min(dz);
+            // Paint is part of the support triangles, never a coplanar overlay.
+            let color = if d <= 6. {
+                if dx.max(dz) > 9. && grid < 0.15 && along.rem_euclid(8.) < 4. {
                     0xffcb69
                 } else if dx.max(dz) > 9. && d > 5.65 {
                     0xd8d4bd
+                } else if d < grid && d < 0.55 {
+                    0xe7b766
+                } else if d > 4.5 {
+                    0x535a67
                 } else {
-                    0x424758
+                    0x414858
                 }
-            } else if d < 9. {
-                0xada59d
+            } else if grip > 0.8 {
+                if d < 6.5 { 0xd6cdb6 } else { 0xaca598 }
+            } else if grip > 0.62 {
+                0x978568
             } else {
-                0x608867
+                let elevation = world::height(a, b);
+                mix(0x497960, 0xa0ad6f, ((elevation + 12.) / 104.).clamp(0., 1.))
             };
             let first = j as u32 * stride + i as u32;
             let next = first + stride;
@@ -188,6 +113,7 @@ struct Pass {
     frame: FrameBuffer,
     raster: Rasterizer,
     cube: Mesh,
+    wheel: Mesh,
     glow: Mesh,
     tiles: BTreeMap<(i32, i32), Mesh>,
     bands: Vec<u8>,
@@ -208,6 +134,7 @@ impl Default for Pass {
             raster: Rasterizer::new(),
             glow: cube.clone().with_material(Material::DEFAULT.emissive(0.83)),
             cube,
+            wheel: pose::wheel(),
             tiles: BTreeMap::new(),
             bands: Vec::new(),
             hold: ColorHold::new(4),
@@ -225,13 +152,14 @@ fn sheltered(p: &Player, blocks: &[Block]) -> bool {
     p.train.is_some()
         || world::inside(p.pos)
         || blocks.iter().any(|b| {
-            if b.size.x < 2. || b.size.z < 2. || b.pos.y - b.size.y * 0.5 < p.pos.y + 1.6 {
-                return false;
-            }
-            let (s, c) = b.yaw.sin_cos();
-            let x = p.pos.x - b.pos.x;
-            let z = p.pos.z - b.pos.z;
-            (x * c - z * s).abs() <= b.size.x * 0.5 && (x * s + z * c).abs() <= b.size.z * 0.5
+            b.size.x >= 2.
+                && b.size.z >= 2.
+                && pose::hit(
+                    Pos::new(p.pos.x, p.pos.y + 1.6, p.pos.z),
+                    Pos::new(0., 100., 0.),
+                    b,
+                    0.,
+                ) < 1.
         })
 }
 
@@ -248,20 +176,22 @@ fn district_light(p: Pos) -> u32 {
 
 // Scene extraction emits the local ochre torso followed by head, cap and legs.
 // Hide only that group, not other passengers or thin nearby architecture.
-fn hide_avatar(blocks: &mut Vec<Block>, p: &Player) {
+fn take_avatar(blocks: &mut Vec<Block>, p: &Player) -> Option<[Block; 5]> {
     if p.car.is_some() {
-        return;
+        return None;
     }
-    if let Some(i) = blocks.windows(5).position(|parts| {
+    let i = blocks.windows(5).position(|parts| {
         parts[0].color == 0xf4a848
             && parts[0].pos == Pos::new(p.pos.x, p.pos.y + 1.04, p.pos.z)
             && parts[1].color == 0xc18766
             && parts[2].color == 0x261f33
-    }) {
-        blocks.drain(i..i + 5);
-    }
+    })?;
+    let parts = blocks[i..i + 5].try_into().ok();
+    blocks.drain(i..i + 5);
+    parts
 }
 
+#[allow(dead_code)]
 pub fn draw(
     cx: &mut PaintCx<'_, '_>,
     area: Rect,
@@ -269,6 +199,18 @@ pub fn draw(
     seat: usize,
     glyph: bool,
     first: bool,
+) {
+    draw_look(cx, area, game, seat, glyph, first, Look::default());
+}
+
+pub fn draw_look(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    game: &Game,
+    seat: usize,
+    glyph: bool,
+    first: bool,
+    look: Look,
 ) {
     let Some(p) = game.players.get(seat) else {
         return;
@@ -278,12 +220,20 @@ pub fn draw(
     }
     let mut blocks = scene::blocks(game, seat);
     let indoor = world::inside(p.pos) || p.train.is_some();
-    let camera = camera(p, &blocks, first, indoor);
+    let avatar = take_avatar(&mut blocks, p);
+    let (camera, at_eye) = camera(
+        p,
+        &blocks,
+        first,
+        indoor,
+        look,
+        p.car.and_then(|id| game.cars.get(id)),
+    );
     let Some(view) = View::new(&camera, area.size(), 2.) else {
         return;
     };
-    if camera.eye.x == f64::from(p.pos.x) && camera.eye.z == -f64::from(p.pos.z) {
-        hide_avatar(&mut blocks, p);
+    if !at_eye && let Some(parts) = avatar {
+        blocks.extend(parts);
     }
     let day = env::light(game.tick);
     let rain = env::rain_at(game.tick, p.pos.x, p.pos.z);
@@ -385,17 +335,20 @@ pub fn draw(
             if !view.sphere_visible(pos, scale.length() * 0.5) {
                 continue;
             }
-            let transform = Transform::at(pos)
-                .yawed(-f64::from(b.yaw))
-                .scaled(scale)
-                .affine();
+            let transform = pose::transform(&b);
             let tint = rgb(b.color).rgb().unwrap();
             let luminous = tint.r.max(tint.g).max(tint.b) > 235 && b.size.y < 1.5;
             pass.raster.draw(
                 &mut pass.frame,
                 &view,
                 &environment,
-                if luminous { &pass.glow } else { &pass.cube },
+                if b.wheel {
+                    &pass.wheel
+                } else if luminous {
+                    &pass.glow
+                } else {
+                    &pass.cube
+                },
                 &Instance::new(transform).tinted(tint),
             );
         }
@@ -554,6 +507,73 @@ mod tests {
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
 
     #[test]
+    fn terrain_tiles_share_the_survey_at_their_seam() {
+        let left = ground(-6, 5);
+        let right = ground(-5, 5);
+        let seam = |mesh: &Mesh| {
+            mesh.vertices()
+                .iter()
+                .map(|v| v.position)
+                .filter(|v| v.x == -200.)
+                .collect::<Vec<_>>()
+        };
+        let edge = seam(&left);
+        assert!(edge.len() > 20);
+        assert_eq!(edge, seam(&right));
+        for p in edge {
+            assert_eq!(p.y, f64::from(world::height(p.x as f32, -p.z as f32)));
+        }
+    }
+
+    #[test]
+    fn banked_van_can_be_orbited_in_both_styles() {
+        let mut game = crate::fresh(1);
+        let p = &mut game.players[0];
+        p.pos = Pos::new(3., 0., 42.);
+        p.yaw = 0.2;
+        p.car = Some(1);
+        let car = &mut game.cars[1];
+        car.pos = p.pos;
+        car.yaw = p.yaw;
+        car.pitch = 0.13;
+        car.roll = -0.11;
+        let area = Rect::new(0, 0, 80, 24);
+        for glyph in [false, true] {
+            let mut digests = Vec::new();
+            for yaw in [0., std::f32::consts::FRAC_PI_2] {
+                let mut buffer = Buffer::empty(area);
+                let mut frame = Frame::new(&mut buffer);
+                draw_look(
+                    &mut PaintCx::new(&mut frame),
+                    area,
+                    &game,
+                    0,
+                    glyph,
+                    false,
+                    Look {
+                        yaw,
+                        pitch: 0.04,
+                        zoom: 0.8,
+                    },
+                );
+                PASSES.with_borrow(|passes| {
+                    let image = &passes[0].frame;
+                    assert!(
+                        image.depth(40, 24).unwrap_or(0.) > 2.,
+                        "camera inside vehicle"
+                    );
+                    digests.push(image.digest());
+                });
+                assert!((0..area.height).any(|y| {
+                    (0..area.width)
+                        .any(|x| buffer.get(Point::new(x, y)).unwrap().symbol.as_str() != " ")
+                }));
+            }
+            assert_ne!(digests[0], digests[1]);
+        }
+    }
+
+    #[test]
     fn shelter_and_first_person() {
         let mut game = crate::fresh(2);
         game.tick = 2000;
@@ -563,7 +583,7 @@ mod tests {
         assert!(env::rain_at(game.tick, p.pos.x, p.pos.z));
         assert!(sheltered(p, &blocks));
         let n = blocks.len();
-        hide_avatar(&mut blocks, p);
+        assert!(take_avatar(&mut blocks, p).is_some());
         assert_eq!(blocks.len(), n - 5);
         assert!(blocks.iter().any(|b| b.color == 0x4fdad2));
         game.players[0].pos = Pos::new(3., 0., 42.);
@@ -576,13 +596,16 @@ mod tests {
     fn rider_can_see_the_underpass_in_both_styles() {
         let mut game = crate::fresh(1);
         let area = Rect::new(0, 0, 80, 24);
-        game.tick = (0..720)
-            .find(|&t| crate::transit::train_pos(t, 0).x > 340.)
-            .unwrap();
+        game.tick = (0..2 * crate::transit::LEG)
+            .find(|&t| {
+                let pos = crate::transit::train_pos(t, 0);
+                pos.y < -5. && !crate::transit::trench(pos.x, pos.z)
+            })
+            .expect("Ridge must pass beneath a covered street");
         let p = &mut game.players[0];
         p.train = Some(0);
         p.pos = crate::transit::train_pos(game.tick, 0);
-        assert!(p.pos.y < -6.);
+        assert!(p.pos.y + 4. < world::height(p.pos.x, p.pos.z));
         for glyph in [false, true] {
             let mut buffer = Buffer::empty(area);
             let mut target = Frame::new(&mut buffer);
@@ -725,10 +748,16 @@ mod tests {
         let p = Player::default();
         let mut wall = Block::new(Pos::new(0., 2., -2.), 0.05, 4., 6., 0);
         wall.yaw = std::f32::consts::FRAC_PI_2;
-        let clipped = camera(&p, &[wall], false, false);
+        let clipped = camera(&p, &[wall], false, false, Look::default(), None).0;
         assert!((1.7..1.9).contains(&clipped.eye.z));
-        assert_eq!(camera(&p, &[wall], true, false).eye.z, 0.);
-        assert!(camera(&p, &[], false, false).eye.z > 4.);
+        assert_eq!(
+            camera(&p, &[wall], true, false, Look::default(), None)
+                .0
+                .eye
+                .z,
+            0.
+        );
+        assert!(camera(&p, &[], false, false, Look::default(), None).0.eye.z > 4.);
     }
 
     #[test]

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "architecture.rs"]
+mod architecture;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
@@ -29,31 +31,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                     ][district],
                     _ => WALL[district] + (h.seed % 4) * 0x090909,
                 };
-                let crown = h.seed % 4;
-                let mast = match crown {
-                    0 => 1.5,
-                    1 => 3.,
-                    2 => 5.,
-                    _ => 2.,
-                };
-                let top = h.y(h.floors);
-                let Rect(u, v, w, b) = ROOF_PLANT;
-                out.push(Block::new(
-                    Pos::new(h.c.x + u, top + mast / 2., h.c.z + v),
-                    w,
-                    mast,
-                    b,
-                    STEEL,
-                ));
-                if d <= 95. {
-                    out.push(Block::new(
-                        Pos::new(h.c.x + u, top + mast + 0.18, h.c.z + v),
-                        w + 0.3,
-                        0.36,
-                        b + 0.3,
-                        if crown == 2 { 0xff7047 } else { BRASS },
-                    ));
-                }
+                architecture::emit(h, d, paint, out);
                 if d < 24. {
                     interior(g, eye, h, paint, out);
                     return;
@@ -149,46 +127,95 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
     }
     if eye.dist(Pos::new(0., 0., 120.)) < 115. {
-        for n in -30..30 {
-            let x = n as f32 + 0.5;
-            if x.abs() < 10. {
-                continue;
-            }
-            let bottom = height(x, 120.);
-            let rise = deck(x) - bottom;
-            out.push(Block::new(
-                Pos::new(x, bottom + rise / 2., 120.),
-                1.,
-                rise,
-                5.,
-                0x737a83,
+        bridge(out);
+    }
+}
+
+fn bridge(out: &mut Vec<Block>) {
+    // Half-metre chords on the two-metre easements (under 5 mm error).
+    // The constant grade and the level span need only one chord each.
+    let knots = [
+        -30., -29.5, -29., -28.5, -28., -12., -11.5, -11., -10.5, -10., 10., 10.5, 11., 11.5, 12.,
+        28., 28.5, 29., 29.5, 30.,
+    ];
+    for pair in knots.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (ya, yb) = (deck(a), deck(b));
+        let x = (a + b) * 0.5;
+        let y = (ya + yb) * 0.5;
+        let roll = (yb - ya).atan2(b - a);
+        let length = (b - a).hypot(yb - ya);
+        let ramp = x.abs() > 10.;
+        // Anchor the top face, not the centre. Both top corners land on
+        // the sampled endpoints even when the local normal tilts in X.
+        let mut strip = |z, top, thickness: f32, width, color| {
+            out.push(Block::part(
+                Pos::new(x, top, z),
+                Pos::new(0., -thickness / 2., 0.),
+                Pos::new(length, thickness, width),
+                color,
+                0.,
+                0.,
+                roll,
             ));
-            for z in [117.5, 122.5] {
+        };
+        strip(120., y, 0.5, 5., if ramp { 0x737a83 } else { STEEL });
+        for z in [117.5, 122.5] {
+            strip(z, y + 1., 1., 0.16, BRASS);
+        }
+        if !ramp {
+            continue;
+        }
+        // Solid fill stops at the lower end of each metre, inside the
+        // inclined skin. Never fill the underpass between the abutments.
+        let count = (b - a).ceil() as usize;
+        let step = (b - a) / count as f32;
+        for i in 0..count {
+            let left = a + i as f32 * step;
+            let mid = left + step * 0.5;
+            let base = height(mid, 120.);
+            let top = deck(left).min(deck(left + step));
+            if top > base {
                 out.push(Block::new(
-                    Pos::new(x, deck(x) + 0.5, z),
-                    1.,
-                    1.,
-                    0.16,
-                    BRASS,
+                    Pos::new(mid, (base + top) * 0.5, 120.),
+                    step,
+                    top - base,
+                    5.,
+                    0x737a83,
                 ));
             }
         }
-        out.push(Block::new(
-            Pos::new(0., deck(0.) - 0.25, 120.),
-            20.,
-            0.5,
-            5.,
-            STEEL,
-        ));
-        for z in [117.5, 122.5] {
-            out.push(Block::new(
-                Pos::new(0., deck(0.) + 0.5, z),
-                20.,
-                1.,
-                0.16,
-                BRASS,
-            ));
+    }
+}
+
+#[test]
+fn bridge_profiles_follow_contact_and_leave_the_underpass_open() {
+    let mut blocks = Vec::new();
+    bridge(&mut blocks);
+    for (z, offset, width) in [(117.5, 1., 0.16), (120., 0., 5.), (122.5, 1., 0.16)] {
+        let mut end = -30.;
+        for b in blocks.iter().filter(|b| b.pos.z == z) {
+            assert_eq!(b.size.z, width);
+            if b.roll == 0. && b.pos.x != 0. {
+                // Embankment backing must stay below the surface and outside the opening.
+                assert!(b.pos.x.abs() - b.size.x / 2. >= 10.);
+                assert!((b.pos.y - b.size.y / 2. - height(b.pos.x, z)).abs() < 0.001);
+                continue;
+            }
+            let corner = |side| {
+                let v = Pos::new(side * b.size.x / 2., b.size.y / 2., 0.)
+                    .rotated(b.yaw, b.pitch, b.roll);
+                (b.pos.x + v.x, b.pos.y + v.y)
+            };
+            let (a, ya) = corner(-1.);
+            let (b, yb) = corner(1.);
+            assert!((a - end).abs() < 0.0001);
+            assert!((ya - deck(a) - offset).abs() < 0.0001);
+            assert!((yb - deck(b) - offset).abs() < 0.0001);
+            assert!(((ya + yb) / 2. - deck((a + b) / 2.) - offset).abs() < 0.005);
+            end = b;
         }
+        assert!((end - 30.).abs() < 0.0001);
     }
 }
 

@@ -1,7 +1,10 @@
 //! All three services share the host clock, boarding rules and carriage geometry.
+mod alignment;
 mod line;
+mod track;
+use alignment::{FLOOR, HEAD};
 use line::Line;
-pub const TRAIN_COUNT: usize = line::COUNT;
+pub const TRAIN_COUNT: usize = 2 * line::COUNT;
 const LINES: [Line; 3] = [Line::Ridge, Line::North, Line::Coast];
 use crate::model::{Block, Game, Input, Pos};
 
@@ -31,7 +34,7 @@ const STOPS: [&str; 21] = [
 const SPACING: f32 = 480.;
 const END: f32 = 4800.;
 const HZ: u64 = 30;
-const LEG: u64 = 24 * HZ;
+pub(crate) const LEG: u64 = 60 * HZ;
 const DWELL: u64 = 8 * HZ;
 const TRAINS: usize = 20;
 const CAPACITY: usize = 12;
@@ -58,7 +61,7 @@ pub fn station(x: f32) -> &'static str {
     STOPS[(nearest(x) / SPACING + 10.) as usize]
 }
 
-// Each line has one train per two slots, with a reversal at either end.
+// Each line has one train per slot, with a reversal at either end.
 // A signal hold uses recovery time in the following leg, never a position jump.
 #[derive(Clone, Copy)]
 struct Run {
@@ -69,22 +72,35 @@ struct Run {
     elapsed: u64,
     hold: u64,
 }
+// The southbound starter at Switchback North may not clear before
+// either Ridge train has departed, even when Ridge takes its signal hold.
+fn signal_hold(line: Line, x: f32, dir: f32, late: bool) -> u64 {
+    if late || (line == Line::North && x == 32. && dir < 0.) {
+        3 * HZ
+    } else {
+        0
+    }
+}
 impl Run {
     fn at(tick: u64, id: usize) -> Self {
         let line = Line::for_id(id);
         let legs = line.legs() as u64;
-        // Preserve Ridge phases. North calls at Switchback on even slots,
-        // alternating with Ridge's odd slots at the crossing.
+        // Keep the original fleet phases and fill the empty slots with extras.
         let phase = if line == Line::Ridge { 10 } else { 0 };
-        let slot = tick / LEG + phase + 2 * (id - line.first()) as u64;
+        let slot = tick / LEG
+            + phase
+            + 2 * (id % line::COUNT - line.first()) as u64
+            + (id / line::COUNT) as u64;
         let k = slot % (2 * legs);
+        let x = line.start() + (legs - k.abs_diff(legs)) as f32 * SPACING;
+        let dir = if k < legs { 1. } else { -1. };
         Self {
             line,
             id,
-            x: line.start() + (legs - k.abs_diff(legs)) as f32 * SPACING,
-            dir: if k < legs { 1. } else { -1. },
+            x,
+            dir,
             elapsed: tick % LEG,
-            hold: if slot % 7 == 4 { 3 * HZ } else { 0 },
+            hold: signal_hold(line, x, dir, slot % 7 == 4),
         }
     }
     fn departure(self) -> u64 {
@@ -109,36 +125,43 @@ impl Run {
         if self.hold > 0 { " (+3s delay)" } else { "" }
     }
     fn pos(self) -> Pos {
-        let t =
-            self.elapsed.saturating_sub(self.departure()) as f32 / (LEG - self.departure()) as f32;
-        let x = self.x + self.dir * SPACING * smooth(t);
-        self.line
-            .world(x, self.line.floor(x), self.dir * self.line.track(x))
+        self.body().0.origin
     }
 }
 fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
-fn height(x: f32) -> f32 {
-    let along = x.rem_euclid(SPACING);
-    let d = (along - 120.).abs();
-    let cut = smooth(((116. - (along - 348.).abs()) / 64.).clamp(0., 1.));
-    0.45 + 6. * smooth(((96. - d) / 72.).clamp(0., 1.)) - cut * 7.
-}
-// The portals sit between cross streets. Keep the road slab over the deep
-// middle section and leave open cuts over the sloped approaches.
+// The street spans the covered portion only; the approaches are open cuts.
 pub fn trench(x: f32, z: f32) -> bool {
-    if x.abs() >= END || z.abs() >= 4.5 {
-        return false;
+    let p = Pos::new(x, 0., z);
+    LINES.into_iter().any(|line| {
+        let (a, b) = line.local(p);
+        if b.abs() >= 4.5 || a < line.start() || a > line.end() {
+            return false;
+        }
+        if line == Line::Ridge {
+            return alignment::ridge(a) < 0. && !track::covered(a);
+        }
+        line.head(a) < crate::world::height(x, z) + 0.04
+    })
+}
+pub(crate) fn passenger(tick: u64, id: usize, along: f32, side: f32) -> Pos {
+    Run::at(tick, id).body().0.world(Pos::new(-side, 0., along))
+}
+// Authoritative origin, destination and arrival for a reserved Ridge leg.
+pub(crate) fn ridge_event(tick: u64, id: usize) -> Option<(u64, f32, f32, u64)> {
+    if id >= TRAIN_COUNT || Line::for_id(id) != Line::Ridge {
+        return None;
     }
-    matches!(x.rem_euclid(SPACING), 248.0..296.0 | 416.0..464.0)
+    let r = Run::at(tick, id);
+    let start = tick - r.elapsed;
+    Some((start, r.x, r.x + r.dir * SPACING, start + LEG))
 }
 pub fn train_pos(tick: u64, id: usize) -> Pos {
     Run::at(tick, id).pos()
 }
 
-// Search the current and next two slots. The train at a particular berth
-// repeats every two legs, including at a turnback.
+// Each platform has a departure in this slot or the next one.
 fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
     let player = g.players.get(i)?;
     let p = player.pos;
@@ -161,8 +184,8 @@ fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
         } else {
             1.
         };
-        for wait in [0, LEG - g.tick % LEG, 2 * LEG - g.tick % LEG] {
-            for id in line.first()..line.first() + line.legs() {
+        for wait in [0, LEG - g.tick % LEG] {
+            for id in line.ids() {
                 let run = Run::at(g.tick + wait, id);
                 if run.x == x && run.dir == dir && run.elapsed < run.departure() {
                     return Some((run, wait + run.departure() - run.elapsed));
@@ -186,7 +209,7 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
         return Err("Full");
     }
     let (along, side) = r.line.local(p);
-    if (along - r.x).abs() > 9. || side.abs() > 8. {
+    if (along - r.x).abs() > 2.5 || side.abs() > 8. || side.abs() < r.line.track(r.x) + 1.75 {
         return Err("Approach doors");
     }
     Ok(())
@@ -240,8 +263,8 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     };
     if let Some(id) = player.train {
         let r = Run::at(g.tick, id);
-        let old = train_pos(g.tick.saturating_sub(1), id);
-        let now = r.pos();
+        let old = Run::at(g.tick.saturating_sub(1), id).body().0;
+        let now = r.body().0;
         let p = &mut g.players[i];
         if input.action == 'e' && r.open() {
             p.train = None;
@@ -259,18 +282,18 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         let step = (if input.run { 6. } else { 3. })
             / HZ as f32
             / input.forward.hypot(input.strafe).max(1.);
-        let dx = p.pos.x - old.x + step * (s * input.forward + c * input.strafe);
-        let dz = p.pos.z - old.z + step * (c * input.forward - s * input.strafe);
-        let (length, width) = if r.line == Line::North {
-            (1.2, 8.4)
-        } else {
-            (8.4, 1.2)
-        };
-        p.pos = Pos::new(
-            now.x + dx.clamp(-length, length),
-            now.y,
-            now.z + dz.clamp(-width, width),
-        );
+        let local = old.local(p.pos);
+        let walk = Pos::new(
+            step * (s * input.forward + c * input.strafe),
+            0.,
+            step * (c * input.forward - s * input.strafe),
+        )
+        .unrotated(now.yaw, now.pitch, 0.);
+        p.pos = now.world(Pos::new(
+            (local.x + walk.x).clamp(-1.2, 1.2),
+            0.,
+            (local.z + walk.z).clamp(-8.4, 8.4),
+        ));
         return true;
     }
     if input.action != 'e' {
@@ -293,13 +316,11 @@ const IRON: u32 = 0x364251;
 const GOLD: u32 = 0xffbd46;
 const LIGHT: u32 = 0xffedbb;
 fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
-    let p = r.pos();
-    let (along, side) = r.line.local(p);
-    let mut part = |x, y, z, w, h, d, color| {
-        out.push(
-            r.line
-                .block(Pos::new(along + x, p.y + y, side + z), w, h, d, color),
-        )
+    let (body, pivots) = r.body();
+    track::bogies(out, r, pivots);
+    // Shell dimensions are length, height, width. Local +Z is along-track.
+    let mut part = |x: f32, y, z: f32, w, h, d, color| {
+        out.push(body.part(Pos::new(-z, y, x), Pos::new(d, h, w), color));
     };
     let paint = if r.line != Line::Ridge {
         r.line.color()
@@ -347,7 +368,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             continue;
         }
         infrastructure(line, eye, out);
-        for id in line.first()..line.first() + line.legs() {
+        for id in line.ids() {
             let run = Run::at(g.tick, id);
             if run.pos().dist(view.pos) < 260. {
                 carriage(out, run, view.train == Some(id));
@@ -364,10 +385,27 @@ fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
         }
         for side in [-1., 1.] {
             let lip = line.track(x) + 1.85;
+            // The boarding ledge ends at the street-level approach. Leave
+            // the North crossing at Switchback clear of raised slabs.
+            let ledge = lip + 0.48;
             let z = side * (lip + 2.5);
-            let base = line.ground(x, z);
-            add(x, base + 0.06, z, 30., 0.12, 5., 0x8c939b);
-            add(x, base + 0.14, side * (lip + 0.3), 30., 0.04, 0.38, GOLD);
+            let base = line.head(x) + FLOOR - HEAD;
+            if line == Line::Ridge && x == -480. {
+                for end in [-1., 1.] {
+                    add(
+                        x + end * 9.75,
+                        base - 0.4,
+                        side * ledge,
+                        10.5,
+                        1.04,
+                        0.96,
+                        0x8c939b,
+                    );
+                }
+            } else {
+                add(x, base - 0.4, side * ledge, 30., 1.04, 0.96, 0x8c939b);
+                add(x, base + 0.14, side * (lip + 0.3), 30., 0.04, 0.38, GOLD);
+            }
             add(x, base + 4.4, z, 28., 0.3, 5., line.color());
             add(x, base + 4.2, z, 20., 0.1, 0.4, LIGHT);
             for a in [-10., 10.] {
@@ -375,57 +413,11 @@ fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
             }
         }
     }
-    // Blocks have yaw but no pitch; use short, overlapping decks on grades.
-    let center = (eye / 8.).floor() as i32;
-    for k in
-        (center - 30).max(line.start() as i32 / 8)..=(center + 30).min(line.end() as i32 / 8 - 1)
-    {
-        let x = k as f32 * 8. + 4.;
-        let y = line.floor(x);
-        let along = x.rem_euclid(SPACING);
-        add(x, y - 0.63, 0., 8.1, 0.62, 8., IRON);
-        for side in [-1., 1.] {
-            for offset in [-0.78, 0.78] {
-                add(
-                    x,
-                    y - 0.26,
-                    line.track(x) * side + offset,
-                    8.1,
-                    0.14,
-                    0.16,
-                    0xa6afba,
-                );
-            }
-        }
-        if line != Line::Ridge {
-            continue;
-        }
-        if y > 1. && k.rem_euclid(3) == 0 && (x - (x / 80.).round() * 80.).abs() > 10. {
-            add(x, (y - 0.8) * 0.5, 0., 1.8, y - 0.8, 4., 0x747981);
-        }
-        if (248.0..464.0).contains(&along) {
-            let covered = !trench(x, 0.);
-            let ceiling = if covered { -0.12 } else { 1.0 };
-            if covered {
-                add(x, -0.38, 0., 8.1, 0.5, 10., 0x393f50);
-            }
-            for side in [-1., 1.] {
-                let low = y - 1.;
-                add(
-                    x,
-                    (ceiling + low) * 0.5,
-                    side * 5.,
-                    8.1,
-                    ceiling - low,
-                    1.,
-                    IRON,
-                );
-                add(x, y + 1.85, side * 4.4, 1.6, 0.25, 0.18, LIGHT);
-            }
-        }
-    }
+    track::draw(line, eye, out);
 }
 
+#[cfg(test)]
+mod physics_tests;
 #[cfg(test)]
 mod transfers;
 
@@ -468,10 +460,10 @@ mod tests {
             };
             assert!(ride(&mut g, 0, input));
             assert_eq!(g.players[0].train, Some(0));
-            let base = train_pos(t, 0);
-            assert_eq!(g.players[0].pos.y, base.y);
+            let local = Run::at(t, 0).body().0.local(g.players[0].pos);
+            assert!(local.y.abs() < 0.001);
             if t >= 30 {
-                assert!((g.players[0].pos.x - base.x - 3.).abs() < 0.01);
+                assert!((local.z - 3.).abs() < 0.01);
             }
         }
         g.tick = LEG;
@@ -483,6 +475,7 @@ mod tests {
     #[test]
     fn delay_changes_prediction_and_door_deadline() {
         let mut g = platform(480., 6.);
+        g.tick = LEG - 24 * HZ;
         assert!(prompt(&g, 0).unwrap().contains("35s (+3s delay)"));
         assert!(!ride(&mut g, 0, interact()));
         g.tick = LEG + DWELL;
@@ -497,14 +490,14 @@ mod tests {
     }
     #[test]
     fn ridge_underpass_keeps_street_and_cabin_separate() {
-        for x in [320., 400., -160., -80.] {
+        for x in [680., 720., -240., -200.] {
             assert!(!trench(x, 0.));
-            assert!(height(x) + 3.5 < crate::world::height(x, 0.));
+            assert!(Line::Ridge.head(x) + FLOOR + 3.5 < crate::world::height(x, 0.));
             let street = crate::world::walk(Pos::new(x, 0., -7.), 0., 14., 0);
             assert!((street.z - 7.).abs() < 0.1 && street.y == 0.);
         }
-        assert!(trench(270., 0.));
-        assert!(crate::world::walk(Pos::new(270., 0., -7.), 0., 14., 0).z < -4.5);
+        assert!(trench(-360., 0.));
+        assert!(crate::world::walk(Pos::new(-360., 0., -7.), 0., 14., 0).z < -4.5);
     }
     #[test]
     fn westbound_capacity_is_shared() {
@@ -523,7 +516,7 @@ mod tests {
         let mut g = platform(0., 6.);
         assert!(ride(&mut g, 0, interact()));
         g.players.push(Player::default());
-        for t in 1..=DWELL + 160 {
+        for t in 1..=(LEG + DWELL) / 2 {
             g.tick = t;
             ride(&mut g, 0, Input::default());
         }
@@ -532,7 +525,7 @@ mod tests {
         for seat in 0..2 {
             let mut scene = Vec::new();
             blocks(&g, seat, &mut scene);
-            assert!(scene.iter().any(|b| b.size.x == 18.
+            assert!(scene.iter().any(|b| b.size.z == 18.
                 && b.pos.dist(feet) < 0.01
                 && (b.pos.y + b.size.y / 2. - feet.y).abs() < 0.01));
         }
@@ -542,7 +535,7 @@ mod tests {
         for (leg, x) in [(10, END), (30, -END)] {
             let tick = leg * LEG;
             let p = train_pos(tick, 0);
-            assert_eq!(p, Pos::new(x, 0.45, 0.));
+            assert_eq!(p, Pos::new(x, HEAD + FLOOR, 0.));
             assert!(train_pos(tick - 1, 0).dist(p) < 0.05);
             assert!(train_pos(tick + LEG, 0).x.abs() < END);
         }

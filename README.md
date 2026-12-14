@@ -11,12 +11,15 @@ cargo run --release --locked -- play
 cargo run --release --locked -- play --split
 ```
 
-Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape closes an open panel, then quits. Let the program exit normally to save your most recent position.
+Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape releases the mouse, closes an open panel, then quits on successive presses. Let the program exit normally to save your most recent position.
 
 | Action | Player 1 | Player 2 |
 |---|---|---|
 | Walk / reverse and turn | W S / A D | Up Down / Left Right |
 | Strafe, run | Q R, Shift | [ ], Shift |
+| Handbrake | Space | `\` |
+| Capture / release mouse | 5 | 0 |
+| Cell-edge turning | Z | − |
 | Interact, board, exit or enter car | E | Enter |
 | Job action / arcade ability | F | U |
 | Cycle jobs / cancel | J / X | I / N |
@@ -27,6 +30,14 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
 In solo local play, C simulates an hour of waiting. Use forward/back in a panel to scroll the phone or change map scale. M shows the floor plan indoors; zoom out for the rail network. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+
+### Try the hills
+
+Take a car to **X−480 Z80** and follow the gold dots on the map north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. The four wheels sample grip and height separately. Walls, guardrails and open rail cuts still block travel.
+
+Press **5** to look around, scroll to zoom and **Esc** to release. On foot A/D now strafe; while driving they steer independently of the camera. Ordinary terminals report absolute positions, so try **Z** for continuous turning at a screen edge. See [mouse modes](src/client/MOUSE.md). For true relative motion on supported desktops, run `cargo run --release --locked --features native -- play --native` and click inside the [native BMUX window](NATIVE.md).
+
+See [architecture](ARCHITECTURE.md) for the twelve authored exteriors and [rail](RAIL.md) for the three services.
 
 ### Your first ride
 
@@ -56,12 +67,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo test --locked --release render::tests::frame_cost -- --ignored --nocapture
 cargo test --locked --release net::tests::hundred_loopback -- --ignored --nocapture
+cargo test --locked --release fleet_benchmark -- --ignored --nocapture
 cargo run --locked --release -- verify-world
 cargo run --locked --release -- bench 7200 4
 cargo run --locked --release -- bench 7200 100 --spread
 ```
 
-The two explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
+The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
 
 ## Scope
 

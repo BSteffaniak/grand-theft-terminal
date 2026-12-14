@@ -1,0 +1,323 @@
+use super::*;
+use crate::model::Player;
+const H: f32 = DT / 4.;
+fn flat(mu: f32) -> [Patch; 4] {
+    [Patch {
+        y: 0.,
+        mu,
+        drag: 0.14,
+    }; 4]
+}
+fn gas(forward: f32) -> Input {
+    Input {
+        forward,
+        ..Default::default()
+    }
+}
+fn braking(id: usize, mu: f32) -> f32 {
+    let mut c = Car {
+        speed: 18.,
+        ..Default::default()
+    };
+    for _ in 0..1500 {
+        integrate(&mut c, spec(id), gas(-1.), flat(mu), H);
+        assert!(c.speed >= 0., "skipped stop");
+        if c.speed == 0. {
+            return c.pos.z;
+        }
+    }
+    panic!("no stop: {c:?}")
+}
+#[test]
+fn braking_matrix_and_reverse() {
+    for id in 0..3 {
+        let dry = braking(id, 1.);
+        let wet = braking(id, 0.64);
+        let grass = braking(id, 0.51);
+        eprintln!("18m/s class {id} stop: dry {dry:.2} wet {wet:.2} grass {grass:.2}");
+        assert!(dry < wet && wet < grass);
+    }
+    let mut c = Car::default();
+    for _ in 0..60 {
+        integrate(&mut c, spec(0), gas(-1.), flat(1.), H);
+    }
+    assert!(c.speed < -0.5);
+}
+#[test]
+fn steering_slip_and_recovery() {
+    let mut c = Car::default();
+    let turn = Input {
+        turn: 1.,
+        ..Default::default()
+    };
+    for _ in 0..120 {
+        integrate(&mut c, spec(0), turn, flat(1.), H);
+    }
+    assert_eq!(c.yaw, 0.);
+    assert!(c.steer > 0.5);
+    c.speed = 12.;
+    for _ in 0..45 {
+        integrate(&mut c, spec(0), turn, flat(1.), H);
+    }
+    assert!(c.yaw_rate > 0.1 && c.pos.x > 0.);
+    let mut slide = c.clone();
+    for _ in 0..40 {
+        integrate(&mut c, spec(0), turn, flat(1.), H);
+        integrate(
+            &mut slide,
+            spec(0),
+            Input {
+                handbrake: true,
+                ..turn
+            },
+            flat(1.),
+            H,
+        );
+    }
+    assert!(slide.lateral.abs() > c.lateral.abs());
+    for _ in 0..600 {
+        integrate(&mut slide, spec(0), gas(0.), flat(1.), H);
+    }
+    assert_eq!(slide.steer, 0.);
+    assert!(
+        slide.lateral.abs() < 0.1 && slide.yaw_rate.abs() < 0.1,
+        "{slide:?}"
+    );
+}
+#[test]
+fn offroad_driver_crosses_verge_and_reenters() {
+    let mut g = Game {
+        players: vec![Player {
+            car: Some(0),
+            ..Default::default()
+        }],
+        cars: vec![Car {
+            pos: ground(40., 6.),
+            speed: 6.,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for _ in 0..33 {
+        tick(&mut g, &[gas(0.3)]);
+    }
+    let pos = g.cars[0].pos;
+    assert!(world::road_distance(pos.x, pos.z) > 10., "{pos:?}");
+    assert!(g.cars[0].speed > 4.);
+    g.players[0].car = None;
+    g.cars[0].speed = 0.;
+    tick(&mut g, &[]);
+    assert_eq!(g.cars[0].pos, pos);
+    g.players[0].car = Some(0);
+    for _ in 0..20 {
+        tick(&mut g, &[gas(-1.)]);
+    }
+    assert!(g.cars[0].pos.z < pos.z);
+}
+#[test]
+fn in_air_then_landing() {
+    let mut c = Car {
+        pos: Pos::new(0., 2., 0.),
+        ..Default::default()
+    };
+    for _ in 0..30 {
+        integrate(&mut c, spec(0), gas(1.), flat(1.), H);
+    }
+    assert_eq!(c.speed, 0.);
+    assert!(c.vertical < -2.);
+    for _ in 0..500 {
+        integrate(&mut c, spec(0), gas(0.), flat(1.), H);
+        assert!(c.pos.y >= -0.25);
+    }
+    assert!(c.pos.y.abs() < 0.01 && c.vertical.abs() < 0.01, "{c:?}");
+}
+#[test]
+fn graded_wheels_and_inverse_pose() {
+    for yaw in [0., PI * 0.25, FRAC_PI_2, PI] {
+        let mut c = Car {
+            yaw,
+            ..Default::default()
+        };
+        let s = spec(0);
+        let surface = |p: Pos| Patch {
+            y: p.z * 0.13,
+            mu: 1.,
+            drag: 0.14,
+        };
+        for _ in 0..360 {
+            let w = supports(&c, s, surface);
+            integrate(
+                &mut c,
+                s,
+                Input {
+                    handbrake: true,
+                    ..Default::default()
+                },
+                w,
+                H,
+            );
+        }
+        let mut out = Vec::new();
+        vehicle(&mut out, &c, 0, true);
+        let tires: Vec<_> = out.iter().filter(|b| b.wheel && b.size.x > 0.2).collect();
+        assert_eq!(tires.len(), 4);
+        for (i, b) in tires.into_iter().enumerate() {
+            let foot = b.pos.y - R;
+            let error = (foot - surface(b.pos).y).abs();
+            assert!(error < 0.02, "{error}: {c:?}");
+            let local = Pos::new(b.pos.x - c.pos.x, b.pos.y - c.pos.y, b.pos.z - c.pos.z)
+                .unrotated(c.yaw, c.pitch, c.roll);
+            let (x, z) = s.arm(i);
+            assert!((local.x - x).abs() < 0.001 && (local.z - z).abs() < 0.001);
+        }
+    }
+}
+#[test]
+fn downhill_coasts_faster() {
+    let mut distance = [0.; 2];
+    for (i, d) in distance.iter_mut().enumerate() {
+        let mut c = Car {
+            speed: 8.,
+            yaw: i as f32 * PI,
+            ..Default::default()
+        };
+        for _ in 0..150 {
+            let w = supports(&c, spec(0), |p| Patch {
+                y: p.z * 0.12,
+                mu: 1.,
+                drag: 0.14,
+            });
+            integrate(&mut c, spec(0), gas(0.), w, H);
+        }
+        *d = c.pos.z.abs();
+    }
+    assert!(distance[1] > distance[0] + 1., "{distance:?}");
+}
+#[test]
+fn glancing_hit_and_stacked_layers() {
+    let mut a = Car {
+        speed: 12.,
+        lateral: 3.,
+        ..Default::default()
+    };
+    let mut b = Car {
+        pos: Pos::new(1.85, 0., 1.4),
+        ..Default::default()
+    };
+    let s = spec(0);
+    let hit = contact(&a, s, &b, s).unwrap();
+    collide(&mut a, s, &mut b, s, hit);
+    assert!(a.speed > 10. && b.lateral > 0. && a.yaw_rate.abs() > 0.1);
+    b.pos = Pos::new(0., 5., 0.);
+    assert!(contact(&a, s, &b, s).is_none());
+}
+#[test]
+fn signal_holds_then_releases() {
+    let c = Car {
+        pos: ground(2., -9.),
+        traffic: true,
+        ..Default::default()
+    };
+    assert!(pilot(&c, 300).handbrake);
+    assert!(pilot(&c, 600).forward > 0.);
+}
+#[test]
+#[ignore = "repeatable city-only timing; run with --ignored --nocapture"]
+fn fleet_benchmark() {
+    let mut g = Game {
+        cars: cars(),
+        players: vec![Player {
+            car: Some(0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let begin = std::time::Instant::now();
+    for t in 0..1800 {
+        g.tick = t;
+        tick(
+            &mut g,
+            &[Input {
+                forward: if t % 180 < 120 { 1. } else { -1. },
+                turn: if t % 240 < 120 { 0.3 } else { -0.3 },
+                ..Default::default()
+            }],
+        );
+    }
+    eprintln!(
+        "{} cars / 1800 ticks: {:?} mean",
+        g.cars.len(),
+        begin.elapsed() / 1800
+    );
+    assert!(
+        g.cars
+            .iter()
+            .all(|c| c.pos.x.is_finite() && c.pos.y.is_finite() && c.pos.z.is_finite())
+    );
+}
+
+#[test]
+fn high_speed_building_contact_preserves_street_side() {
+    let mut g = Game {
+        players: vec![Player {
+            car: Some(0),
+            ..Default::default()
+        }],
+        cars: vec![Car {
+            pos: ground(24., 9.),
+            speed: 38.,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(world::solid(Pos::new(24., 0.62, 19.)));
+    for _ in 0..15 {
+        tick(&mut g, &[]);
+        assert!(g.cars[0].pos.z < 16.1, "{:?}", g.cars[0]);
+    }
+}
+#[test]
+fn approaching_red_brakes_before_stop_line() {
+    let mut c = Car {
+        pos: ground(2., -25.),
+        traffic: true,
+        speed: 10.,
+        ..Default::default()
+    };
+    for t in 300..600 {
+        let cmd = pilot(&c, t);
+        for _ in 0..4 {
+            integrate(&mut c, spec(0), cmd, flat(0.64), H);
+        }
+        assert!(c.pos.z < -8., "{t}: {c:?}");
+    }
+    assert!(c.speed.abs() < 0.15, "{c:?}");
+    for t in 600..710 {
+        let cmd = pilot(&c, t);
+        for _ in 0..4 {
+            integrate(&mut c, spec(0), cmd, flat(1.), H);
+        }
+    }
+    assert!(c.pos.x > 3., "{c:?}");
+}
+#[test]
+fn drive_crossing_preserves_support_layer() {
+    for elevated in [false, true] {
+        let mut car = Car {
+            pos: ground(0., 120.),
+            ..Default::default()
+        };
+        if elevated {
+            car.pos.y += 5.;
+            car.yaw = FRAC_PI_2;
+        }
+        settle(&mut car, 0);
+        for _ in 0..120 {
+            let w = supports(&car, spec(0), |p| patch(p, 0));
+            integrate(&mut car, spec(0), gas(0.), w, H);
+        }
+        assert!(
+            (car.pos.y - world::height(0., 120.) - if elevated { 5. } else { 0. }).abs() < 0.02
+        );
+    }
+}

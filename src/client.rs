@@ -1,5 +1,13 @@
 //! Input and simulation stay on the caller's clock. Only immutable snapshots cross
 //! to the BMUX presenter; a blocked terminal can never accumulate a frame queue.
+mod mouse;
+#[cfg(feature = "native")]
+#[path = "native_ui.rs"]
+mod native_ui;
+#[cfg(feature = "native")]
+pub(crate) use native_ui::NativeUi;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+mod wire;
 use crate::model::{Game, Input, Pos};
 use bmux_keyboard::{KeyCode as Key, KeyStroke, csi_u::KeyEventKind as Phase};
 use bmux_tui::{
@@ -28,6 +36,9 @@ enum Panel {
 }
 #[derive(Default, Clone, Copy)]
 struct View {
+    look: crate::model::Look,
+    mouse: mouse::Mode,
+    edge: bool,
     glyph: bool,
     first: bool,
     panel: Panel,
@@ -43,8 +54,8 @@ struct View {
 #[derive(Default)]
 struct Controls {
     view: View,
-    held: [u64; 6],
-    tapped: [bool; 6],
+    held: [u64; 7],
+    tapped: [bool; 7],
     sprint: bool,
     actions: VecDeque<char>,
     last: Option<(Key, u64)>,
@@ -71,6 +82,9 @@ fn binding(key: Key) -> (usize, Key) {
         Char('y') => Char('k'),
         Char('t') => Char('c'),
         Char(c @ '6'..='9') => Char((c as u8 - 5) as char),
+        Char('-' | '_') => Char('z'),
+        Char('0') => Char('5'),
+        Char('\\' | '|') => Space,
         Backspace => Tab,
         Char('.' | '>') => Char('m'),
         Char(',' | '<') => Char('v'),
@@ -96,8 +110,13 @@ impl Controls {
         if phase == Phase::Release && self.last.is_some_and(|(k, _)| k == key) {
             self.last = None;
         }
+        let key = if key == Key::Space {
+            Key::Char(' ')
+        } else {
+            key
+        };
         if let Key::Char(ch) = key
-            && let Some(i) = "wsadqr".find(ch)
+            && let Some(i) = "wsadqr ".find(ch)
         {
             if phase == Phase::Release {
                 self.held[i] = 0;
@@ -109,7 +128,9 @@ impl Controls {
                 }
                 self.held[i] = if exact { u64::MAX } else { tick + 6 };
                 self.tapped[i] = true;
-                self.sprint = shift;
+                if i != 6 {
+                    self.sprint = shift;
+                }
             } else if self.view.panel == Panel::Map && i < 2 {
                 self.view.wide = i == 1;
             } else if self.view.panel == Panel::Phone && i < 2 {
@@ -138,6 +159,7 @@ impl Controls {
             Key::Char('2') => self.view.calm ^= true,
             Key::Char('3') => self.view.stairs ^= true,
             Key::Char('4') => self.view.swap ^= true,
+            Key::Char('z') => self.view.edge ^= true,
             Key::Char('g') => self.view.glyph ^= true,
             Key::Char('v') => self.view.first ^= true,
             Key::Char(c) if "efjbhxkcl".contains(c) && self.view.panel != Panel::Map => {
@@ -162,6 +184,8 @@ impl Controls {
             strafe: axis(5, 4),
             run: false,
             action: self.actions.pop_front().unwrap_or_default(),
+            handbrake: self.tapped[6] || self.held[6] > tick,
+            look_yaw: 0.,
         };
         if self.view.swap {
             std::mem::swap(&mut input.turn, &mut input.strafe);
@@ -172,6 +196,7 @@ impl Controls {
     }
 }
 struct Desk {
+    mouse: mouse::Mouse,
     size: Size,
     seats: Vec<Controls>,
     exact: bool,
@@ -180,8 +205,15 @@ struct Desk {
 impl Desk {
     fn event(&mut self, event: Event, phase: Phase, tick: u64) -> bool {
         match event {
-            Event::Resize(size) => self.size = size,
+            Event::Mouse(event) if self.focused => self.pointer(event),
+            Event::Resize(size) => {
+                if size != self.size {
+                    self.uncapture();
+                }
+                self.size = size;
+            }
             Event::Focus(focus) => {
+                self.uncapture();
                 self.focused = focus == FocusEvent::Gained;
                 for seat in &mut self.seats {
                     *seat = Controls {
@@ -206,6 +238,9 @@ impl Desk {
                     return true;
                 }
                 if key == Key::Escape && phase == Phase::Press {
+                    if self.uncapture() {
+                        return false;
+                    }
                     if let Some(seat) = self
                         .seats
                         .iter_mut()
@@ -220,7 +255,16 @@ impl Desk {
                 {
                     let (index, command) = binding(key);
                     if let Some(seat) = self.seats.get_mut(index) {
+                        let toggle = command == Key::Char('5')
+                            && phase == Phase::Press
+                            && !seat.last.is_some_and(|(k, at)| {
+                                k == command && (self.exact || tick - at < 5)
+                            });
                         seat.key(command, m.shift, phase, tick, self.exact);
+                        if toggle {
+                            self.capture(index);
+                        }
+                        self.check_panel();
                     }
                 }
             }
@@ -299,18 +343,34 @@ fn viewport(area: Rect, count: usize, index: usize) -> Rect {
 }
 fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io::Result<()> {
     let mut desk = Desk {
+        mouse: Default::default(),
         size: terminal_size()?,
         seats: session.seats.iter().map(|_| Controls::default()).collect(),
         exact: false,
         focused: true,
     };
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (mut tty, mut decoder) = {
+        desk.mouse.raw = true;
+        (wire::open()?, wire::Decoder::default())
+    };
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     let mut reader = bmux_tui::terminal_io::input::RawInput::open_stdout_tty()?;
     let mut next = Instant::now();
     let mut tick = 0;
     loop {
         // Budget the drain even during a paste/mouse flood. read_ready also
         // checks tty size and resolves a pending standalone Escape on timeout.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if Instant::now() >= next {
+                desk.event(Event::Resize(terminal_size()?), Phase::Press, tick);
+            }
+            if decoder.poll(&mut tty, &mut desk, tick)? {
+                return Ok(());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         for _ in 0..128 {
             #[cfg(unix)]
             let (event, phase) = {
@@ -334,12 +394,13 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
                 return Ok(());
             }
         }
+        desk.mouse.flush()?;
         let now = Instant::now();
         if now < next {
             thread::sleep((next - now).min(Duration::from_millis(6)));
             continue;
         }
-        session.step(desk.seats.iter_mut().map(|s| s.sample(tick)).collect())?;
+        session.step(desk.inputs(tick, &session.game, &session.seats))?;
         tick += 1;
         next += STEP;
         // Don't replay seconds of stale movement after suspension or time skip.
@@ -369,7 +430,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     let mut guard = TerminalGuard::enter(io::stdout())?;
     let writer = guard.writer_mut().expect("terminal owns stdout");
     let result = writer
-        .write_all(b"\x1b[?1004h")
+        .write_all(mouse::OFF)
+        .and_then(|()| writer.write_all(b"\x1b[?1004h"))
         .and_then(|()| writer.flush())
         .and_then(|()| {
             thread::scope(|scope| {
@@ -384,7 +446,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
             })
         });
     let shown = writer
-        .write_all(b"\x1b[?1004l\x1b[?25h")
+        .write_all(mouse::OFF)
+        .and_then(|()| writer.write_all(b"\x1b[?1004l\x1b[?25h"))
         .and_then(|()| writer.flush());
     let restored = guard.leave().map(|_| ());
     result.and(shown).and(restored)
@@ -773,6 +836,23 @@ fn draw(
             mode
         );
     }
+    let mouse_key = if local == 0 { "5" } else { "0" };
+    if v.mouse != mouse::Mode::Off {
+        header = format!(
+            "P{} {} {} {:.1}x Esc free  {} {}",
+            id + 1,
+            heading,
+            v.mouse.label(),
+            1. / v.look.zoom,
+            mode,
+            district
+        );
+        if v.edge && v.mouse == mouse::Mode::Cell {
+            header = header.replace("CELL", "EDGE");
+        }
+    } else if v.panel == Panel::Street && header.chars().count() + 11 <= usize::from(w) {
+        header.push_str(&format!("  {mouse_key} mouse"));
+    }
     let status = format!("${}  HP {}  HEAT {}", p.cash, p.hp, p.heat);
     let help = if local == 0 {
         "Tab phone   M map   V camera   G style"
@@ -789,7 +869,7 @@ fn draw(
                     map(cx, scene, g, id, 2.);
                 }
             } else {
-                crate::render::draw(cx, scene, g, id, v.glyph || v.contrast, v.first);
+                crate::render::draw_look(cx, scene, g, id, v.glyph || v.contrast, v.first, v.look);
                 if w >= 44 && h >= 15 {
                     if let Some(f) = floor {
                         floor_plan(cx, Rect::new(1, h - 10, 19, 7), g, id, f, cue);
@@ -968,6 +1048,19 @@ fn phone(
     let on = |flag| if flag { "on" } else { "off" };
     let rows = [
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
+        if local == 0 {
+            "5 mouse · Space handbrake"
+        } else {
+            "0 mouse · \\ handbrake"
+        }
+        .into(),
+        "Mouse: A/D or arrows strafe · wheel zoom · Esc release".into(),
+        format!(
+            "{} edge turn {} (cell, on foot)",
+            if local == 0 { "Z" } else { "-" },
+            on(v.edge)
+        ),
+        "Driving: mouse looks · keys steer".into(),
         format!("PLACES  {}", seat_text(&crate::places::guide(g, id), local)),
         format!(
             "{base} contrast {}  {} calm {}",
@@ -1098,6 +1191,9 @@ fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
             );
         }
     };
+    for pt in crate::world::lantern_route() {
+        mark(pt, "·", GOLD);
+    }
     for (stop, _) in crate::transit::stations() {
         mark(stop, "T", BLUE);
     }
@@ -1124,6 +1220,7 @@ mod tests {
     use super::*;
     fn desk() -> Desk {
         Desk {
+            mouse: Default::default(),
             size: Size::new(100, 30),
             seats: vec![Controls::default(), Controls::default()],
             exact: false,
