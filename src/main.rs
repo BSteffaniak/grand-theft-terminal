@@ -98,10 +98,8 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         }
     }
     city::tick(g, &controls);
-    if g.tick.is_multiple_of(6) {
-        for seat in 0..g.players.len() {
-            places::visit(g, seat);
-        }
+    for seat in 0..g.players.len() {
+        places::visit(g, seat);
     }
 }
 #[cfg(feature = "client")]
@@ -190,8 +188,19 @@ fn hash(g: &Game) -> u64 {
             (v ^ u64::from(b)).wrapping_mul(0x100000001b3)
         })
 }
-fn bench(ticks: u64, n: usize) {
+fn bench(ticks: u64, n: usize, dispersed: bool) {
     let mut g = fresh(n);
+    for (i, p) in g.players.iter_mut().enumerate() {
+        let (x, z) = if dispersed {
+            (
+                ((i * 37 % 119) as f32 - 59.) * 80.,
+                ((i * 19 % 95) as f32 - 47.) * 80.,
+            )
+        } else {
+            ((i % 10) as f32 - 5., 6. + (i / 10) as f32 * 0.45)
+        };
+        p.pos = Pos::new(x, world::height(x, z), z);
+    }
     let mut samples = Vec::new();
     let started = Instant::now();
     for t in 0..ticks {
@@ -228,6 +237,23 @@ fn main() -> io::Result<()> {
         } else {
             ".gtt/local"
         })
+    };
+    // Only one process can own local or hosted world state. Lock the inode, not
+    // its existence: a crashed process must never leave a stale reservation.
+    let _lease = if matches!(cmd, "play" | "host" | "server" | "restore") {
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("owner.lock"))?;
+        file.try_lock().map_err(|e| {
+            io::Error::other(format!("Cannot reserve world {}: {e}", dir.display()))
+        })?;
+        Some(file)
+    } else {
+        None
     };
     match cmd {
         "play" | "join" => {
@@ -286,6 +312,7 @@ fn main() -> io::Result<()> {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1usize)
                     .clamp(1, 128),
+                args.iter().any(|a| a == "--spread"),
             );
             Ok(())
         }
@@ -299,7 +326,7 @@ fn main() -> io::Result<()> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS]"
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
             );
             Ok(())
         }
@@ -325,6 +352,23 @@ mod tests {
         }
         assert_eq!(hash(&a), hash(&b));
         assert_ne!(hash(&a), hash(&fresh(2)));
+    }
+    #[test]
+    fn bakery_shift_is_three_seconds_and_pays_once() {
+        let mut g = fresh(1);
+        g.players[0].pos = Pos::new(24., 0., 21.);
+        let starting = g.players[0].cash;
+        for _ in 0..89 {
+            advance(&mut g, &[]);
+        }
+        assert_eq!(g.players[0].cash, starting);
+        advance(&mut g, &[]);
+        let paid = g.players[0].cash;
+        assert!(paid > starting);
+        for _ in 0..100 {
+            advance(&mut g, &[]);
+        }
+        assert_eq!(g.players[0].cash, paid);
     }
     #[test]
     fn invalid_axes_are_idle() {

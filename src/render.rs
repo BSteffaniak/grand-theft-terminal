@@ -11,8 +11,8 @@ use bmux_tui::{
 };
 use bmux_tui_components::{
     raster3d::{
-        DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material, Mesh, Rasterizer,
-        Transform, View,
+        ColorHold, DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material, Mesh,
+        PointLight, Rasterizer, Transform, View,
     },
     world::{Camera, Vec3},
 };
@@ -118,7 +118,7 @@ fn camera(p: &Player, blocks: &[Block], first: bool, inside: bool) -> Camera {
     let target = Pos::new(eye.x + s, eye.y - pitch, eye.z + c);
     Camera::new(point(eye), point(target))
         .fov(59f64.to_radians())
-        .clip(if t == 0. { 0.23 } else { 0.08 }, 155.)
+        .clip(0.08, 155.)
 }
 
 fn street(x: f32) -> f32 {
@@ -186,6 +186,10 @@ struct Pass {
     glow: Mesh,
     tiles: BTreeMap<(i32, i32), Mesh>,
     bands: Vec<u8>,
+    hold: ColorHold,
+    lights: Vec<PointLight>,
+    #[cfg(test)]
+    conversion: std::time::Duration,
 }
 impl Default for Pass {
     fn default() -> Self {
@@ -201,10 +205,57 @@ impl Default for Pass {
             cube,
             tiles: BTreeMap::new(),
             bands: Vec::new(),
+            hold: ColorHold::new(4),
+            lights: Vec::new(),
+            #[cfg(test)]
+            conversion: std::time::Duration::ZERO,
         }
     }
 }
 thread_local! {static PASSES:RefCell<Vec<Pass>>=const {RefCell::new(Vec::new())};}
+
+// Roof tests use the actual overlapping deck segments and station canopies,
+// not a second copy of the rail alignment or a blanket exclusion at z = 0.
+fn sheltered(p: &Player, blocks: &[Block]) -> bool {
+    p.train.is_some()
+        || world::inside(p.pos)
+        || blocks.iter().any(|b| {
+            if b.size.x < 2. || b.size.z < 2. || b.pos.y - b.size.y * 0.5 < p.pos.y + 1.6 {
+                return false;
+            }
+            let (s, c) = b.yaw.sin_cos();
+            let x = p.pos.x - b.pos.x;
+            let z = p.pos.z - b.pos.z;
+            (x * c - z * s).abs() <= b.size.x * 0.5 && (x * s + z * c).abs() <= b.size.z * 0.5
+        })
+}
+
+fn district_light(p: Pos) -> u32 {
+    match world::district(p) {
+        "Tideworks" | "Breakwater" => 0x65ded9,
+        "High Lantern" | "Old Cut" => 0xff9964,
+        "West Yards" | "Salt Exchange" => 0xffc669,
+        "Reservoir" | "Glass Mile" => 0x79aeff,
+        "South Circuit" => 0xf483ba,
+        _ => 0xb8a0ff,
+    }
+}
+
+// Scene extraction emits the local ochre torso followed by head, cap and legs.
+// Hide only that group, not other passengers or thin nearby architecture.
+fn hide_avatar(blocks: &mut Vec<Block>, p: &Player) {
+    if p.car.is_some() {
+        return;
+    }
+    if let Some(i) = blocks.windows(5).position(|parts| {
+        parts[0].color == 0xf4a848
+            && parts[0].pos == Pos::new(p.pos.x, p.pos.y + 1.04, p.pos.z)
+            && parts[1].color == 0xc18766
+            && parts[2].color == 0x261f33
+    }) {
+        blocks.drain(i..i + 5);
+    }
+}
 
 pub fn draw(
     cx: &mut PaintCx<'_, '_>,
@@ -220,14 +271,19 @@ pub fn draw(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let blocks = scene::blocks(game, seat);
+    let mut blocks = scene::blocks(game, seat);
     let indoor = world::inside(p.pos) || p.train.is_some();
     let camera = camera(p, &blocks, first, indoor);
     let Some(view) = View::new(&camera, area.size(), 2.) else {
         return;
     };
+    if camera.eye.x == f64::from(p.pos.x) && camera.eye.z == -f64::from(p.pos.z) {
+        hide_avatar(&mut blocks, p);
+    }
     let day = env::light(game.tick);
-    let rain = env::rain(game.tick);
+    let rain = env::rain_at(game.tick, p.pos.x, p.pos.z);
+    let drops = rain && !sheltered(p, &blocks);
+    let accent = district_light(p.pos);
     let horizon = if rain {
         mix(0x1e283e, 0xa8bbc5, day)
     } else if day < 0.5 {
@@ -235,6 +291,7 @@ pub fn draw(
     } else {
         mix(0xffb28a, 0xc2eafa, day * 2. - 1.)
     };
+    let horizon = mix(horizon, accent, 0.17 * (1. - day));
     let sky = if rain {
         mix(0x0f1528, 0x53687d, day)
     } else {
@@ -243,19 +300,23 @@ pub fn draw(
     let environment = Environment {
         sky: rgb(horizon).rgb().unwrap(),
         ambient: if indoor {
-            0.67
+            0.62
         } else {
-            0.32 + f64::from(day) * 0.29
+            0.39 + f64::from(day) * 0.19
         },
         light: DirectionalLight {
             direction: Vec3::new(-0.65, -0.42 - f64::from(day), -0.45),
-            color: rgb(mix(0x5272af, if rain { 0xb9c7d0 } else { 0xffeac1 }, day))
-                .rgb()
-                .unwrap(),
+            color: rgb(if indoor {
+                0xffe5c6
+            } else {
+                mix(accent, if rain { 0xb9c7d0 } else { 0xffeac1 }, day)
+            })
+            .rgb()
+            .unwrap(),
         },
         fog: Fog::Linear {
-            start: if rain { 5. } else { 16. },
-            end: if rain { 75. } else { 144. },
+            start: if rain { 12. } else { 34. },
+            end: if rain { 103. } else { 155. },
         },
     };
     PASSES.with_borrow_mut(|passes| {
@@ -290,8 +351,31 @@ pub fn draw(
                 );
             }
         }
+        pass.lights.clear();
         for b in blocks {
             let pos = point(b.pos);
+            // Cast light from ceiling fixtures and street lamps even just outside the frustum.
+            if matches!(b.color, 0xffea95 | 0xffde91 | 0xffedbb)
+                && b.pos.dist(p.pos) < 36.
+                && (b.pos.y - p.pos.y).abs() < 5.
+            {
+                let lamp = if indoor {
+                    0xffdfaa
+                } else {
+                    mix(0xffd689, accent, 0.48)
+                };
+                let radius = if indoor { 4.8 } else { 7.5 };
+                let intensity = if indoor {
+                    0.31
+                } else {
+                    0.54 * (1. - f64::from(day))
+                };
+                pass.lights.push(
+                    PointLight::new(pos, rgb(lamp).rgb().unwrap(), radius)
+                        .intensity(intensity)
+                        .bands(12),
+                );
+            }
             let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
             if !view.sphere_visible(pos, scale.length() * 0.5) {
                 continue;
@@ -310,14 +394,22 @@ pub fn draw(
                 &Instance::new(transform).tinted(tint),
             );
         }
+        pass.raster
+            .light(&mut pass.frame, &view, &environment, &pass.lights);
         pass.raster.finish(&mut pass.frame, &environment);
         let weather = Weather {
             sky,
             horizon,
-            rain: rain && !indoor,
+            rain: drops,
             tick: game.tick,
         };
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         pass.paint(cx, area, &view, glyph, weather);
+        #[cfg(test)]
+        {
+            pass.conversion = start.elapsed();
+        }
     });
 }
 
@@ -382,6 +474,7 @@ impl Pass {
         if glyph {
             self.bands.resize(w * usize::from(area.height), 0);
         }
+        self.hold.resize(area.size());
         let lens = view.lens();
         let horizon = lens.cy + lens.fy * lens.basis.forward.y / lens.basis.up.y;
         for row in 0..area.height {
@@ -397,13 +490,13 @@ impl Pass {
             for x in 0..area.width {
                 let pixel = |py: u16| {
                     if self.frame.depth(x, py).is_none() {
-                        return skies[usize::from(py - y)];
+                        return rgb(skies[usize::from(py - y)]).rgb().unwrap();
                     }
-                    let c = self.frame.pixel(x, py).unwrap();
-                    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+                    self.frame.pixel(x, py).unwrap()
                 };
-                let mut a = pixel(y);
-                let mut b = pixel(y + 1);
+                let [upper, lower] = self.hold.hold(x, row, [pixel(y), pixel(y + 1)]);
+                let [mut a, mut b] = [upper, lower]
+                    .map(|c| (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b));
                 // A sparse field advected diagonally in screen space, independent of refresh rate.
                 let t = (weather.tick / 2) as u32;
                 let seed = u32::from(x).wrapping_add(t / 3).wrapping_mul(0x9e3779b9)
@@ -454,6 +547,137 @@ impl Pass {
 mod tests {
     use super::*;
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+
+    #[test]
+    fn shelter_and_first_person() {
+        let mut game = crate::fresh(2);
+        game.tick = 2000;
+        game.players[0].pos = Pos::new(120., 0., 0.);
+        let mut blocks = scene::blocks(&game, 0);
+        let p = &game.players[0];
+        assert!(env::rain_at(game.tick, p.pos.x, p.pos.z));
+        assert!(sheltered(p, &blocks));
+        let n = blocks.len();
+        hide_avatar(&mut blocks, p);
+        assert_eq!(blocks.len(), n - 5);
+        assert!(blocks.iter().any(|b| b.color == 0x4fdad2));
+        game.players[0].pos = Pos::new(3., 0., 42.);
+        assert!(!sheltered(&game.players[0], &scene::blocks(&game, 0)));
+        game.players[0].train = Some(0);
+        assert!(sheltered(&game.players[0], &[]));
+    }
+
+    #[test]
+    fn rendered_first_person_and_local_rain() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut game = crate::fresh(1);
+        let mut output = Buffer::empty(area);
+        for (tick, x, z, wet) in [
+            (1400, 3., 42., true),
+            (1400, 243., 42., false),
+            (2000, 120., 0., false),
+        ] {
+            game.tick = tick;
+            game.players[0].pos = Pos::new(x, 0., z);
+            game.players[0].yaw = 0.78;
+            output.reset(area);
+            draw(
+                &mut PaintCx::new(&mut Frame::new(&mut output)),
+                area,
+                &game,
+                0,
+                true,
+                true,
+            );
+            let mut drops = 0;
+            let mut symbols = std::collections::BTreeSet::new();
+            for y in 0..area.height {
+                let mut line = String::new();
+                for x in 0..area.width {
+                    let cell = output.get(Point::new(x, y)).unwrap();
+                    drops += usize::from(cell.style.fg == Some(rgb(0xaccde8)));
+                    symbols.insert(cell.symbol.as_str());
+                    line.push_str(cell.symbol.as_str());
+                }
+                if wet {
+                    println!("{line}");
+                }
+            }
+            assert_eq!(drops > 0, wet);
+            assert!(symbols.len() >= 4);
+            PASSES.with_borrow(|passes| {
+                let frame = &passes[0].frame;
+                assert!((0..48).all(|y| (0..80).all(|x| frame.depth(x, y).unwrap_or(160.) > 0.30)));
+            });
+        }
+    }
+
+    // cargo test --offline --release render::tests::frame_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "release BMUX frame timings"]
+    fn frame_cost() {
+        use std::time::{Duration, Instant};
+        assert!(!cfg!(debug_assertions), "run with --release");
+        println!("median us: scene size views solid(draw/cells) ascii(draw/cells)");
+        for (name, tick) in [
+            ("indoor", 0),
+            ("street", 170100),
+            ("night", 437400),
+            ("rain", 172100),
+        ] {
+            for (w, h) in [(120, 40), (80, 24)] {
+                for seats in [1, 2] {
+                    let area = Rect::new(0, 0, w, h);
+                    let mut output = Buffer::empty(area);
+                    let mut game = crate::fresh(seats);
+                    if name != "indoor" {
+                        for (i, p) in game.players.iter_mut().enumerate() {
+                            p.pos = Pos::new(3. - 6. * i as f32, 0., 42.);
+                            p.yaw = 0.12 + i as f32 * 3.;
+                            assert_eq!(env::rain_at(tick, p.pos.x, p.pos.z), name == "rain");
+                            assert_eq!(env::light(tick) < 0.2, name == "night");
+                        }
+                    }
+                    print!("{name} {w}x{h} {seats}");
+                    for glyph in [false, true] {
+                        PASSES.with_borrow_mut(Vec::clear);
+                        let mut total = Vec::new();
+                        let mut cells = Vec::new();
+                        for i in 0..35 {
+                            game.tick = tick + i;
+                            output.reset(area);
+                            let mut frame = Frame::new(&mut output);
+                            let mut cx = PaintCx::new(&mut frame);
+                            let start = Instant::now();
+                            for seat in 0..seats {
+                                let width = w / seats as u16;
+                                draw(
+                                    &mut cx,
+                                    Rect::new(width * seat as u16, 0, width, h),
+                                    &game,
+                                    seat,
+                                    glyph,
+                                    false,
+                                );
+                            }
+                            let elapsed = start.elapsed();
+                            std::hint::black_box(&output);
+                            if i >= 4 {
+                                total.push(elapsed.as_micros());
+                                cells.push(PASSES.with_borrow(|v| {
+                                    v.iter().map(|p| p.conversion).sum::<Duration>().as_micros()
+                                }));
+                            }
+                        }
+                        total.sort_unstable();
+                        cells.sort_unstable();
+                        print!(" {}/{}", total[15], cells[15]);
+                    }
+                    println!();
+                }
+            }
+        }
+    }
 
     #[test]
     fn boom_stops_before_rotated_wall() {

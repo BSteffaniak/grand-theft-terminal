@@ -12,6 +12,8 @@ const MENU: &[&str] = &[
     "Boost",
     "Rail mail",
     "Crew",
+    "Pixel Pop",
+    "Relay",
     "Duel",
 ];
 
@@ -233,6 +235,7 @@ fn cycle(g: &mut Game, i: usize) {
     p.goal = match p.job.as_str() {
         "Rail mail" => Some(street((a.x / 480.).round() * 480., 8.)),
         "Crew" | "Duel" | "Boost" => None,
+        "Pixel Pop" => Some(street(a.x + 10., a.z)),
         _ => Some(a),
     };
     p.say(g.tick, format!("{} • J next • X cancel", p.job));
@@ -250,6 +253,8 @@ fn limit(job: &str) -> u64 {
         "Gate 1" | "Gate 2" | "Finish" => 40,
         "Getaway" => 30,
         "Express" => 150,
+        "Pixel Pop" | "Pop 2" | "Pop 3" => 35,
+        "Relay" | "Exchange" | "Anchor" => 90,
         _ => 0,
     }
 }
@@ -292,6 +297,31 @@ fn checkpoint(g: &mut Game, i: usize) {
         p.job_start = t;
     }
     match p.job.as_str() {
+        "Relay" => stage(p, "Exchange", street(a.x, a.z + 80. * dir), t),
+        "Exchange" => {
+            let partner = g
+                .players
+                .iter()
+                .enumerate()
+                .find(|(s, q)| {
+                    *s != i && q.job == "Crew" && q.train.is_none() && near(q.pos, a, 8.)
+                })
+                .map(|(s, _)| s);
+            if let Some(s) = partner {
+                let finish = street(a.x + 80. * dir, a.z);
+                // Transfer, don't clone, the last leg. The original runner can escort.
+                let runner = &mut g.players[i];
+                runner.goal = None;
+                runner.job = "Crew".into();
+                runner.say(t, "Baton passed! Escort for half pay");
+                let anchor = &mut g.players[s];
+                anchor.job_start = t;
+                stage(anchor, "Anchor", finish, t);
+            } else {
+                g.players[i].say(t, "Bring a Crew partner to this gate");
+            }
+        }
+        "Anchor" => pay(g, i, 360),
         "Ice run" => stage(p, "Cold drop", street(a.x + 80. * dir, a.z), t),
         "Rail mail" => stage(p, "Express", street(a.x + 480. * dir, a.z), t),
         "Taxi" => stage(p, "Fare", street(a.x + 160. * dir, a.z + 80.), t),
@@ -337,6 +367,9 @@ fn recover(g: &mut Game, i: usize) {
     if let Some(n) = p.car.take() {
         park(&mut g.cars[n], curb(p.pos));
     }
+    let busted = p.heat > 0;
+    let duel = p.job == "Duel";
+    p.cooldown = 0;
     p.train = None;
     p.pos = p.home.unwrap_or_else(spawn);
     p.hp = 100;
@@ -344,10 +377,12 @@ fn recover(g: &mut Game, i: usize) {
     cancel(p);
     p.say(
         g.tick,
-        if fine > 0 {
+        if busted {
             format!("Busted • -${fine} • K recall owned ride")
+        } else if duel {
+            "Round over • restored to 100 HP • J rematch".into()
         } else {
-            "Recovered • back on your feet".into()
+            "Clinic • restored to 100 HP • no charge".into()
         },
     );
 }
@@ -383,7 +418,20 @@ fn duelist(p: &Player) -> bool {
 fn action(g: &mut Game, i: usize) {
     let t = g.tick;
     let p = &g.players[i];
-    if p.goal.is_some_and(|a| near(p.pos, a, 8.)) {
+    if let Some(a) = p.goal.filter(|_| pop(&p.job) && p.heat == 0) {
+        if t < p.cooldown || !near(p.pos, a, 16.) {
+            return g.players[i].say(t, "Prism • recharge or get within 16m");
+        }
+        flash(g, i, a, 0xff55da);
+        let p = &mut g.players[i];
+        p.cooldown = t + 15;
+        return match p.job.as_str() {
+            "Pixel Pop" => stage(p, "Pop 2", street(a.x - 10., a.z + 24.), t),
+            "Pop 2" => stage(p, "Pop 3", street(a.x, a.z + 28.), t),
+            _ => pay(g, i, 120),
+        };
+    }
+    if !pop(&p.job) && p.goal.is_some_and(|a| near(p.pos, a, 8.)) {
         return checkpoint(g, i);
     }
     if p.job == "Boost" {
@@ -415,10 +463,39 @@ fn action(g: &mut Game, i: usize) {
                 a.z + if d <= 0.1 { 18. } else { (a.z - b.z) * 18. / d },
             ),
         );
+        flash(g, i, a, 0x48efff);
         let p = &mut g.players[i];
         p.cooldown = t + 90;
-        p.say(t, "Pulse! Patrol pushed back");
+        p.say(t, "Prism burst! Patrol repelled • 3s recharge");
         return;
+    }
+    if p.job == "Crew" {
+        let ally = g
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(s, q)| {
+                *s != i
+                    && q.job != "Duel"
+                    && q.hp > 0
+                    && q.hp < 100
+                    && q.train.is_none()
+                    && near(p.pos, q.pos, 8.)
+            })
+            .min_by_key(|(_, q)| q.hp)
+            .map(|(s, _)| s);
+        let Some(s) = ally else {
+            return g.players[i].say(t, "No injured teammate within 8m");
+        };
+        let pos = g.players[s].pos;
+        flash(g, i, pos, 0x45ff97);
+        let q = &mut g.players[s];
+        let gain = 30.min(100 - q.hp);
+        q.hp += gain;
+        q.say(t, format!("Crew restore +{gain} HP"));
+        let p = &mut g.players[i];
+        p.cooldown = t + 5 * HZ;
+        return p.say(t, format!("Mint Pixel +{gain} HP • recharge 5s"));
     }
     if g.pvp && duelist(p) {
         let target = g
@@ -431,6 +508,8 @@ fn action(g: &mut Game, i: usize) {
         let Some(s) = target else {
             return g.players[i].say(t, "No consenting player nearby");
         };
+        let pos = g.players[s].pos;
+        flash(g, i, pos, 0xff55da);
         let q = &mut g.players[s];
         q.hp -= 25;
         q.say(t, "Duel tag -25 • X leave");
@@ -444,7 +523,7 @@ fn action(g: &mut Game, i: usize) {
             p.score = p.score.saturating_add(1);
             p.say(t, "Duel won • +1")
         } else {
-            p.say(t, "Pulse tag • 25")
+            p.say(t, "Prism • -25 HP")
         }
     } else {
         let hint = prompt(g, i);
@@ -457,6 +536,9 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
         return;
     };
     let t = g.tick;
+    if let Some(life) = g.changes.get_mut(&format!("jobs:{i}:burst")) {
+        *life = (*life - 1).max(0);
+    }
     let seconds = limit(&p.job);
     if seconds > 0 && t.saturating_sub(p.job_start) >= seconds * HZ {
         cancel(p);
@@ -506,6 +588,8 @@ pub fn prompt(g: &Game, i: usize) -> String {
         let left = limit(&p.job).saturating_sub(g.tick.saturating_sub(p.job_start) / HZ);
         let instruction = match p.job.as_str() {
             "Taxi" | "Circuit" if p.car.is_none() => "Need car",
+            j if pop(j) => "F Prism ≤16m",
+            "Exchange" => "F + Crew",
             j if gate(j) => "Drive through",
             _ if p.train.is_some() => "Exit at stop",
             _ => "F",
@@ -528,10 +612,14 @@ pub fn prompt(g: &Game, i: usize) -> String {
         );
     }
     if p.job == "Crew" {
-        return "Crew • stay within 12m of a finisher for half pay".into();
+        return "Crew • F heal 8m • escort 12m for half pay".into();
     }
     if p.job == "Duel" {
-        return "Duel • on foot 35m from spawn • F tag • X leave".into();
+        return if duelist(p) {
+            format!("Prism • F tag 14m • {} HP • X leave", p.hp)
+        } else {
+            "Duel • on foot 35m from spawn • X leave".into()
+        };
     }
     if p.train.is_some() {
         return "J jobs • X cancel".into();
@@ -550,6 +638,105 @@ pub fn prompt(g: &Game, i: usize) -> String {
         .into();
     }
     "J jobs • B car $350 • K garage • H flat $750".into()
+}
+
+fn pop(job: &str) -> bool {
+    matches!(job, "Pixel Pop" | "Pop 2" | "Pop 3")
+}
+
+// A fixed-size snapshot per seat keeps bursts visible after a target moves or resets.
+fn flash(g: &mut Game, i: usize, end: Pos, color: i32) {
+    let a = g.players[i].pos;
+    for (k, v) in [a.x, a.y, a.z, end.x, end.y, end.z].into_iter().enumerate() {
+        g.changes
+            .insert(format!("jobs:{i}:fx{k}"), v.to_bits() as i32);
+    }
+    g.changes.insert(format!("jobs:{i}:tint"), color);
+    g.changes.insert(format!("jobs:{i}:burst"), 12);
+}
+fn pixels(g: &Game, i: usize, out: &mut Vec<Block>) {
+    let Some(&life) = g.changes.get(&format!("jobs:{i}:burst")) else {
+        return;
+    };
+    if life <= 0 {
+        return;
+    }
+    let read = |k| {
+        f32::from_bits(
+            g.changes
+                .get(&format!("jobs:{i}:fx{k}"))
+                .copied()
+                .unwrap_or_default() as u32,
+        )
+    };
+    let color = g.changes[&format!("jobs:{i}:tint")] as u32;
+    let a = Pos::new(read(0), read(1) + 1.35, read(2));
+    let b = Pos::new(read(3), read(4) + 1.35, read(5));
+    let radius = 0.25 + (12 - life) as f32 * 0.085;
+    for k in 0..8 {
+        let theta = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (s, c) = theta.sin_cos();
+        out.push(Block::new(
+            Pos::new(b.x + c * radius, b.y + s * radius, b.z + c * radius),
+            0.2,
+            0.2,
+            0.2,
+            color,
+        ));
+        if life > 5 {
+            let f = (k + 1) as f32 / 9.;
+            out.push(Block::new(
+                Pos::new(
+                    a.x + (b.x - a.x) * f,
+                    a.y + (b.y - a.y) * f,
+                    a.z + (b.z - a.z) * f,
+                ),
+                0.18,
+                0.18,
+                0.18,
+                if k % 2 == 0 { color } else { 0xffffff },
+            ));
+        }
+    }
+}
+fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
+    let yaw = (target.x - a.x).atan2(target.z - a.z);
+    let (s, c) = yaw.sin_cos();
+    let mut part = |x: f32, y: f32, z: f32, w, h, d, color| {
+        let mut b = Block::new(
+            Pos::new(a.x + c * x + s * z, a.y + y, a.z + c * z - s * x),
+            w,
+            h,
+            d,
+            color,
+        );
+        b.yaw = yaw;
+        out.push(b);
+    };
+    part(0., 0.62, 0., 2., 0.7, 4.2, 0x182449);
+    part(0., 1.22, -0.16, 1.72, 0.64, 2.18, 0x50789a);
+    part(0., 1.56, -0.16, 1.8, 0.12, 2.28, 0xe1edff);
+    for side in [-1., 1.] {
+        part(side * 1.01, 0.8, 0., 0.05, 0.23, 3.9, 0xe1edff);
+        part(side * 0.68, 0.72, 2.12, 0.46, 0.26, 0.1, 0xfff3a0);
+        part(side * 0.68, 0.72, -2.12, 0.46, 0.26, 0.1, 0xff364f);
+        for axle in [-1.32, 1.32] {
+            part(side, 0.36, axle, 0.26, 0.72, 0.72, 0x121224);
+        }
+        part(
+            side * 0.42,
+            1.75,
+            0.,
+            0.78,
+            0.24,
+            0.46,
+            if (side > 0.) == (t % 12 < 6) {
+                0xff3855
+            } else {
+                0x449aff
+            },
+        );
+    }
 }
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
@@ -574,21 +761,62 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             ));
         }
     }
+    if let Some(a) = p.goal.filter(|_| pop(&p.job)) {
+        let y = a.y + 1.35 + (g.tick as f32 * 0.12).sin() * 0.22;
+        out.push(Block::new(Pos::new(a.x, y, a.z), 1.1, 1.1, 1.1, 0xff55da));
+        out.push(Block::new(Pos::new(a.x, y, a.z), 1.55, 0.3, 1.55, 0xffed93));
+    }
     for (i, q) in g.players.iter().enumerate() {
-        if q.heat == 0 {
-            continue;
+        pixels(g, i, out);
+        // A hovering pixel familiar changes colour while its charge refills.
+        if q.train.is_none()
+            && q.pos.dist(p.pos) < 45.
+            && (pop(&q.job) || q.job == "Crew" || q.heat > 0 || (g.pvp && duelist(q)))
+        {
+            let (s, c) = q.yaw.sin_cos();
+            let lift = if q.car.is_some() { 2.1 } else { 1.42 };
+            let tint = if g.tick < q.cooldown {
+                0x716288
+            } else if q.heat > 0 {
+                0x48efff
+            } else if q.job == "Crew" {
+                0x45ff97
+            } else {
+                0xff55da
+            };
+            for (offset, width, color) in [
+                (0., 0.38, tint),
+                (0.23, 0.16, 0xffef99),
+                (-0.23, 0.16, 0xffffff),
+            ] {
+                let mut pixel = Block::new(
+                    Pos::new(
+                        q.pos.x + c * 0.52 + s * 0.26,
+                        q.pos.y + lift + offset,
+                        q.pos.z - s * 0.52 + c * 0.26,
+                    ),
+                    width,
+                    width,
+                    width,
+                    color,
+                );
+                pixel.yaw = q.yaw;
+                out.push(pixel);
+            }
         }
-        let a = patrol(g, i);
-        let mut b = Block::new(Pos::new(a.x, a.y + 0.75, a.z), 2., 1.4, 3.8, 0x26396b);
-        b.yaw = (q.pos.x - a.x).atan2(q.pos.z - a.z);
-        out.push(b);
-        out.push(Block::new(
-            Pos::new(a.x, a.y + 1.6, a.z),
-            1.,
-            0.3,
-            0.5,
-            if g.tick % 12 < 6 { 0xff3855 } else { 0x449aff },
-        ));
+        if g.pvp && duelist(q) && duelist(p) && q.pos.dist(p.pos) < 18. {
+            let width = q.hp as f32 / 100.;
+            out.push(Block::new(
+                Pos::new(q.pos.x, q.pos.y + 2.25, q.pos.z),
+                width,
+                0.13,
+                0.18,
+                if q.hp > 25 { 0x45ff97 } else { 0xff3855 },
+            ));
+        }
+        if q.heat > 0 {
+            cruiser(patrol(g, i), q.pos, g.tick, out);
+        }
     }
 }
 
@@ -738,6 +966,70 @@ mod tests {
         assert_eq!(g.players[1].hp, 75);
     }
 
+    #[test]
+    fn prism_stages_and_fades() {
+        let mut g = game();
+        for _ in 0..7 {
+            act(&mut g, 0, 'j');
+        }
+        assert_eq!(g.players[0].job, "Pixel Pop");
+        act(&mut g, 0, 'f');
+        let mut v = vec![];
+        pixels(&g, 0, &mut v);
+        assert!(!v.is_empty());
+        for tick in 1..=15 {
+            g.tick = tick;
+            act(&mut g, 0, '\0');
+        }
+        v.clear();
+        pixels(&g, 0, &mut v);
+        assert!(v.is_empty());
+        for _ in 0..2 {
+            let a = g.players[0].goal.unwrap();
+            g.players[0].pos = a;
+            act(&mut g, 0, 'f');
+            g.tick += 15;
+        }
+        assert_eq!(g.players[0].cash, 120);
+        assert_eq!(g.players[1].hp, 100);
+    }
+    #[test]
+    fn relay_transfers_only_once() {
+        let mut g = game();
+        for _ in 0..8 {
+            act(&mut g, 0, 'j');
+        }
+        act(&mut g, 0, 'f');
+        let a = g.players[0].goal.unwrap();
+        g.players[0].pos = a;
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, "Exchange");
+        g.players[1].job = "Crew".into();
+        g.players[1].pos = a;
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, "Crew");
+        assert!(g.players[0].goal.is_none());
+        let b = g.players[1].goal.unwrap();
+        for p in &mut g.players {
+            p.pos = b;
+        }
+        act(&mut g, 1, 'f');
+        act(&mut g, 1, 'f');
+        assert_eq!((g.players[0].cash, g.players[1].cash), (180, 400));
+    }
+    #[test]
+    fn crew_restore_respects_cooldown_and_duels() {
+        let mut g = game();
+        g.players[0].job = "Crew".into();
+        g.players[1].hp = 45;
+        act(&mut g, 0, 'f');
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[1].hp, 75);
+        g.tick = 151;
+        g.players[1].job = "Duel".into();
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[1].hp, 75);
+    }
     #[test]
     fn flat_is_exclusive_and_pays_rent() {
         let mut g = game();

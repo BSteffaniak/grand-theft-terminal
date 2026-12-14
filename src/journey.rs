@@ -1,9 +1,38 @@
 //! End-to-end trip through the same input path as the host. Seat 1 stays home.
 use crate::{
-    advance, fresh,
+    advance, env, fresh,
     model::{Game, Input},
-    scene, transit, world,
+    scene, store, transit, world,
 };
+use std::{fs, path::PathBuf, time::SystemTime};
+
+struct SaveDir(PathBuf);
+
+impl Drop for SaveDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn round_trip(game: &Game) -> Game {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("gtt-journey-{}-{nonce}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path).unwrap();
+    let dir = SaveDir(path);
+    store::save(&dir.0, game).unwrap();
+    let restored = store::load(&dir.0).unwrap().expect("saved journey");
+    assert_eq!(crate::hash(&restored), crate::hash(game));
+    restored
+}
 
 struct Trip {
     game: Game,
@@ -43,6 +72,33 @@ impl Trip {
         );
     }
 
+    fn ride_lift(&mut self) {
+        let roof = world::roof(self.game.players[0].pos).expect("market building");
+        for _ in 0..4000 {
+            if world::prompt(&self.game, 0).is_some_and(|s| s.contains("E Board lift")) {
+                self.interact();
+                break;
+            }
+            self.step(Input::default());
+        }
+        assert_eq!(self.game.players[0].pos.z, 26., "not in lift");
+        let mut moving = false;
+        for _ in 0..2000 {
+            let y = self.game.players[0].pos.y;
+            moving |= y > 0. && y < 3.6;
+            if (roof - y - 3.6).abs() < 0.01
+                && world::prompt(&self.game, 0).is_some_and(|s| s.contains("E Exit lift"))
+            {
+                assert!(moving, "missed lift motion");
+                self.interact();
+                assert_eq!(self.game.players[0].pos.z, 23.);
+                return;
+            }
+            self.step(Input::default());
+        }
+        panic!("never reached top landing: {:?}", self.game.players[0].pos);
+    }
+
     fn wait_for(&mut self, cue: &str) {
         for _ in 0..1800 {
             if transit::prompt(&self.game, 0).is_some_and(|s| s.contains(cue)) {
@@ -59,7 +115,7 @@ impl Trip {
 }
 
 #[test]
-fn sixth_floor_to_next_station_after_missing_a_train() {
+fn sixth_floor_to_rooftop_market_after_missing_a_train() {
     let mut trip = Trip {
         game: fresh(2),
         script: Vec::new(),
@@ -114,6 +170,13 @@ fn sixth_floor_to_next_station_after_missing_a_train() {
         assert_eq!(rider.pos, transit::train_pos(trip.game.tick, id));
     }
     assert!(trip.game.players[0].pos.x > platform.x + 10.);
+    trip.game = round_trip(&trip.game);
+    assert_eq!(trip.game.players[0].train, Some(id));
+    trip.step(Input::default());
+    assert_eq!(
+        trip.game.players[0].pos,
+        transit::train_pos(trip.game.tick, id)
+    );
     trip.wait_for("E exit");
     trip.interact();
     let rider = &trip.game.players[0];
@@ -121,6 +184,48 @@ fn sixth_floor_to_next_station_after_missing_a_train() {
     assert_ne!(transit::station(rider.pos.x), origin);
     assert!(transit::prompt(&trip.game, 0).is_some());
     assert_eq!(rider.pos.y, world::height(rider.pos.x, rider.pos.z));
+    assert_eq!(transit::station(rider.pos.x), "High Lantern");
+    let cash = rider.cash;
+    trip.walk_to(480., 15.);
+    trip.walk_to(504., 15.);
+    trip.walk_to(504., 27.);
+    trip.walk_to(510., 27.);
+    trip.walk_to(510., 23.);
+    trip.walk_to(513., 23.);
+    trip.ride_lift();
+    trip.walk_to(510., 23.);
+    trip.walk_to(510., 27.);
+    trip.walk_to(498., 27.);
+    trip.walk_to(498., 21.);
+    trip.walk_to(494., 21.);
+    trip.walk_to(494., 33.);
+    trip.walk_to(504., 33.);
+    trip.walk_to(504., 21.);
+    let market = &trip.game.players[0];
+    assert_eq!(world::roof(market.pos), Some(market.pos.y));
+    assert!(market.visited.iter().any(|v| v == "Rooftop Market"));
+    assert_eq!(market.cash, cash);
+    // The approach already spent a few ticks within range of the counter.
+    for _ in 0..90 {
+        trip.step(Input::default());
+        if trip.game.players[0].cash != cash {
+            break;
+        }
+    }
+    let tick = trip.game.tick;
+    let pay = if env::rain_at(tick, 504., 27.) {
+        16
+    } else if (360..1140).contains(&env::minutes(tick)) {
+        10
+    } else {
+        14
+    };
+    assert_eq!(trip.game.players[0].cash, cash + pay);
+    // A second full shift on the same day must not pay again.
+    for _ in 0..90 {
+        trip.step(Input::default());
+    }
+    assert_eq!(trip.game.players[0].cash, cash + pay);
     assert_eq!(trip.game.players[1].pos, home);
 
     // Replay identical commands, this time sampling both views throughout.

@@ -1,9 +1,11 @@
 //! Street simulation. Car indices are save/seat handles; never compact the fleet.
+mod commute;
 use crate::{
     env,
     model::{Block, Car, Game, Input, Pos},
     world,
 };
+pub use commute::passengers;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const DT: f32 = 1. / 30.;
@@ -37,15 +39,16 @@ pub fn cars() -> Vec<Car> {
         let x = i as f32 * 480.;
         put(x - 26., -6., FRAC_PI_2, false);
         put(x - 6., 38., PI, false);
-        put(x + 2., 22., 0., true);
-        put(x + 78., 55., PI, true);
-        put(x - 36., -2., FRAC_PI_2, true);
+        let x = if i == -1 { x + 160. } else { x };
+        put(x + 2., 102., 0., true);
+        put(x + 78., 135., PI, true);
+        put(x - 36., -82., FRAC_PI_2, true);
     }
     for (x, z, yaw) in [
-        (42., 78., FRAC_PI_2),
-        (57., 2., -FRAC_PI_2),
-        (-2., 20., PI),
-        (2., -27., 0.),
+        (42., 158., FRAC_PI_2),
+        (57., 82., -FRAC_PI_2),
+        (-2., 100., PI),
+        (2., -107., 0.),
     ] {
         put(x, z, yaw, true);
     }
@@ -151,7 +154,34 @@ fn on_street(c: &Car) -> bool {
     })
 }
 
+// Only low trains block roads. On the Ridge the elevated segments are
+// driveable underneath. North runs along Z, Ridge and Coast along X.
+fn rail_conflict(c: &Car, trains: &[Pos]) -> bool {
+    let p = c.pos;
+    if p.z.abs() > 7. && (p.x + 480.).abs() > 7. && (p.z + 960.).abs() > 7. {
+        return false;
+    }
+    let (s, k) = c.yaw.sin_cos();
+    let w = 2.1 * s.abs() + 0.95 * k.abs();
+    let d = 2.1 * k.abs() + 0.95 * s.abs();
+    trains.iter().enumerate().any(|(id, r)| {
+        let (rx, rz) = if (20..25).contains(&id) {
+            (1.85, 9.2)
+        } else {
+            (9.2, 1.85)
+        };
+        (r.x - p.x).abs() < rx + w
+            && (r.z - p.z).abs() < rz + d
+            && r.y - p.y < 2.3
+            && p.y - r.y < 3.
+    })
+}
+
 pub fn tick(g: &mut Game, inputs: &[Input]) {
+    commute::trade(g);
+    // Sample train bounds once, outside the per-car loop.
+    let trains: [Pos; crate::transit::TRAIN_COUNT] =
+        std::array::from_fn(|id| crate::transit::train_pos(g.tick, id));
     // Stable index order also breaks ties when two cars want the same space.
     for i in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(i));
@@ -168,6 +198,7 @@ pub fn tick(g: &mut Game, inputs: &[Input]) {
             autopilot(&mut next, g.tick, grip);
         }
         if !on_street(&next)
+            || rail_conflict(&next, &trains)
             || g.cars
                 .iter()
                 .enumerate()
@@ -281,15 +312,14 @@ fn trip(path: &[(f32, f32)], mut meters: f32) -> Option<Walker> {
 }
 fn resident(i: i32, j: i32, id: u32, t: u64) -> Option<Walker> {
     let now = env::minutes(t) as f32 + (t % 450) as f32 / 450.;
-    // Early train to the Switchback shop, then a morning queue and shift change.
+    // The clerk and express courier belong only to the rail roster.
     if i == 0 && j == 0 && id < 8 {
+        if id == 0 {
+            return None;
+        }
         let start = 350. + id as f32 * 0.36;
-        let leave = if id == 0 {
-            840.
-        } else {
-            357. + id as f32 * 0.47
-        };
-        let end = if id == 0 { 21. } else { 17.5 - id as f32 };
+        let leave = 350. + commute::sale(id as u64) as f32 / 450.;
+        let end = 17.5 - id as f32;
         let path = [(8., 8.), (24., 8.), (24., end)];
         let length = 16. + end - 8.;
         let progress = if now < leave {
@@ -375,7 +405,7 @@ fn resident(i: i32, j: i32, id: u32, t: u64) -> Option<Walker> {
     }
     Some(w)
 }
-fn pedestrian(out: &mut Vec<Block>, p: Pos, w: Walker, id: u32, t: u64) {
+fn pedestrian(out: &mut Vec<Block>, p: Pos, w: Walker, id: u32, t: u64, outside: bool) {
     let coat = PAINT[id as usize % 8];
     let mut part = |y: f32, width, height, depth, color| {
         let mut b = Block::new(Pos::new(p.x, p.y + y, p.z), width, height, depth, color);
@@ -390,7 +420,7 @@ fn pedestrian(out: &mut Vec<Block>, p: Pos, w: Walker, id: u32, t: u64) {
         0.34,
         if id % 2 == 0 { 0x945c44 } else { 0xd49c73 },
     );
-    if env::rain_at(t, p.x, p.z) {
+    if outside && env::rain_at(t, p.x, p.z) {
         part(1.94, 1.12, 0.13, 1.12, coat);
     }
     let (s, k) = w.yaw.sin_cos();
@@ -421,6 +451,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         return;
     };
     let eye = player.pos;
+    commute::blocks(g, eye, out);
     for c in &g.cars {
         let d = eye.dist(c.pos);
         if d < 155. {
@@ -446,7 +477,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 if let Some(w) = resident(i, j, id, g.tick) {
                     let p = ground(x + w.x, z + w.z);
                     if eye.dist(p) < 90. {
-                        pedestrian(out, p, w, id, g.tick);
+                        pedestrian(out, p, w, id, g.tick, true);
                     }
                 }
             }
@@ -536,13 +567,28 @@ mod tests {
         assert_eq!(c.yaw, FRAC_PI_2);
     }
     #[test]
-    fn bakery_trip_reconstructed_from_clock() {
-        let clerk = resident(0, 0, 0, 0).unwrap();
-        assert_eq!(clerk.x, 8.);
-        let at_work = resident(0, 0, 0, 900).unwrap();
-        assert_eq!((at_work.x, at_work.z), (24., 21.));
-        assert!(!at_work.walking);
-        assert_eq!(resident(0, 0, 0, 648000), Some(clerk));
-        assert!(resident(0, 0, 0, 500 * 450).is_none());
+    fn trains_block_grade_crossings_but_not_overpasses() {
+        let car = Car {
+            pos: ground(0., 2.),
+            ..Default::default()
+        };
+        assert!(rail_conflict(&car, &[crate::transit::train_pos(0, 0)]));
+        assert!(!rail_conflict(&car, &[Pos::new(0., 6.45, 2.)]));
+        let mut g = Game {
+            cars: cars(),
+            ..Default::default()
+        };
+        for t in 0..600 {
+            g.tick = t;
+            tick(&mut g, &[]);
+            for car in g.cars.iter().filter(|c| c.traffic) {
+                assert!(car.pos.z.abs() > 7. && (car.pos.x + 480.).abs() > 7.);
+            }
+        }
+    }
+    #[test]
+    fn bakery_queue_does_not_clone_the_clerk() {
+        assert!(resident(0, 0, 0, 2400).is_none());
+        assert!(!resident(0, 0, 1, 2400).unwrap().walking);
     }
 }

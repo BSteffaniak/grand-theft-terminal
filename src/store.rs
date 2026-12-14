@@ -25,7 +25,7 @@ fn validate(game: &Game) -> io::Result<()> {
             return Err(invalid("non-finite vehicle state"));
         }
     }
-    // Version 1 uses transit's 20 stable run IDs. Reserve arithmetic headroom
+    // Reserve arithmetic headroom
     // for simulation deadlines and reject impossible clocks.
     if game.tick > i64::MAX as u64 {
         return Err(invalid("invalid game clock"));
@@ -33,7 +33,7 @@ fn validate(game: &Game) -> io::Result<()> {
     let mut owners = std::collections::HashSet::new();
     let mut drivers = std::collections::HashSet::new();
     for p in &game.players {
-        if p.train.is_some_and(|id| id >= 20) {
+        if p.train.is_some_and(|id| id >= crate::transit::TRAIN_COUNT) {
             return Err(invalid("invalid train ID"));
         }
         for &id in &p.owned {

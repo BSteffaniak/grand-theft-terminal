@@ -63,8 +63,16 @@ pub fn height(x: f32, z: f32) -> f32 {
         return 0.;
     }
     let t = terrace(z.abs());
-    let ridge = (terrace(x.abs()) * 0.11).sin() * 12.;
-    (t * 0.105).sin() * 23. + ridge * (t / 8.).min(1.)
+    // A second ridge to the east and a low western basin. Evaluate on
+    // terrace coordinates so a parcel never straddles a change of grade.
+    let u = terrace(x.abs());
+    let ridge = (u * 0.11).sin() * 12.
+        + if x > 0. {
+            (u * 1.4).min(22.)
+        } else {
+            -(u * 0.65).min(11.)
+        };
+    (t * 0.105).sin() * 23. + ridge * (t / 20.).min(1.)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +127,12 @@ fn nearby(p: Pos) -> Option<House> {
 pub fn spawn() -> Pos {
     Pos::new(24., 5. * STOREY, 33.)
 }
+/// Absolute outdoor deck height over a building footprint, independent of Y.
+pub fn roof(p: Pos) -> Option<f32> {
+    nearby(p)
+        .filter(|h| (p.x - h.c.x).abs() <= 12. && (p.z - h.c.z).abs() <= 9.)
+        .map(|h| h.y(h.floors))
+}
 pub fn inside(p: Pos) -> bool {
     nearby(p).is_some_and(|h| {
         (p.x - h.c.x).abs() < 12.
@@ -134,6 +148,15 @@ impl House {
     }
     fn floor(self, y: f32) -> i32 {
         (((y - self.c.y) / STOREY).round() as i32).clamp(0, self.floors - 1)
+    }
+    fn on_roof(self, p: Pos) -> bool {
+        p.y >= self.y(self.floors) - 0.001
+    }
+    fn lock(self, f: i32) -> String {
+        format!("service/{}/{}/{f}", self.c.x, self.c.z)
+    }
+    fn service(self, f: i32) -> bool {
+        (self.seed ^ f as u32).is_multiple_of(3)
     }
     fn light(self, f: i32, side: i32) -> String {
         format!("light/{}/{}/{f}/{side}", self.c.x, self.c.z)
@@ -162,6 +185,13 @@ impl Rect {
 }
 // Solid partitions and furnishings shared by rendering and contact tests.
 fn rooms(h: House, f: i32, mut emit: impl FnMut(Rect, f32, u32)) {
+    if h.service(f) {
+        // The east utility room uses a self-closing door. The two jambs
+        // and the closed leaf together occupy the full width during walk.
+        emit(Rect(6.5, 4.5, 3., 0.16), STOREY, 0x72848a);
+        emit(Rect(11., 4.5, 2., 0.16), STOREY, 0x72848a);
+        emit(Rect(6.5, 7.5, 1.8, 1.), 1.35, 0x698a8b);
+    }
     for s in [-1., 1.] {
         emit(Rect(-2.65, s * 2., 2.7, 0.16), STOREY, 0xb6afa0);
         emit(Rect(3.15, s * 2., 3.7, 0.16), STOREY, 0xb6afa0);
@@ -181,10 +211,18 @@ fn rooms(h: House, f: i32, mut emit: impl FnMut(Rect, f32, u32)) {
                 _ => (2.4, 0.75, 0xa56460),
             }
         };
+        if kind == 1 && f > 0 {
+            // Sleeping alcove with a partial divider; leave the door axis clear.
+            emit(Rect(-2.7, s * 6., 2.6, 0.16), 2.4, 0x738e95);
+        } else if kind == 2 && f > 0 {
+            emit(Rect(3.7, s * 3.5, 2.1, 0.75), 1.1, 0x536a76);
+        }
         emit(Rect(3., s * 6.5, w, 1.6), y, color);
         emit(Rect(-3., s * 4., 1., 1.8), 1.6, 0x665246);
     }
 }
+const ROOF_PLANT: Rect = Rect(9., 6., 3., 2.);
+const SERVICE_DOOR: Rect = Rect(9., 4.5, 2., 0.16);
 fn riding(x: f32, z: f32) -> bool {
     (x - 9.).abs() < 2. && (-3.0..1.).contains(&z)
 }
@@ -206,9 +244,17 @@ fn support(h: House, p: Pos, t: u64) -> Option<f32> {
         }
         let rise = (z + 5.) * STOREY / 10.;
         let start = ((p.y - h.c.y - rise) / STOREY).round() as i32;
-        return (0..h.floors - 1)
-            .contains(&start)
-            .then(|| h.y(start) + rise);
+        return (0..h.floors).contains(&start).then(|| h.y(start) + rise);
+    }
+    // Accept the last substep from the stairs onto the roof.
+    if p.y > h.y(h.floors) - 0.3 {
+        if x < -8. + R && (z + 5.).abs() < R {
+            return None;
+        }
+        return (!ROOF_PLANT.hits(x, z)).then(|| h.y(h.floors));
+    }
+    if h.service(f) && SERVICE_DOOR.hits(x, z) {
+        return None;
     }
     let (lift, docked) = h.cabin(t);
     if Rect(9., -1., 4., 4.).hits(x, z) {
@@ -262,6 +308,7 @@ fn contact(p: Pos, t: u64) -> Option<f32> {
 pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
     // Update the support before lateral motion, even on idle ticks.
     if let Some(h) = nearby(p)
+        && !h.on_roof(p)
         && (p.x - h.c.x - 9.).abs() < 1.61
         && (p.z - h.c.z + 3.).abs() < 0.41
         && !h.cabin(tick).1
@@ -269,6 +316,7 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
         p.z = h.c.z + if p.z < h.c.z - 3. { -3.5 } else { -2.5 };
     }
     if let Some(h) = nearby(p)
+        && !h.on_roof(p)
         && riding(p.x - h.c.x, p.z - h.c.z)
     {
         p.y = h.cabin(tick).0
@@ -300,6 +348,9 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
 enum Action {
     Lift(f32),
     Wait,
+    Unlock(String),
+    Cross(f32),
+    Lock(String),
     Light(String),
 }
 fn action(g: &Game, i: usize) -> Option<Action> {
@@ -307,6 +358,26 @@ fn action(g: &Game, i: usize) -> Option<Action> {
     let h = nearby(p)?;
     let x = p.x - h.c.x;
     let z = p.z - h.c.z;
+    if h.on_roof(p) {
+        return None;
+    }
+    let f = h.floor(p.y);
+    if h.service(f) {
+        if (x - 9.).abs() < 0.65 && (z - 4.5).abs() < 1.4 {
+            if z > 4.5 {
+                return Some(Action::Cross(h.c.z + 3.6));
+            }
+            let key = h.lock(f);
+            return Some(if g.changes.get(&key) == Some(&1) {
+                Action::Cross(h.c.z + 5.4)
+            } else {
+                Action::Unlock(key)
+            });
+        }
+        if (x - 6.5).abs() < 1.4 && (z - 7.5).abs() < 1.9 {
+            return Some(Action::Lock(h.lock(f)));
+        }
+    }
     let (y, open) = h.cabin(g.tick);
     let aboard = riding(x, z);
     if aboard || ((x - 9.).abs() < 1.5 && (-5.0..-3.).contains(&z)) {
@@ -330,6 +401,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
             let (y, _) = h.cabin(g.tick);
             format!("Lift F{} of {} • wait for doors", h.floor(y) + 1, h.floors)
         }
+        Action::Unlock(_) => "E Unlock utility room".into(),
+        Action::Cross(_) => "E Pass through utility door".into(),
+        Action::Lock(_) => "E Lock utility room • free exit".into(),
         Action::Light(_) => format!("E Room light • F{level} • west stairs / east lift"),
     })
 }
@@ -347,6 +421,18 @@ pub fn interact(g: &mut Game, i: usize) -> bool {
             }
         }
         Action::Wait => "Wait for the lift doors",
+        Action::Unlock(key) => {
+            g.changes.insert(key, 1);
+            "Unlocked • E to enter"
+        }
+        Action::Cross(z) => {
+            p.pos.z = z;
+            "Utility door closed"
+        }
+        Action::Lock(key) => {
+            g.changes.remove(&key);
+            "Locked • exit always available"
+        }
         Action::Light(key) => {
             let v = g.changes.entry(key).or_default();
             *v ^= 1;
@@ -357,9 +443,58 @@ pub fn interact(g: &mut Game, i: usize) -> bool {
     true
 }
 
+// The floor plan depends on the two furnishing choices, ground level and
+// service partition. Check each distinct variant once using the same probes
+// as walk, rather than marching identical corridors in every city block.
+fn verify_plan(h: House, f: i32) -> bool {
+    let y = h.y(f);
+    let clear = |x: f32, z: f32| support(h, Pos::new(h.c.x + x, y, h.c.z + z), 0) == Some(y);
+    let line = |x: f32, z: f32, u: f32, v: f32| {
+        let n = (((x - u).abs() + (z - v).abs()) * 8.).ceil() as i32;
+        (0..=n).all(|k| {
+            let t = k as f32 / n as f32;
+            clear(x + (u - x) * t, z + (v - z) * t)
+        })
+    };
+    // Both rooms, corridor, stair landings and the path round the shaft.
+    line(0., if f == 0 { -9.6 } else { -8. }, 0., 8.)
+        && line(-6., 0., 6., 0.)
+        && line(-6., -6., -6., 6.)
+        && line(-10., -6., -6., -6.)
+        && line(-10., 6., -6., 6.)
+        && line(6., -4., 6., 3.6)
+        && line(6., -4., 9., -4.)
+        && line(6., 3.6, 9., 3.6)
+        && (!h.service(f) || (!clear(9., 4.5) && line(9., 5.4, 9., 7.) && line(9., 6., 6.5, 6.)))
+        && !clear(3., 2.)
+        && !clear(3., 6.5)
+        && !clear(3., -9.)
+        && (f == 0 || !clear(0., -9.))
+}
+
 pub fn validate() -> Result<(), String> {
+    let mut checked = std::collections::BTreeSet::new();
     if !inside(spawn()) {
         return Err("missing apartment".into());
+    }
+    // Street centre lines and the four boundaries of each level pad.
+    // These sample the steepest part of the linear approaches and catch
+    // a discontinuity at either end, including the railway plateau.
+    for i in -62..=62 {
+        for j in -50..=50 {
+            let x = i as f32 * 80.;
+            let z = j as f32 * 80.;
+            for a in [-10., 0., 10.] {
+                for b in [-10., 0., 10.] {
+                    let (u, v) = (x + a, z + b);
+                    if (height(u + 0.5, v) - height(u - 0.5, v)).abs() > 0.2
+                        || (height(u, v + 0.5) - height(u, v - 0.5)).abs() > 0.22
+                    {
+                        return Err(format!("excess road grade at {u},{v}"));
+                    }
+                }
+            }
+        }
     }
     for i in -62..62 {
         for j in -50..50 {
@@ -370,7 +505,19 @@ pub fn validate() -> Result<(), String> {
                     && h.floors >= 2
                     && height(x - 12., z - 9.) == y
                     && height(x + 12., z + 9.) == y;
+                good &= roof(h.c) == Some(h.y(h.floors)) && !inside(Pos::new(x, h.y(h.floors), z));
                 for f in 0..h.floors {
+                    let kind = h.seed.wrapping_add(f as u32);
+                    let plan = (f == 0, h.service(f), kind % 3, kind.wrapping_add(1) % 3);
+                    if checked.insert(plan) {
+                        good &= verify_plan(h, f);
+                    }
+                    let landing = Pos::new(x - 10., h.y(f + 1), z + 6.);
+                    good &= support(h, landing, 0) == Some(h.y(f + 1))
+                        && support(h, Pos::new(x - 10., h.y(f) + STOREY / 2., z), 0)
+                            == Some(h.y(f) + STOREY / 2.)
+                        && support(h, Pos::new(x + 9., h.y(f), z - 3.), f as u64 * LEG)
+                            == Some(h.y(f));
                     good &= support(h, Pos::new(x, h.y(f), z), 0) == Some(h.y(f))
                         && (h.cabin(f as u64 * LEG).0 - h.y(f)).abs() < 0.001;
                 }

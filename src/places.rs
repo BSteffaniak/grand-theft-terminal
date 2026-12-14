@@ -132,7 +132,7 @@ impl Place {
         let b = self.base();
         match self.crown {
             Oven => Pos::new(b.x, b.y, b.z - 6.),
-            Observatory => Pos::new(b.x, b.y + LEVEL * f32::from(self.floors() - 1), b.z - 6.),
+            Observatory => Pos::new(b.x, crate::world::roof(b).expect("market roof"), b.z - 6.),
             _ => Pos::new(b.x + 6., b.y, b.z - 11.),
         }
     }
@@ -269,7 +269,7 @@ pub fn guide(g: &Game, i: usize) -> String {
             return format!("{name}: lift down to F1");
         }
         if (p.pos.x - b.x).abs() < 12. && (p.pos.z - b.z).abs() < 9. {
-            return format!("{name}: east lift to F{}", a.floors());
+            return format!("{name}: east lift F{}, west stairs to roof", a.floors());
         }
     }
     let waypoint = if matches!(a.crown, Observatory) && (p.pos.y - t.y).abs() > 0.5 {
@@ -389,7 +389,20 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
         // Keep the skyline on the front half of the roof, clear of rear HVAC.
         let roof = LEVEL * f32::from(a.floors());
-        let mut cap = |x, y, w, h, d, c| add(x, roof + y, -3., w, h, d, c);
+        // The observatory sits on a raised canopy so the approach from the stairs stays open.
+        let canopy = if matches!(a.crown, Observatory) {
+            4.0
+        } else {
+            0.0
+        };
+        if canopy > 0. {
+            for x in [-4.6, 4.6] {
+                for z in [-7.6, 1.6] {
+                    add(x, roof, z, 0.28, canopy, 0.28, ink);
+                }
+            }
+        }
+        let mut cap = |x, y, w, h, d, c| add(x, roof + canopy + y, -3., w, h, d, c);
         match a.crown {
             Oven => {
                 for x in [-3., 3.] {

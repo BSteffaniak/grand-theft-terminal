@@ -82,6 +82,73 @@ fn over_and_under() {
     go(&mut low, 0., 130.);
 }
 #[test]
+fn rooftop_walk_both_ways_and_no_lift_capture() {
+    for x in [24., 504.] {
+        let h = nearby(Pos::new(x, 0., 27.)).unwrap();
+        let y = roof(h.c).unwrap();
+        let mut p = Pos::new(x - 10., h.y(h.floors - 1), 21.);
+        go(&mut p, x - 10., 33.);
+        assert!(!inside(p));
+        assert_eq!(p.y, y);
+        go(&mut p, x, 33.);
+        go(&mut p, x, 21.);
+        assert_eq!(roof(p), Some(y));
+        assert!(walk(p, 0., -50., 0).z > 18.);
+        go(&mut p, x + 9., 21.);
+        go(&mut p, x + 9., 26.);
+        assert_eq!(walk(p, 0., 0., 99).y, y);
+        assert!(!interact(&mut game(p), 0));
+        assert!(walk(p, 0., 8., 0).z < 32.);
+        go(&mut p, x, 26.);
+        go(&mut p, x, 33.);
+        go(&mut p, x - 10., 33.);
+        go(&mut p, x - 10., 21.);
+        assert_eq!(p.y, h.y(h.floors - 1));
+    }
+    assert_eq!(roof(Pos::default()), None);
+}
+#[test]
+fn lock_survives_reload_and_never_traps_occupants() {
+    let h = nearby(spawn()).unwrap();
+    let f = (0..h.floors).find(|&f| h.service(f)).unwrap();
+    let mut g = game(Pos::new(33., h.y(f), 30.6));
+    assert!(walk(g.players[0].pos, 0., 6., 0).z < 31.5);
+    assert!(interact(&mut g, 0));
+    assert_eq!(g.changes.get(&h.lock(f)), Some(&1));
+    let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    assert!(interact(&mut g, 0));
+    assert!(g.players[0].pos.z > 31.5);
+    go(&mut g.players[0].pos, 33., 33.);
+    go(&mut g.players[0].pos, 30.5, 33.);
+    assert!(interact(&mut g, 0));
+    assert!(!g.changes.contains_key(&h.lock(f)));
+    go(&mut g.players[0].pos, 33., 33.);
+    go(&mut g.players[0].pos, 33., 32.4);
+    assert!(interact(&mut g, 0));
+    assert!(g.players[0].pos.z < 31.5);
+}
+#[test]
+fn sliding_panels_follow_the_approach_on_the_correct_floor() {
+    // Probe rendered leaves as well as the collision route. An observer on
+    // a different storey must not open the door below them.
+    let panel = |p: Pos, z: f32| {
+        let mut out = Vec::new();
+        blocks(&game(p), 0, &mut out);
+        out.iter().any(|b| {
+            b.pos.x == 24. && b.pos.z == z && b.pos.y < 2. && b.size.y > 2. && b.size.z < 0.2
+        })
+    };
+    assert!(panel(Pos::new(24., 0., 13.), 18.));
+    assert!(!panel(Pos::new(24., 0., 17.), 18.));
+    for z in [25., 29.] {
+        assert!(panel(Pos::new(24., STOREY, z), z));
+        assert!(!panel(Pos::new(24., 0., z), z));
+    }
+    assert!(walk(Pos::new(27., 0., 14.), 0., 10., 0).z < 18.);
+    assert!(walk(Pos::new(24., 0., 14.), 0., 10., 0).z > 23.9);
+}
+
+#[test]
 fn parcels_and_stream_budget() {
     validate().unwrap();
     for i in -10..=10 {

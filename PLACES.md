@@ -11,7 +11,7 @@ Use the rail corridor at Z=0. The **rail X** column locates the platform, not th
 | District / stop | Rail X | Counter X, Z | Landmark and day activity |
 |---|---:|---:|---|
 | Switchback / First Rise Bakery | 0 | 24, 21 | Twin chimneys; score loaves on F1 |
-| High Lantern / Rooftop Market | 480 | 504, 21 | Stepped observatory; sort citrus on the top floor |
+| High Lantern / Rooftop Market | 480 | 504, 21 | Stepped observatory; sort citrus on the roof |
 | Salt Exchange / Brine Hall | −480 | −450, 16 | Ribbed shed; weigh salt |
 | Tideworks / Hook Nine | −960 | −930, 16 | Yellow crane; tally cargo |
 | West Yards / Boxcar Row | −2880 | −2850, 16 | Stacked containers; tag engines |
@@ -23,4 +23,4 @@ Use the rail corridor at Z=0. The **rail X** column locates the platform, not th
 
 **From the apartment:** Leave the room through the center partition, follow the hall east and go around the east partition toward the lift landing at (33, 23). Use E at a stop to board and again at F1 to leave. Return through the hall to the front room, toward −Z. The bakery is just inside the street door (24, 18).
 
-**Market:** Enter at (504, 18). Cross the front room to the central hall, turn east, then toward −Z to the lift at (513, 23). Ride to the highest stop and retrace the hall to the front room. The stalls are indoors directly under the observatory; the exterior roof itself is scenery, not a walkable deck.
+**Market:** Enter at (504, 18). Cross the front room to the central hall, turn east, then toward −Z to the lift at (513, 23). Ride to the highest stop and follow the hall west to the stairs. Walk from (494, 21) toward (494, 33) to climb onto the roof, then head around the observatory to the market at (504, 21).

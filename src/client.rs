@@ -32,6 +32,11 @@ struct View {
     first: bool,
     panel: Panel,
     wide: bool,
+    contrast: bool,
+    calm: bool,
+    stairs: bool,
+    swap: bool,
+    scroll: usize,
 }
 
 // In binding order: forward, reverse, left, right, sidestep left/right.
@@ -65,6 +70,7 @@ fn binding(key: Key) -> (usize, Key) {
         Char('n') => Char('x'),
         Char('y') => Char('k'),
         Char('t') => Char('c'),
+        Char(c @ '6'..='9') => Char((c as u8 - 5) as char),
         Backspace => Tab,
         Char('.' | '>') => Char('m'),
         Char(',' | '<') => Char('v'),
@@ -80,6 +86,7 @@ impl Controls {
         } else {
             panel
         };
+        self.view.scroll = 0;
         self.held.fill(0);
         self.tapped.fill(false);
         self.actions.clear();
@@ -105,6 +112,12 @@ impl Controls {
                 self.sprint = shift;
             } else if self.view.panel == Panel::Map && i < 2 {
                 self.view.wide = i == 1;
+            } else if self.view.panel == Panel::Phone && i < 2 {
+                self.view.scroll = if i == 0 {
+                    self.view.scroll.saturating_sub(1)
+                } else {
+                    (self.view.scroll + 1).min(24)
+                };
             }
             return;
         }
@@ -121,6 +134,10 @@ impl Controls {
         match key {
             Key::Tab => self.panel(Panel::Phone),
             Key::Char('m') => self.panel(Panel::Map),
+            Key::Char('1') => self.view.contrast ^= true,
+            Key::Char('2') => self.view.calm ^= true,
+            Key::Char('3') => self.view.stairs ^= true,
+            Key::Char('4') => self.view.swap ^= true,
             Key::Char('g') => self.view.glyph ^= true,
             Key::Char('v') => self.view.first ^= true,
             Key::Char(c) if "efjbhxkcl".contains(c) && self.view.panel != Panel::Map => {
@@ -146,6 +163,9 @@ impl Controls {
             run: false,
             action: self.actions.pop_front().unwrap_or_default(),
         };
+        if self.view.swap {
+            std::mem::swap(&mut input.turn, &mut input.strafe);
+        }
         input.run = self.sprint && (input.forward != 0. || input.strafe != 0.);
         self.tapped.fill(false);
         input
@@ -425,6 +445,272 @@ fn seat_text(s: &str, local: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+// Building-local waypoints follow world::support and the walking route in journey.rs.
+// Only infer the parcel after the world confirms a footprint (some lots are vacant).
+#[derive(Clone, Copy)]
+struct Floor {
+    center: Pos,
+    level: i32,
+    roof: bool,
+}
+impl Floor {
+    fn at(p: Pos) -> Option<Self> {
+        let top = crate::world::roof(p)?;
+        let axis = |v: f32, offset: f32| {
+            (v / 80.).floor() * 80.
+                + if v.rem_euclid(80.) < 40. {
+                    offset
+                } else {
+                    80. - offset
+                }
+        };
+        let (x, z) = (axis(p.x, 24.), axis(p.z, 27.));
+        let ground = crate::world::height(x, z);
+        let roof = p.y >= top - 0.001;
+        let level = (((p.y - ground) / 3.6).round() as i32)
+            .clamp(0, ((top - ground) / 3.6).round() as i32 - 1);
+        Some(Self {
+            center: Pos::new(
+                x,
+                if roof {
+                    top
+                } else {
+                    ground + 3.6 * level as f32
+                },
+                z,
+            ),
+            level: level + 1,
+            roof,
+        })
+    }
+    fn label(self) -> String {
+        if self.roof {
+            "ROOF".into()
+        } else {
+            format!("F{}", self.level)
+        }
+    }
+    fn point(self, x: f32, z: f32) -> Pos {
+        Pos::new(self.center.x + x, self.center.y, self.center.z + z)
+    }
+}
+#[derive(Clone, Copy)]
+struct Cue(&'static str, Option<Pos>);
+impl Cue {
+    fn describe(self, p: Pos, yaw: f32, local: usize) -> String {
+        let Some(q) = self.1 else {
+            return seat_text(self.0, local);
+        };
+        let angle = (q.x - p.x).atan2(q.z - p.z);
+        let relative = [
+            "ahead", "right", "right", "back R", "behind", "back L", "left", "left",
+        ][compass(angle - yaw)];
+        format!("{} {} {}", self.0, relative, bearing(p, q))
+    }
+}
+fn navigation(g: &Game, id: usize, floor: Option<Floor>, stairs: bool) -> Option<Cue> {
+    let p = &g.players[id];
+    let pos = p.pos;
+    if p.train.is_some() || p.car.is_some() {
+        return None;
+    }
+    let Some(f) = floor else {
+        // Through the south door, clear the facade before turning west. Stop
+        // guiding once inside the actual boarding zone, not just near the stop.
+        if p.goal.is_some() || !(0.0..=26.).contains(&pos.x) || !(0.0..=18.).contains(&pos.z) {
+            return None;
+        }
+        let (x, z) = (pos.x, pos.z);
+        return if z > 15.5 && x > 11. {
+            Some(Cue("Street", Some(Pos::new(x, 0., 15.))))
+        } else if x > 0.7 && (x > 9. || z > 8.) {
+            Some(Cue("Rail", Some(Pos::new(0., 0., z))))
+        } else if z > 8. {
+            Some(Cue("Doors", Some(Pos::new(0., 0., 6.))))
+        } else {
+            None
+        };
+    };
+    let (x, z) = (pos.x - f.center.x, pos.z - f.center.z);
+    let go = |name, x, z| Some(Cue(name, Some(f.point(x, z))));
+    let hint = || crate::world::prompt(g, id).unwrap_or_default();
+    if x < -8. && z > -5. {
+        if z >= 5. && f.level == 1 && !f.roof {
+            return go("Hall", -6., z);
+        }
+        return go("Down", -10., -6.);
+    }
+    if x < -7.5 && z <= -5. {
+        return go("Aisle", -6., z);
+    }
+    if f.roof {
+        if x > -5.5 {
+            return go("Stairs", -6., z.min(3.));
+        }
+        if z < 5.6 {
+            return go("Landing", -6., 6.);
+        }
+        return go("Stairs", -10., 6.);
+    }
+    if (x - 9.).abs() < 2. && (-3.0..1.).contains(&z) {
+        return Some(Cue(
+            if f.level == 1 && hint().starts_with("E Exit") {
+                "E exit at F1"
+            } else {
+                "Ride to F1"
+            },
+            None,
+        ));
+    }
+    // First clear the bedroom partition through its central sliding door.
+    let room = (-4.0..5.).contains(&x);
+    if room && z.abs() > 1.2 {
+        if x.abs() > 0.65 {
+            return go("Align", 0., z);
+        }
+        if f.level == 1 && z < 0. {
+            return go("Exit", 0., -12.);
+        }
+        return go("Door", 0., 0.);
+    }
+    if x > 5. && z > 4.5 && hint().contains("Pass through") {
+        return Some(Cue("E leave utility room", None));
+    }
+    if x > 5. && z > 4.5 && (x - 9.).abs() > 0.55 {
+        return go("Door", 9., z);
+    }
+    if x > 5. && z > 4.5 {
+        return go("Door", 9., 3.6);
+    }
+    if x > 6.5 && z > 1.5 {
+        return go("Aisle", 6., z);
+    }
+    if (stairs || f.level == 1) && x > 6.5 && z < -3. {
+        return go("Aisle", 6., z);
+    }
+    if (stairs && x > 5. || !stairs && x < -3.5) && z.abs() > 0.65 {
+        return go("Hall", x, 0.);
+    }
+    if f.level == 1 {
+        if z.abs() > 0.65 && !room {
+            return go("Hall", x, 0.);
+        }
+        if x.abs() > 0.65 {
+            return go("Lobby", 0., 0.);
+        }
+        return go("Exit", 0., -12.);
+    }
+    if stairs {
+        if x > -5.5 {
+            return go("Stairs", -6., 0.);
+        }
+        if z < 5.6 {
+            return go("Landing", -6., 6.);
+        }
+        return go("Stairs", -10., 6.);
+    }
+    if (x - 9.).abs() < 1.5 && (-5.0..-3.).contains(&z) {
+        return Some(Cue(
+            if hint().starts_with("E Board") {
+                "E board for F1"
+            } else {
+                "Wait for lift"
+            },
+            None,
+        ));
+    }
+    if x < 5.6 {
+        return go("Lift", 6., 0.);
+    }
+    if z > -3.6 {
+        return go("Lift", 6., -4.);
+    }
+    go("Lift", 9., -4.)
+}
+
+// Draw the current horizontal slice of the actual world meshes. Leave out
+// floor slabs, ceiling and adjacent storeys; low furnishings remain visible.
+fn floor_plan(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, f: Floor, cue: Option<Cue>) {
+    let p = &g.players[id];
+    let sx = ((r.width - 1) as f32 / 24.).min(3.);
+    let sz = ((r.height - 1) as f32 / 18.).min(sx);
+    let project = |q: Pos| {
+        (
+            (r.width as f32 / 2. - 0.5 + (q.x - f.center.x) * sx).round() as i32,
+            (r.height as f32 / 2. - 0.5 - (q.z - f.center.z) * sz).round() as i32,
+        )
+    };
+    cx.fill(
+        LocalRect::new(r.x.into(), r.y.into(), r.width, r.height),
+        " ",
+        style(PAPER, INK),
+    );
+    let mut put = |x: i32, y: i32, s: &str, fg, bg| {
+        if (0..i32::from(r.width)).contains(&x) && (0..i32::from(r.height)).contains(&y) {
+            cx.replace_cell(
+                i32::from(r.x) + x,
+                i64::from(r.y) + i64::from(y),
+                s,
+                style(fg, bg),
+            );
+        }
+    };
+    let mut blocks = Vec::new();
+    crate::world::blocks(g, id, &mut blocks);
+    for b in blocks {
+        if (b.pos.x - f.center.x).abs() > 12.1
+            || (b.pos.z - f.center.z).abs() > 9.1
+            || b.pos.y - b.size.y / 2. > f.center.y + 1.7
+            || b.pos.y + b.size.y / 2. < f.center.y + 0.4
+        {
+            continue;
+        }
+        let (left, bottom) = project(Pos::new(
+            b.pos.x - b.size.x / 2.,
+            0.,
+            b.pos.z - b.size.z / 2.,
+        ));
+        let (right, top) = project(Pos::new(
+            b.pos.x + b.size.x / 2.,
+            0.,
+            b.pos.z + b.size.z / 2.,
+        ));
+        for y in top..=bottom {
+            for x in left..=right {
+                put(x, y, if b.size.y >= 2. { "#" } else { "·" }, BLUE, SLATE);
+            }
+        }
+    }
+    let mut mark = |q, s, fg| {
+        let (x, y) = project(q);
+        put(x, y, s, INK, fg);
+    };
+    mark(f.point(-10., 5.), "S", MINT);
+    if !f.roof {
+        mark(f.point(9., -1.), "L", BLUE);
+    }
+    if !f.roof && f.level == 1 {
+        mark(f.point(0., -9.), "X", MINT);
+    }
+    for (i, q) in g.players.iter().enumerate() {
+        if i != id
+            && (q.pos.y - f.center.y).abs() < 1.8
+            && (q.pos.x - f.center.x).abs() < 12.
+            && (q.pos.z - f.center.z).abs() < 9.
+        {
+            mark(q.pos, "+", ROSE);
+        }
+    }
+    if let Some(Cue(_, Some(mut q))) = cue {
+        q.z = q.z.max(f.center.z - 9.);
+        mark(q, "*", GOLD);
+    }
+    mark(
+        p.pos,
+        ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"][compass(p.yaw)],
+        PAPER,
+    );
+}
 fn draw(
     cx: &mut PaintCx<'_, '_>,
     area: Rect,
@@ -443,8 +729,17 @@ fn draw(
         text(cx, 0, 0, "Waiting for player", GOLD, INK);
         return;
     };
-    let accent = if local == 0 { MINT } else { BLUE };
-    let weather = if crate::env::rain(g.tick) {
+    let floor = Floor::at(p.pos);
+    let cue = navigation(g, id, floor, v.stairs);
+    let instructions = cue.map(|c| c.describe(p.pos, p.yaw, local));
+    let accent = if v.contrast {
+        PAPER
+    } else if local == 0 {
+        MINT
+    } else {
+        BLUE
+    };
+    let weather = if crate::env::rain_at(g.tick, p.pos.x, p.pos.z) {
         "RAIN"
     } else {
         "CLEAR"
@@ -455,8 +750,8 @@ fn draw(
         format!("{:.0} km/h", c.speed.abs() * 3.6)
     } else if p.train.is_some() {
         "RAIL".into()
-    } else if crate::world::inside(p.pos) {
-        format!("INDOOR {:+.0}m", p.pos.y)
+    } else if let Some(f) = floor {
+        f.label()
     } else {
         "WALK".into()
     };
@@ -486,12 +781,49 @@ fn draw(
     };
     match v.panel {
         Panel::Street => {
-            crate::render::draw(cx, Rect::new(0, 1, w, h - 3), g, id, v.glyph, v.first);
-            if w >= 44 && h >= 15 {
-                map(cx, Rect::new(1, h - 10, 15, 7), g, id, 10.);
+            let scene = Rect::new(0, 1, w, h - 3);
+            if v.calm {
+                if let Some(f) = floor {
+                    floor_plan(cx, scene, g, id, f, cue);
+                } else {
+                    map(cx, scene, g, id, 2.);
+                }
+            } else {
+                crate::render::draw(cx, scene, g, id, v.glyph || v.contrast, v.first);
+                if w >= 44 && h >= 15 {
+                    if let Some(f) = floor {
+                        floor_plan(cx, Rect::new(1, h - 10, 19, 7), g, id, f, cue);
+                    } else {
+                        map(cx, Rect::new(1, h - 10, 15, 7), g, id, 10.);
+                    }
+                }
             }
             let prompt = seat_text(&crate::prompt(g, id), local);
-            bar(cx, w, h - 2, &prompt, PAPER, SLATE);
+            let reminder = if local == 0 {
+                "WASD · Tab help · M map"
+            } else {
+                "Arrows · BS help · . map"
+            };
+            let prompt = if prompt.contains("Room light") {
+                format!(
+                    "{reminder}  ·  {} light",
+                    if local == 0 { "E" } else { "Enter" }
+                )
+            } else {
+                prompt
+            };
+            if let Some(route) = &instructions {
+                let other = if v.stairs { "lift" } else { "stairs" };
+                let switch = if local == 0 { 3 } else { 8 };
+                let extra = if floor.is_some_and(|f| f.level > 1 && !f.roof) {
+                    format!("  ·  {switch} for {other}")
+                } else {
+                    String::new()
+                };
+                bar(cx, w, h - 2, &format!("{route}{extra}"), GOLD, SLATE);
+            } else {
+                bar(cx, w, h - 2, &prompt, PAPER, SLATE);
+            }
             let notice = if g.tick < p.until && !p.msg.is_empty() {
                 seat_text(&p.msg, local)
             } else if let Some(goal) = p.goal {
@@ -499,7 +831,15 @@ fn draw(
             } else {
                 help.into()
             };
-            let footer = if w as usize > header.chars().count() + status.len() + 5 {
+            let footer = if instructions.is_some() {
+                if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN") {
+                    format!("{}  ·  {prompt}", seat_text(&p.msg, local))
+                } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
+                    format!("{reminder}  ·  {prompt}")
+                } else {
+                    prompt
+                }
+            } else if w as usize > header.chars().count() + status.len() + 5 {
                 notice
             } else {
                 format!("{status}  {notice}")
@@ -513,10 +853,15 @@ fn draw(
                 INK,
             );
         }
-        Panel::Phone => phone(cx, area, g, id, local, accent),
+        Panel::Phone => phone(cx, area, g, id, local, accent, v),
         Panel::Map => {
             let scale = if v.wide { 80. } else { 10. };
-            map(cx, Rect::new(0, 1, w, h - 3), g, id, scale);
+            let plan = floor.filter(|_| !v.wide);
+            if let Some(f) = plan {
+                floor_plan(cx, Rect::new(0, 1, w, h - 3), g, id, f, cue);
+            } else {
+                map(cx, Rect::new(0, 1, w, h - 3), g, id, scale);
+            }
             let zoom = if local == 0 {
                 "W/S zoom"
             } else {
@@ -526,7 +871,11 @@ fn draw(
                 cx,
                 w,
                 h - 2,
-                &format!("N up  {zoom}  T rail  * goal  H home  + crew  Esc back"),
+                &if plan.is_some() {
+                    format!("N up  {zoom}  S stairs  L lift  X exit  * next")
+                } else {
+                    format!("N up  {zoom}  T rail  * goal  H home  + crew  Esc back")
+                },
                 PAPER,
                 SLATE,
             );
@@ -539,7 +888,15 @@ fn draw(
                 cx,
                 w,
                 h - 1,
-                &format!("X{:+.0} Z{:+.0}  {}m/col  {route}", p.pos.x, p.pos.z, scale),
+                &if let Some(f) = plan {
+                    format!(
+                        "{}  {}  ·  Esc back",
+                        f.label(),
+                        instructions.unwrap_or_default()
+                    )
+                } else {
+                    format!("X{:+.0} Z{:+.0}  {}m/col  {route}", p.pos.x, p.pos.z, scale)
+                },
                 GOLD,
                 INK,
             );
@@ -552,12 +909,32 @@ fn draw(
     if !focused {
         bar(cx, w, h - 1, "Focus lost  ·  controls released", INK, GOLD);
     }
+    if v.contrast {
+        cx.restyle(
+            LocalRect::new(0, 0, w, 1),
+            style(Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)),
+        );
+        cx.restyle(
+            LocalRect::new(0, 1, w, h - 1),
+            style(Color::Rgb(255, 255, 255), Color::Rgb(0, 0, 0)),
+        );
+    }
 }
 
-fn phone(cx: &mut PaintCx<'_, '_>, area: Rect, g: &Game, id: usize, local: usize, accent: Color) {
+fn phone(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    g: &Game,
+    id: usize,
+    local: usize,
+    accent: Color,
+    v: View,
+) {
     let p = &g.players[id];
     let (w, h) = (area.width, area.height);
-    let station = Pos::new((p.pos.x / 480.).round().clamp(-10., 10.) * 480., 0., 0.);
+    let (station, station_name) = crate::transit::stations()
+        .min_by(|(a, _), (b, _)| p.pos.dist(*a).total_cmp(&p.pos.dist(*b)))
+        .expect("rail network");
     let route = match p.goal {
         Some(q) => format!(
             "{}  {}  {}",
@@ -587,40 +964,93 @@ fn phone(cx: &mut PaintCx<'_, '_>, area: Rect, g: &Game, id: usize, local: usize
             ". map  ; places  , camera  / style  BS back",
         ]
     };
+    let base = if local == 0 { 1 } else { 6 };
+    let on = |flag| if flag { "on" } else { "off" };
     let rows = [
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
-        keys[0].into(),
+        format!("PLACES  {}", seat_text(&crate::places::guide(g, id), local)),
+        format!(
+            "{base} contrast {}  {} calm {}",
+            on(v.contrast),
+            base + 1,
+            on(v.calm)
+        ),
+        format!(
+            "{} via {}  {} swap {}",
+            base + 2,
+            if v.stairs { "stairs" } else { "lift" },
+            base + 3,
+            on(v.swap)
+        ),
+        if v.swap {
+            if local == 0 {
+                "A D strafe  Q R turn"
+            } else {
+                "Left/Right strafe  [ ] turn"
+            }
+        } else {
+            keys[0]
+        }
+        .into(),
         keys[1].into(),
         keys[2].into(),
         keys[3].into(),
         format!("JOB    {route}"),
-        format!(
-            "RAIL   {}  {}",
-            crate::transit::station(station.x),
-            bearing(p.pos, station)
-        ),
+        format!("RAIL   {}  {}", station_name, bearing(p.pos, station)),
         format!("HOME   {home}  ·  {} cars", p.owned.len()),
         format!("CITY   {} visited  ·  score {}", p.visited.len(), p.score),
         format!("INBOX  {}", seat_text(&p.msg, local)),
         seat_text(&crate::prompt(g, id), local),
     ];
-    let start = 1 + (h.saturating_sub(rows.len() as u16 + 2)) / 2;
+    let mut lines = Vec::new();
+    let width = usize::from(w - 2);
+    for (i, row) in rows.iter().enumerate() {
+        let fg = match i {
+            0 => accent,
+            1 | 2 | 3 => GOLD,
+            _ => PAPER,
+        };
+        let mut part = String::new();
+        for word in row.split_whitespace() {
+            if !part.is_empty() && part.chars().count() + 1 + word.chars().count() > width {
+                lines.push((std::mem::take(&mut part), fg));
+            }
+            if !part.is_empty() {
+                part.push(' ');
+            }
+            part.push_str(word);
+        }
+        lines.push((part, fg));
+    }
+    let start = 1 + h.saturating_sub(lines.len() as u16 + 2) / 2;
+    let overflow = lines.len().saturating_sub(usize::from(h - 2));
+    let scroll = v.scroll.min(overflow);
     for y in 1..h - 1 {
         bar(cx, w, y, "", PAPER, INK);
     }
-    for (i, row) in rows.iter().enumerate() {
-        let y = start + i as u16;
-        if y >= h - 1 {
-            break;
-        }
-        let fg = match i {
-            0 => accent,
-            5 | 9 => GOLD,
-            _ => PAPER,
-        };
-        text(cx, 1 + w.saturating_sub(52) / 2, y, row, fg, INK);
+    for (i, (line, fg)) in lines
+        .iter()
+        .skip(scroll)
+        .take(usize::from(h - 2))
+        .enumerate()
+    {
+        text(
+            cx,
+            1 + w.saturating_sub(60) / 2,
+            start + i as u16,
+            line,
+            *fg,
+            INK,
+        );
     }
-    bar(cx, w, h - 1, "Esc back  ·  world live", PAPER, SLATE);
+    let back = if overflow == 0 {
+        "Esc back  ·  world live"
+    } else if local == 0 {
+        "W/S scroll · Esc back"
+    } else {
+        "Up/Dn scroll · Esc back"
+    };
+    bar(cx, w, h - 1, back, PAPER, SLATE);
 }
 
 // North is +Z. Snap the map centre to the sampling lattice so roads stay
@@ -633,7 +1063,11 @@ fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
         for x in 0..r.width {
             let wx = (x0 + i32::from(x)) * scale as i32;
             let wz = (z0 - i32::from(y)) * 2 * scale as i32;
-            let (s, fg, bg) = if wz == 0 && wx.abs() <= 4800 {
+            let (s, fg, bg) = if wx == -480 && (-928..=1472).contains(&wz) {
+                ("║", MINT, SLATE)
+            } else if wz == -960 && wx.abs() <= 1920 {
+                ("═", MINT, SLATE)
+            } else if wz == 0 && wx.abs() <= 4800 {
                 if wx % 480 == 0 {
                     ("T", INK, BLUE)
                 } else {
@@ -664,6 +1098,9 @@ fn map(cx: &mut PaintCx<'_, '_>, r: Rect, g: &Game, id: usize, scale: f32) {
             );
         }
     };
+    for (stop, _) in crate::transit::stations() {
+        mark(stop, "T", BLUE);
+    }
     for (i, q) in g.players.iter().enumerate() {
         if i != id {
             mark(q.pos, "+", ROSE);
@@ -740,6 +1177,69 @@ mod tests {
         assert_eq!(d.seats[0].sample(200).forward, 1.);
         d.event(key(w), Phase::Release, 200);
         assert_eq!(d.seats[0].sample(201).forward, 0.);
+    }
+    #[test]
+    fn follow_opening_cues_to_rail_by_both_routes() {
+        for stairs in [false, true] {
+            let mut g = crate::fresh(1);
+            let mut boarded = false;
+            let mut flights = 0;
+            let mut last = 0;
+            for _ in 0..4000 {
+                let pos = g.players[0].pos;
+                let floor = Floor::at(pos);
+                let Some(Cue(name, waypoint)) = navigation(&g, 0, floor, stairs) else {
+                    break;
+                };
+                let mut input = Input::default();
+                if let Some(q) = waypoint {
+                    g.players[0].yaw = (q.x - pos.x).atan2(q.z - pos.z);
+                    input.forward = (pos.dist(q) * 30. / 3.1).min(1.);
+                    if name == "Down" && last != 1 {
+                        flights += 1;
+                    }
+                    last = if name == "Down" { 1 } else { 0 };
+                } else if name.starts_with("E ") {
+                    input.action = 'e';
+                    boarded = true;
+                }
+                crate::advance(&mut g, &[input]);
+            }
+            let p = g.players[0].pos;
+            assert!(
+                p.x.abs() <= 9. && p.z.abs() <= 8. && p.y.abs() < 0.01,
+                "stairs={stairs}: {p:?}"
+            );
+            assert_eq!(boarded, !stairs);
+            assert_eq!(flights, if stairs { 5 } else { 0 });
+        }
+    }
+    #[test]
+    fn small_split_accessibility_is_seat_local() {
+        let mut d = desk();
+        for c in ['6', '7', '8', '9'] {
+            d.event(key(Key::Char(c)), Phase::Press, 0);
+        }
+        let v = d.seats[1].view;
+        assert!(v.contrast && v.calm && v.stairs && v.swap);
+        assert!(!d.seats[0].view.calm);
+        d.event(key(Key::Right), Phase::Press, 1);
+        assert_eq!(d.seats[1].sample(1).strafe, 1.);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Snapshot {
+            size: Size::new(50, 10),
+            game: crate::fresh(2),
+            views: vec![View::default(), v],
+            focused: true,
+        })
+        .unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        present(&mut bytes, &[0, 1], rx).unwrap();
+        let output = String::from_utf8_lossy(&bytes);
+        for s in ["F6", "Door ahead S", "Tab help"] {
+            assert!(output.contains(s), "missing {s}");
+        }
     }
     #[test]
     fn split_terminal_and_panels() {

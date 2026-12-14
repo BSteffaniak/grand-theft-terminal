@@ -17,7 +17,43 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 if d > radius {
                     return;
                 }
-                let paint = WALL[zone(h.c.x, h.c.z)] + (h.seed % 4) * 0x090909;
+                let district = zone(h.c.x, h.c.z);
+                let paint = match (h.seed >> 8) % 4 {
+                    0 => [
+                        0xb26a47, 0x4e9095, 0xebbb76, 0xd99564, 0x577794, 0x708053, 0xd9926b,
+                        0xbb8a79, 0x476684, 0xb06455,
+                    ][district],
+                    1 => [
+                        0x605963, 0x45707e, 0x967a72, 0x9c5153, 0x826798, 0x406e67, 0x69a4ae,
+                        0x7c7483, 0x33828f, 0x715a74,
+                    ][district],
+                    _ => WALL[district] + (h.seed % 4) * 0x090909,
+                };
+                let crown = h.seed % 4;
+                let mast = match crown {
+                    0 => 1.5,
+                    1 => 3.,
+                    2 => 5.,
+                    _ => 2.,
+                };
+                let top = h.y(h.floors);
+                let Rect(u, v, w, b) = ROOF_PLANT;
+                out.push(Block::new(
+                    Pos::new(h.c.x + u, top + mast / 2., h.c.z + v),
+                    w,
+                    mast,
+                    b,
+                    STEEL,
+                ));
+                if d <= 95. {
+                    out.push(Block::new(
+                        Pos::new(h.c.x + u, top + mast + 0.18, h.c.z + v),
+                        w + 0.3,
+                        0.36,
+                        b + 0.3,
+                        if crown == 2 { 0xff7047 } else { BRASS },
+                    ));
+                }
                 if d < 24. {
                     interior(g, eye, h, paint, out);
                     return;
@@ -41,13 +77,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                     18.5,
                     STEEL,
                 ));
-                out.push(Block::new(
-                    Pos::new(x - 5., y + total + 1., z + 3.),
-                    5.,
-                    2.,
-                    5.,
-                    0x777578,
-                ));
+
                 if eye.z < z {
                     out.push(Block::new(
                         Pos::new(x, y + 1.35, z - 9.),
@@ -177,7 +207,15 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
     let (lift, docked) = h.cabin(g.tick);
     add(9., lift - 0.15, -1., 4., 0.15, 4., BRASS);
     add(9., lift + 2.9, -1., 4., 0.15, 4., BRASS);
-    add(0., top - 0.15, 0., 24., 0.2, 18., STEEL);
+    // Only the +Z end of the stair cutout opens onto the terrace.
+    add(2., top - 0.15, 0., 20., 0.15, 18., 0x8a9494);
+    for s in [-1., 1.] {
+        add(-10., top - 0.15, s * 7., 4., 0.15, 4., 0x8a9494);
+        add(12. * s, top, 0., 0.2, 1., 18., paint);
+        add(0., top, 9. * s, 24., 1., 0.2, paint);
+    }
+    add(-8., top, 0., 0.16, 1., 10., BRASS);
+    add(-10., top, -5., 4., 1., 0.16, BRASS);
     add(0., h.c.y + 2.8, -9.6, 6., 0.3, 1.5, BRASS);
     let f0 = h.floor(eye.y);
     for f in 0..h.floors {
@@ -255,21 +293,32 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
         }
         add(9., y + 2.95, -3.1, 4., 0.5, 0.18, BRASS);
         add(-8., y, 0., 0.16, STOREY, 10., STEEL);
-        if f < h.floors - 1 {
-            for step in 0..20 {
-                let n = step as f32;
-                add(
-                    -10.,
-                    y + STOREY * (n + 1.) / 20. - 0.22,
-                    -4.75 + n * 0.5,
-                    4.,
-                    0.22,
-                    0.5,
-                    if step % 2 == 0 { 0xa6a9ab } else { 0x95989a },
-                )
-            }
-        } else {
-            add(-10., y, -5., 4., 1., 0.15, BRASS)
+        if h.service(f) {
+            let Rect(x, z, w, d) = SERVICE_DOOR;
+            add(x, y, z, w, 2.7, d, 0x49646a);
+            add(x, y + 2.7, z, w, 0.9, d, 0x72848a);
+            let unlocked = g.changes.get(&h.lock(f)) == Some(&1);
+            add(
+                x,
+                y + 1.35,
+                z,
+                0.5,
+                0.22,
+                0.24,
+                if unlocked { 0x6ed3a6 } else { 0xff7158 },
+            );
+        }
+        for step in 0..20 {
+            let n = step as f32;
+            add(
+                -10.,
+                y + STOREY * (n + 1.) / 20. - 0.22,
+                -4.75 + n * 0.5,
+                4.,
+                0.22,
+                0.5,
+                if step % 2 == 0 { 0xa6a9ab } else { 0x95989a },
+            )
         }
         if f == 0 {
             add(-10., y, 5., 4., 1., 0.15, BRASS)

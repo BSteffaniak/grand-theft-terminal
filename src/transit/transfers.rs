@@ -1,0 +1,136 @@
+use super::*;
+use crate::{model::Player, world};
+
+fn use_door(g: &mut Game) -> bool {
+    ride(
+        g,
+        0,
+        Input {
+            action: 'e',
+            ..Input::default()
+        },
+    )
+}
+fn walk_to(g: &mut Game, x: f32, z: f32) {
+    for _ in 0..500 {
+        let p = g.players[0].pos;
+        let dx = x - p.x;
+        let dz = z - p.z;
+        if dx.hypot(dz) < 0.01 {
+            return;
+        }
+        let scale = 0.1 / dx.hypot(dz).max(0.1);
+        g.tick += 1;
+        g.players[0].pos = world::walk(p, dx * scale, dz * scale, g.tick);
+    }
+    panic!("transfer blocked at {:?}", g.players[0].pos);
+}
+fn board(g: &mut Game, line: Line, heading: &str) {
+    for _ in 0..=2 * LEG {
+        g.tick += 1;
+        let text = prompt(g, 0).expect("departure board");
+        assert!(
+            text.contains(line.label()) && text.contains(heading),
+            "{text}"
+        );
+        if text.contains("E board") {
+            assert!(use_door(g));
+            assert!(Line::for_id(g.players[0].train.unwrap()) == line);
+            return;
+        }
+        assert!(!use_door(g));
+    }
+    panic!("no departure");
+}
+fn travel(g: &mut Game, legs: u64) {
+    let end = (g.tick / LEG + legs) * LEG;
+    while g.tick < end {
+        g.tick += 1;
+        if g.tick == end {
+            assert!(use_door(g));
+        } else {
+            assert!(ride(g, 0, Input::default()));
+        }
+    }
+    let p = &g.players[0];
+    assert_eq!(p.train, None);
+    assert_eq!(p.pos.y, world::height(p.pos.x, p.pos.z));
+}
+
+#[test]
+fn ridge_to_north_to_coast_on_foot() {
+    let mut g = Game {
+        players: vec![Player {
+            pos: Pos::new(0., 0., -6.),
+            ..Player::default()
+        }],
+        ..Game::default()
+    };
+    board(&mut g, Line::Ridge, "West");
+    travel(&mut g, 1);
+    assert!(prompt(&g, 0).unwrap().contains("32m N"));
+    walk_to(&mut g, -474., 32.);
+    board(&mut g, Line::North, "South");
+    let id = g.players[0].train.unwrap();
+    for _ in 0..300 {
+        g.tick += 1;
+        assert!(ride(
+            &mut g,
+            0,
+            Input {
+                forward: 1.,
+                strafe: 1.,
+                ..Input::default()
+            }
+        ));
+    }
+    let p = g.players[0].pos;
+    let base = train_pos(g.tick, id);
+    assert!((p.z - base.z - 8.4).abs() < 0.01 && (p.x - base.x - 1.2).abs() < 0.01);
+    assert!(use_door(&mut g));
+    assert_eq!(g.players[0].train, Some(id));
+    travel(&mut g, 2);
+    assert!(prompt(&g, 0).unwrap().contains("Coast 32m S"));
+    walk_to(&mut g, -480., -954.);
+    board(&mut g, Line::Coast, "East");
+    travel(&mut g, 3);
+    assert_eq!(world::district(g.players[0].pos), "Glass Mile");
+    assert!(prompt(&g, 0).unwrap().contains("Prism Link"));
+}
+
+#[test]
+fn each_new_berth_has_a_train_platform_and_return_service() {
+    assert_eq!(TRAIN_COUNT, 33);
+    for line in [Line::North, Line::Coast] {
+        let mut g = Game {
+            players: vec![Player::default()],
+            ..Game::default()
+        };
+        for k in 0..line.legs() * 2 {
+            g.tick = LEG * k as u64;
+            let run = Run::at(g.tick, line.first());
+            let side = 6. * run.dir;
+            g.players[0].pos = line.world(run.x, line.ground(run.x, side), side);
+            let mut scene = Vec::new();
+            blocks(&g, 0, &mut scene);
+            assert!(
+                scene
+                    .iter()
+                    .any(|b| b.color == line.color() && b.size.x.max(b.size.z) == 28.)
+            );
+            assert!(
+                scene
+                    .iter()
+                    .any(|b| b.pos.dist(run.pos()) < 0.01 && b.size.x.max(b.size.z) == 18.)
+            );
+            assert!(use_door(&mut g));
+            assert_eq!(g.players[0].train, Some(line.first()));
+            assert!(use_door(&mut g));
+            assert!(
+                train_pos(g.tick + LEG - 1, line.first())
+                    .dist(train_pos(g.tick + LEG, line.first()))
+                    < 0.05
+            );
+        }
+    }
+}

@@ -1,4 +1,8 @@
-//! Twin tracks about z=0. All times (including holds) are pure functions of the host tick.
+//! All three services share the host clock, boarding rules and carriage geometry.
+mod line;
+use line::Line;
+pub const TRAIN_COUNT: usize = line::COUNT;
+const LINES: [Line; 3] = [Line::Ridge, Line::North, Line::Coast];
 use crate::model::{Block, Game, Input, Pos};
 
 const STOPS: [&str; 21] = [
@@ -33,6 +37,18 @@ const TRAINS: usize = 20;
 const CAPACITY: usize = 12;
 const TRACK: f32 = 2.2;
 
+#[cfg(feature = "client")]
+pub fn stations() -> impl Iterator<Item = (Pos, &'static str)> {
+    LINES.into_iter().flat_map(|line| {
+        line.stops().iter().enumerate().map(move |(index, &name)| {
+            (
+                line.world(line.start() + SPACING * index as f32, 0., 0.),
+                name,
+            )
+        })
+    })
+}
+
 fn nearest(x: f32) -> f32 {
     (x / SPACING).round().clamp(-10., 10.) * SPACING
 }
@@ -40,10 +56,11 @@ pub fn station(x: f32) -> &'static str {
     STOPS[(nearest(x) / SPACING + 10.) as usize]
 }
 
-// Slots 0..19 go east; 20..39 return west. One train every two slots.
+// Each line has one train per two slots, with a reversal at either end.
 // A signal hold uses recovery time in the following leg, never a position jump.
 #[derive(Clone, Copy)]
 struct Run {
+    line: Line,
     id: usize,
     x: f32,
     dir: f32,
@@ -52,12 +69,18 @@ struct Run {
 }
 impl Run {
     fn at(tick: u64, id: usize) -> Self {
-        let slot = tick / LEG + 10 + 2 * (id % TRAINS) as u64;
-        let k = (slot % 40) as i32;
+        let line = Line::for_id(id);
+        let legs = line.legs() as u64;
+        // Preserve Ridge phases. North calls at Switchback on even slots,
+        // alternating with Ridge's odd slots at the crossing.
+        let phase = if line == Line::Ridge { 10 } else { 0 };
+        let slot = tick / LEG + phase + 2 * (id - line.first()) as u64;
+        let k = slot % (2 * legs);
         Self {
+            line,
             id,
-            x: END - (k - 20).abs() as f32 * SPACING,
-            dir: if k < 20 { 1. } else { -1. },
+            x: line.start() + (legs - k.abs_diff(legs)) as f32 * SPACING,
+            dir: if k < legs { 1. } else { -1. },
             elapsed: tick % LEG,
             hold: if slot % 7 == 4 { 3 * HZ } else { 0 },
         }
@@ -69,10 +92,16 @@ impl Run {
         self.elapsed < self.departure() - HZ
     }
     fn next(self) -> &'static str {
-        station(self.x + self.dir * SPACING)
+        self.line.name(self.x + self.dir * SPACING)
     }
     fn direction(self) -> &'static str {
-        if self.dir > 0. { "East" } else { "West" }
+        if self.line == Line::North {
+            if self.dir > 0. { "North" } else { "South" }
+        } else if self.dir > 0. {
+            "East"
+        } else {
+            "West"
+        }
     }
     fn delay(self) -> &'static str {
         if self.hold > 0 { " (+3s delay)" } else { "" }
@@ -81,15 +110,12 @@ impl Run {
         let t =
             self.elapsed.saturating_sub(self.departure()) as f32 / (LEG - self.departure()) as f32;
         let x = self.x + self.dir * SPACING * smooth(t);
-        Pos::new(x, height(x), self.dir * track(x))
+        self.line
+            .world(x, self.line.floor(x), self.dir * self.line.track(x))
     }
 }
 fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
-}
-// Both tracks converge on one terminal berth before reversing.
-fn track(x: f32) -> f32 {
-    TRACK * smooth(((END - x.abs() - 16.) / 80.).clamp(0., 1.))
 }
 fn height(x: f32) -> f32 {
     let d = (x.rem_euclid(SPACING) - 120.).abs();
@@ -104,22 +130,31 @@ pub fn train_pos(tick: u64, id: usize) -> Pos {
 fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
     let player = g.players.get(i)?;
     let p = player.pos;
-    let x = nearest(p.x);
-    if player.car.is_some() || (p.x - x).abs() > 16. || p.z.abs() > 12. || p.y.abs() > 2. {
+    if player.car.is_some() {
         return None;
     }
-    let dir = if x.abs() == END {
-        -x.signum()
-    } else if p.z < 0. {
-        -1.
-    } else {
-        1.
-    };
-    for wait in [0, LEG - g.tick % LEG, 2 * LEG - g.tick % LEG] {
-        for id in 0..TRAINS {
-            let run = Run::at(g.tick + wait, id);
-            if run.x == x && run.dir == dir && run.elapsed < run.departure() {
-                return Some((run, wait + run.departure() - run.elapsed));
+    for line in LINES {
+        let (along, side) = line.local(p);
+        let x = line.start() + line.index(along) as f32 * SPACING;
+        if (along - x).abs() > 16.
+            || side.abs() > 12.
+            || (p.y - line.ground(along, side)).abs() > 2.
+        {
+            continue;
+        }
+        let dir = if x == line.start() {
+            1.
+        } else if x == line.end() || side < 0. {
+            -1.
+        } else {
+            1.
+        };
+        for wait in [0, LEG - g.tick % LEG, 2 * LEG - g.tick % LEG] {
+            for id in line.first()..line.first() + line.legs() {
+                let run = Run::at(g.tick + wait, id);
+                if run.x == x && run.dir == dir && run.elapsed < run.departure() {
+                    return Some((run, wait + run.departure() - run.elapsed));
+                }
             }
         }
     }
@@ -133,10 +168,13 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
     if !r.open() {
         return Err("Doors closed");
     }
-    if g.players.iter().filter(|p| p.train == Some(r.id)).count() >= CAPACITY {
+    let occupied = g.players.iter().filter(|p| p.train == Some(r.id)).count()
+        + crate::city::passengers(g.tick, r.id);
+    if occupied >= CAPACITY {
         return Err("Full");
     }
-    if (p.x - r.x).abs() > 9. || p.z.abs() > 8. {
+    let (along, side) = r.line.local(p);
+    if (along - r.x).abs() > 9. || side.abs() > 8. {
         return Err("Approach doors");
     }
     Ok(())
@@ -144,7 +182,7 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     if let Some(id) = g.players.get(i)?.train {
         let r = Run::at(g.tick, id);
-        let side = if (r.x + r.dir * SPACING).abs() == END {
+        let side = if r.line.terminal(r.x + r.dir * SPACING) {
             "both sides"
         } else {
             "left"
@@ -152,12 +190,13 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         return Some(if r.elapsed < r.departure() {
             let doors = if r.open() { "E exit" } else { "Closed" };
             format!(
-                "{} | {doors} | {} to {} in {}s{}",
-                station(r.x),
+                "{} | {doors} | {} to {} in {}s{}{}",
+                r.line.name(r.x),
                 r.direction(),
                 r.next(),
                 (r.departure() - r.elapsed).div_ceil(HZ),
-                r.delay()
+                r.delay(),
+                r.line.transfer(r.x)
             )
         } else {
             format!(
@@ -170,13 +209,15 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     }
     let (r, remaining) = departure(g, i)?;
     Some(format!(
-        "{} | {} | {} to {} in {}s{}",
-        station(r.x),
+        "{} | {} | {} to {} in {}s{}{} | {}",
+        r.line.name(r.x),
         boarding(g, i, r, remaining).err().unwrap_or("E board"),
         r.direction(),
         r.next(),
         remaining.div_ceil(HZ),
-        r.delay()
+        r.delay(),
+        r.line.transfer(r.x),
+        r.line.label()
     ))
 }
 
@@ -192,8 +233,12 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         let p = &mut g.players[i];
         if input.action == 'e' && r.open() {
             p.train = None;
-            p.pos = Pos::new(r.x, 0., 6. * r.dir);
-            p.say(g.tick, station(r.x));
+            let side = 6. * r.dir;
+            p.pos = r.line.world(r.x, r.line.ground(r.x, side), side);
+            p.say(
+                g.tick,
+                format!("{}{}", r.line.name(r.x), r.line.transfer(r.x)),
+            );
             return true;
         }
         // The snapshot stores world coordinates. Recover carriage-local coordinates
@@ -204,10 +249,15 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             / input.forward.hypot(input.strafe).max(1.);
         let dx = p.pos.x - old.x + step * (s * input.forward + c * input.strafe);
         let dz = p.pos.z - old.z + step * (c * input.forward - s * input.strafe);
+        let (length, width) = if r.line == Line::North {
+            (1.2, 8.4)
+        } else {
+            (8.4, 1.2)
+        };
         p.pos = Pos::new(
-            now.x + dx.clamp(-8.4, 8.4),
+            now.x + dx.clamp(-length, length),
             now.y,
-            now.z + dz.clamp(-1.2, 1.2),
+            now.z + dz.clamp(-width, width),
         );
         return true;
     }
@@ -232,16 +282,20 @@ const GOLD: u32 = 0xffbd46;
 const LIGHT: u32 = 0xffedbb;
 fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
     let p = r.pos();
+    let (along, side) = r.line.local(p);
     let mut part = |x, y, z, w, h, d, color| {
-        out.push(Block::new(
-            Pos::new(p.x + x, p.y + y, p.z + z),
-            w,
-            h,
-            d,
-            color,
-        ))
+        out.push(
+            r.line
+                .block(Pos::new(along + x, p.y + y, side + z), w, h, d, color),
+        )
     };
-    let paint = if r.dir > 0. { 0x158d90 } else { 0xc05039 };
+    let paint = if r.line != Line::Ridge {
+        r.line.color()
+    } else if r.dir > 0. {
+        0x158d90
+    } else {
+        0xc05039
+    };
     part(0., -0.15, 0., 18., 0.3, 3.5, IRON);
     if !inside {
         part(0., 2.85, 0., 18., 0.22, 3.6, 0xd4dfde);
@@ -265,7 +319,7 @@ fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
                 part(end * a, 1.62, z, 0.16, 1.44, 0.14, IRON);
             }
         }
-        if !r.open() || (side != r.dir && r.x.abs() != END) {
+        if !r.open() || (side != r.dir && !r.line.terminal(r.x)) {
             part(0., 1.16, z, 2., 2.32, 0.14, GOLD);
         }
     }
@@ -275,33 +329,47 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(view) = g.players.get(seat) else {
         return;
     };
-    if view.pos.z.abs() > 260. {
-        return;
+    for line in LINES {
+        let (eye, side) = line.local(view.pos);
+        if side.abs() > 260. || eye < line.start() - 260. || eye > line.end() + 260. {
+            continue;
+        }
+        infrastructure(line, eye, out);
+        for id in line.first()..line.first() + line.legs() {
+            let run = Run::at(g.tick, id);
+            if run.pos().dist(view.pos) < 260. {
+                carriage(out, run, view.train == Some(id));
+            }
+        }
     }
-    let eye = view.pos.x;
-    let mut add = |x, y, z, w, h, d, color| out.push(Block::new(Pos::new(x, y, z), w, h, d, color));
-    for n in -10..=10 {
-        let x = n as f32 * SPACING;
+}
+fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
+    let mut add = |x, y, z, w, h, d, color| out.push(line.block(Pos::new(x, y, z), w, h, d, color));
+    for n in 0..=line.legs() {
+        let x = line.start() + n as f32 * SPACING;
         if (x - eye).abs() > 260. {
             continue;
         }
         for side in [-1., 1.] {
-            let lip = track(x) + 1.85;
+            let lip = line.track(x) + 1.85;
             let z = side * (lip + 2.5);
-            add(x, 0.06, z, 30., 0.12, 5., 0x8c939b);
-            add(x, 0.14, side * (lip + 0.3), 30., 0.04, 0.38, GOLD);
-            add(x, 4.4, z, 28., 0.3, 5., IRON);
-            add(x, 4.2, z, 20., 0.1, 0.4, LIGHT);
+            let base = line.ground(x, z);
+            add(x, base + 0.06, z, 30., 0.12, 5., 0x8c939b);
+            add(x, base + 0.14, side * (lip + 0.3), 30., 0.04, 0.38, GOLD);
+            add(x, base + 4.4, z, 28., 0.3, 5., line.color());
+            add(x, base + 4.2, z, 20., 0.1, 0.4, LIGHT);
             for a in [-10., 10.] {
-                add(x + a, 2.2, z + side * 1.5, 0.32, 4.4, 0.32, IRON);
+                add(x + a, base + 2.2, z + side * 1.5, 0.32, 4.4, 0.32, IRON);
             }
         }
     }
     // Blocks have yaw but no pitch; use short, overlapping decks on grades.
     let center = (eye / 8.).floor() as i32;
-    for k in (center - 30).max(-600)..=(center + 30).min(599) {
+    for k in
+        (center - 30).max(line.start() as i32 / 8)..=(center + 30).min(line.end() as i32 / 8 - 1)
+    {
         let x = k as f32 * 8. + 4.;
-        let y = height(x);
+        let y = line.floor(x);
         let along = x.rem_euclid(SPACING);
         add(x, y - 0.63, 0., 8.1, 0.62, 8., IRON);
         for side in [-1., 1.] {
@@ -309,13 +377,16 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 add(
                     x,
                     y - 0.26,
-                    track(x) * side + offset,
+                    line.track(x) * side + offset,
                     8.1,
                     0.14,
                     0.16,
                     0xa6afba,
                 );
             }
+        }
+        if line != Line::Ridge {
+            continue;
         }
         if y > 1. && k.rem_euclid(3) == 0 && (x - (x / 80.).round() * 80.).abs() > 10. {
             add(x, (y - 0.8) * 0.5, 0., 1.8, y - 0.8, 4., 0x747981);
@@ -328,13 +399,10 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             }
         }
     }
-    for id in 0..TRAINS {
-        let r = Run::at(g.tick, id);
-        if (r.pos().x - eye).abs() < 260. {
-            carriage(out, r, view.train == Some(id));
-        }
-    }
 }
+
+#[cfg(test)]
+mod transfers;
 
 #[cfg(test)]
 mod tests {

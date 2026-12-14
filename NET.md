@@ -27,11 +27,34 @@ Run `join` again with the same token, pin, identity file and seat count. By defa
 
 The host saves a SHA-256 verifier and the seat range in the world checkpoint (`net:v1:` entries); these are stripped from snapshots. World backup/restore includes the mapping, not TLS files or client secrets. Keep the original certificate/key across restarts. If deliberately rotating the pin, redistribute it securely and point `GTT_ID` at the original identity file to keep the same seats. Lost identities cannot reclaim seats. There is no automatic reconnection or seat recycling.
 
-## Limits
+## Capacity, saving and shutdown
 
-- Target 30 Hz, even when empty. Disconnected actors stay in the world with neutral commands. Checkpoints on new allocations and about every five seconds; stopping the process can lose recent changes. Saves and snapshot encoding run on the tick thread, so slow storage or large worlds can delay ticks.
-- Protocol v1: TCP/TLS request/response, one or two seats per connection, 16 total saved player slots (including disconnected actors), at most 20 socket workers. These are safety caps, not benchmarked capacity. Socket inactivity timeouts are five seconds, not absolute session deadlines. Use a firewall: shared-token members can fill all seats and slow peers can occupy worker slots.
-- Length-prefixed JSON: 2 KiB for hello/commands, 2 MiB for a full snapshot. An oversized world stops hosting when a snapshot is needed. All connected friends can see all replicated game state, including other players' messages and balances. No per-seat privacy, moderation, content negotiation, deltas, prediction or interpolation.
-- Join blocks for TLS and initial state. Thereafter the UI polls a latest-frame slot; a worker exchanges at most one command batch per server tick, limited by round-trip time. Eight pending samples and eight queued actions per seat; overload can drop input. Actions apply once, movement expires after 250 ms without refresh, and solo fast-forward is ignored. High latency can make movement uneven.
+Set `GTT_MAX_PLAYERS` on the server before launch (default **16**, valid **1–128**). For example, `GTT_MAX_PLAYERS=32 cargo run --release --no-default-features -- server 127.0.0.1:4410 --world .gtt/server`. This caps **saved actors**, not sockets. Disconnected actors retain their slots and continue with neutral controls. Split admission needs two free slots. A full world still accepts returning owners. Startup fails if the cap is below the saved player count; raising it does not require a migration. This is a resource limit, not a tested service guarantee.
 
-Run `cargo test net::` and `cargo test --no-default-features net::` for bounds and ephemeral-port TLS loopback tests (wrong pin/token, split and solo clients, identity takeover, saved world restart).
+To stop, create an empty `STOP` file in the active world directory:
+
+```sh
+touch .gtt/server/STOP
+```
+
+The host checks between ticks, closes admission and sockets, joins workers, checkpoints the last completed tick, then removes the request. Wait for successful process exit before backup or restart. A stale request also stops the next launch. Check errors before removing a leftover request; failed final saves leave it in place. In-flight commands need not have been applied. Killing the process or sending Ctrl-C bypasses this path.
+
+The simulation targets 30 Hz even when empty. New seats and any tick that changes a cash balance require a successful checkpoint **before** publishing that tick; a save error stops hosting. Otherwise the host saves about every five seconds. An abrupt stop can roll back intervening non-cash changes. Synchronous saves and encoding can stall simulation.
+
+## What crosses the connection
+
+Protocol v2 requires matching clients; v1 seat mappings still work. The shared portion contains the tick, PvP flag, cars, room lights, bakery stock and each actor's indexed pose, car and train. Everyone can track those public movements. Only the owning connection receives its seat IDs, complete player records and corresponding `jobs:` and `places:` entries. A split client sees **both** of its seats. Other actors' private fields are default placeholders on the receiving client. Unknown change keys and reconnect verifiers are not sent. This is not location privacy, and the operator can inspect the save.
+
+- The server encodes the public portion once per publishing tick and adds a private portion per ready connection. Both JSON bodies together are limited to 2 MiB; an oversized observation stops hosting. Hello and input frames are capped at 2 KiB. There are no deltas, interest filtering, prediction or interpolation.
+- At 1–16, 17–48 and 49+ connected clients, the host targets at most 30, 15 and 10 updates/s respectively. Each worker exchanges one command batch for one observation. A slow peer cannot build a snapshot queue; RTT also limits control updates. Join blocks; the UI then polls only the latest decoded frame. Eight input samples and eight actions per seat can queue on the client; overload or expiry can drop input. Movement expires after 250 ms without refresh. Solo fast-forward is ignored.
+- Allow for up to `GTT_MAX_PLAYERS + 4` socket threads, plus file descriptors and network bandwidth. Five-second socket inactivity timeouts are not absolute session deadlines. Keep the firewall restriction: shared-token members can exhaust saved seats, and slow connections can occupy workers.
+
+## Checks and limits of the measurement
+
+`cargo test --offline net` exercises wire privacy, bounds, TLS rejection, reconnect/restart, a purchase read back from disk, concurrent admission and stop with a stalled handshake. The larger test is opt-in:
+
+```sh
+cargo test --offline --release --no-default-features net::tests::hundred_loopback -- --ignored --nocapture
+```
+
+One macOS arm64 release run used 100 simultaneous one-seat TLS clients on loopback, joining in groups of eight and turning in place. In 5.02 seconds after admission each client observed 49–50 full-population frames, from first observed tick 45 to final tick 192. The final seat-0 sample was 19,902 public + 281 private JSON bytes, excluding framing/TLS (full saved Game JSON: 49,677 bytes). At that sample size, 100 clients × 10 updates/s would require roughly **20 MB/s outbound** before overhead. That is an estimate, not measured throughput. This short same-machine run does not establish sustainable capacity, tick tails, performance at 128, WAN behavior, large-world costs or performance under frequent purchases.
