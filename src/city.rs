@@ -149,6 +149,7 @@ fn on_street(c: &Car) -> bool {
             let z = c.pos.z + a * k - b * s;
             x.abs() <= 4960.
                 && z.abs() <= 3920.
+                && !crate::transit::trench(x, z)
                 && (x - grid(x)).abs().min((z - grid(z)).abs()) < 8.85
         })
     })

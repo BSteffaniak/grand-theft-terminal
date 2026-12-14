@@ -95,7 +95,9 @@ fn camera(p: &Player, blocks: &[Block], first: bool, inside: bool) -> Camera {
             if f >= t {
                 break;
             }
-            if world::height(eye.x + delta.x * f, eye.z + delta.z * f) + 0.25 > eye.y + delta.y * f
+            if p.train.is_none()
+                && world::height(eye.x + delta.x * f, eye.z + delta.z * f) + 0.25
+                    > eye.y + delta.y * f
             {
                 t = f - 1. / 24.;
                 break;
@@ -132,7 +134,7 @@ fn ground(x: i32, z: i32) -> Mesh {
             v.push((tile * 40 + i * 4) as f32);
         }
         let axis = (tile + tile.rem_euclid(2)) * 40;
-        for d in [0.15, 5.65, 6., 9., 10.] {
+        for d in [0.15, 4.5, 5.65, 6., 9., 10.] {
             v.push(axis as f32 + if tile % 2 == 0 { d } else { -d });
         }
         v.sort_by(f32::total_cmp);
@@ -152,6 +154,9 @@ fn ground(x: i32, z: i32) -> Mesh {
         for (j, v) in zs.windows(2).enumerate() {
             let a = (u[0] + u[1]) * 0.5;
             let b = (v[0] + v[1]) * 0.5;
+            if crate::transit::trench(a, b) {
+                continue;
+            }
             let dx = street(a);
             let dz = street(b);
             let d = dx.min(dz);
@@ -565,6 +570,40 @@ mod tests {
         assert!(!sheltered(&game.players[0], &scene::blocks(&game, 0)));
         game.players[0].train = Some(0);
         assert!(sheltered(&game.players[0], &[]));
+    }
+
+    #[test]
+    fn rider_can_see_the_underpass_in_both_styles() {
+        let mut game = crate::fresh(1);
+        let area = Rect::new(0, 0, 80, 24);
+        game.tick = (0..720)
+            .find(|&t| crate::transit::train_pos(t, 0).x > 340.)
+            .unwrap();
+        let p = &mut game.players[0];
+        p.train = Some(0);
+        p.pos = crate::transit::train_pos(game.tick, 0);
+        assert!(p.pos.y < -6.);
+        for glyph in [false, true] {
+            let mut buffer = Buffer::empty(area);
+            let mut target = Frame::new(&mut buffer);
+            let mut cx = PaintCx::new(&mut target);
+            draw(&mut cx, area, &game, 0, glyph, true);
+            let mut colors = Vec::new();
+            for y in 0..24 {
+                let mut row = String::new();
+                for x in 0..80 {
+                    let cell = buffer.get(Point::new(x, y)).unwrap();
+                    if !colors.contains(&cell.style) {
+                        colors.push(cell.style);
+                    }
+                    row.push_str(cell.symbol.as_str());
+                }
+                if glyph && y % 3 == 0 {
+                    println!("{row}");
+                }
+            }
+            assert!(colors.len() > 3);
+        }
     }
 
     #[test]

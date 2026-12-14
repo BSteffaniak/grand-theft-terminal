@@ -287,6 +287,9 @@ fn deck(x: f32) -> f32 {
     height(0., 120.) + 5. * ((30. - x.abs()) / 20.).clamp(0., 1.)
 }
 fn contact(p: Pos, t: u64) -> Option<f32> {
+    if crate::transit::trench(p.x, p.z) {
+        return None;
+    }
     let ground = height(p.x, p.z);
     if p.x.abs() <= 30. && (p.z - 120.).abs() < 2.5 + R {
         let y = deck(p.x);

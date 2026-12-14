@@ -120,8 +120,18 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 fn height(x: f32) -> f32 {
-    let d = (x.rem_euclid(SPACING) - 120.).abs();
-    0.45 + 6. * smooth(((96. - d) / 72.).clamp(0., 1.))
+    let along = x.rem_euclid(SPACING);
+    let d = (along - 120.).abs();
+    let cut = smooth(((116. - (along - 348.).abs()) / 64.).clamp(0., 1.));
+    0.45 + 6. * smooth(((96. - d) / 72.).clamp(0., 1.)) - cut * 7.
+}
+// The portals sit between cross streets. Keep the road slab over the deep
+// middle section and leave open cuts over the sloped approaches.
+pub fn trench(x: f32, z: f32) -> bool {
+    if x.abs() >= END || z.abs() >= 4.5 {
+        return false;
+    }
+    matches!(x.rem_euclid(SPACING), 248.0..296.0 | 416.0..464.0)
 }
 pub fn train_pos(tick: u64, id: usize) -> Pos {
     Run::at(tick, id).pos()
@@ -393,11 +403,24 @@ fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
         if y > 1. && k.rem_euclid(3) == 0 && (x - (x / 80.).round() * 80.).abs() > 10. {
             add(x, (y - 0.8) * 0.5, 0., 1.8, y - 0.8, 4., 0x747981);
         }
-        if (328.0..392.0).contains(&along) {
-            add(x, 5.1, 0., 8.1, 0.9, 11., 0x545965);
+        if (248.0..464.0).contains(&along) {
+            let covered = !trench(x, 0.);
+            let ceiling = if covered { -0.12 } else { 1.0 };
+            if covered {
+                add(x, -0.38, 0., 8.1, 0.5, 10., 0x393f50);
+            }
             for side in [-1., 1.] {
-                add(x, 2.4, side * 5., 8.1, 4.8, 1., IRON);
-                add(x, 2.5, side * 4.4, 1.6, 0.25, 0.18, LIGHT);
+                let low = y - 1.;
+                add(
+                    x,
+                    (ceiling + low) * 0.5,
+                    side * 5.,
+                    8.1,
+                    ceiling - low,
+                    1.,
+                    IRON,
+                );
+                add(x, y + 1.85, side * 4.4, 1.6, 0.25, 0.18, LIGHT);
             }
         }
     }
@@ -471,6 +494,17 @@ mod tests {
         assert!(train_pos(g.tick, 0).x > 480.);
         assert!(prompt(&g, 0).unwrap().contains("Wait"));
         assert!(!ride(&mut g, 0, interact()));
+    }
+    #[test]
+    fn ridge_underpass_keeps_street_and_cabin_separate() {
+        for x in [320., 400., -160., -80.] {
+            assert!(!trench(x, 0.));
+            assert!(height(x) + 3.5 < crate::world::height(x, 0.));
+            let street = crate::world::walk(Pos::new(x, 0., -7.), 0., 14., 0);
+            assert!((street.z - 7.).abs() < 0.1 && street.y == 0.);
+        }
+        assert!(trench(270., 0.));
+        assert!(crate::world::walk(Pos::new(270., 0., -7.), 0., 14., 0).z < -4.5);
     }
     #[test]
     fn westbound_capacity_is_shared() {
