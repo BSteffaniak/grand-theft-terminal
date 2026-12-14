@@ -113,8 +113,16 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             });
         }
     }
-    if eye.dist(Pos::new(0., 0., 120.)) < 115. {
+    bridge_view(eye, out);
+}
+
+fn bridge_view(eye: Pos, out: &mut Vec<Block>) {
+    let distance = eye.dist(Pos::new(0., 0., 120.));
+    if distance < 115. {
         bridge(out);
+        if distance < 55. {
+            bridge_detail(out);
+        }
     }
 }
 
@@ -186,10 +194,10 @@ fn trees_keep_their_anchor_and_canopy_at_distance() {
 
 fn bridge(out: &mut Vec<Block>) {
     // Half-metre chords on the two-metre easements (under 5 mm error).
-    // The constant grade and the level span need only one chord each.
+    // Keep the expansion joints flush by making them short deck sections.
     let knots = [
-        -30., -29.5, -29., -28.5, -28., -12., -11.5, -11., -10.5, -10., 10., 10.5, 11., 11.5, 12.,
-        28., 28.5, 29., 29.5, 30.,
+        -30., -29.5, -29., -28.5, -28., -12., -11.5, -11., -10.5, -10., -9.84, 9.84, 10., 10.5,
+        11., 11.5, 12., 28., 28.5, 29., 29.5, 30.,
     ];
     for pair in knots.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -212,9 +220,14 @@ fn bridge(out: &mut Vec<Block>) {
                 roll,
             ));
         };
-        strip(120., y, 0.5, 5., if ramp { 0x737a83 } else { STEEL });
+        let joint = !ramp && length < 0.2;
+        let surface = if joint { 0x252f39 } else { 0x737a83 };
+        // The inclined skin projects inward at the crest. Keep that first
+        // half-metre on the slab section so its heel clears the soffit.
+        let thickness = if x.abs() > 10.5 { 0.5 } else { 0.25 };
+        strip(120., y, thickness, 5., surface);
         for z in [117.5, 122.5] {
-            strip(z, y + 1., 1., 0.16, BRASS);
+            strip(z, y + 1., 1., 0.16, if joint { BRASS } else { STEEL });
         }
         if !ramp {
             continue;
@@ -228,15 +241,134 @@ fn bridge(out: &mut Vec<Block>) {
             let mid = left + step * 0.5;
             let base = height(mid, 120.);
             let top = deck(left).min(deck(left + step));
-            if top > base {
+            if mid.abs() < 11. {
+                // Split the first metre of fill into a dark
+                // plinth, masonry shaft, shadow course and bearing seat.
+                let mut bottom = base;
+                for (edge, color) in [
+                    (base + 0.55, 0x515961),
+                    (top - 1.1, 0xb1a48e),
+                    (top - 0.95, 0x393f48),
+                    (top, 0xd3bea0),
+                ] {
+                    out.push(Block::new(
+                        Pos::new(mid, (bottom + edge) * 0.5, 120.),
+                        step,
+                        edge - bottom,
+                        5.,
+                        color,
+                    ));
+                    bottom = edge;
+                }
+            } else if top > base {
                 out.push(Block::new(
                     Pos::new(mid, (base + top) * 0.5, 120.),
                     step,
                     top - base,
                     5.,
-                    0x737a83,
+                    0x948b7b,
                 ));
             }
+        }
+    }
+    // The slab and these four plate girders share the original 500 mm
+    // envelope. Even the bottom flanges clear the full 20 m opening.
+    let y = deck(0.);
+    for dz in [-2.25, -0.75, 0.75, 2.25] {
+        let z = 120. + dz;
+        out.push(Block::new(
+            Pos::new(0., y - 0.35, z),
+            20.,
+            0.2,
+            0.12,
+            0x283747,
+        ));
+        out.push(Block::new(
+            Pos::new(0., y - 0.475, z),
+            20.,
+            0.05,
+            0.44,
+            STEEL,
+        ));
+    }
+}
+
+fn bridge_detail(out: &mut Vec<Block>) {
+    let y = deck(0.);
+    // Cross frames between the webs, with recessed lights between frames.
+    for x in [-8., -4., 0., 4., 8.] {
+        for dz in [-1.5, 0., 1.5] {
+            out.push(Block::new(
+                Pos::new(x, y - 0.34, 120. + dz),
+                0.16,
+                0.18,
+                1.38,
+                STEEL,
+            ));
+        }
+    }
+    for x in [-6., -2., 2., 6.] {
+        out.push(Block::new(
+            Pos::new(x, y - 0.31, 120.),
+            0.34,
+            0.12,
+            0.94,
+            0xffea95,
+        ));
+    }
+    for side in [-1., 1.] {
+        let z = 120. + side * 2.5;
+        // Brass coping along the straight runs, seated on the rail top.
+        for (a, b) in [(-28., -12.), (-10., 10.), (12., 28.)] {
+            let rise = deck(b) - deck(a);
+            out.push(Block::part(
+                Pos::new((a + b) * 0.5, (deck(a) + deck(b)) * 0.5 + 1., z),
+                Pos::new(0., 0.04, 0.),
+                Pos::new((b - a).hypot(rise), 0.08, 0.16),
+                BRASS,
+                0.,
+                0.,
+                rise.atan2(b - a),
+            ));
+        }
+        for x in [-26., -20., -14., -9., -4.5, 0., 4.5, 9., 14., 20., 26.] {
+            let top = deck(x) + 1.;
+            // Posts sit on the outboard face, never in the walking lane.
+            out.push(Block::new(
+                Pos::new(x, top - 0.56, z + side * 0.14),
+                0.24,
+                1.28,
+                0.12,
+                0x253343,
+            ));
+            if x.abs() == 9. || x.abs() == 26. {
+                out.push(Block::new(
+                    Pos::new(x, top + 0.21, z + side * 0.06),
+                    0.2,
+                    0.26,
+                    0.22,
+                    0xffde91,
+                ));
+                out.push(Block::new(
+                    Pos::new(x, top + 0.38, z + side * 0.06),
+                    0.32,
+                    0.08,
+                    0.28,
+                    BRASS,
+                ));
+            }
+        }
+        // Retaining-wall ribs march down each approach, ending below the fascia.
+        for x in [-24., -20., -16., -12., 12., 16., 20., 24.] {
+            let base = height(x, z);
+            let h = deck(x) - base - 0.4;
+            out.push(Block::new(
+                Pos::new(x, base + h * 0.5, z + side * 0.07),
+                0.44,
+                h,
+                0.14,
+                0xb9aa92,
+            ));
         }
     }
 }
@@ -247,14 +379,23 @@ fn bridge_profiles_follow_contact_and_leave_the_underpass_open() {
     bridge(&mut blocks);
     for (z, offset, width) in [(117.5, 1., 0.16), (120., 0., 5.), (122.5, 1., 0.16)] {
         let mut end = -30.;
+        let mut course = None;
         for b in blocks.iter().filter(|b| b.pos.z == z) {
             assert_eq!(b.size.z, width);
-            if b.roll == 0. && b.pos.x != 0. {
-                // Embankment backing must stay below the surface and outside the opening.
+            if b.roll == 0. && b.pos.x.abs() > 10. {
+                // Backing and abutment courses stay within the embankment.
                 assert!(b.pos.x.abs() - b.size.x / 2. >= 10.);
-                assert!((b.pos.y - b.size.y / 2. - height(b.pos.x, z)).abs() < 0.001);
+                let base = course.take().unwrap_or_else(|| height(b.pos.x, z));
+                assert!((b.pos.y - b.size.y / 2. - base).abs() < 0.001);
+                let top = b.pos.y + b.size.y / 2.;
+                let limit = deck(b.pos.x.abs() + b.size.x / 2.);
+                assert!(top <= limit + 0.001);
+                if top < limit - 0.001 {
+                    course = Some(top);
+                }
                 continue;
             }
+            assert!(course.is_none());
             let corner = |side| {
                 let v = Pos::new(side * b.size.x / 2., b.size.y / 2., 0.)
                     .rotated(b.yaw, b.pitch, b.roll);
@@ -268,8 +409,63 @@ fn bridge_profiles_follow_contact_and_leave_the_underpass_open() {
             assert!(((ya + yb) / 2. - deck((a + b) / 2.) - offset).abs() < 0.005);
             end = b;
         }
+        assert!(course.is_none());
         assert!((end - 30.).abs() < 0.0001);
     }
+}
+
+#[test]
+fn bridge_walk_over_and_back_under() {
+    let mut p = Pos::new(-31., height(-31., 120.), 120.);
+    for x in -30..=31 {
+        p = walk(p, 1., 0., 0);
+        assert!((p.x - x as f32).abs() < 0.001);
+        assert!((p.y - deck(p.x)).abs() < 0.01);
+    }
+    // Turn around the end of the parapet and follow the outside back.
+    for (dx, dz) in [(0., 4.), (-31., 0.), (0., -8.)] {
+        let start = p;
+        p = walk(p, dx, dz, 0);
+        assert!(p.dist(Pos::new(start.x + dx, 0., start.z + dz)) < 0.001);
+        assert!((p.y - height(p.x, p.z)).abs() < 0.001);
+    }
+}
+
+#[test]
+fn bridge_detail_preserves_both_clearances_and_culls_by_distance() {
+    let at = |distance| {
+        let mut blocks = Vec::new();
+        bridge_view(Pos::new(distance, 0., 120.), &mut blocks);
+        blocks
+    };
+    assert!(at(115.).is_empty());
+    let span = at(114.9);
+    assert!(!span.is_empty());
+    assert_eq!(at(55.).len(), span.len());
+    let near = at(54.9);
+    assert!(near.len() > span.len());
+    assert!(near.len() < 220);
+    let soffit = deck(0.) - 0.5;
+    for (i, b) in near.iter().enumerate() {
+        assert!(b.size.x > 0. && b.size.y > 0. && b.size.z > 0.);
+        let (s, c) = b.roll.sin_cos();
+        let half_x = (c.abs() * b.size.x + s.abs() * b.size.y) / 2.;
+        let half_y = (s.abs() * b.size.x + c.abs() * b.size.y) / 2.;
+        if b.pos.x.abs() - half_x < 9.999 {
+            assert!(b.pos.y - half_y >= soffit - 0.001);
+        }
+        if i >= span.len() && (b.pos.z - 120.).abs() - b.size.z / 2. < 2.419 {
+            assert!(b.pos.y + half_y <= deck(0.) - 0.25 + 0.001);
+        }
+    }
+    assert!(
+        near.iter()
+            .any(|b| b.color == 0xffea95 && b.pos.y < deck(0.))
+    );
+    assert!(
+        near.iter()
+            .any(|b| b.color == 0xffde91 && b.pos.y > deck(0.))
+    );
 }
 
 // Work in one unrotated frame for rooms, lights, bays and roofs, then
