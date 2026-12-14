@@ -9,6 +9,11 @@ pub(super) const FAR: f64 = 8500.;
 
 /// Broad changes in vegetation and exposed stone, not per-triangle speckle.
 pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
+    if world::downtown(x, z)
+        && let Some(finish) = world::finish(x, z, world::road_distance(x, z))
+    {
+        return finish.color(x, z);
+    }
     let moisture =
         0.5 + 0.26 * (x * 0.021 + z * 0.009).sin() + 0.20 * (z * 0.033 - x * 0.007).cos();
     let meadow = mix(0x879557, 0x426c4e, moisture);

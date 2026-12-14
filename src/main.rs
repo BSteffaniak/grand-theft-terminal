@@ -1,3 +1,4 @@
+mod buses;
 mod city;
 #[cfg(feature = "client")]
 mod client;
@@ -80,7 +81,12 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         let mut on_foot = false;
         let mut action = cmd.action;
         if p.car.is_none() {
-            let riding = !p.gait.airborne && !p.perched && transit::ride(g, i, cmd);
+            let available = !p.gait.airborne && !p.perched;
+            let bus = available && buses::ride(g, i, cmd);
+            if bus {
+                action = '\0';
+            }
+            let riding = bus || available && transit::ride(g, i, cmd);
             if riding {
                 if action == 'e' {
                     action = '\0';
@@ -140,6 +146,12 @@ fn prompt(g: &Game, i: usize) -> String {
             "Falling"
         }
         .into();
+    }
+    if p.car.is_none()
+        && p.train.is_none()
+        && let Some(text) = buses::prompt(g, i)
+    {
+        return text;
     }
     if let Some(offer) = places::breakfast(g, i) {
         return offer;

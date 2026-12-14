@@ -137,6 +137,8 @@ pub fn surface(x: f32, z: f32) -> (f32, f32) {
         (1., 0.14)
     } else if d <= 9. {
         (0.86, 0.25)
+    } else if let Some(finish) = super::finish(x, z, d) {
+        finish.grip()
     } else if d <= 12. || (matches!(super::zone(x, z), 0..=2) && !park(x, z)) {
         (0.67, 0.64)
     } else {

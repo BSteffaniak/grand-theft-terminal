@@ -7,6 +7,7 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
 pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let mut out = Vec::with_capacity(2048);
     world::blocks(g, seat, &mut out);
+    crate::buses::blocks(g, seat, &mut out);
     transit::blocks(g, seat, &mut out);
     city::blocks(g, seat, &mut out);
     jobs::blocks(g, seat, &mut out);

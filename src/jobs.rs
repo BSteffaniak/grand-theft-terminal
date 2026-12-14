@@ -586,6 +586,7 @@ fn recover(g: &mut Game, i: usize) {
     let duel = p.job == "Duel";
     p.cooldown = 0;
     p.train = None;
+    g.changes.remove(&format!("places:{i}:jade"));
     p.pos = p.home.unwrap_or_else(spawn);
     p.gait = Default::default();
     p.vertical_speed = 0.;

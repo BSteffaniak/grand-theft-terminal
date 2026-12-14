@@ -12,6 +12,8 @@ use style::*;
 pub fn quarter_centers() -> impl Iterator<Item = &'static (&'static str, f32, f32)> {
     neighborhood_centers().iter().chain(style::QUARTERS.iter())
 }
+mod urban;
+pub use urban::finish;
 mod view;
 #[cfg(feature = "client")]
 pub use plan::landmarks;

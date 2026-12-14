@@ -48,7 +48,9 @@ pub(super) fn panel(
     let urban = world::downtown(x, z);
     let [p, q, r, s] = ids.map(|i| mesh.vertices()[i as usize].position);
     let height = ((p.y + q.y + r.y + s.y) * 0.25) as f32;
-    let land = if urban {
+    let land = if let Some(finish) = world::finish(x, z, d) {
+        finish.color(x, z)
+    } else if urban {
         if d < 12. {
             0x978568
         } else {

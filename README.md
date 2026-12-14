@@ -31,6 +31,10 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 
 In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
+### Jade Street local
+
+Look for the teal shelters on Jade Street, starting near (25, 88) north of Salt Exchange. Stand by a shelter to see the next departures. Press **E** while the bus is stopped to board, then **E** at a stop to get out. The pilot service covers four locations through Chinatown to Switchback North. It runs on a fixed clock, not a traffic-aware dispatcher. Queues are visual, not simulated passengers.
+
 ### Jumping and health
 
 Tap **Space** on foot (second seat: **`\`**). Run before takeoff for more distance. Steer in the air; release and press again after landing for another jump. Try the low courtyard wall at (24, 40) behind First Rise. You can jump over a roof parapet, but a long drop can cost all 100 HP. Ordinary jumps on level ground are safe. When you're not wanted or dueling, you recover 2 HP per second. Food and treatment also restore HP. At zero HP you return home or to spawn; outstanding heat can mean a fine.
