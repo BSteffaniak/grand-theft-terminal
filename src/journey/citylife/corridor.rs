@@ -3,36 +3,42 @@
 use super::*;
 use crate::districts;
 
-fn jade(t: &mut Trip, next: &str, exit: &str) {
+const LEG: u64 = 930;
+const HEADWAY: u64 = 3 * LEG;
+
+// Jade has two coaches half a circuit apart. Use the service clock, not
+// the HUD, to catch the correct side of the street at Lantern.
+fn jade(t: &mut Trip, from: u64, legs: u64, next: &str, exit: &str, full: bool) {
     let cue = |t: &Trip| buses::prompt(&t.game, 0).unwrap_or_default();
     let board = format!("E board Jade 1 → {next}");
     let leave = format!("E leave · {exit}");
-    assert!(
-        cue(t).starts_with("E queue Jade 1"),
-        "{} {}",
-        t.game.tick,
-        cue(t)
-    );
-    t.interact();
-    assert!(cue(t).starts_with("Queued"));
-    for _ in 0..2790 {
-        if cue(t).starts_with(&board) {
-            break;
-        }
-        t.idle(1);
+    let phase = t.game.tick % (1440 * 450) % HEADWAY;
+    let wait = (from * LEG + HEADWAY - phase) % HEADWAY;
+    if (2..=HEADWAY - 150).contains(&wait) {
+        assert!(cue(t).starts_with("E queue Jade 1"), "{}", cue(t));
+        t.interact();
+        assert!(cue(t).starts_with("Queued"));
+        t.idle(wait - 1);
+    } else {
+        t.idle(wait);
+    }
+    if full {
+        let curb = t.game.players[0].pos;
+        assert!(cue(t).starts_with("Full"), "{}", cue(t));
+        t.interact();
+        assert!(!t.game.changes.contains_key("places:0:jade"));
+        t.idle(HEADWAY - 1);
+        assert_eq!(t.game.players[0].pos, curb);
+        assert!(!t.game.changes.contains_key("places:0:jade"));
     }
     assert!(cue(t).starts_with(&board), "{} {}", t.game.tick, cue(t));
     t.interact();
-    assert!(t.game.changes.contains_key("places:0:jade"));
+    let coach = t.game.changes["places:0:jade"];
     t.idle(400);
+    t.game = round_trip(&t.game);
     t.interact();
-    assert!(t.game.changes.contains_key("places:0:jade"));
-    for _ in 0..1860 {
-        if cue(t) == leave {
-            break;
-        }
-        t.idle(1);
-    }
+    assert_eq!(t.game.changes["places:0:jade"], coach);
+    t.idle(legs * LEG - 402);
     assert_eq!(cue(t), leave);
     t.interact();
     assert!(!t.game.changes.contains_key("places:0:jade"));
@@ -43,7 +49,35 @@ fn jade(t: &mut Trip, next: &str, exit: &str) {
 fn apartment_bus_tea_market_rail_home() {
     let mut initial = fresh(2);
     initial.tick = 6200; // before the day's wholesale delivery
-    corridor(initial, false);
+    corridor(initial, false, false);
+}
+
+fn switchback_bay() -> Pos {
+    // Third leg ends at the Jade terminus, not the nearby Works bay.
+    buses::atlas::stops(0).nth(3).expect("Jade terminus").0
+}
+
+#[test]
+fn full_jade_then_next_coach_tea_rail_home() {
+    // Twelve real boardings on the opposite terminus. They stay aboard:
+    // the same full vehicle comes round again during the tea stop.
+    let mut initial = fresh(13);
+    initial.tick = 2 * HEADWAY - 1;
+    for rider in &mut initial.players[1..] {
+        rider.pos = switchback_bay();
+    }
+    let mut inputs = [Input::default(); 13];
+    for input in &mut inputs[1..] {
+        input.action = 'e';
+    }
+    advance(&mut initial, &inputs);
+    for i in 1..=12 {
+        assert_eq!(
+            buses::prompt(&initial, i).as_deref(),
+            Some("E leave · Switchback North")
+        );
+    }
+    corridor(initial, false, true);
 }
 
 #[test]
@@ -55,15 +89,47 @@ fn night_market_closes_then_rainy_return() {
     initial.tick = day + 15 * 450;
     districts::advance(&mut initial);
     initial.tick = day + 162 * 2790 - 2170;
-    corridor(initial, true);
+    corridor(initial, true, false);
 }
 
-fn corridor(initial: Game, night: bool) {
+fn corridor(initial: Game, night: bool, full: bool) {
     let mut t = descend(initial.clone());
     to_jade(&mut t);
-    jade(&mut t, "Lantern Court", "Lantern Court");
+    jade(&mut t, 0, 1, "Lantern Court", "Lantern Court", full);
+    tea(&mut t, night);
+    jade(&mut t, 1, 2, "Chinatown Gate", "Switchback North", full);
+    for (x, z) in [(-472., 72.), (-472., 45.), (-472., 15.), (-480., 6.)] {
+        t.walk_to(x, z);
+    }
+    // These three eastbound slots have the ordinary eight-second dwell.
+    // Keep the original closed-door input without polling a HUD cue.
+    let boarding = t.game.tick.div_ceil(transit::LEG) * transit::LEG;
+    t.idle(boarding - t.game.tick);
+    t.interact();
+    let train = t.game.players[0].train.expect("Switchback boarding");
+    t.idle(boarding + 210 - t.game.tick);
+    assert!(transit::prompt(&t.game, 0).unwrap().contains("Closed"));
+    t.interact();
+    assert_eq!(t.game.players[0].train, Some(train));
+    t.idle(boarding + transit::LEG - t.game.tick);
+    assert_eq!(transit::station(t.game.players[0].pos.x), "Salt Exchange");
+    t.interact();
+    let p = &t.game.players[0];
+    assert_eq!(p.train, None);
+    assert_eq!(transit::station(p.pos.x), "Salt Exchange");
+    t.walk_to(0., 15.);
+    t.walk_to(24., 15.);
+    t.walk_to(24., 27.);
+    finish(t, initial);
+}
+
+fn tea(t: &mut Trip, night: bool) {
     let curb = t.game.players[0].pos;
     let cue = |t: &Trip| districts::prompt(&t.game, 0).unwrap_or_default();
+    // Eastbound Jade drops us across the street from the market.
+    if curb.z < 80. {
+        t.walk_to(-135., 87.6);
+    }
     // Follow the path around the west end of the tea court.
     for (x, z) in [
         (-135., 112.),
@@ -79,13 +145,13 @@ fn corridor(initial: Game, night: bool) {
     let score = t.game.players[0].score;
     if night {
         t.walk_to(-83.5, 154.55);
-        assert!(cue(&t).contains("night tea market"), "{}", cue(&t));
+        assert!(cue(t).contains("night tea market"), "{}", cue(t));
     } else {
-        assert!(cue(&t).starts_with("tea wholesale"), "{}", cue(&t));
+        assert!(cue(t).starts_with("tea wholesale"), "{}", cue(t));
     }
     t.idle(72);
     let task = if night { "share tea" } else { "stack tea" };
-    assert!(cue(&t).contains(task), "{}", cue(&t));
+    assert!(cue(t).contains(task), "{}", cue(t));
     t.game = round_trip(&t.game);
     if night {
         t.walk_to(-88., 154.55);
@@ -93,18 +159,18 @@ fn corridor(initial: Game, night: bool) {
         t.walk_to(-88.9, 153.65);
     }
     t.idle(132);
-    assert!(cue(&t).contains("done today"), "{}", cue(&t));
+    assert!(cue(t).contains("done today"), "{}", cue(t));
     assert_eq!(t.game.players[0].score, score + 1);
     assert_eq!(t.game.players[0].cash, before + if night { 0 } else { 6 });
     if night {
         t.walk_to(-94., 153.5);
         let cart = |t: &Trip| crate::people::prompt(&t.game, 0).unwrap_or_default();
-        assert!(cart(&t).contains("night noodles"), "{}", cart(&t));
+        assert!(cart(t).contains("night noodles"), "{}", cart(t));
         let closing = 2 * 1440 * 450 + (1360 - 350) * 450;
         assert!(t.game.tick < closing);
         t.idle(closing - t.game.tick);
         assert_eq!(env::clock(t.game.tick), "22:40");
-        assert!(cart(&t).contains("closed"), "{}", cart(&t));
+        assert!(cart(t).contains("closed"), "{}", cart(t));
         t.interact();
         assert_eq!(t.game.players[0].cash, before);
         assert!(!t.game.changes.contains_key("service/district/tea-portions"));
@@ -129,25 +195,75 @@ fn corridor(initial: Game, night: bool) {
         );
         assert!(env::light(t.game.tick) < 0.2);
     }
-    jade(&mut t, "Chinatown Gate", "Switchback North");
-    for (x, z) in [(-472., 72.), (-472., 45.), (-472., 15.), (-480., 6.)] {
-        t.walk_to(x, z);
-    }
-    t.wait_for("E board");
+}
+
+#[test]
+fn missed_westbound_ridge_then_switchback_tea_jade_home() {
+    let mut initial = fresh(2);
+    initial.tick = 6200;
+    let mut t = descend(initial.clone());
+    t.walk_to(24., 15.);
+    t.walk_to(0., 15.);
+    t.walk_to(0., -6.);
+    let platform = t.game.players[0].pos;
+    // At Salt the westbound 9000 slot has an eight-second dwell. E is
+    // processed one tick later, as the last second of locked doors begins.
+    let missed = 5 * transit::LEG;
+    t.idle(missed + 209 - t.game.tick);
+    assert!(transit::prompt(&t.game, 0).unwrap().contains("E board"));
     t.interact();
-    let train = t.game.players[0].train.expect("Switchback boarding");
-    t.wait_for("Closed");
+    assert_eq!(t.game.players[0].train, None);
+    assert!(
+        transit::prompt(&t.game, 0)
+            .unwrap()
+            .contains("Doors closed")
+    );
+    t.idle(missed + transit::LEG - t.game.tick);
+    assert_eq!(t.game.players[0].pos, platform);
+    assert_eq!(t.game.players[0].train, None);
     t.interact();
-    assert_eq!(t.game.players[0].train, Some(train));
-    t.wait_for("E exit");
-    assert_eq!(transit::station(t.game.players[0].pos.x), "Salt Exchange");
+    let id = t.game.players[0].train.expect("next westbound Ridge");
+    t.idle(900);
+    t.game = round_trip(&t.game);
+    assert_eq!(t.game.players[0].train, Some(id));
+    t.idle(missed + 2 * transit::LEG - t.game.tick);
     t.interact();
     let p = &t.game.players[0];
     assert_eq!(p.train, None);
-    assert_eq!(transit::station(p.pos.x), "Salt Exchange");
-    t.walk_to(0., 15.);
-    t.walk_to(24., 15.);
-    t.walk_to(24., 27.);
+    assert_eq!(transit::station(p.pos.x), "Switchback");
+    let bay = switchback_bay();
+    for (x, z) in [
+        (-480., 6.),
+        (-472., 15.),
+        (-472., 45.),
+        (-472., 72.),
+        (bay.x, bay.z),
+    ] {
+        t.walk_to(x, z);
+    }
+    jade(&mut t, 0, 2, "Chinatown Gate", "Lantern Court", false);
+    tea(&mut t, false);
+    jade(
+        &mut t,
+        2,
+        1,
+        "Salt Exchange North",
+        "Salt Exchange North",
+        false,
+    );
+    for (x, z) in [(7.6, 87.6), (7.6, 75.), (7.6, 45.), (7.6, 15.), (24., 15.)] {
+        t.walk_to(x, z);
+    }
+    finish(t, initial);
+}
+
+fn finish(mut t: Trip, initial: Game) {
     upstairs(&mut t);
+    let returns = usize::from(t.game.players[0].pos.dist(world::spawn()) < 0.05);
+    let completed = t.game.players[0].score - initial.players[0].score;
+    assert_eq!(completed, 1);
+    assert!(t.game.players[0].train.is_none());
+    assert!(!t.game.changes.contains_key("places:0:jade"));
     t.replay(initial);
+    println!("K01 tea completions: {completed}, apartment returns: {returns}/1");
 }

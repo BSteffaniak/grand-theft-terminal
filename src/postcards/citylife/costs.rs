@@ -8,6 +8,108 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Archive target/citylife outside target between runs. GTT_CITYLIFE_BASELINES
+// is a path list of those roots. The operator supplies the host identity and
+// build recipe (toolchain, profile, flags, lock and BMUX revision); neither
+// Cargo's feature cfgs nor the machine architecture identify these uniquely.
+fn contract() -> String {
+    format!(
+        "v1 {} {} native={} debug={} host={:?} build={:?} fresh first-person no HUD",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(feature = "native"),
+        cfg!(debug_assertions),
+        std::env::var("GTT_CITYLIFE_HOST").unwrap_or_default(),
+        std::env::var("GTT_CITYLIFE_BUILD").unwrap_or_default(),
+    )
+}
+
+fn matched(before: (&str, &str), after: (&str, &str)) -> bool {
+    before == after && !before.0.is_empty() && !before.1.is_empty()
+}
+
+#[test]
+fn refuses_pose_or_build_drift() {
+    let pin = ("host A release", "72550 x=40.08");
+    assert!(matched(pin, pin));
+    assert!(!matched(pin, (pin.0, "72550 x=40.09")));
+    assert!(!matched(pin, ("host A debug", pin.1)));
+    assert!(!matched(pin, ("host B release", pin.1)));
+    let header = "mode\tmetric\tp95\tp99\n";
+    let row = |values: &str| format!("{header}split\tdraw\t{values}\n");
+    assert_eq!(deltas(&row("8\t12"), &row("6\t15")), row("-2\t+3"));
+}
+
+// Both tables start with two identity fields followed only by counts or us.
+fn deltas(before: &str, after: &str) -> String {
+    let mut old = before.lines();
+    let mut new = after.lines();
+    let header = new.next().unwrap();
+    assert_eq!(old.next(), Some(header));
+    let mut out = format!("{header}\n");
+    let columns = header.split('\t').count();
+    for row in new {
+        let mut a = old.next().unwrap().split('\t');
+        let mut b = row.split('\t');
+        for i in 0..columns {
+            let (x, y) = (a.next().unwrap(), b.next().unwrap());
+            if i != 0 {
+                out.push('\t');
+            }
+            if i < 2 {
+                assert_eq!(x, y);
+                out.push_str(y);
+            } else {
+                let delta = y.parse::<i128>().unwrap() - x.parse::<i128>().unwrap();
+                write!(out, "{delta:+}").unwrap();
+            }
+        }
+        assert!(a.next().is_none() && b.next().is_none());
+        out.push('\n');
+    }
+    assert!(old.next().is_none());
+    out
+}
+
+pub(super) fn archive(name: &str, key: &str, costs: &str) {
+    let root = std::path::Path::new("target/citylife").join(name);
+    fs::create_dir_all(&root).unwrap();
+    let build = contract();
+    let revision = std::env::var("GTT_CITYLIFE_REVISION").unwrap_or_default();
+    let tagged = ["HOST", "BUILD", "REVISION"].iter().all(|field| {
+        std::env::var(format!("GTT_CITYLIFE_{field}")).is_ok_and(|v| !v.trim().is_empty())
+    });
+    let paths = std::env::var_os("GTT_CITYLIFE_BASELINES").unwrap_or_default();
+    println!("{name} revision={revision:?} {build}; absent baselines unverified");
+    for path in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
+        let dir = path.join(name);
+        let read = |file: &str| fs::read_to_string(dir.join(file));
+        let (Ok(id), Ok(settings), Ok(poses), Ok(table)) = (
+            read("revision"),
+            read("contract"),
+            read("key.tsv"),
+            read("costs.tsv"),
+        ) else {
+            println!("{dir:?}: incomplete baseline, unverified");
+            continue;
+        };
+        assert!(tagged && !id.trim().is_empty(), "missing run provenance");
+        assert_ne!(dir.canonicalize().unwrap(), root.canonicalize().unwrap());
+        assert!(
+            matched((&settings, &poses), (&build, key)),
+            "mismatch: {dir:?}"
+        );
+        println!(
+            "{name} {revision} minus {id} ({dir:?}):\n{}",
+            deltas(&table, costs)
+        );
+    }
+    fs::write(root.join("contract"), build).unwrap();
+    fs::write(root.join("revision"), revision).unwrap();
+    fs::write(root.join("key.tsv"), key).unwrap();
+    fs::write(root.join("costs.tsv"), costs).unwrap();
+}
+
 fn percentile(sorted: &[Duration], percent: usize) -> Duration {
     sorted[(sorted.len() * percent).div_ceil(100) - 1]
 }
@@ -22,10 +124,12 @@ fn nearest_rank_keeps_hitches() {
     assert_eq!(percentile(&samples, 100).as_secs(), 1);
 }
 
-fn report(label: &str, mut samples: Vec<Duration>) {
+fn report(table: &mut String, mode: &str, label: &str, mut samples: Vec<Duration>) {
     samples.sort_unstable();
     let us = [50, 95, 99, 100].map(|p| percentile(&samples, p).as_micros());
     println!("{label} n={} p50/p95/p99/max us {us:?}", samples.len());
+    let [median, p95, p99, max] = us;
+    writeln!(table, "{mode}\t{label}\t{median}\t{p95}\t{p99}\t{max}").unwrap();
 }
 
 #[test]
@@ -39,20 +143,34 @@ fn crossing_cost() {
         !live || io::stdout().is_terminal(),
         "TTY output requires an interactive terminal and --nocapture"
     );
+    let mut key = format!("120x40 tty={live} tick=72400 advance([],3 ticks/frame) pitch=0\n");
+    let mut table = String::from("mode\tmetric\tp50_us\tp95_us\tp99_us\tmax_us\n");
     for seats in [1, 2] {
         for glyph in [false, true] {
             // Each case on a fresh thread gets a new thread-local terrain cache.
-            std::thread::spawn(move || measure(seats, glyph, live))
+            let (poses, metrics) = std::thread::spawn(move || measure(seats, glyph, live))
                 .join()
                 .unwrap();
+            key.push_str(&poses);
+            table.push_str(&metrics);
         }
     }
+    archive("crossing", &key, &table);
 }
 
-fn measure(seats: usize, glyph: bool, live: bool) {
+pub(super) fn crossing_game(seats: usize) -> Game {
+    let start = 72_400;
+    fixture(start, shots(start)[11], seats)
+}
+
+fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
+    let mode = format!("{seats}p glyph={glyph}");
+    let mut poses = String::with_capacity(32_768);
+    let mut table = String::new();
+    let mut hitch = None;
+    let mut crossing_draw = Vec::new();
     let area = Rect::new(0, 0, 120, 40);
-    let start = 72_000 + 400;
-    let mut g = fixture(start, shots(start)[11], seats);
+    let mut g = crossing_game(seats);
     let mut terminal = Terminal::new(Vec::<u8>::new(), area);
     let mut sim = vec![];
     let mut scene = vec![];
@@ -60,9 +178,9 @@ fn measure(seats: usize, glyph: bool, live: bool) {
     let mut diff = vec![];
     let mut delivery = vec![];
     let mut bytes = 0;
-    let mut worst = (Duration::ZERO, start, 0.);
+    let mut worst = (Duration::ZERO, g.tick, 0.);
     let mut tile = (g.players[0].pos.x / 40.).floor();
-    let mut crossings = 0;
+    let mut peak_reserved = 0;
     let mut cold = Duration::ZERO;
     for frame in 0..=200 {
         for _ in 0..3 {
@@ -98,7 +216,11 @@ fn measure(seats: usize, glyph: bool, live: bool) {
             draw.push(elapsed);
             diff.push(backend);
             if tile != current {
-                crossings += 1;
+                crossing_draw.push(elapsed);
+                if g.tick == 72_550 {
+                    assert!((x - 40.08).abs() < 0.01, "hitch pose drift: {x}");
+                    hitch = Some(elapsed);
+                }
                 if elapsed > worst.0 {
                     worst = (elapsed, g.tick, x);
                 }
@@ -107,21 +229,38 @@ fn measure(seats: usize, glyph: bool, live: bool) {
         tile = current;
         // Independent probe; included within draw too, never added to it.
         let before = Instant::now();
+        let mut reserved = 0;
         for i in 0..seats {
-            black_box(crate::scene::blocks(&g, i));
+            let blocks = black_box(crate::scene::blocks(&g, i));
+            reserved += blocks.capacity() * size_of::<Block>();
         }
         scene.push(before.elapsed());
+        peak_reserved = peak_reserved.max(reserved);
+        write!(poses, "{mode}\t{}", g.tick).unwrap();
+        for p in &g.players {
+            let Pos { x, y, z } = p.pos;
+            write!(poses, "\t{x},{y},{z},{},{:?}", p.yaw, p.train).unwrap();
+        }
+        poses.push('\n');
     }
+    let crossings = crossing_draw.len();
     assert!(crossings > 0 && bytes > 0);
+    let hitch = hitch.expect("missing tile transition at tick 72550");
+    println!("72550 draw={hitch:?} peak summed scene Vec capacity={peak_reserved} bytes");
     println!(
         "120x40 seats={seats} glyph={glyph} cold draw={cold:?} tile crossings={crossings} worst(draw,tick,x)={worst:?} ANSI bytes/steady frame={}",
         bytes / draw.len()
     );
-    report("authority", sim);
-    report("scene blocks", scene);
-    report("draw including scene and terrain", draw);
-    report("BMUX diff/encode to memory", diff);
+    let mut record = |label: &str, samples| report(&mut table, &mode, label, samples);
+    record("authority", sim);
+    record("scene blocks", scene);
+    record("draw including scene and terrain", draw);
+    record("BMUX diff/encode to memory", diff);
+    record("first draw", vec![cold]);
+    record("tile crossings", crossing_draw);
+    record("72550 draw", vec![hitch]);
     if live {
-        report("stdout write+flush (not terminal FPS)", delivery);
+        record("stdout write+flush (not terminal FPS)", delivery);
     }
+    (poses, table)
 }

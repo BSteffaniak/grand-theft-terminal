@@ -370,6 +370,14 @@ static LAND: LazyLock<Parcels> = LazyLock::new(|| {
     land
 });
 
+#[cfg(test)]
+pub(crate) fn door_inventory() -> impl Iterator<Item = (u32, Pos)> {
+    LAND.plots.iter().map(|p| {
+        let h = p.house;
+        (h.seed, h.point(p.entry, h.c.y, -h.d() * 0.5))
+    })
+}
+
 pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
     use Finish::*;
     use Use::*;

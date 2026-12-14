@@ -87,8 +87,19 @@ fn fixture(tick: u64, shot: Shot, seats: usize) -> Game {
 // As in client::viewport, all three reference sizes split horizontally
 // across the width. Omit HUD and map on both seats.
 fn paint(cx: &mut PaintCx<'_, '_>, area: Rect, g: &Game, pitch: f32, glyph: bool) {
-    let width = area.width / g.players.len() as u16;
-    for seat in 0..g.players.len() {
+    paint_views(cx, area, g, pitch, glyph, g.players.len());
+}
+
+fn paint_views(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    g: &Game,
+    pitch: f32,
+    glyph: bool,
+    seats: usize,
+) {
+    let width = area.width / seats as u16;
+    for seat in 0..seats {
         let r = Rect::new(seat as u16 * width, 0, width, area.height);
         render::draw_look(
             cx,
@@ -177,6 +188,169 @@ fn regional_sheets() {
     });
 }
 
+fn local_tick(case: &str, tick: u64, shot: Shot) -> u64 {
+    // Follow the real front, not a weather override. Never retime the train.
+    let wet = matches!(case, "rain" | "wet-night");
+    let t = (0..54)
+        .map(|m| tick + m * 450)
+        .find(|&t| env::rain_at(t, shot.pos.x, shot.pos.z) == wet)
+        .unwrap();
+    if shot.train.is_some() {
+        assert_eq!(t, tick);
+    }
+    t
+}
+
+// A01: keep the original twelve panels (and their numbering) intact. The
+// pier is above the dredged bed; the ridge is above the lower portal road.
+fn register(tick: u64) -> [Shot; 7] {
+    let old = shots(tick);
+    let market = Shot {
+        name: "Market arcade",
+        pos: Pos::new(504., world::height(504., 12.), 12.),
+        yaw: 0.,
+        pitch: 0.15,
+        train: None,
+    };
+    let dock = Shot {
+        name: "dock pier",
+        pos: Pos::new(4736., 0., 276.),
+        yaw: PI,
+        pitch: -0.08,
+        train: None,
+    };
+    let ridge = Shot {
+        name: "ridge crest",
+        pos: Pos::new(4680., world::drive_height(4680., 414., 7.2), 414.),
+        yaw: PI / 2.,
+        pitch: -0.08,
+        train: None,
+    };
+    [old[0], old[4], market, dock, ridge, old[11], old[3]]
+}
+
+// Empty/occupied means no added witness vs one in front of camera one.
+// Ambient life, the opposite-facing split seat and both viewports stay live.
+fn reference_game(tick: u64, shot: Shot, seats: usize, occupied: bool) -> Game {
+    let mut g = fixture(tick, shot, seats);
+    if occupied {
+        let mut witness = crate::new_player(seats);
+        witness.train = shot.train;
+        witness.pos = shot.pos;
+        let distance = if shot.train.is_some() { 0.95 } else { 2.5 };
+        witness.pos.x += distance * shot.yaw.sin();
+        witness.pos.z += distance * shot.yaw.cos();
+        if matches!(
+            shot.name,
+            "country South Divide" | "bakery exit" | "Market arcade"
+        ) {
+            witness.pos.y = world::height(witness.pos.x, witness.pos.z);
+        }
+        witness.yaw = shot.yaw + PI;
+        g.players.push(witness);
+    }
+    g
+}
+
+#[test]
+fn register_keeps_camera_and_changes_foreground() {
+    let base = register(CASES[0].1);
+    assert_eq!(base[4].pos.y, 7.2);
+    assert!(base[3].pos.y > world::height(4736., 276.));
+    for (case, tick) in CASES {
+        for (shot, pinned) in register(tick).into_iter().zip(base) {
+            let t = local_tick(case, tick, shot);
+            assert_eq!(shot.pos, pinned.pos);
+            assert_eq!(env::light(t) < 0.2, case.ends_with("night"));
+        }
+    }
+    for shot in base {
+        let empty = reference_game(CASES[0].1, shot, 1, false);
+        let full = reference_game(CASES[0].1, shot, 1, true);
+        assert_eq!(empty.players[0].pos, full.players[0].pos);
+        assert_eq!(empty.players[0].yaw, full.players[0].yaw);
+        assert!(crate::scene::with_avatar(&full, 0).1 > crate::scene::with_avatar(&empty, 0).1);
+    }
+}
+
+#[test]
+#[ignore = "A01 paired foreground controls; distribute only numbered images and ANSI"]
+fn reference_sheets() {
+    let mut key = String::from(
+        "sheet\tpanel\tcase\tname\ttick\tw\th\tseats\toccupied\tpitch\tplayers(x,y,z,yaw,train)\n",
+    );
+    let mut costs = String::from("sheet\tpanel\tsolid_us\tglyph_us\tscene_vec_capacity_bytes\n");
+    let mut id = 0;
+    for (case, tick) in CASES {
+        let views = register(tick).map(|s| (local_tick(case, tick, s), s));
+        for (w, h) in SIZES {
+            let area = Rect::new(0, 0, w, h);
+            for seats in 1..=2 {
+                id += 1;
+                let name = format!("citylife/reference/{id:02}");
+                fs::create_dir_all(format!("target/{name}")).unwrap();
+                sheet(&name, area, views.len(), 2, |i, cx| {
+                    let (t, s) = views[i % views.len()];
+                    let occupied = i >= views.len();
+                    let g = reference_game(t, s, seats, occupied);
+                    let panel = i + 1;
+                    write!(
+                        key,
+                        "{id:02}\t{panel:02}\t{case}\t{}\t{t}\t{w}\t{h}\t{seats}\t{occupied}\t{}\t",
+                        s.name, s.pitch
+                    )
+                    .unwrap();
+                    for p in &g.players {
+                        let Pos { x, y, z } = p.pos;
+                        write!(key, " {x},{y},{z},{},{:?}", p.yaw, p.train).unwrap();
+                    }
+                    key.push('\n');
+                    let now = std::time::Instant::now();
+                    paint_views(cx, area, &g, s.pitch, false, seats);
+                    let solid = now.elapsed().as_micros();
+                    let mut buf = Buffer::empty(area);
+                    let mut frame = Frame::new(&mut buf);
+                    let now = std::time::Instant::now();
+                    paint_views(
+                        &mut PaintCx::new(&mut frame),
+                        area,
+                        &g,
+                        s.pitch,
+                        true,
+                        seats,
+                    );
+                    let glyph = now.elapsed().as_micros();
+                    let reserved: usize = (0..seats)
+                        .map(|seat| crate::scene::blocks(&g, seat).capacity() * size_of::<Block>())
+                        .sum();
+                    writeln!(costs, "{id:02}\t{panel:02}\t{solid}\t{glyph}\t{reserved}").unwrap();
+                    fs::write(format!("target/{name}/{panel:02}.ansi"), ansi(&buf, area)).unwrap();
+                });
+            }
+        }
+    }
+    costs::archive("reference", &key, &costs);
+}
+
+#[test]
+#[ignore = "split solid hitch inspection, kept outside the timed run"]
+fn crossing_triptych() {
+    let mut g = costs::crossing_game(2);
+    let area = Rect::new(0, 0, 120, 40);
+    fs::create_dir_all("target/citylife").unwrap();
+    sheet("citylife/72550", area, 1, 3, |i, cx| {
+        let tick = 72_547 + i as u64 * 3;
+        for _ in g.tick..tick {
+            crate::advance(&mut g, &[]);
+        }
+        assert_eq!(g.tick, tick);
+        let x = g.players[0].pos.x;
+        assert_eq!(x >= 40., i != 0, "tick {tick}: x={x}");
+        println!("split solid panel {} tick {tick} x={x}", i + 1);
+        paint(cx, area, &g, 0., false);
+    });
+}
+
 #[test]
 #[ignore = "blind solid contact sheets and truecolor terminal frames"]
 fn recognition_sheets() {
@@ -185,16 +359,8 @@ fn recognition_sheets() {
         let mut views = Vec::new();
         for (index, s) in shots(tick).into_iter().enumerate() {
             let p = s.pos;
-            // Fronts are spatial: pick the first matching minute locally,
-            // never paint artificial rain or shift the moving train.
             let wet = matches!(case, "rain" | "wet-night");
-            let t = (0..54)
-                .map(|m| tick + m * 450)
-                .find(|&t| env::rain_at(t, p.x, p.z) == wet)
-                .unwrap();
-            if s.train.is_some() {
-                assert_eq!(t, tick);
-            }
+            let t = local_tick(case, tick, s);
             writeln!(
                 key,
                 "{case}\t{:02}\t{}\t{t}\t{}\t{}\t{}\t{}\t{}\t{}\t{wet}",

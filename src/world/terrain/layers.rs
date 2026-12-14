@@ -234,7 +234,9 @@ pub(super) fn blocked(p: Pos) -> bool {
         if s.foot_only {
             return true;
         }
-        if p.y >= s.top - 0.05 {
+        // These are body points, not wheel contacts. A step allowance here
+        // opens a horizontal slot in both the slab and its abutments.
+        if p.y >= s.top {
             return s.rail > 0. && p.y <= s.top + s.rail;
         }
         if s.fill || p.y >= s.soffit {

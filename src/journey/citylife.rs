@@ -2,6 +2,61 @@
 use super::*;
 use crate::{buses, model::Pos};
 
+// A04: compare authored identities *and* physical locations. Freeze at cm
+// precision so trigonometry noise is not a relocation. Include the region
+// outside the four reservations too: diverting a loss there isn't a fix.
+#[test]
+fn reserved_addresses_and_services() {
+    use crate::{ferry, places};
+    let mut rows = Vec::new();
+    let mut counts = [0; 5];
+    let mut record = |id: String, p: Pos| {
+        let mask = [
+            (-180., -20., 80., 190.),
+            (-940., -260., -700., -60.),
+            (4600., 0., 4900., 400.),
+            (-5000., 2600., 5000., 4000.),
+        ]
+        .into_iter()
+        .position(|(x, z, u, v)| (x..=u).contains(&p.x) && (z..=v).contains(&p.z))
+        .unwrap_or(4);
+        counts[mask] += 1;
+        rows.push((mask, id, [p.x, p.y, p.z].map(|v| (v * 100.).round() as i32)));
+    };
+    for (id, door) in world::urban::door_inventory() {
+        record(format!("door/{id}"), door);
+    }
+    for (i, (stop, name)) in transit::stations().enumerate() {
+        record(format!("rail/{i}/{name}"), stop);
+    }
+    for (name, p) in [
+        ("bakery", places::bakery()),
+        ("roof", places::market_roof()),
+        ("market", places::market_entrance()),
+        ("tea", buses::lantern()),
+        ("steps", ferry::landing()),
+        ("crane", ferry::crane_quay()),
+    ] {
+        record(format!("order/{name}"), p);
+    }
+    rows.sort_unstable();
+    let signature = |rows: &[_]| {
+        serde_json::to_vec(rows)
+            .unwrap()
+            .iter()
+            .fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+    };
+    eprintln!(
+        "A04 corridor/works/water/country/other {counts:?}, signature {}",
+        signature(&rows)
+    );
+    assert_ne!(signature(&rows), signature(&rows[1..]));
+    assert_eq!(counts, [20, 7, 4, 251, 1361]);
+    assert_eq!(signature(&rows), 18_145_347_738_528_871_517);
+}
+
 impl Trip {
     fn idle(&mut self, ticks: u64) {
         for _ in 0..ticks {

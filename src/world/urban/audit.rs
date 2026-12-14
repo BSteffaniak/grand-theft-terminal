@@ -372,3 +372,222 @@ fn regional_accessible_walks() {
         "every surveyed door must reach a public verge"
     );
 }
+
+// A02. Count horizontal square metres once per finding, not once per
+// approach ray. Keep the first cell centre and both addresses in the ledger.
+// Different findings can cover the same cell, so their areas are not additive.
+type LandConflict = (&'static str, u32, Option<u32>, Use);
+
+#[derive(Default)]
+struct LandAudit {
+    area: BTreeMap<Use, usize>,
+    findings: BTreeMap<LandConflict, (usize, f32, f32)>,
+}
+
+impl LandAudit {
+    fn cell(&mut self, x: f32, z: f32, plots: &[&Plot]) {
+        let d = road_distance(x, z);
+        let face = survey(x, z, d).0;
+        *self.area.entry(face.usage).or_default() += 1;
+        let mut record = |kind, seed, other| {
+            self.findings
+                .entry((kind, seed, other, face.usage))
+                .or_insert((0, x, z))
+                .0 += 1;
+        };
+        // Read claims BEFORE park, road, trench and nearest-plot precedence.
+        // Gardens and other rank-4 fallbacks are not exclusive reservations.
+        for (i, plot) in plots.iter().enumerate() {
+            let h = plot.house;
+            let (u, v) = h.metric(Pos::new(x, 0., z));
+            let front = -v - h.d() * 0.5;
+            let setback = front > 0. && front <= plot.run && u.abs() <= h.w() * 0.5;
+            if setback && matches!(face.usage, Use::RailCut | Use::ChannelBed) {
+                record("cut in setback", h.seed, None);
+            }
+            if setback && d <= streets::LANE_EDGE {
+                record("lane in setback", h.seed, None);
+            }
+            if setback && face.material == Finish::Grass {
+                record("grass in setback", h.seed, face.owner);
+            }
+            let Some((rank, _, claim)) = plot.sample(x, z) else {
+                continue;
+            };
+            if rank >= 4 {
+                continue;
+            }
+            for other in &plots[..i] {
+                if let Some((r, _, _)) = other.sample(x, z)
+                    && r < 4
+                {
+                    let kind = if rank == 0 && r == 0 {
+                        "footprint overlap"
+                    } else if rank <= 1 && r <= 1 {
+                        "access overlap"
+                    } else {
+                        "competing yards/walks"
+                    };
+                    record(kind, h.seed, Some(other.house.seed));
+                }
+            }
+            if face.owner.is_some() && face.owner != claim.owner {
+                record("other owner", h.seed, face.owner);
+            }
+            if matches!(face.usage, Use::RailCut | Use::ChannelBed) {
+                record("cut through claim", h.seed, None);
+            }
+            if d <= streets::LANE_EDGE {
+                record("lane over claim", h.seed, None);
+            }
+            if rank <= 1 && face.material == Finish::Grass {
+                record("grass gap", h.seed, face.owner);
+            }
+        }
+    }
+}
+
+// Probe the opening itself, then replay the actual connection: a rejected
+// straight setback is not proof that the door is stranded.
+// Inject the support query so the control can remove the aperture without
+// mutating shared world state. Vehicle solid() includes even the open door.
+fn blocked_opening(plot: &Plot, support_at: impl Fn(Pos, u64) -> Option<f32>) -> Option<Pos> {
+    let door = approach(plot, 0., 0.);
+    if support_at(door, 0).is_none_or(|y| (y - door.y).abs() > 0.002) {
+        return Some(door);
+    }
+    let Some(mut path) = street_exit(door) else {
+        return Some(door);
+    };
+    if path.first().is_none_or(|p| p.dist(door) > 0.002)
+        || !path
+            .last()
+            .is_some_and(|p| matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder))
+        || !replay(&path)
+    {
+        return Some(door);
+    }
+    path.reverse();
+    (!replay(&path)).then_some(door)
+}
+
+#[test]
+fn land_overlay_detects_overlap_and_blocked_threshold() {
+    let plot = LAND
+        .plots
+        .iter()
+        .find(|p| (p.house.c.x, p.house.c.z) == (24., 27.))
+        .unwrap();
+    let h = plot.house;
+    let mut audit = LandAudit::default();
+    audit.cell(24.5, 27.5, &[plot]);
+    assert!(audit.findings.is_empty());
+    let second = Plot::new(House {
+        seed: h.seed ^ 1,
+        ..h
+    });
+    audit.cell(24.5, 27.5, &[plot, &second]);
+    assert_eq!(
+        audit.findings.get(&(
+            "footprint overlap",
+            second.house.seed,
+            Some(h.seed),
+            Use::Building,
+        )),
+        Some(&(1, 24.5, 27.5))
+    );
+    assert_eq!(blocked_opening(plot, contact), None);
+    let door = approach(plot, 0., 0.);
+    let barrier = |p: Pos, t| contact(p, t).filter(|_| p.dist(door) >= 0.5);
+    assert_eq!(blocked_opening(plot, barrier), Some(door));
+}
+
+fn land_anchor(kind: &str, name: &str, p: Pos) {
+    let g = ground(p.x, p.z);
+    let dy = p.y - height(p.x, p.z);
+    let road = road_distance(p.x, p.z);
+    let cut = crate::transit::trench(p.x, p.z);
+    let mut claims = Vec::new();
+    for &id in LAND.index.get(&bin(p.x, p.z)).into_iter().flatten() {
+        let plot = &LAND.plots[id];
+        if let Some((_, _, claim)) = plot.sample(p.x, p.z) {
+            claims.push((plot.house.seed, claim.usage));
+        }
+    }
+    // A roof goal or underground train is not a surface collision.
+    eprintln!("{kind} {name} {p:?} dy={dy:.2} road={road:.2} trench={cut} {g:?} claims={claims:?}");
+}
+
+#[test]
+#[ignore = "regional square-metre overlay and door replay; run serially with --nocapture"]
+fn regional_land_overlay() {
+    let mut audit = LandAudit::default();
+    // LAND indexes rotated footprints, their margins and long door runs.
+    // Traverse disjoint bins, including unclaimed ground between neighbours.
+    for (&(i, j), ids) in &LAND.index {
+        let plots: Vec<_> = ids.iter().map(|&id| &LAND.plots[id]).collect();
+        for x in i * 20..i * 20 + 20 {
+            for z in j * 20..j * 20 + 20 {
+                audit.cell(x as f32 + 0.5, z as f32 + 0.5, &plots);
+            }
+        }
+    }
+    let mut overlaps = 0;
+    for (&(kind, owner, other, usage), &(area, x, z)) in &audit.findings {
+        eprintln!(
+            "{kind} owner={owner:08x} other={other:?} use={usage:?} first=({x},{z}) area={area}m²"
+        );
+        if kind == "footprint overlap" {
+            overlaps += area;
+        }
+    }
+    let mut blocked = 0;
+    for plot in &LAND.plots {
+        if let Some(p) = blocked_opening(plot, contact) {
+            blocked += 1;
+            eprintln!(
+                "blocked {:08x} {} {p:?} setback={:.2}m",
+                plot.house.seed, plot.district, plot.run
+            );
+        }
+    }
+    // Cycle the real menu at every station, including location-dependent
+    // starts. Jobs without a spatial goal have no footprint to overlay.
+    let mut stations = 0;
+    let mut goals = 0;
+    for (pos, name) in crate::transit::stations() {
+        stations += 1;
+        land_anchor("station", name, pos);
+        let mut game = Game {
+            players: vec![crate::model::Player {
+                pos,
+                hp: 100,
+                ..Default::default()
+            }],
+            pvp: true,
+            ..Default::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            crate::jobs::act(&mut game, 0, 'j');
+            let player = &game.players[0];
+            if !seen.insert(player.job.clone()) {
+                break;
+            }
+            if let Some(goal) = player.goal {
+                goals += 1;
+                land_anchor("job", &player.job, goal);
+            }
+        }
+        assert_eq!(seen.len(), 17, "incomplete job menu at {name}");
+    }
+    eprintln!(
+        "regional m² {:?}; stations={stations} goals={goals} blocked={blocked} footprint overlap={overlaps}m²",
+        audit.area
+    );
+    assert_eq!(audit.area.values().sum::<usize>(), LAND.index.len() * 400);
+    assert_eq!(LAND.plots.len(), 1601);
+    assert!(stations > 0);
+    assert_eq!(goals, stations * 14);
+    assert_eq!((overlaps, blocked), (0, 0));
+}
