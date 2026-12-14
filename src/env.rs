@@ -20,7 +20,8 @@ fn phase(tick: u64, x: f32, z: f32) -> i64 {
 pub fn rain_at(tick: u64, x: f32, z: f32) -> bool {
     matches!(phase(tick,x,z),1350..=4780|14700..=16100)
 }
-pub fn rain(tick: u64) -> bool {
+#[cfg(test)]
+fn rain(tick: u64) -> bool {
     rain_at(tick, 0., 0.)
 }
 pub fn wet(tick: u64, x: f32, z: f32) -> f32 {

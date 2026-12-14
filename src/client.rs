@@ -1007,7 +1007,7 @@ fn phone(
     for (i, row) in rows.iter().enumerate() {
         let fg = match i {
             0 => accent,
-            1 | 2 | 3 => GOLD,
+            1..=3 => GOLD,
             _ => PAPER,
         };
         let mut part = String::new();

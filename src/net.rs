@@ -259,7 +259,11 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
         world: game
             .changes
             .iter()
-            .filter(|(k, _)| k.starts_with("light/") || k.as_str() == "city/first-rise/stock")
+            .filter(|(k, _)| {
+                k.starts_with("light/")
+                    || k.starts_with("service/")
+                    || k.as_str() == "city/first-rise/stock"
+            })
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
     };
@@ -708,6 +712,7 @@ mod tests {
             game.changes.insert(format!("jobs:{i}:clock"), 99);
         }
         game.changes.insert("light/1/2/3/4".into(), 1);
+        game.changes.insert("service/24/27/3".into(), 1);
         game.changes.insert("net:v1:verifier".into(), 1);
         game.changes.insert("unknown".into(), 7);
         game.changes.insert("city/first-rise/stock".into(), 8);
@@ -731,7 +736,8 @@ mod tests {
         assert_eq!(view.players[2].msg, "secret-2!");
         assert_eq!(view.players[10].pos, game.players[10].pos);
         assert_eq!(view.players[10].cash, 0);
-        assert_eq!(view.changes.len(), 6);
+        assert_eq!(view.changes.len(), 7);
+        assert_eq!(view.changes["service/24/27/3"], 1);
         assert_eq!(view.changes["city/first-rise/stock"], 8);
         assert_eq!(view.changes["jobs:1:clock"], 99);
         assert_eq!(view.changes["places:2:pin"], 2);

@@ -1,0 +1,68 @@
+# Grand Theft Terminal
+
+An original, playable Rust city sandbox for the BMUX terminal. Start on the sixth floor in Switchback at 05:50. The easiest first trip is to descend to First Rise Bakery, catch the eastbound Ridge service at Salt Exchange and find High Lantern's rooftop market. No campaign or compulsory missions.
+
+## Play
+
+This checkout currently expects the BMUX repository at `../bmux` (tested with `0c1e84b2c`). Use a recent Rust toolchain (tested with 1.99.1) and a true-color terminal. Prefer 120×40 or larger, especially for split-screen. Cargo uses the checked-in lockfile; the sibling BMUX workspace must be present even when resolving a server-only build. On macOS the project uses the system SDK linker.
+
+```sh
+cargo run --release --locked -- play
+cargo run --release --locked -- play --split
+```
+
+Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape closes an open panel, then quits. Let the program exit normally to save your most recent position.
+
+| Action | Player 1 | Player 2 |
+|---|---|---|
+| Walk / reverse and turn | W S / A D | Up Down / Left Right |
+| Strafe, run | Q R, Shift | [ ], Shift |
+| Interact, board, exit or enter car | E | Enter |
+| Job action / arcade ability | F | U |
+| Cycle jobs / cancel | J / X | I / N |
+| Buy vehicle / garage / property | B / K / H | O / Y / P |
+| Phone / map / next attraction | Tab / M / L | Backspace / . / ; |
+| First-person toggle / glyph mode | V / G | , / slash |
+| Contrast / calm map mode | 1 / 2 | 6 / 7 |
+| Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
+
+In solo local play, C simulates an hour of waiting. Use forward/back in a panel to scroll the phone or change map scale. M shows the floor plan indoors; zoom out for the rail network. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+
+### Your first ride
+
+- Follow the bottom cue through the room door to the east lift. Board with **E** when it stops. This is a shuttle: wait for F1, then **E** again. Or press **3** and take the west stairs. Go through the ground floor to the front entrance at X24 Z18.
+- Stand at X24 Z21 for three seconds to work at the bakery. If you're hurt, **F** with no active job buys breakfast for $5 while stock lasts. The morning delivery and other customers affect availability.
+- Walk to X0 Z6. Read the next departure, wait for **E board**, and ride one stop east. Missing the doors doesn't end the trip. You can walk in the carriage. Step off at High Lantern and go to X504 Z18. Take the lift to the highest floor, then the final stairs to the open roof. The counter is at X504 Z21.
+- Explore [all three rail lines](RAIL.md), [the ten-stop stamp tour](PLACES.md), [jobs, pursuits and crew play](JOBS.md), or [host a private server](NET.md).
+
+## Saves and self-hosting
+
+Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
+
+```sh
+./target/release/gtt backup my-city.gtt --world .gtt/local
+./target/release/gtt restore my-city.gtt --world .gtt/restored
+./target/release/gtt play --world .gtt/restored
+```
+
+Keep backups private. They include world state and hosted seat identity verifiers, not TLS keys. Keep server keys and client identities separately. For dedicated hosting build `cargo build --locked --release --no-default-features` in a separate target directory or copy the binary before rebuilding the client. See [NET.md](NET.md) for the required token, certificate pin, shutdown and player cap. `host` is an alias for `server`; join from another terminal. Use trusted private networks only.
+
+## Verification
+
+```sh
+cargo test --locked --release
+cargo test --locked --no-default-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --release render::tests::frame_cost -- --ignored --nocapture
+cargo test --locked --release net::tests::hundred_loopback -- --ignored --nocapture
+cargo run --locked --release -- verify-world
+cargo run --locked --release -- bench 7200 4
+cargo run --locked --release -- bench 7200 100 --spread
+```
+
+The two explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
+
+## Scope
+
+This is a playable build, not every feature in [the design](PLAN.md). The city uses repeated grid parcels, deterministic interiors and local geometry queries. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. The rail tunnels are covered spans, not a fully excavated subway. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

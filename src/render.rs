@@ -617,7 +617,9 @@ mod tests {
     #[ignore = "release BMUX frame timings"]
     fn frame_cost() {
         use std::time::{Duration, Instant};
-        assert!(!cfg!(debug_assertions), "run with --release");
+        if cfg!(debug_assertions) {
+            panic!("run with --release");
+        }
         println!("median us: scene size views solid(draw/cells) ascii(draw/cells)");
         for (name, tick) in [
             ("indoor", 0),

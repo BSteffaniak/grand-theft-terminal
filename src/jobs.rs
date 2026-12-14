@@ -110,10 +110,10 @@ fn garage(g: &mut Game, i: usize, buy: bool) {
     }
     if buy {
         let target = p.car.or_else(|| nearest(g, i));
-        if let Some(n) = target {
-            if reserved(g, i, n) || p.owned.contains(&n) {
-                return g.players[i].say(t, "Already claimed");
-            }
+        if let Some(n) = target
+            && (reserved(g, i, n) || p.owned.contains(&n))
+        {
+            return g.players[i].say(t, "Already claimed");
         }
         if target.is_none() && !near(p.pos, curb(p.pos), 6.) {
             return g.players[i].say(t, "Find a street to receive your ride");
@@ -286,7 +286,7 @@ fn checkpoint(g: &mut Game, i: usize) {
     let t = g.tick;
     let p = &mut g.players[i];
     let Some(a) = p.goal else { return };
-    let dir = if p.score % 2 == 0 { 1. } else { -1. };
+    let dir = if p.score.is_multiple_of(2) { 1. } else { -1. };
     let elapsed = t.saturating_sub(p.job_start) / HZ;
     if p.car.is_none()
         && (matches!(p.job.as_str(), "Taxi" | "Circuit" | "Fare" | "Getaway") || gate(&p.job))
@@ -393,7 +393,7 @@ fn chase(g: &mut Game, i: usize) {
     let d = a.dist(p.pos);
     let step = ((5. + p.heat as f32) / HZ as f32 / d.max(0.01)).min(1.);
     let b = street(a.x + (p.pos.x - a.x) * step, a.z + (p.pos.z - a.z) * step);
-    if p.train.is_none() && near(b, p.pos, 3.) && t % HZ == 0 {
+    if p.train.is_none() && near(b, p.pos, 3.) && t.is_multiple_of(HZ) {
         p.hp -= 10 + p.heat as i32 * 2;
         p.say(t, "Patrol tag! F pulse or keep moving");
     }
@@ -554,7 +554,7 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
     if p.hp <= 0 {
         return recover(g, i);
     }
-    if p.heat == 0 && p.job != "Duel" && t % HZ == 0 {
+    if p.heat == 0 && p.job != "Duel" && t.is_multiple_of(HZ) {
         p.hp = (p.hp + 2).min(100);
     }
     if action_key == 'x' {

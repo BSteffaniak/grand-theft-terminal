@@ -49,9 +49,11 @@ pub fn stations() -> impl Iterator<Item = (Pos, &'static str)> {
     })
 }
 
+#[cfg(test)]
 fn nearest(x: f32) -> f32 {
     (x / SPACING).round().clamp(-10., 10.) * SPACING
 }
+#[cfg(test)]
 pub fn station(x: f32) -> &'static str {
     STOPS[(nearest(x) / SPACING + 10.) as usize]
 }

@@ -232,7 +232,7 @@ fn sixth_floor_to_rooftop_market_after_missing_a_train() {
     let mut observed = fresh(2);
     for input in trip.script {
         advance(&mut observed, &[input]);
-        if observed.tick % 30 == 0 {
+        if observed.tick.is_multiple_of(30) {
             for seat in 0..2 {
                 assert!(!scene::blocks(&observed, seat).is_empty());
             }

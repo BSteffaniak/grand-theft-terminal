@@ -92,6 +92,9 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                 }
             }
         }
+        if action == 'f' && places::buy_breakfast(g, i) {
+            action = '\0';
+        }
         jobs::act(g, i, action);
         if action == 'l' {
             places::select(g, i);
@@ -102,13 +105,15 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         places::visit(g, seat);
     }
 }
-#[cfg(feature = "client")]
 fn prompt(g: &Game, i: usize) -> String {
     let p = &g.players[i];
-    if p.car.is_none() {
-        if let Some(text) = transit::prompt(g, i).or_else(|| world::prompt(g, i)) {
-            return text;
-        }
+    if let Some(offer) = places::breakfast(g, i) {
+        return offer;
+    }
+    if p.car.is_none()
+        && let Some(text) = transit::prompt(g, i).or_else(|| world::prompt(g, i))
+    {
+        return text;
     }
     let hint = jobs::prompt(g, i);
     if hint.is_empty() {
@@ -159,10 +164,10 @@ impl Session {
 #[cfg(feature = "client")]
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.remote.is_none() {
-            if let Err(e) = save(&self.dir, &self.game) {
-                eprintln!("Could not save on close: {e}");
-            }
+        if self.remote.is_none()
+            && let Err(e) = save(&self.dir, &self.game)
+        {
+            eprintln!("Could not save on close: {e}");
         }
     }
 }
@@ -211,6 +216,15 @@ fn bench(ticks: u64, n: usize, dispersed: bool) {
     }
     samples.sort_unstable();
     let scene = scene::blocks(&g, 0);
+    // Report an observable scene signature independently of the simulation hash.
+    let signature = scene.iter().fold(0u32, |h, b| {
+        h.rotate_left(5) ^ b.pos.x.to_bits() ^ b.size.y.to_bits() ^ b.color
+    });
+    println!(
+        "scene {signature:08x} · daylight {:.2} · {}",
+        env::light(g.tick),
+        prompt(&g, 0)
+    );
     println!(
         "{ticks} ticks · {n} seats · {:?} elapsed · p95 {} ns · p99 {} ns · {} visible blocks · {} · {:016x}",
         started.elapsed(),
@@ -241,7 +255,13 @@ fn main() -> io::Result<()> {
     // Only one process can own local or hosted world state. Lock the inode, not
     // its existence: a crashed process must never leave a stale reservation.
     let _lease = if matches!(cmd, "play" | "host" | "server" | "restore") {
-        std::fs::create_dir_all(&dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&dir)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -352,6 +372,24 @@ mod tests {
         }
         assert_eq!(hash(&a), hash(&b));
         assert_ne!(hash(&a), hash(&fresh(2)));
+    }
+    #[test]
+    fn last_loaf_is_sold_once() {
+        let mut g = fresh(2);
+        for p in &mut g.players {
+            p.pos = Pos::new(24., 0., 21.);
+            p.hp = 50;
+        }
+        let key = "city/first-rise/stock";
+        g.changes.insert(key.into(), 1);
+        let buy = Input {
+            action: 'f',
+            ..Default::default()
+        };
+        advance(&mut g, &[buy, buy]);
+        assert_eq!(g.changes[key], 0);
+        assert_eq!((g.players[0].cash, g.players[1].cash), (345, 350));
+        assert_eq!((g.players[0].hp, g.players[1].hp), (75, 50));
     }
     #[test]
     fn bakery_shift_is_three_seconds_and_pays_once() {

@@ -95,7 +95,7 @@ fn houses(i: i32, j: i32, mut visit: impl FnMut(House)) {
         let mut seed = ((i + 62) * 400 + (j + 50) * 4 + k) as u32;
         seed = seed.wrapping_mul(0x9e3779b9);
         seed ^= seed >> 16;
-        if k != 0 && (seed % 6 == 0 || ((d == 5 || d == 6) && seed % 3 != 0)) {
+        if k != 0 && (seed.is_multiple_of(6) || ((d == 5 || d == 6) && !seed.is_multiple_of(3))) {
             continue;
         }
         let floors = if (i, j, k) == (0, 0, 0) {

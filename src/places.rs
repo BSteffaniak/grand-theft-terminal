@@ -193,6 +193,43 @@ fn progress(g: &Game, i: usize, n: usize) -> i32 {
     }
 }
 
+const STOCK: &str = "city/first-rise/stock";
+
+pub fn breakfast(g: &Game, i: usize) -> Option<String> {
+    let p = &g.players[i];
+    if !p.job.is_empty() || p.car.is_some() || p.train.is_some() || !TOUR[0].near(p.pos) {
+        return None;
+    }
+    let left = g.changes.get(STOCK).copied().unwrap_or_default();
+    Some(if left > 0 {
+        format!("First Rise • F breakfast $5 (+25 HP) • {left} left")
+    } else {
+        "First Rise • waiting for delivery".into()
+    })
+}
+
+pub fn buy_breakfast(g: &mut Game, i: usize) -> bool {
+    if breakfast(g, i).is_none() {
+        return false;
+    }
+    let p = &mut g.players[i];
+    let stock = g.changes.entry(STOCK.into()).or_default();
+    let response = if *stock < 1 {
+        "Sold out"
+    } else if p.hp >= 100 {
+        "Already at full health"
+    } else if p.cash < 5 {
+        "Breakfast costs $5"
+    } else {
+        *stock -= 1;
+        p.cash -= 5;
+        p.hp = (p.hp + 25).min(100);
+        "Breakfast • +25 HP (max 100)"
+    };
+    p.say(g.tick, response);
+    true
+}
+
 pub fn visit(g: &mut Game, i: usize) {
     let p = &g.players[i];
     let here = if p.car.is_none() && p.train.is_none() {

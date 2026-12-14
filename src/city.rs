@@ -366,7 +366,7 @@ fn resident(i: i32, j: i32, id: u32, t: u64) -> Option<Walker> {
         // Decide once per round, not every frame: a shower cannot erase a trip in progress.
         let elapsed = (env::minutes(t) - start.max(0.) as u32) as u64 * 450 + t % 450;
         if !(330.0..1320.).contains(&start)
-            || (id % 2 == 0
+            || (id.is_multiple_of(2)
                 && env::rain_at(t.saturating_sub(elapsed), i as f32 * 80., j as f32 * 80.))
         {
             return None;
@@ -418,7 +418,11 @@ fn pedestrian(out: &mut Vec<Block>, p: Pos, w: Walker, id: u32, t: u64, outside:
         0.34,
         0.35,
         0.34,
-        if id % 2 == 0 { 0x945c44 } else { 0xd49c73 },
+        if id.is_multiple_of(2) {
+            0x945c44
+        } else {
+            0xd49c73
+        },
     );
     if outside && env::rain_at(t, p.x, p.z) {
         part(1.94, 1.12, 0.13, 1.12, coat);
