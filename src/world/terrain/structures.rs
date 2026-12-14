@@ -227,6 +227,53 @@ impl Span {
     }
 }
 
+// The 128 m opening fits a through truss outside the protected strip.
+// A cable-stayed alternative needs pylons; suspension adds anchorages on
+// the ramp approaches. Neither buys more channel width here.
+#[test]
+fn harbor_both_shores_keep_the_shipping_envelope_open() {
+    let span = SPANS.into_iter().find(|s| s.kind == Kind::Harbor).unwrap();
+    let mut blocks = Vec::new();
+    for z in [180., 300.] {
+        blocks.clear();
+        emit(Pos::new(span.x, 1.7, z), &mut blocks);
+        for side in [-1., 1.] {
+            assert!(blocks.iter().any(|b| {
+                b.color == OXIDE
+                    && b.size.z >= 128.
+                    && b.pos.y > 15.
+                    && (b.pos.x - span.x) * side > 8.
+            }));
+        }
+    }
+    // Sweep the full launch beam, including the space between corner
+    // samples. The ferry's worst-tide roof is at datum +2.6 m.
+    let clear = |blocks: &[Block], p: Pos| {
+        blocks.iter().all(|b| {
+            (b.pos.x - p.x).abs() > b.size.x * 0.5 + 4.6
+                || (b.pos.z - p.z).abs() > b.size.z * 0.5 + 2.
+                || b.pos.y - b.size.y * 0.5 > 2.6
+        })
+    };
+    let mid = Pos::new(span.x, 0., span.z);
+    assert!(clear(&blocks, mid));
+    #[cfg(feature = "client")]
+    {
+        let mut passages = 0;
+        for t in (0..8 * crate::ferry::LEG).step_by(10) {
+            for boat in crate::ferry::fleet(t) {
+                if (boat.x - span.x).abs() <= 13.6 {
+                    assert!(clear(&blocks, boat), "{t}: {boat:?}");
+                    passages += 1;
+                }
+            }
+        }
+        assert!(passages > 0);
+    }
+    blocks.push(Block::new(mid, 0.5, 10., 0.5, IRON));
+    assert!(!clear(&blocks, mid));
+}
+
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
     for span in SPANS.into_iter().chain([super::hillside::RIDGE]) {
         let range = (eye.x - span.x).hypot(eye.z - span.z) - span.end();

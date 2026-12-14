@@ -29,6 +29,8 @@ fn crossings_preserve_the_approach_in_both_directions() {
         .chain([layers::LEGACY, hillside::RIDGE])
     {
         let end = span.end();
+        let mut grade = 0f32;
+        let mut joint = 0f32;
         for direction in [-1., 1.] {
             let mut p = span.point(-direction * (end + 1.), 0., 0.);
             p.y = height(p.x, p.z);
@@ -36,7 +38,10 @@ fn crossings_preserve_the_approach_in_both_directions() {
             let mut axle = p.y;
             let n = ((end + 1.) * 4.) as i32;
             for i in -n + 1..=n {
+                // Quarter-metre support samples: 7.5 m/s at 30 Hz.
+                let previous = p.y;
                 p = walk(p, step.x - span.x, step.z - span.z, 0);
+                grade = grade.max((p.y - previous).abs() * 4.);
                 let expected =
                     span.point(direction * i as f32 * 0.25, span.top(i as f32 * 0.25), 0.);
                 assert!(
@@ -45,8 +50,10 @@ fn crossings_preserve_the_approach_in_both_directions() {
                         && (p.y - expected.y).abs() < 0.01,
                     "{p:?} vs {expected:?}"
                 );
+                joint = joint.max((p.y - expected.y).abs());
                 if span.kind != layers::Kind::Rail {
                     axle = drive_height(p.x, p.z, axle);
+                    joint = joint.max((axle - expected.y).abs());
                     assert!(
                         (axle - p.y).abs() < 0.01
                             && !solid(Pos {
@@ -58,6 +65,31 @@ fn crossings_preserve_the_approach_in_both_directions() {
                 }
             }
         }
+        use layers::Kind;
+        let (lower, required) = match span.kind {
+            Kind::Legacy => (span.point(0., height(span.x, span.z), 0.), 4.4),
+            Kind::Freight => (span.point(0., 0., 0.), 4.9),
+            Kind::Arch => (span.point(14., 0., 0.), 2.2),
+            Kind::Harbor => (span.point(0., 0., 0.), 5.1),
+            Kind::Ridge => (Pos::new(span.x, 0., hillside::BORE), 4.9),
+            // The cut has no ground contact. Measure to the train below instead.
+            Kind::Rail => (span.point(0., 0., 0.), 0.),
+        };
+        let clearance = if span.kind == Kind::Rail {
+            rail_clearance(span)
+        } else {
+            ceiling(lower).unwrap() + layers::BODY - lower.y
+        };
+        eprintln!(
+            "{},{}: headroom={clearance:.3}m grade={grade:.4} joint={joint:.5}m",
+            span.x, span.z
+        );
+        let limit = if span.kind == Kind::Legacy {
+            0.279
+        } else {
+            0.081
+        };
+        assert!(clearance > required && grade <= limit && joint < 0.01);
         let rail = span.point(0., span.rise, span.half_width);
         assert_eq!(contact(rail, 0), None);
         assert!(solid(Pos {
@@ -164,9 +196,62 @@ fn freight_walk_over_descend_return_under_and_stop_at_pier() {
     assert_eq!(drive_height(p.x, p.z, p.y), p.y);
     assert!(!solid(Pos { y: 4.9, ..p }));
     assert!(solid(Pos { y: 5.1, ..p }));
+    let mut g = crate::fresh(1);
+    g.players[0].pos = p;
+    let mut passed = [false; 2];
+    for tick in 1..=260 {
+        g.tick = tick;
+        crate::city::tick(&mut g, &[]);
+        let over = g.cars[135].pos;
+        let harbor = g.cars[111].pos;
+        if (over.x - p.x).abs() < 1. && (over.z - p.z).abs() < 6. {
+            let under = walk(g.players[0].pos, 0., 0.125, tick);
+            assert!(under.y.abs() < 0.01 && over.y > 5.4);
+            assert!(ceiling(under).is_some());
+            g.players[0].pos = under;
+            passed[0] = true;
+        }
+        if (harbor.z - 240.).abs() < 1. && harbor.x < 4885. && harbor.x > 4871. {
+            assert!((harbor.y - 6.).abs() < 0.4);
+            passed[1] = true;
+        }
+    }
+    assert!(passed == [true; 2] && g.players[0].pos.z > p.z);
     let stop = walk(p, 25., 0., 0);
     assert!((4696.5..4697.).contains(&stop.x), "{stop:?}");
     assert!(solid(Pos::new(4698., 0.6, 100.)));
+}
+
+fn rail_clearance(span: layers::Span) -> f32 {
+    use crate::transit::{LEG, passenger, train_pos};
+    // Ridge 0 leaves 2400 on leg five. Meet above it on opposite ramps.
+    let pass = (5 * LEG..6 * LEG)
+        .find(|&t| train_pos(t, 0).x >= span.x)
+        .unwrap();
+    let mut g = crate::fresh(2);
+    g.players[0].pos = span.point(-17., 0., -1.);
+    g.players[1].pos = span.point(17., 0., 1.);
+    let mut gap = f32::INFINITY;
+    for i in 0..272 {
+        let tick = pass - 136 + i;
+        for (p, dir) in g.players.iter_mut().zip([1., -1.]) {
+            p.pos = walk(p.pos, 0., dir * 0.125, tick);
+            let u = dir * ((i + 1) as f32 * 0.125 - 17.);
+            assert!((p.pos.z - u).abs() < 0.01 && (p.pos.y - span.top(u)).abs() < 0.01);
+        }
+        // Sample the pitched carriage floor along its full length, adding
+        // the outside vault height (3.10 m) vertically, conservatively.
+        for j in -36..=36 {
+            let floor = passenger(tick, 0, j as f32 * 0.25, 0.);
+            if (floor.x - span.x).abs() <= span.half_width {
+                let deck = span.section(floor.x, floor.z, 0.).unwrap();
+                gap = gap.min(deck.soffit - floor.y - 3.1);
+            }
+        }
+    }
+    assert!(gap.is_finite() && train_pos(pass + 135, 0).x > span.x + 11.5);
+    eprintln!("Ridge 0 at {pass}: minimum roof margin {gap:.3}m");
+    gap
 }
 
 #[test]
@@ -176,6 +261,46 @@ fn footbridge_uses_an_open_cut_not_a_covered_piece_of_track() {
     assert_eq!(contact(Pos::new(2568., 0., 0.), 0), None);
     assert_eq!(contact(Pos::new(2572., 0., 0.), 0), None);
     assert!(solid(Pos::new(2568., 1.42, 0.)));
+}
+
+#[test]
+fn harbor_rental_and_bus_envelope_stay_separated() {
+    use crate::model::Input;
+    let mut g = crate::fresh(1);
+    g.cars.clear();
+    g.tick = 433_000;
+    g.players[0].pos = Pos::new(4887., 0., 44.);
+    g.players[0].yaw = 0.;
+    let rent = Input {
+        action: 'e',
+        ..Default::default()
+    };
+    assert!(crate::city::street_ride(&mut g, 0, rent));
+    let mut axle = 0.;
+    for _ in 0..1900 {
+        g.tick += 1;
+        let pedal = Input {
+            forward: 1.,
+            ..Default::default()
+        };
+        assert!(crate::city::street_ride(&mut g, 0, pedal));
+        let p = g.players[0].pos;
+        if p.z >= 436. - 0.2 {
+            break;
+        }
+        // Sweep the 2.5 m bus body at the same chainage as the bike.
+        axle = drive_height(4881., p.z, axle);
+        if (56.0..=424.).contains(&p.z) {
+            assert!(p.x > 4885. && (p.y - axle).abs() < 0.05, "{p:?}");
+            assert!(solid(Pos::new(4885., axle + 0.62, p.z)));
+            for x in [4879.75, 4882.25] {
+                for h in [0.62, 3.06] {
+                    assert!(!solid(Pos::new(x, axle + h, p.z)), "{p:?}");
+                }
+            }
+        }
+    }
+    assert!((g.players[0].pos.z - 436.).abs() < 0.2);
 }
 
 #[test]
@@ -207,6 +332,25 @@ fn pier_and_towpath_have_exits_but_do_not_admit_cars() {
         let p = walk(Pos::new(4534., 0., z), 20., 0., 0);
         assert!((p.x - 4554.).abs() < 0.1 && p.y == 0., "{p:?}");
         assert!(solid(Pos::new(4544., 0.62, z)));
+        // Continue from the towpath around the stair foot; descend by
+        // the opposite ramp and return without using either staircase.
+        let dir = (z - 240.) / 14.;
+        let p = walk(p, 5., 0., 0);
+        let p = walk(p, 0., 7.5 * dir, 0);
+        let p = walk(p, -15., 0., 0);
+        assert!((p.x - 4544.).abs() < 0.1 && p.y > 3.5, "{p:?}");
+        let far = walk(p, 0., -106.5 * dir, 0);
+        assert!(
+            (far.z - (240. - 85. * dir)).abs() < 0.1 && far.y == 0.,
+            "{far:?}"
+        );
+        let back = walk(far, 0., 170. * dir, 0);
+        assert!((back.z - (240. + 85. * dir)).abs() < 0.1 && back.y == 0.);
+        // A taller load clears the crown but not the towpath haunch.
+        let load = Pos::new(4544., 2.5, z);
+        assert!(layers::blocked(load));
+        assert!(ceiling(Pos::new(4544., 0., z)).unwrap() + layers::BODY < load.y);
+        assert!(ceiling(Pos::new(4544., 0., 240.)).unwrap() + layers::BODY > load.y);
     }
 }
 

@@ -135,6 +135,10 @@ impl Region {
         }
     }
     fn compile() -> Self {
+        Self::with_infill(true)
+    }
+
+    fn with_infill(include_infill: bool) -> Self {
         let mut r = Self((0..WIDTH * 100).map(|_| Sector::default()).collect());
         // Original frontages keep their room keys and station approaches.
         for i in -7..=8 {
@@ -187,6 +191,9 @@ impl Region {
         }
         // Return for narrow infill sites between the larger anchor lots.
         for infill in [false, true] {
+            if infill && !include_infill {
+                break;
+            }
             for (name, points) in road_routes() {
                 let mut hash = name.bytes().fold(2166136261u32, |h, b| {
                     (h ^ u32::from(b)).wrapping_mul(16777619)
@@ -335,6 +342,7 @@ impl Region {
         r
     }
 }
+
 fn sector(i: i32, j: i32) -> Option<&'static Sector> {
     static REGION: OnceLock<Region> = OnceLock::new();
     let n = index(i, j)?;
@@ -370,6 +378,161 @@ pub(super) fn foundation(x: f32, z: f32, natural: f32) -> f32 {
         }
     }
     natural
+}
+
+#[cfg(test)]
+mod frontage {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    // Compare the same survey stations in both builds. Cast outward on each
+    // side, accepting only a front wall facing this road within 32 metres.
+    // Count a gap once, not once per missing station or per title.
+    fn gaps(region: &Region) -> (usize, usize, usize) {
+        let mut runs = 0;
+        let mut missing = 0;
+        let mut total = 0;
+        for (_, road) in road_routes() {
+            for side in [-1., 1.] {
+                let mut gap = false;
+                let mut next = 0.5;
+                for pair in road.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let len = a.dist(b);
+                    if len < 0.001 {
+                        continue;
+                    }
+                    let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
+                    while next < len {
+                        let p = Pos::new(a.x + dx * next, 0., a.z + dz * next);
+                        next += 1.;
+                        if density(p) < 0.5 {
+                            gap = false;
+                            continue;
+                        }
+                        let (nx, nz) = (side * dz, -side * dx);
+                        let covered = [12., 24., 32.].into_iter().any(|d| {
+                            let cell = index(cell(p.x + nx * d), cell(p.z + nz * d));
+                            cell.is_some_and(|k| {
+                                region.0[k].overlap.iter().any(|&h| {
+                                    let (s, c) = h.yaw.sin_cos();
+                                    let dot = nx * s + nz * c;
+                                    if dot < 0.8 {
+                                        return false;
+                                    }
+                                    let (x, z) = h.metric(p);
+                                    let t = (-h.d() * 0.5 - z) / dot;
+                                    (0.0..=32.).contains(&t)
+                                        && (x + t * (nx * c - nz * s)).abs() <= h.w() * 0.5
+                                })
+                            })
+                        });
+                        total += 1;
+                        missing += usize::from(!covered);
+                        runs += usize::from(!gap && !covered);
+                        gap = !covered;
+                    }
+                    next -= len;
+                }
+            }
+        }
+        (runs, missing, total)
+    }
+
+    // A neighbour seals a side opening if its occupied floor plate meets
+    // the first metre of the outward normal at window height.
+    fn sealed(p: Pos, other: House) -> bool {
+        if p.y < other.c.y || p.y >= other.y(other.floors) {
+            return false;
+        }
+        let (x, z) = other.metric(p);
+        let floor = (0..other.floors)
+            .rev()
+            .find(|&f| p.y >= other.y(f))
+            .unwrap();
+        let Rect(u, v, w, d) = other.plate(floor);
+        (x - u).abs() <= w * 0.5 && (z - v).abs() <= d * 0.5
+    }
+
+    #[test]
+    fn side_opening_rejects_an_abutting_wall_not_a_lower_roof() {
+        let h = sites()[0];
+        let p = h.point(h.w() * 0.5 + 0.5, h.c.y + 1.5, 0.);
+        let mut wall = h;
+        wall.c = h.point(h.w() + 0.25, h.c.y, 0.);
+        assert!(sealed(p, wall));
+        let above = Pos {
+            y: wall.y(wall.floors) + 1.,
+            ..p
+        };
+        assert!(!sealed(above, wall));
+        wall.c = h.point(h.w() + 2., h.c.y, 0.);
+        assert!(!sealed(p, wall));
+    }
+
+    #[test]
+    #[ignore = "paired regional settlement builds; run serially with --nocapture"]
+    fn infill_gaps_and_side_openings() {
+        let before = Region::with_infill(false);
+        let after = Region::compile();
+        let old = gaps(&before);
+        let new = gaps(&after);
+        let houses: Vec<_> = after.0.iter().flat_map(|s| &s.lots).copied().collect();
+        let anchors: usize = before.0.iter().map(|s| s.lots.len()).sum();
+        eprintln!(
+            "B10 anchors={anchors} built={} dense frontage (gap runs, missing m, total m) \
+             before={old:?} after={new:?}",
+            houses.len()
+        );
+        assert_eq!(old.2, new.2);
+        assert!(old.2 > 0 && new.1 <= old.1);
+        assert!(houses.len() > anchors);
+        let mut census = BTreeMap::new();
+        let mut blocked = 0;
+        for &h in &houses {
+            if !h.modern() {
+                continue;
+            }
+            // Match modern::perimeter's side bays (excluding the two end
+            // walls); use each floor's actual plate, including setbacks.
+            let spacing = match h.layout().family {
+                Family::Industrial => 6.,
+                Family::Hall => 4.8,
+                Family::Home | Family::Flats | Family::Hotel => 3.3,
+                _ => 4.,
+            };
+            let neighbours: Vec<_> = houses
+                .iter()
+                .filter(|b| {
+                    let reach = (h.w().hypot(h.d()) + b.w().hypot(b.d())) / 2. + 1.;
+                    b.c != h.c && b.c.dist(h.c) <= reach
+                })
+                .collect();
+            for f in 0..h.floors {
+                let Rect(x, z, width, depth) = h.plate(f);
+                let span = depth - 2. * 0.22;
+                let bays = (span / spacing).round().max(1.) as usize;
+                for i in 0..bays {
+                    let v = z + span * ((i as f32 + 0.5) / bays as f32 - 0.5);
+                    for side in [-1., 1.] {
+                        *census.entry(neighborhood(h.c)).or_insert(0_usize) += 1;
+                        if neighbours.iter().any(|&&b| {
+                            (0..=4).any(|k| {
+                                let u = x + side * (width / 2. + k as f32 * 0.25);
+                                sealed(h.point(u, h.y(f) + 1.5, v), b)
+                            })
+                        }) {
+                            blocked += 1;
+                            eprintln!("sealed {:08x} floor={f} side={side} bay={i}", h.seed);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("B10 modern side openings={census:?} sealed={blocked}");
+        assert!(!census.is_empty());
+        assert_eq!(blocked, 0);
+    }
 }
 
 #[test]

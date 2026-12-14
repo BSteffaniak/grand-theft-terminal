@@ -82,7 +82,6 @@ fn deck(tick: u64) -> f32 {
     0.08 + 0.07 * (std::f32::consts::TAU * (tick % TIDE) as f32 / TIDE as f32).sin()
 }
 
-#[cfg(feature = "client")]
 pub fn fleet(tick: u64) -> impl Iterator<Item = Pos> {
     (0..COLORS.len()).map(move |id| boat(id, tick))
 }

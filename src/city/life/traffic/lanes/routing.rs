@@ -204,6 +204,131 @@ pub(in crate::city::life::traffic) fn plan(g: &mut Game) {
 mod tests {
     use super::*;
 
+    // At a surveyed stop line replay the same gate as guide(), not an
+    // independent phase table. Two periods include waits across wraparound.
+    fn phase_wait(g: &mut Game, j: &Junction, m: &Movement, code: i32) -> u64 {
+        let (mut red, mut longest, mut green) = (0, 0, 0);
+        for _ in 0..1200 {
+            let held = j.held(g, 0, m, code, &[]);
+            if let Some(signal) = j.signal {
+                let [a, b] = signal.headings.map(|h| (h - g.cars[0].yaw).cos().abs());
+                let base = signal.light(g.tick, usize::from(b > a));
+                assert_eq!(held, base != Light::Green, "{:?} tick {}", j.center, g.tick);
+            }
+            if held {
+                red += 1;
+                longest = longest.max(red);
+            } else {
+                green += 1;
+                red = 0;
+            }
+            g.tick += 1;
+        }
+        if j.signal.is_some() {
+            assert_eq!((green, longest), (468, 366), "signal {:?}", j.center);
+        } else {
+            assert_eq!(green, 1200);
+        }
+        longest
+    }
+
+    #[test]
+    fn regional_phase_waits_spillback_and_tail_release() {
+        let map = graph();
+        for minute in [720_u64, 1380] {
+            let start = (minute - 350) * 450;
+            let mut g = Game::default();
+            let (mut served, mut signals, mut worst, mut holds) = (0, 0, 0, 0);
+            let mut min_tail = f32::INFINITY;
+            for (node, j) in map.nodes.iter().enumerate() {
+                for (from, arm) in j.arms.iter().enumerate() {
+                    for m in &arm.exits {
+                        let code = encode(node, from, m.to);
+                        let p = &m.path;
+                        let yaw = (p[11].x - p[10].x).atan2(p[11].z - p[10].z);
+                        g.cars = vec![Car {
+                            pos: p[11],
+                            yaw,
+                            traffic: true,
+                            ..Default::default()
+                        }];
+                        g.tick = start;
+                        worst = worst.max(phase_wait(&mut g, j, m, code));
+                        signals += usize::from(j.signal.is_some());
+                        // Start on green so neither cut nor queue rejection
+                        // can be satisfied just by an unrelated red light.
+                        while !j.green(&g, yaw) {
+                            g.tick += 1;
+                            assert!(g.tick < start + 1800);
+                        }
+                        assert!(!j.held(&g, 0, m, code, &[]));
+                        assert!(j.held(&g, 0, m, -code, &[]));
+                        // Move a stopped queue tail down the receiving lane
+                        // in 25 cm increments. No release inside the merge.
+                        g.cars.push(Car::default());
+                        let mut released = false;
+                        for w in p[23..].windows(2) {
+                            for k in 0..=8 {
+                                let leader = mix(w[0], w[1], k as f32 / 8.);
+                                g.cars[1].pos = leader;
+                                let held = j.held(&g, 0, m, code, &[]);
+                                if held {
+                                    assert!(!released, "re-entered queue at {leader:?}");
+                                    holds += 1;
+                                } else if !released {
+                                    let tail = drive::offset(leader, w[0], w[1], 0., -2.48);
+                                    min_tail = min_tail.min(tail.dist(j.center));
+                                    assert!(tail.dist(j.center) > 9. && leader.dist(p[27]) >= 2.8);
+                                    released = true;
+                                }
+                            }
+                        }
+                        assert!(released, "permanent hold {:?} {from}->{}", j.center, m.to);
+                        g.cars[1].pos = p[25];
+                        assert!(j.held(&g, 0, m, code, &[]));
+                        g.cars[1].pos.y += 5.;
+                        assert!(!j.held(&g, 0, m, code, &[]));
+                        served += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "minute={minute} served={served} signal movements={signals} max wait={worst} ticks \
+                 spillback holds={holds} min tail radius at release={min_tail:.2}m"
+            );
+            assert_eq!((served, worst), (960, 366));
+            assert!(signals > 0 && holds >= served);
+        }
+    }
+
+    #[test]
+    fn regional_wrong_way_and_closed_exits() {
+        let map = graph();
+        let mut tested = 0;
+        for (node, j) in map.nodes.iter().enumerate() {
+            for (from, arm) in j.arms.iter().enumerate() {
+                let a = arm.exits[0].path[7];
+                let b = arm.exits[0].path[8];
+                let mut c = Car {
+                    pos: a,
+                    yaw: (b.x - a.x).atan2(b.z - a.z),
+                    traffic: true,
+                    ..Default::default()
+                };
+                assert_eq!(map.approach(&c), Some((node, from)));
+                c.yaw += PI;
+                assert_ne!(map.approach(&c), Some((node, from)));
+                let cuts = map.cuts(arm.exits.iter().map(|m| m.path[26]));
+                for m in &arm.exits {
+                    assert!(cuts.contains(&(node, m.to)), "missed cut {:?}", m.path[26]);
+                    tested += 1;
+                }
+                assert_eq!(map.towards((node, from), a, &cuts), None);
+            }
+        }
+        assert_eq!(tested, 960);
+    }
+
     #[test]
     fn concurrent_exit_cuts_redirect_live_wheels_and_reopen() {
         let map = graph();

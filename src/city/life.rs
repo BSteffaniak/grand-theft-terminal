@@ -167,6 +167,9 @@ pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
     if !available(g, i) {
         return None;
     }
+    if let Some(text) = curb::travel_prompt(g, i) {
+        return Some(text);
+    }
     let p = g.players[i].pos;
     Some(if riding(g, i) {
         if get(g, SOUTH) != 0 {
@@ -272,6 +275,9 @@ fn cycle(g: &mut Game, i: usize, input: Input) {
 pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
     if !available(g, i) {
         return false;
+    }
+    if curb::travel(g, i, input) {
+        return true;
     }
     let e = input.action == 'e';
     let p = g.players[i].pos;

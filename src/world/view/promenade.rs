@@ -107,3 +107,122 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
         }
     }
 }
+
+#[cfg(test)]
+fn curb_scene(tick: u64) -> (Game, Vec<Block>) {
+    let mut g = Game {
+        tick,
+        ..Default::default()
+    };
+    g.players.push(crate::model::Player {
+        pos: Pos::new(7.7, height(7.7, 24.), 24.),
+        ..Default::default()
+    });
+    let mut scene = Vec::new();
+    crate::city::blocks(&g, 0, &mut scene);
+    (g, scene)
+}
+
+#[test]
+fn curb_meridian_single_booking_at_handoffs() {
+    // Compare both ends of every occupied space, including multiplicity:
+    // a second booking with the same paint must not collapse into a set.
+    let red = 0xbd4938;
+    let gold = 0xf6b938;
+    let white = 0xe0dbcd;
+    let bars = |scene: &[Block]| {
+        scene
+            .iter()
+            .filter(|b| b.size == Pos::new(1.72, 0.03, 0.12))
+            .map(|b| (b.pos.x, b.pos.z, b.color))
+            .collect::<Vec<_>>()
+    };
+    for (minute, paint) in [
+        (349, red),
+        (350, gold),
+        (419, gold),
+        (420, white),
+        (1439, white),
+        (0, red),
+    ] {
+        let tick = (minute + 1440 - 350) % 1440 * 450;
+        let (g, scene) = curb_scene(tick);
+        // The rank extension must actually be available only after loading.
+        let hail = crate::city::street_prompt(&g, 0).is_some_and(|s| s.contains("hail"));
+        assert_eq!(hail, paint == white, "minute {minute}");
+        let mut actual = bars(&scene);
+        let unique = |marks: &[(f32, f32, u32)]| {
+            marks
+                .iter()
+                .enumerate()
+                .all(|(i, &(x, z, _))| !marks[..i].iter().any(|&(a, b, _)| a == x && b == z))
+        };
+        assert!(unique(&actual));
+        assert_eq!(actual.len(), 18);
+        for (x, z, color) in [
+            (-4.7, 15., gold),
+            (-4.7, 23., 0x478bd6),
+            (-4.7, 33., white),
+            (-4.7, 46., white),
+            (-4.7, 53., gold),
+            (-4.7, 60., red),
+            (4.7, 24., paint),
+            (4.7, 40., gold),
+            (4.7, 56., red),
+        ] {
+            for end in [z - 3., z + 3.] {
+                assert!(actual.contains(&(x, end, color)), "{minute} {x} {end}");
+            }
+        }
+        let hydrant = scene
+            .iter()
+            .find(|b| b.color == 0xc94229 && b.pos.z == 56.)
+            .unwrap();
+        assert!(hydrant.pos.x - hydrant.size.x / 2. > 4.7 + 0.86);
+        actual.extend([(4.7, 53., white), (4.7, 59., white)]);
+        assert!(!unique(&actual));
+    }
+}
+
+#[test]
+fn curb_meridian_supported_spans_and_service_patches() {
+    let (_, scene) = curb_scene(0);
+    let touches = |a: &Block, b: &Block| {
+        let delta = Pos::new(a.pos.x - b.pos.x, a.pos.y - b.pos.y, a.pos.z - b.pos.z);
+        delta.x.abs() <= (a.size.x + b.size.x) / 2. + 0.001
+            && delta.y.abs() <= (a.size.y + b.size.y) / 2. + 0.001
+            && delta.z.abs() <= (a.size.z + b.size.z) / 2. + 0.001
+    };
+    let poles: Vec<_> = scene
+        .iter()
+        .filter(|b| b.pos.x == -6.65 && b.size == Pos::new(0.11, 5., 0.11))
+        .collect();
+    assert_eq!(poles.len(), 3);
+    for z in [26., 44., 62.] {
+        let pole = poles.iter().find(|p| p.pos.z == z).unwrap();
+        assert!((pole.pos.y - 2.5 - height(-6.65, z)).abs() < 0.001);
+        if z < 62. {
+            let mut cable = *scene
+                .iter()
+                .find(|b| b.pos.z == z + 9. && b.size == Pos::new(0.04, 0.04, 18.))
+                .unwrap();
+            let supported = |span: &Block| poles.iter().filter(|p| touches(span, p)).count() == 2;
+            assert!(supported(&cable));
+            cable.pos.y += 1.;
+            assert!(!supported(&cable));
+        }
+        let mut detail = Vec::new();
+        emit(pole.pos, 0, &mut detail);
+        let patch = detail
+            .iter()
+            .find(|b| b.color == 0x55585a && b.pos.z == z)
+            .unwrap();
+        for x in [-5.8, -1.] {
+            assert!(
+                scene
+                    .iter()
+                    .any(|b| b.pos.x == x && b.pos.z == z && touches(patch, b))
+            );
+        }
+    }
+}

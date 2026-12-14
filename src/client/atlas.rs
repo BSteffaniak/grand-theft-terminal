@@ -592,6 +592,15 @@ pub(super) fn map(
     });
     let mut mark = |q: Pos, ch: char, color: Color| {
         let (x, y) = project(q, s);
+        if layer != Layer::Survey {
+            let ground = world::height(q.x, q.z);
+            let deck = world::drive_height(q.x, q.z, f32::MAX);
+            if deck > ground + 0.2
+                && (layer == Layer::Deck) != ((q.y - deck).abs() < (q.y - ground).abs())
+            {
+                return;
+            }
+        }
         let (i, j) = (x - left, y - top);
         if (0..w).contains(&i) && (0..h).contains(&j) {
             Ink {
@@ -608,8 +617,12 @@ pub(super) fn map(
         }
     }
     if s <= 10 && w >= 24 || guide.is_some() {
-        for (q, open) in buses::atlas::stops(g.tick) {
-            mark(q, 'b', if open { MINT } else { ROAD });
+        for (q, space) in buses::atlas::live_stops(g) {
+            match space {
+                Some(true) => mark(q, 'b', MINT),
+                Some(false) => mark(q, 'b', ROSE),
+                None => mark(q, 'b', ROAD),
+            }
         }
         for q in buses::atlas::vehicles(g) {
             mark(q, 'B', GOLD);
@@ -1179,22 +1192,8 @@ pub(super) fn journey(
         match v.guide {
             Guide::Off => return None,
             Guide::Bus => {
-                let bay = v
-                    .stop
-                    .checked_sub(1)
-                    .and_then(|n| buses::atlas::stops(g.tick).nth(n))
-                    .map(|s| s.0);
-                let q = bay.unwrap_or_else(|| buses::atlas::stop(p));
-                let board = buses::board(g.tick, bay.unwrap_or(p));
-                // Remote boards are queried at the stop, not at the player's feet.
-                (
-                    Some(q),
-                    if bay.is_some() {
-                        board.replacen(" 0m ·", " ·", 1)
-                    } else {
-                        board
-                    },
-                )
+                let (q, board) = buses::atlas::live_board(g, p, v.stop.checked_sub(1));
+                (Some(q), board)
             }
             Guide::Rail => rail_board(g, id, v.stop),
             Guide::Ferry => ferry_board(g, id, v.stop),
@@ -1308,9 +1307,9 @@ pub(super) fn journey(
     if ride_panel.is_none()
         && v.guide == Guide::Bus
         && riding.is_none()
+        && v.stop == 0
         && target == Some(buses::atlas::stop(p))
-        && let Some(status) = buses::prompt(g, id)
-        && (status.starts_with("Full") || status.starts_with("Queue"))
+        && let Some(status) = buses::atlas::queue_board(g, id)
     {
         board = status;
     }
@@ -1602,6 +1601,114 @@ mod tests {
                 .join(" ")
                 .contains("Full")
         );
+    }
+
+    #[test]
+    fn split_capacity_delay_replay_matches_street_and_arrivals() {
+        let mut samples = 0;
+        let mut errors = [0usize; 3];
+        for late in [false, true] {
+            let (index, p, tick, close, delay, second) = buses::atlas::replay_call(late);
+            for n in [1, 11, 12] {
+                let mut g = crate::fresh(13);
+                g.tick = tick;
+                for i in 0..=12 {
+                    g.players[i].pos = p;
+                    if i < n {
+                        assert!(buses::ride(&mut g, i, interact()));
+                    }
+                }
+                let loaded: Game =
+                    serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+                for snapshot in [&g, &loaded] {
+                    let v = super::super::View {
+                        guide: Guide::Bus,
+                        ..Default::default()
+                    };
+                    let rider = journey(snapshot, 0, 0, v, None, 40, 12)
+                        .unwrap()
+                        .lines
+                        .join(" ");
+                    let curb = journey(snapshot, 12, 1, v, None, 40, 12)
+                        .unwrap()
+                        .lines
+                        .join(" ");
+                    let late_text = format!("+{}s", delay / 30);
+                    let full = n == 12;
+                    let (_, space) = buses::atlas::live_stops(snapshot).nth(index).unwrap();
+                    errors[0] += usize::from(
+                        space != Some(!full)
+                            || !rider.contains(&format!("{n}/12"))
+                            || !rider.contains(&late_text)
+                            || curb.contains("Full · Enter queue") != full,
+                    );
+                    let mut blocks = Vec::new();
+                    buses::blocks(snapshot, 12, &mut blocks);
+                    let expected = if full { 0xff5946 } else { 0x7affbe };
+                    errors[1] +=
+                        usize::from(!blocks.iter().any(|b| {
+                            b.color == expected && b.pos.dist(p) < 2.1 && b.size.y == 0.12
+                        }));
+                    let pair = format!("0s / {}s", second.div_ceil(30));
+                    errors[2] += usize::from(!curb.contains(&pair) || !curb.contains(&late_text));
+                    samples += 1;
+                }
+                g.tick = close;
+                assert_eq!(buses::atlas::live_stops(&g).nth(index).unwrap().1, None);
+                assert!(buses::ride(&mut g, 0, interact()));
+                assert!(buses::atlas::onboard(&g, 0).unwrap().contains("Requested"));
+                assert!(buses::atlas::onboard(&g, 12).is_none());
+            }
+        }
+        println!("split snapshots={samples} HUD/street/arrival mismatches={errors:?}");
+        assert_eq!(errors, [0; 3]);
+    }
+
+    #[test]
+    fn split_changes_and_step_free_reopen_after_reload() {
+        let mut g = crate::fresh(2);
+        let a = Pos::new(7.7, 0., 32.);
+        let b = Pos::new(7.7, 0., 48.);
+        g.players[0].pos = a;
+        g.players[0].goal = Some(b);
+        let v = super::super::View {
+            panel: crate::client::Panel::Map,
+            guide: Guide::Walk,
+            stairs: false,
+            ..Default::default()
+        };
+        let walk = |g: &Game| journey(g, 0, 0, v, Some(("North", b)), 40, 12).unwrap();
+        let normal = walk(&g).path;
+        assert_eq!(normal.last(), Some(&b));
+        let key = "service/street/closure/40/0/400";
+        for (minute, closed) in [(569, false), (570, true), (960, true), (990, false)] {
+            g.tick = (5 * 1440 + minute - 350) * 450;
+            if closed {
+                g.changes.insert(key.into(), 80);
+            } else {
+                g.changes.remove(key);
+            }
+            let saved: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+            let path = walk(&saved).path;
+            assert_eq!(path.last(), Some(&b));
+            assert_eq!(path != normal, closed);
+            let changes = super::super::View {
+                guide: Guide::Changes,
+                ..v
+            };
+            let info = journey(&saved, 1, 1, changes, None, 40, 14).unwrap();
+            let text = info.lines.join(" ");
+            assert_eq!(text.contains('♪'), closed);
+            assert_eq!(text.contains("incident(s)"), closed);
+            assert_eq!(walk(&saved).path, path);
+        }
+        let stair = world::walk(Pos::new(14., world::height(14., 22.), 22.), 0., 0.5, 0);
+        assert!(stair.y > 0.1);
+        g.players[0].goal = Some(stair);
+        let j = journey(&g, 0, 0, v, Some(("Stair", stair)), 40, 12).unwrap();
+        assert!(!j.hint.contains("via route"));
+        assert!(j.hint.contains("bearing only") || j.hint.starts_with("Exit only"));
+        assert!(street_hint(&g, 0, 0, v).is_none());
     }
 
     #[test]

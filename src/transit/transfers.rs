@@ -58,6 +58,55 @@ fn travel(g: &mut Game, legs: u64) {
 }
 
 #[test]
+fn missed_ridge_pulse_to_two_front_doors() {
+    for home in [24., 184.] {
+        let (missed, _) = connections::ridge_doors(0, -480., 1.);
+        let close = Run::at(0, missed).departure() - HZ;
+        let (next, opens) = connections::ridge_doors(close, -480., 1.);
+        let platform = Pos::new(-480., world::height(-480., 6.), 6.);
+        let mut g = Game {
+            tick: close,
+            players: vec![Player {
+                pos: platform,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_ne!(missed, next);
+        assert!(prompt(&g, 0).unwrap().contains("Doors closed"));
+        while g.tick < opens {
+            assert!(!use_door(&mut g));
+            assert_eq!(g.players[0].pos, platform);
+            g.tick += 1;
+        }
+        assert!(use_door(&mut g));
+        assert_eq!(g.players[0].train, Some(next));
+        travel(&mut g, 1);
+        assert_eq!(station(g.players[0].pos.x), "Salt Exchange");
+        walk_to(&mut g, 0., 15.);
+        walk_to(&mut g, 24., 15.);
+        if home != 24. {
+            // Follow the audited Ridge sidewalk, not a straight line through facades.
+            let route =
+                world::urban::accessible_walk(Pos::new(24., 0., 18.), Pos::new(home, 0., 18.))
+                    .unwrap();
+            for q in route {
+                walk_to(&mut g, q.x, q.z);
+                assert!((g.players[0].pos.y - q.y).abs() < 0.01);
+            }
+        }
+        let wall = Pos::new(home + 4., 0., 15.);
+        assert!(!world::inside(world::walk(wall, 0., 6., g.tick)));
+        walk_to(&mut g, home, 20.);
+        assert!(world::inside(g.players[0].pos));
+        eprintln!(
+            "Ridge {missed} missed at {close}, {next} at {opens}, home {home} at {}",
+            g.tick
+        );
+    }
+}
+
+#[test]
 fn ridge_to_north_to_coast_on_foot() {
     let mut g = Game {
         players: vec![Player {

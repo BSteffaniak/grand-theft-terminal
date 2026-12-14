@@ -299,3 +299,135 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
         );
     }
 }
+
+#[cfg(test)]
+mod boxcar {
+    use super::*;
+    use crate::model::Input;
+
+    fn reload(g: &Game) -> Game {
+        serde_json::from_slice(&serde_json::to_vec(g).unwrap()).unwrap()
+    }
+
+    fn occupants(p: &Program) -> Vec<life::Visit> {
+        let mut party = Vec::new();
+        p.visitors(|v| party.push(v));
+        party
+    }
+
+    #[test]
+    fn workshop_route_delivery_and_tenancy_across_reloads() {
+        let site = *SITES.iter().find(|s| s.kind == Workshop).unwrap();
+        let mut g = crate::fresh(1);
+        let use_bay = Input {
+            action: 'e',
+            ..Default::default()
+        };
+        // Sample weekday shifts, not elapsed travel between days. Only the
+        // real afternoon dispatcher advances the project (rain may defer it).
+        let mut expected = 0;
+        let mut deliveries = 0;
+        for day in (0..28_u64).filter(|d| d % 7 < 5) {
+            let at = |minute: u64| (day * 1440 + minute - 350) * 450;
+            let Some(tick) = (481..950)
+                .map(at)
+                .find(|&t| env::minutes(t) % 12 == 5 && !env::rain_at(t, site.door.x, site.door.z))
+            else {
+                continue;
+            };
+            g.tick = tick;
+            let p = Program::new(&g, site);
+            assert_eq!(p.stage, expected);
+            let open = expected == 3;
+            assert_eq!(p.activity(), if open { Trade } else { Build });
+            assert_eq!(turn(&p).is_some(), open);
+            let party = occupants(&p);
+            assert_eq!(party.len(), if open { 4 } else { 3 });
+            let ids: std::collections::BTreeSet<_> = party.iter().map(|v| v.id).collect();
+            assert_eq!(ids.len(), party.len());
+            g = reload(&g);
+            assert_eq!(occupants(&Program::new(&g, site)), party);
+
+            // Identical inward input on the work face and the public aisle.
+            let edge = [1.41, 1.92, 2.62, 1.37][expected as usize];
+            for x in [4.85, 0.] {
+                let mut walk = g.clone();
+                walk.players[0].pos = site.point(x, 4.);
+                walk.players[0].yaw = 0.;
+                for _ in 0..28 {
+                    crate::advance(
+                        &mut walk,
+                        &[Input {
+                            forward: 1.,
+                            ..Default::default()
+                        }],
+                    );
+                }
+                let d = site.door.z - walk.players[0].pos.z;
+                if x == 0. {
+                    assert!(d < 1.2, "stage {expected}: aisle stopped at {d}");
+                } else {
+                    assert!(
+                        (edge - 0.001..edge + 0.11).contains(&d),
+                        "stage {expected}: {d}"
+                    );
+                }
+            }
+
+            let cash = g.players[0].cash;
+            g.players[0].pos = site.point(-4.85, 5.);
+            crate::advance(&mut g, &[use_bay]);
+            assert_eq!(g.players[0].cash, cash);
+            let depth = [2.25, 2.94, 3.65, 3.65][expected as usize];
+            g.players[0].pos = site.point(-4.85, depth);
+            crate::advance(&mut g, &[use_bay]);
+            let paid = cash
+                + if !open && deliveries == expected {
+                    deliveries += 1;
+                    4
+                } else {
+                    0
+                };
+            assert_eq!(g.players[0].cash, paid);
+            g = reload(&g);
+            crate::advance(&mut g, &[use_bay]);
+            assert_eq!(g.players[0].cash, paid);
+            if open {
+                let start = mark(&p, false);
+                g.players[0].pos = start;
+                g.players[0].yaw = 0.;
+                for _ in 0..66 {
+                    crate::advance(&mut g, &[]);
+                }
+                assert_eq!(Keys::new(site).progress(&g), CLAIM);
+                g = reload(&g);
+                for _ in 0..62 {
+                    crate::advance(
+                        &mut g,
+                        &[Input {
+                            strafe: 1.,
+                            ..Default::default()
+                        }],
+                    );
+                }
+                assert!(g.players[0].pos.dist(mark(&p, true)) < 0.2);
+                for _ in 0..132 {
+                    crate::advance(&mut g, &[]);
+                }
+                assert_eq!(g.players[0].cash, cash + 5);
+                assert_eq!(g.changes.get(&receipt(&p, 0)), Some(&p.time.day));
+                g.tick = at(1080);
+                assert!(occupants(&Program::new(&g, site)).is_empty());
+                return;
+            }
+            for minute in 960..1020 {
+                g.tick = at(minute);
+                life::dispatch(&mut g);
+            }
+            let next = Program::new(&g, site).stage;
+            assert!(next == expected || next == expected + 1);
+            expected = next;
+        }
+        panic!("workshop never reached tenancy");
+    }
+}

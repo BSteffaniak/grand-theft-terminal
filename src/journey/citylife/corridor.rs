@@ -54,7 +54,7 @@ fn apartment_bus_tea_market_rail_home() {
 
 fn switchback_bay() -> Pos {
     // Third leg ends at the Jade terminus, not the nearby Works bay.
-    buses::atlas::stops(0).nth(3).expect("Jade terminus").0
+    buses::switchback_bay()
 }
 
 #[test]

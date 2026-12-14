@@ -147,6 +147,10 @@ fn graph() -> &'static Graph {
     static GRAPH: OnceLock<Graph> = OnceLock::new();
     GRAPH.get_or_init(|| Graph::build(world::road_routes().map(|(_, r)| r)))
 }
+fn rail_buffer(p: &Pos) -> bool {
+    p.z.abs() <= 12. || (p.z + 960.).abs() <= 12. || (p.x + 480.).abs() <= 12.
+}
+
 impl Graph {
     fn build<'a>(survey: impl Iterator<Item = &'a [Pos]>) -> Self {
         let mut graph = Self::default();
@@ -154,9 +158,7 @@ impl Graph {
         // Same cuts and minimum length as drive::lanes. Ordinary survey Y
         // is zero: drape on the bare street, never on an overhead span.
         for road in survey {
-            for points in road.split(|p| {
-                p.z.abs() <= 12. || (p.z + 960.).abs() <= 12. || (p.x + 480.).abs() <= 12.
-            }) {
+            for points in road.split(rail_buffer) {
                 let mut metres = vec![0.];
                 for w in points.windows(2) {
                     metres.push(metres.last().unwrap() + w[0].dist(w[1]));
@@ -318,6 +320,17 @@ impl Junction {
         })
     }
 
+    fn held(
+        &self,
+        g: &Game,
+        id: usize,
+        m: &Movement,
+        choice: i32,
+        district: &[Option<(Car, usize)>],
+    ) -> bool {
+        choice < 0 || !self.green(g, g.cars[id].yaw) || self.reserved(g, id, m, district)
+    }
+
     fn reserved(
         &self,
         g: &Game,
@@ -455,7 +468,7 @@ pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Ca
     }
     // Do not recheck the light halfway through a turn. Keep the pilot's
     // upstream speed limits and the fleet governor's obstacle brakes.
-    if i <= 12 && d >= 9. && (choice < 0 || !j.green(g, c.yaw) || j.reserved(g, id, m, district)) {
+    if i <= 12 && d >= 9. && j.held(g, id, m, choice, district) {
         brake(cmd, c, d - 11.);
     }
 }
@@ -470,6 +483,64 @@ mod tests {
             traffic: true,
             ..Default::default()
         }
+    }
+
+    // Revisit raw crossings before the compiler discards short fragments.
+    // One centimetre key per site, not one rejection per chord/bin pair.
+    fn exclusions(map: &Graph) {
+        let key = |p: Pos| ((p.x * 100.).round() as i32, (p.z * 100.).round() as i32);
+        let mut sites = BTreeMap::new();
+        type Candidate = (usize, Pos, Pos, u8);
+        let mut cells: HashMap<_, Vec<Candidate>> = HashMap::new();
+        for (id, (_, road)) in world::road_routes().enumerate() {
+            let mut room = vec![0; road.len()];
+            let mut start = 0;
+            for run in road.split(rail_buffer) {
+                let len: f32 = run.windows(2).map(|w| w[0].dist(w[1])).sum();
+                let end = start + run.len().saturating_sub(1);
+                if start < end {
+                    room[start..end].fill(if len < 110. { 1 } else { 2 });
+                }
+                start += run.len() + 1;
+            }
+            for (i, w) in road.windows(2).enumerate() {
+                let (a, b) = (w[0], w[1]);
+                let (x, z) = bin(a);
+                let (u, v) = bin(b);
+                for col in x.min(u)..=x.max(u) {
+                    for row in z.min(v)..=z.max(v) {
+                        let bucket = cells.entry((col, row)).or_default();
+                        for &(other, c, d, status) in bucket.iter() {
+                            if id != other
+                                && let Some((p, _, _)) = intersection(a, b, c, d)
+                            {
+                                let rank = status.min(room[i]);
+                                let entry = sites.entry(key(p)).or_insert((p, rank));
+                                entry.1 = entry.1.max(rank);
+                            }
+                        }
+                        bucket.push((id, a, b, room[i]));
+                    }
+                }
+            }
+        }
+        let mut counts = BTreeMap::new();
+        for (k, (p, rank)) in sites {
+            let reason = if map.nodes.iter().any(|j| key(j.center) == k) {
+                "compiled"
+            } else if rank == 0 {
+                "rail buffer"
+            } else if rank == 1 {
+                "short fragment"
+            } else if map.nodes.iter().any(|j| j.center.dist(p) < 36.) {
+                "nearby node"
+            } else {
+                "short arms"
+            };
+            *counts.entry(reason).or_insert(0) += 1;
+        }
+        eprintln!("distinct cross-route sites (angle/grade eligible): {counts:?}");
+        assert_eq!(counts.get("compiled"), Some(&map.nodes.len()));
     }
 
     #[test]
@@ -499,6 +570,78 @@ mod tests {
             map.nodes.len()
         );
         assert!(remote > 0 && connected > 2 && worst < 5.5);
+        assert_eq!((map.nodes.len(), connected, turns), (128, 286, 960));
+        exclusions(map);
+    }
+
+    // drive::wall probes the fleet at 0.62 m above its origin. Rotate the
+    // longest chassis between adjacent path tangents, bounding even the
+    // corner travel (translation + angular arc) to 25 cm per sample.
+    fn sweep(m: &Movement, mut probe: impl FnMut(Pos)) {
+        let path = &m.path;
+        let heading = |i: usize| {
+            let a = path[i.saturating_sub(1)];
+            let b = path[(i + 1).min(path.len() - 1)];
+            (b.x - a.x).atan2(b.z - a.z)
+        };
+        for (i, w) in path.windows(2).enumerate() {
+            let yaw = heading(i);
+            let turn = heading(i + 1) - yaw;
+            let arc = turn.sin().atan2(turn.cos());
+            let n = ((w[0].dist(w[1]) + 2.66 * arc.abs()) * 4.).ceil().max(1.) as usize;
+            for k in usize::from(i != 0)..=n {
+                let t = k as f32 / n as f32;
+                let p = mix(w[0], w[1], t);
+                let (s, c) = (yaw + t * arc).sin_cos();
+                for side in [-0.94, 0., 0.94] {
+                    for along in [-2.48, -1.364, 0., 1.364, 2.48] {
+                        probe(Pos::new(
+                            p.x + c * side + s * along,
+                            p.y + 0.62,
+                            p.z - s * side + c * along,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "regional chassis sweep; serial --nocapture"]
+    fn citywide_swept_bodies() {
+        let (mut turns, mut probes, mut blocked, mut overhang) = (0, 0, 0, 0);
+        let mut worst = 0_f32;
+        for j in &graph().nodes {
+            for (from, arm) in j.arms.iter().enumerate() {
+                for m in &arm.exits {
+                    turns += 1;
+                    let mut hit = None;
+                    let mut offset = 0_f32;
+                    sweep(m, |p| {
+                        probes += 1;
+                        offset = offset.max(world::road_distance(p.x, p.z));
+                        if p.x.abs() > 4960.
+                            || p.z.abs() > 3920.
+                            || world::solid(p)
+                            || crate::transit::trench(p.x, p.z)
+                        {
+                            hit.get_or_insert(p);
+                        }
+                    });
+                    if let Some(p) = hit {
+                        blocked += 1;
+                        eprintln!("blocked {:?} {from}->{} at {p:?}", j.center, m.to);
+                    }
+                    overhang += usize::from(offset > world::urban::streets::LANE_EDGE);
+                    worst = worst.max(offset);
+                }
+            }
+        }
+        eprintln!(
+            "{turns} turns, {probes} probes, {blocked} blocked, \
+             {overhang} lane overhangs, max offset {worst:.3}m"
+        );
+        assert_eq!((turns, blocked), (960, 0));
     }
 
     #[test]
@@ -570,6 +713,33 @@ mod tests {
                     assert_eq!(arm.sign, -reverse.sign);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn jade_repeated_requests_leave_a_vehicle_phase_day_and_night() {
+        let j = graph().nodes.iter().find(|j| jade(j.center)).unwrap();
+        for minute in [720_u64, 1380] {
+            let mut g = Game {
+                tick: (minute - 350) * 450,
+                ..Default::default()
+            };
+            let mut walk_ticks = 0;
+            let mut greens = [0; 2];
+            for _ in 0..945 {
+                request(&mut g);
+                let walk = walk_now(&g);
+                walk_ticks += usize::from(walk);
+                for (i, yaw) in junction().headings.into_iter().enumerate() {
+                    let green = j.green(&g, yaw);
+                    assert!(!(walk && green));
+                    greens[i] += usize::from(green);
+                }
+                g.tick += 1;
+                super::super::step(&mut g);
+            }
+            eprintln!("Jade minute={minute} walk ticks={walk_ticks}, green ticks={greens:?}");
+            assert_eq!((walk_ticks, greens), (210, [234, 234]));
         }
     }
 

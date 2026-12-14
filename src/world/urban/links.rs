@@ -35,3 +35,194 @@ pub(super) fn path(x: f32, z: f32) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod survey {
+    use super::super::*;
+
+    fn open(x: f32, z: f32, level: f32) -> bool {
+        let p = Pos::new(x, height(x, z) + level, z);
+        !solid(p) && furniture::top(p).is_none_or(|top| top < p.y)
+    }
+
+    // A 12 x 2.5 m rigid body turning from Meridian onto Jade. Sample the
+    // interior as well as the overhangs: an island can miss all four corners.
+    fn turn(radius: f32, island: Option<Pos>) -> bool {
+        for step in 0..=90 {
+            let (s, c) = (step as f32).to_radians().sin_cos();
+            let x = 2.2 + radius * (1. - c);
+            let z = 77.8 - radius * (1. - s);
+            for i in -12..=12 {
+                for j in -3..=3 {
+                    let u = i as f32 * 0.5;
+                    let v = j as f32 * (1.25 / 3.);
+                    let a = x + s * u + c * v;
+                    let b = z + c * u - s * v;
+                    if !matches!(ground(a, b).usage, Use::Road | Use::Crossing)
+                        || !open(a, b, 0.6)
+                        || island.is_some_and(|p| (p.x - a).hypot(p.z - b) < 0.5)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn meridian_sight_triangle_and_long_body() {
+        // Driver to the entire dropped landing, not just the paint centre.
+        for i in 0..=60 {
+            let t = i as f32 / 60.;
+            for j in -4..=4 {
+                let x = 2.2 + 5.5 * t;
+                let z = 56. + (15. + j as f32 * 0.25) * t;
+                assert!(open(x, z, 1.2), "blocked sight at {x},{z}");
+            }
+        }
+        assert!(!open(24., 27., 1.2));
+        assert!(turn(8., None));
+        assert!(!turn(8., Some(Pos::new(4.5, 0., 75.5))));
+        assert!(!turn(20., None), "cut through the real corner sidewalk");
+    }
+
+    #[test]
+    fn dry_and_wet_contacts_by_finish() {
+        use Finish::*;
+        let finishes = [
+            Walk, Brick, Stone, Yard, Square, Asphalt, Setts, Patch, Timber, Gravel, Soil, Grass,
+            Tactile,
+        ];
+        for m in finishes {
+            let (dry, drag) = m.grip();
+            let (damp, rolling) = m.contact(0.5);
+            let (wet, soaked) = m.contact(1.);
+            assert!(0. < wet && wet < damp && damp < dry, "{m:?}");
+            assert_eq!((rolling, soaked), (drag, drag));
+            assert_eq!(m.contact(-1.), m.grip());
+            assert_eq!(m.contact(2.), m.contact(1.));
+            eprintln!("B06 {m:?} dry={dry:.3} wet={wet:.3} drag={drag:.3}");
+        }
+        // Exercise actual tyre queries on surveyed ground as well. A paved
+        // structure can override the substrate; count those separately.
+        let mut samples = [0_usize; 13];
+        let mut overrides = 0;
+        // Sample across actual ground, not just the material table.
+        let mut crossing = Vec::new();
+        for step in -60..=60 {
+            let x = step as f32 * 0.25;
+            let use_at = ground(x, 40.).usage;
+            if crossing.last() != Some(&use_at) {
+                crossing.push(use_at);
+            }
+        }
+        assert!(crossing.contains(&Use::Road) && crossing.contains(&Use::Curb));
+        for (_, road) in road_routes() {
+            for pair in road.windows(2).step_by(17) {
+                let (a, b) = (pair[0], pair[1]);
+                let length = a.dist(b);
+                if length < 0.01 {
+                    continue;
+                }
+                for d in [0., 5.8, 6.2, 6.8, 7.7, 9., 11., 14.] {
+                    let x = a.x + (b.z - a.z) * d / length;
+                    let z = a.z - (b.x - a.x) * d / length;
+                    let m = ground(x, z).material;
+                    let actual = [wet_surface(x, z, 0.), wet_surface(x, z, 1.)];
+                    if actual == [m.grip(), m.contact(1.)] {
+                        samples[finishes.iter().position(|&f| f == m).unwrap()] += 1;
+                    } else {
+                        assert_eq!(actual, [Asphalt.grip(), Asphalt.contact(1.)]);
+                        overrides += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("B06 {finishes:?} ground samples={samples:?} paving overrides={overrides}");
+        assert!(samples.iter().filter(|&&n| n > 0).count() >= 6);
+        eprintln!("B06 Meridian transect={crossing:?}");
+        assert_eq!(ground(-80., 400.).usage, Use::Park);
+        assert_eq!(wet_surface(40., 40., 1.), Grass.contact(1.));
+        assert_ne!(Grass.contact(1.), Asphalt.contact(1.));
+    }
+
+    #[test]
+    #[ignore = "regional bend and margin census; run serially with --nocapture"]
+    fn bend_strips_and_margin_breaks() {
+        let mut bends = 0;
+        let mut lost = 0;
+        let mut center_obstructions = 0;
+        let mut median_samples = BTreeMap::new();
+        let mut strips = BTreeMap::new();
+        let mut margins = BTreeMap::new();
+        let mut breaks = BTreeMap::new();
+        for (name, road) in road_routes() {
+            for side in [-1., 1.] {
+                let mut previous = None;
+                for triple in road.windows(3) {
+                    let (a, b, c) = (triple[0], triple[1], triple[2]);
+                    let (l, r) = (a.dist(b), b.dist(c));
+                    if l.min(r) < 0.01 {
+                        previous = None;
+                        continue;
+                    }
+                    let u = ((b.x - a.x) / l, (b.z - a.z) / l);
+                    let v = ((c.x - b.x) / r, (c.z - b.z) / r);
+                    let dot = u.0 * v.0 + u.1 * v.1;
+                    if dot < -0.99 {
+                        previous = None;
+                        continue;
+                    }
+                    // Intersect the two offset tangents, not either chord's
+                    // end normal. Query the winning land use at the seam.
+                    let at = |d: f32| {
+                        let k = side * d / (1. + dot);
+                        ground(b.x + k * (u.1 + v.1), b.z - k * (u.0 + v.0)).usage
+                    };
+                    let margin = at(9.5);
+                    *margins.entry(margin).or_insert(0_usize) += 1;
+                    if let Some(old @ (Use::Ditch | Use::TreePit | Use::Cycle)) = previous
+                        && margin != old
+                    {
+                        *breaks.entry((old, margin)).or_insert(0_usize) += 1;
+                    }
+                    previous = Some(margin);
+                    if (u.0 * v.1 - u.1 * v.0).abs() < 0.001 {
+                        continue;
+                    }
+                    bends += 1;
+                    if side > 0. {
+                        *median_samples.entry(at(0.)).or_insert(0_usize) += 1;
+                        if !open(b.x, b.z, 0.6) {
+                            center_obstructions += 1;
+                        }
+                    }
+                    for (band, d) in [5.8, 6.2, 6.8, 7.7, 9.5, 11.].into_iter().enumerate() {
+                        *strips.entry((band, at(d))).or_insert(0_usize) += 1;
+                    }
+                    let edge = at(7.7);
+                    if !matches!(
+                        edge,
+                        Use::Sidewalk | Use::Shoulder | Use::Drop | Use::Crossing
+                    ) {
+                        if lost < 6 {
+                            eprintln!("B04 {name} {b:?} side={side} edge={edge:?}");
+                        }
+                        lost += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "B04/09 bend sides={bends} interrupted={lost} \
+             center obstructions={center_obstructions} \
+             margins={margins:?} transitions={breaks:?}"
+        );
+        eprintln!("B04 center uses={median_samples:?} bend strip samples={strips:?}");
+        assert_eq!(strips.values().sum::<usize>(), 6 * bends);
+        assert!(bends > 0 && lost < bends);
+        assert!(margins[&Use::Ditch] > 0);
+        assert!(breaks.keys().any(|&(from, _)| from == Use::Ditch));
+    }
+}

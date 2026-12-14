@@ -449,7 +449,62 @@ pub(crate) fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     if near(SHOP) {
         workshop(g, out);
     }
+    household::transfers(g.tick, eye, out);
     if (eye.x - SCHOOL.x - 40.).abs() < 100. && (eye.z - SCHOOL.z).abs() < 60. {
         household::draw(g, eye, out);
     }
+}
+
+#[test]
+fn service_receipt_to_last_meal_and_silent_cleanup() {
+    use crate::model::Player;
+    let clock = |m: u64| (5 * 1440 + m - 350) * 450;
+    let mut g = Game {
+        tick: clock(365),
+        players: vec![Player {
+            pos: front(3).point(8.35, 3.),
+            cash: 100,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    districts::advance(&mut g);
+    for (i, m) in [365, 500, 700, 730, 1021, 1359].into_iter().enumerate() {
+        g.tick = clock(m);
+        g.players[0].hp = 10;
+        let (_, price, gain) = menu(g.tick).unwrap();
+        let cash = g.players[0].cash;
+        assert!(interact(&mut g, 0));
+        assert_eq!(g.players[0].cash, cash - price);
+        assert_eq!(g.players[0].hp, 10 + gain);
+        assert_eq!(portions(&g), PORTIONS - i as i32 - 1);
+    }
+    let cash = g.players[0].cash;
+    for m in [1359, 1360, 1375] {
+        g.tick = clock(m);
+        assert!(interact(&mut g, 0));
+        assert_eq!((portions(&g), g.players[0].cash), (0, cash));
+    }
+    let meter = |g: &Game| {
+        let mut out = vec![];
+        blocks(g, 0, &mut out);
+        out.iter()
+            .filter(|b| b.color == GOLD)
+            .map(|b| b.size.y)
+            .collect::<Vec<_>>()
+    };
+    g.tick = clock(660);
+    g.players[0].pos = front(2).point(0., 3.);
+    let pulse = meter(&g);
+    assert_eq!(pulse.len(), 4);
+    g.tick += 7;
+    assert_ne!(meter(&g), pulse);
+    g.players[0].pos = front(2).point(0., 100.);
+    assert!(meter(&g).is_empty());
+    g.players[0].pos = front(2).point(0., 3.);
+    g.tick = clock(960);
+    assert!(meter(&g).is_empty());
+    g.tick = clock(990);
+    assert!(!permit(&g));
+    assert!(!blocked(&g, front(2).point(8., 7.), front(2).point(8., 4.)));
 }

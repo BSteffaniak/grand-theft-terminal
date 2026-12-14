@@ -327,6 +327,278 @@ mod tests {
     use super::super::super::View;
     use super::*;
 
+    // The outside map has one more overview step than the indoor selector.
+    fn zooms() -> impl Iterator<Item = u16> {
+        SCALES.into_iter().chain([240])
+    }
+
+    // Render through the same first-person path as the client. Keep the
+    // camera fixed while the atlas changes scale; never use a map glyph as
+    // evidence that an underpass and its upper deck have different views.
+    fn camera(p: Pos) -> Vec<String> {
+        use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+        let mut game = crate::fresh(1);
+        game.tick = 170_100;
+        game.players[0].pos = p;
+        let rect = Rect::new(0, 0, 64, 24);
+        let mut buffer = Buffer::empty(rect);
+        let mut frame = Frame::new(&mut buffer);
+        crate::render::draw(&mut PaintCx::new(&mut frame), rect, &game, 0, true, true);
+        let mut rows = Vec::new();
+        for y in 0..rect.height {
+            let mut row = String::new();
+            for x in 0..rect.width {
+                row.push_str(buffer.get(Point::new(x, y)).unwrap().symbol.as_str());
+            }
+            rows.push(row);
+        }
+        assert!(rows.iter().any(|row| !row.trim().is_empty()), "{p:?}");
+        rows
+    }
+
+    #[test]
+    #[ignore = "I01 regional parcel census; run serially with --nocapture"]
+    fn parcel_and_water_classes_at_every_zoom() {
+        use Use::*;
+        // Independent legend for the street probe, including classes that
+        // retain the base survey rather than acquiring a detail glyph.
+        let legend = [
+            (RailCut, "rail cut", Some('═')),
+            (ChannelBed, "≈ canal", Some('≈')),
+            (Quay, "# quay", Some('#')),
+            (Road, "road", None),
+            (Crossing, "░ crossing", Some('░')),
+            (Gutter, "g gutter", Some('g')),
+            (Curb, "▴ curb", Some('▴')),
+            (Drop, "▽ curb cut", Some('▽')),
+            (Sidewalk, "· paving", Some('·')),
+            (Cycle, "= cycle lane", Some('=')),
+            (Shoulder, "shoulder", Some('·')),
+            (Ditch, "~ ditch", Some('~')),
+            (TreePit, "♠ tree pit", Some('♠')),
+            (Building, "building", None),
+            (Threshold, "· paving", Some('·')),
+            (Approach, "· paving", Some('·')),
+            (Forecourt, "· paving", Some('·')),
+            (Passage, "· paving", Some('·')),
+            (Service, "s service lane", Some('s')),
+            (BackCourt, "× private yard", Some('×')),
+            (Parking, "p parking", Some('p')),
+            (Works, "! works", Some('!')),
+            (Garden, "× private yard", Some('×')),
+            (Park, "♣ park", Some('♣')),
+            (Campus, "· paving", Some('·')),
+            (Field, "field", None),
+            (Vacant, "vacant lot", None),
+        ];
+        let mut sites = std::collections::BTreeMap::new();
+        // Start with narrow strips and the two known voids. Fill the rest
+        // from the actual street and parcel surveys, never synthetic tiles.
+        let fixed = [
+            (0., 71.),
+            (5.8, 40.),
+            (6.2, 40.),
+            (6.8, 71.),
+            (7.7, 40.),
+            (11., 40.),
+            (24., 17.),
+            (24., 27.),
+            (-80., 400.),
+            (4750., 196.),
+            (4750., 240.),
+            (-360., 0.),
+            (3000., 1200.),
+        ];
+        let streets = world::road_routes().flat_map(|(_, road)| {
+            road.windows(2).step_by(11).flat_map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let len = a.dist(b).max(0.001);
+                [7.5, 9., 9.5, 11., 15., 22., 32.]
+                    .map(|d| (a.x + (b.z - a.z) * d / len, a.z - (b.x - a.x) * d / len))
+            })
+        });
+        let blocks = (-850..850)
+            .step_by(4)
+            .flat_map(|x| (-350..450).step_by(4).map(move |z| (x as f32, z as f32)));
+        for (x, z) in fixed.into_iter().chain(blocks).chain(streets) {
+            let usage = urban::ground(x, z).usage;
+            if sites.contains_key(&usage)
+                || world::drive_height(x, z, f32::MAX) > world::height(x, z) + 0.2
+            {
+                continue;
+            }
+            sites.insert(usage, Pos::new(x, world::height(x, z), z));
+            if sites.len() == legend.len() {
+                break;
+            }
+        }
+        for (usage, label, glyph) in legend {
+            let p = *sites
+                .get(&usage)
+                .unwrap_or_else(|| panic!("missing {usage:?}"));
+            let view = camera(p);
+            eprintln!("I01 {usage:?} {p:?} camera rows={}", view.len());
+            for scale in zooms() {
+                let text = layer_readout(p, scale);
+                if scale <= 10 {
+                    assert!(text.starts_with(label), "{usage:?} {p:?} {text}");
+                } else {
+                    assert!(text.starts_with("Zoom"));
+                }
+                for layer in [Layer::Ground, Layer::Deck] {
+                    assert_eq!(surface(p.x, p.z, layer).map(|i| i.ch), glyph, "{p:?}");
+                    check_tile(p, scale, layer);
+                }
+            }
+        }
+        eprintln!(
+            "I01 {} ground classes × {} zooms × two layers",
+            sites.len(),
+            zooms().count()
+        );
+    }
+
+    fn check_tile(p: Pos, scale: u16, layer: Layer) {
+        // The cell samples its centre, not necessarily the player's feet.
+        // In particular a 40 m overview must not inherit a 2 m curb glyph.
+        let s = i32::from(scale);
+        let (x, y) = project(p, s);
+        let mut plate = Plate::new(x, y, 1, 1, s);
+        let at = plate.xy(p);
+        let base = plate.at(at).unwrap().ink;
+        let expected = if scale <= 10 {
+            surface((x * s) as f32, (-y * 2 * s) as f32, layer).unwrap_or(base)
+        } else {
+            base
+        };
+        plate.survey(layer);
+        let actual = plate.at(at).unwrap().ink;
+        assert_eq!(
+            (actual.ch, actual.fg, actual.bg),
+            (expected.ch, expected.fg, expected.bg),
+            "{layer:?} {scale}m {p:?}"
+        );
+    }
+
+    #[test]
+    fn street_and_deck_feet_distinguish_piers_water_and_underpasses() {
+        for (x, z, glyph) in [(4780., 263., '#'), (4750., 240., '≈')] {
+            let p = Pos::new(x, 0., z);
+            let feet = world::walk(p, 0., 0., 0);
+            assert_eq!(feet.dist(p) < 0.01 && feet.y.abs() < 0.01, glyph == '#');
+            assert_eq!(surface(x, z, Layer::Ground).unwrap().ch, glyph);
+            for scale in zooms() {
+                check_tile(p, scale, Layer::Ground);
+                check_tile(p, scale, Layer::Deck);
+            }
+        }
+        for (x, glyph) in [(-306., '∩'), (-360., '═')] {
+            let p = Pos::new(x, world::height(x, 0.), 0.);
+            assert_eq!(urban::ground(x, 0.).usage, Use::RailCut);
+            assert_eq!(surface(x, 0., Layer::Ground).unwrap().ch, glyph);
+            for scale in zooms() {
+                check_tile(p, scale, Layer::Ground);
+                check_tile(p, scale, Layer::Deck);
+            }
+        }
+        for (x, z) in [(0., 120.), (4544., 240.)] {
+            let low = Pos::new(x, world::height(x, z), z);
+            let high = Pos::new(x, world::drive_height(x, z, f32::MAX), z);
+            assert!(high.y - low.y > 1.8);
+            assert_ne!(
+                camera(low),
+                camera(high),
+                "same view at {low:?} and {high:?}"
+            );
+            assert_eq!(surface(x, z, Layer::Deck).unwrap().ch, '╬');
+            assert_ne!(surface(x, z, Layer::Ground).map(|i| i.ch), Some('╬'));
+            for scale in zooms() {
+                for (p, layer, label) in [
+                    (low, Layer::Ground, "Below deck"),
+                    (high, Layer::Deck, "On deck"),
+                ] {
+                    let expected = if scale <= 10 { label } else { "Zoom" };
+                    assert!(layer_readout(p, scale).starts_with(expected));
+                    check_tile(p, scale, layer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "I01 rendered mark isolation; run with --include-ignored"]
+    fn wrong_level_marks_disappear_when_switching_cached_layers() {
+        use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+
+        let low = Pos::new(0., world::height(0., 120.), 120.);
+        let high = Pos {
+            y: world::drive_height(low.x, low.z, f32::MAX),
+            ..low
+        };
+        assert!(high.y - low.y > 1.8);
+        let mut g = crate::fresh(1);
+        let rect = Rect::new(0, 0, 32, 12);
+        let mut leaks = Vec::new();
+        for scale in zooms() {
+            // Keep the camera arrow off the measured cell at every zoom.
+            let x = -2. * f32::from(scale);
+            g.players[0].pos = Pos::new(x, world::height(x, low.z), low.z);
+            let render = |g: &Game, layer| {
+                let mut buffer = Buffer::empty(rect);
+                let mut frame = Frame::new(&mut buffer);
+                map(
+                    &mut PaintCx::new(&mut frame),
+                    rect,
+                    g,
+                    0,
+                    0,
+                    scale,
+                    None,
+                    layer,
+                    None,
+                );
+                buffer
+                    .get(Point::new(18, 6))
+                    .unwrap()
+                    .symbol
+                    .as_str()
+                    .to_owned()
+            };
+            for (layer, same, other) in [
+                (Layer::Ground, low, high),
+                (Layer::Deck, high, low),
+                (Layer::Ground, low, high),
+            ] {
+                let base = render(&g, layer);
+                assert_ne!(base, "H");
+                g.players[0].home = Some(same);
+                assert_eq!(render(&g, layer), "H");
+                g.players[0].home = Some(other);
+                if render(&g, layer) != base {
+                    leaks.push((scale, layer, "home"));
+                }
+                g.players[0].home = None;
+                assert_eq!(render(&g, layer), base);
+                if scale > 10 {
+                    continue; // closures are only painted on detailed maps
+                }
+                let key = |p: Pos| format!("service/street/closure/0/{:.0}/1200", p.y * 10.);
+                g.changes.insert(key(same), 90);
+                assert!(blocked(&[same], closures(&g)[0]));
+                assert_eq!(render(&g, layer), "!");
+                g.changes.remove(&key(same));
+                g.changes.insert(key(other), 90);
+                assert!(!blocked(&[same], closures(&g)[0]));
+                if render(&g, layer) != base {
+                    leaks.push((scale, layer, "closure"));
+                }
+                g.changes.remove(&key(other));
+                assert_eq!(render(&g, layer), base);
+            }
+        }
+        assert!(leaks.is_empty(), "wrong-level marks: {leaks:?}");
+    }
+
     fn replay(points: &[Pos]) {
         let mut feet = points[0];
         for &p in &points[1..] {

@@ -134,6 +134,13 @@ fn finish(g: &mut Game, i: usize, r: &Route, served: bool) {
     } else {
         from
     };
+    #[cfg(test)]
+    eprintln!(
+        "{} tick {} stop {from} exit {k} pay={pay} rough={}",
+        r.name,
+        g.tick,
+        get(g, ROUGH)
+    );
     g.players[i].pos = r.stops[k].p;
     g.players[i].cash = g.players[i].cash.saturating_add(pay);
     g.players[i].say(
@@ -169,6 +176,12 @@ pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
     let age = get(g, AGE) + 1;
     let k = leg(g, r);
     if input.action == 'j' || age > deadline(r, k) {
+        #[cfg(test)]
+        eprintln!(
+            "{} leg {k} late={} ticks",
+            r.name,
+            (age - deadline(r, k)).max(0)
+        );
         finish(g, i, r, false);
         return true;
     }
@@ -185,6 +198,18 @@ pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
         g.changes.insert(OPEN.into(), dwell - 1);
         if dwell == 1 {
             if get(g, BOARDED) > 0 {
+                #[cfg(test)]
+                {
+                    let aboard = get(g, BOARDED);
+                    let slack = deadline(r, k) - age;
+                    let gap = left(g, r);
+                    eprintln!(
+                        "{} tick {} stop {k} aboard={aboard} gap={gap:.3}m slack={slack} ticks",
+                        r.name, g.tick
+                    );
+                    assert_eq!(aboard, PARTY as i32);
+                    assert!(v == 0 && (0.0..=2.).contains(&gap) && slack >= 0);
+                }
                 if get(g, CIRCUIT) == 0 || r.next(k) == 0 {
                     finish(g, i, r, get(g, ROUGH) == 0);
                     return true;
@@ -229,6 +254,16 @@ pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
                 g.changes.insert(AGE.into(), age - 1);
             }
         }
+        #[cfg(test)]
+        if v > 0 && speed == 0 {
+            eprintln!(
+                "{} tick {} leg {k} stopped: last dv=-{v} mm/s handbrake={} gap={:.3}m",
+                r.name,
+                g.tick,
+                input.handbrake,
+                left(g, r)
+            );
+        }
         g.changes.insert(SPEED.into(), speed);
         *g.changes.entry(DIST.into()).or_default() += speed / 30;
         if left(g, r) < 0. || (get(g, DIST) > 0 && get(g, BOARDED) == 0) {
@@ -250,4 +285,78 @@ pub(super) fn drive(g: &mut Game, i: usize, input: Input) -> bool {
         g.players[i].yaw = b.yaw;
     }
     true
+}
+
+#[test]
+fn missed_boarding_and_late_duties_forfeit_every_line() {
+    for r in ROUTES.iter() {
+        let mut g = Game {
+            tick: r.calls[0][0].close + 1,
+            players: vec![Player {
+                pos: r.stops[0].p,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let power = Input {
+            forward: 1.,
+            ..Default::default()
+        };
+        assert!(ride(
+            &mut g,
+            0,
+            Input {
+                action: 'j',
+                ..power
+            }
+        ));
+        assert!(active(&g, 0));
+        let step = |g: &mut Game, cmd| {
+            g.tick += 1;
+            assert!(ride(g, 0, cmd));
+        };
+        let mut skip = g.clone();
+        step(&mut skip, power);
+        assert!(!active(&skip, 0) && skip.players[0].cash == 0);
+
+        step(
+            &mut g,
+            Input {
+                action: 'e',
+                ..Default::default()
+            },
+        );
+        for _ in 0..DWELL_TIME {
+            step(&mut g, Input::default());
+        }
+        assert_eq!(bus(&g).unwrap().3, PARTY);
+        let mut rough = g.clone();
+        for _ in 0..10 {
+            step(&mut rough, power);
+        }
+        step(
+            &mut rough,
+            Input {
+                handbrake: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(get(&rough, ROUGH), 1);
+        assert!(prompt(&rough, 0).unwrap().contains("no pay"));
+
+        // A red signal can pause the duty clock. Count only charged ticks.
+        let limit = deadline(r, 0);
+        // Allow several complete red/green cycles even on short legs.
+        for _ in 0..8 * limit {
+            if get(&g, AGE) == limit {
+                break;
+            }
+            step(&mut g, Input::default());
+        }
+        assert_eq!(get(&g, AGE), limit);
+        assert!(active(&g, 0));
+        step(&mut g, Input::default());
+        assert!(!active(&g, 0) && g.players[0].cash == 0);
+        assert_eq!(g.players[0].pos, r.stops[0].p);
+    }
 }

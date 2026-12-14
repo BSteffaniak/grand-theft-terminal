@@ -323,7 +323,15 @@ fn garden_express_passes_both_local_platforms_in_each_direction() {
             assert!(express.call(express.first, t).unwrap().close <= t);
             let mut g = game(1);
             g.players[0].pos = stop.p;
-            g.tick = local.boards[j][0];
+            g.tick = t;
+            assert!(ride(&mut g, 0, action('e')));
+            if let Some(&id) = g.changes.get(&key(0)) {
+                assert_eq!(route(id as usize).unwrap().first, local.first);
+                assert!(ride(&mut g, 0, action('e')));
+            } else {
+                assert!(waiting(&g, 0, local, j));
+            }
+            g.tick += local.arrivals(j, g.tick)[0];
             assert!(ride(&mut g, 0, action('e')));
             assert_eq!(
                 route(g.changes[&key(0)] as usize).unwrap().first,
@@ -651,4 +659,181 @@ fn following_cars_brake_without_stopping_other_decks() {
     advance(&mut g);
     assert_eq!(g.cars[0].speed, 0.);
     assert_eq!(g.cars[1].speed, 8.);
+}
+
+#[test]
+fn mixed_speed_fifo_waits_for_second_coach_at_every_flag() {
+    let mut entries = 0;
+    for r in ROUTES.iter() {
+        let mut waits = Vec::new();
+        for (k, stop) in r.stops.iter().enumerate() {
+            let mut g = game(CAPACITY + 1);
+            let e = action('e');
+            let (_, first) = r.doors(k, r.boards[k][0]).unwrap();
+            let mut missed = game(1);
+            missed.tick = (first.close..first.end - 1)
+                .find(|&t| {
+                    let p = r.horizontal(first, t).0;
+                    p.dist(r.horizontal(first, t + 1).0) > 0.05 && r.doors(k, t).is_none()
+                })
+                .expect("moving coach");
+            missed.players[0].pos = stop.p;
+            assert!(ride(&mut missed, 0, e));
+            assert!(waiting(&missed, 0, r, k));
+            assert!(!missed.changes.contains_key(&key(0)));
+            // Mix 1.2 and 3 m/s approaches on opposite wheel tracks. Use
+            // reversed seat numbers within each wave to exercise priority.
+            let mut order = Vec::new();
+            for i in 0..=CAPACITY {
+                let side = if i % 2 == 0 { -0.6 } else { 0.6 };
+                let start = offset(stop.p, stop.yaw, side, -3.);
+                let mut p = Pos::new(start.x, world::height(start.x, start.z), start.z);
+                let duration = if i % 2 == 0 { 75 } else { 30 };
+                let end = offset(stop.p, stop.yaw, side, 0.);
+                for left in (1..=duration).rev() {
+                    let dx = (end.x - p.x) / left as f32;
+                    let dz = (end.z - p.z) / left as f32;
+                    p = world::walk(p, dx, dz, first.close + duration - left);
+                }
+                assert!(p.dist(end) < 0.002);
+                g.players[i].pos = p;
+                order.push((first.close + duration + (CAPACITY - i) as u64, i));
+            }
+            order.sort_unstable();
+            for &(ready, i) in &order {
+                g.tick = ready;
+                assert!(ride(&mut g, i, e));
+                assert!(waiting(&g, i, r, k));
+            }
+            let query = g.tick;
+            let display = board(query, stop.p);
+            let mut openings = Vec::new();
+            let mut open = false;
+            for t in query..query + DAY * 2 {
+                let doors = r.doors(k, t);
+                if !open && let Some((id, call)) = doors {
+                    openings.push((t, id, call));
+                    if openings.len() == 2 {
+                        break;
+                    }
+                }
+                open = doors.is_some();
+            }
+            let [(t, id, call), (next, next_id, _)] = openings[..] else {
+                panic!("{} missing calls at {k}", r.name);
+            };
+            let observed = [t - query, next - query];
+            assert_eq!(r.arrivals(k, query), observed);
+            let [a, b] = observed.map(|ticks| ticks.div_ceil(30));
+            assert!(display.contains(&format!("{a}s / {b}s · +{}s", call.delay / 30)));
+            g.tick = t;
+            let (ready, last) = order[CAPACITY];
+            assert_eq!(queue_age(&g, last), t - ready);
+            assert!(ride(&mut g, last, e));
+            assert!(waiting(&g, last, r, k));
+            let mut seats = std::collections::BTreeSet::new();
+            for &(arrival, i) in &order[..CAPACITY] {
+                assert!(ride(&mut g, i, e));
+                assert_eq!(g.changes[&key(i)], id as i32);
+                assert!(seats.insert(read(&g, i, "seat")));
+                waits.push(t - arrival);
+            }
+            assert!(ride(&mut g, last, e));
+            assert_eq!(load(&g, id), CAPACITY);
+            assert!(waiting(&g, last, r, k));
+            assert_eq!(r.next_boarding(&g, k, t), next);
+            g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+            g.tick = t - t % DAY + call.end;
+            for &(_, i) in &order[..CAPACITY] {
+                assert!(ride(&mut g, i, e));
+                assert_eq!(g.players[i].pos, r.stops[r.next(k)].p);
+            }
+            assert_eq!(load(&g, id), 0);
+            assert!(g.tick <= next);
+            g.tick = next;
+            assert_eq!(queue_age(&g, last), next - ready);
+            assert!(ride(&mut g, last, e));
+            assert_eq!(g.changes[&key(last)], next_id as i32);
+            waits.push(next - ready);
+            entries += 1;
+        }
+        waits.sort_unstable();
+        let p95 = waits[(waits.len() * 95).div_ceil(100) - 1];
+        eprintln!(
+            "F04/05 {} {} queued boardings p95={p95} ticks",
+            r.name,
+            waits.len()
+        );
+    }
+    assert_eq!(entries, 46);
+}
+
+#[test]
+fn missed_evening_ridge_walks_to_night_four_after_last_jade() {
+    let mut g = game(1);
+    let e = action('e');
+    let jade = &ROUTES[0];
+    let night = ROUTES.iter().find(|r| r.circular).unwrap();
+    // Ridge is continuous. Miss a real locked departure after Jade stops,
+    // then walk the advertised interchange instead of resetting the player.
+    let last = *jade.boards[0].last().unwrap();
+    let (_, call) = jade.doors(0, last).unwrap();
+    let platform = Pos::new(0., world::height(0., 6.), 6.);
+    g.players[0].pos = platform;
+    g.tick = call.close;
+    while !crate::transit::prompt(&g, 0).is_some_and(|s| s.contains("| Doors closed |")) {
+        g.tick += 1;
+        assert!(g.tick < call.close + 2 * crate::transit::LEG);
+    }
+    assert!(!crate::transit::ride(&mut g, 0, e));
+    assert_eq!(g.players[0].train, None);
+    assert!(times(jade, 0, g.tick).contains("Night 4"));
+    let target = night.stops[0].p;
+    let mut p = platform;
+    for (x, z) in [(7.6, 6.), (7.6, target.z), (target.x, target.z)] {
+        let n = ((p.x - x).hypot(p.z - z) * 10.).ceil() as u64;
+        for left in (1..=n).rev() {
+            g.tick += 1;
+            p = world::walk(p, (x - p.x) / left as f32, (z - p.z) / left as f32, g.tick);
+        }
+    }
+    assert!(p.dist(target) < 0.002);
+    g.players[0].pos = p;
+    let reopening = g.tick + jade.arrivals(0, g.tick)[0];
+    while g.tick < reopening && night.doors(0, g.tick).is_none() {
+        g.tick += 1;
+    }
+    assert!(g.tick < reopening);
+    assert!(ride(&mut g, 0, e));
+    assert_eq!(g.changes[&key(0)], night.first as i32);
+}
+
+#[test]
+fn far_side_and_lane_protection_are_directional_on_every_line() {
+    for r in ROUTES.iter() {
+        for (k, s) in r.stops.iter().enumerate() {
+            let mut g = game(1);
+            g.tick = r.boards[k][0];
+            let (_, call) = r.doors(k, g.tick).unwrap();
+            let b = r.pose(call, g.tick);
+            g.players[0].pos = offset(s.p, s.yaw, -2., 0.);
+            assert!(!ride(&mut g, 0, action('e')), "{} {k}", r.name);
+            assert!(!g.changes.contains_key(&key(0)));
+            let mut cars = [0., 3.5, 0., 0.].map(|side| {
+                let mut p = offset(b.p, b.yaw, side, -8.);
+                p.y = world::height(b.p.x, b.p.z);
+                Car {
+                    traffic: true,
+                    pos: p,
+                    yaw: b.yaw,
+                    speed: 8.,
+                    ..Default::default()
+                }
+            });
+            cars[2].yaw += std::f32::consts::PI;
+            cars[3].pos.y += 5.;
+            protect_lane(&mut cars, b.p, b.yaw);
+            assert_eq!(cars.map(|car| car.speed), [0., 8., 8., 8.]);
+        }
+    }
 }

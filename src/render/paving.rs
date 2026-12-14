@@ -196,3 +196,231 @@ fn bisector_preserves_edges_but_not_directional_paint() {
         border(Finish::Stone, -720., -130.)
     );
 }
+
+#[cfg(test)]
+mod seams {
+    use super::*;
+    use crate::render::{
+        DirectionalLight, Environment, Fog, FrameBuffer, Instance, Rasterizer, Rect, View, ground,
+    };
+    use bmux_tui_components::world::{Camera, Vec3};
+
+    // Meridian crosses z=40 between two junctions. Check the actual triangle
+    // edges, not the presence of unused vertices in the tile's survey grid.
+    fn bands(side: f64) -> [(f64, f64, u32); 4] {
+        let (width, trim) = border(Finish::Walk, (side * 7.) as f32, 40.);
+        [
+            (0., 0.16, CENTRE),
+            (5.42, 5.62, 0xdcd6bf),
+            (5.62, 6., 0x373f48),
+            (7., 7. + f64::from(width), trim),
+        ]
+    }
+
+    fn continuous(mesh: &Mesh, side: f64) -> bool {
+        let mut edges = Vec::new();
+        for tri in mesh.triangles() {
+            let points = tri.indices.map(|i| mesh.vertices()[i as usize].position);
+            for i in 0..3 {
+                let (a, b) = (points[i], points[(i + 1) % 3]);
+                if a.z != -40. || b.z != -40. {
+                    continue;
+                }
+                let (x, y) = (side * a.x, side * b.x);
+                if x != y {
+                    edges.push((x.min(y), x.max(y), a.y, b.y, tri.color));
+                }
+            }
+        }
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cursor = 0.;
+        let mut covered = [0.; 4];
+        for (lo, hi, h0, h1, color) in edges {
+            if lo >= 8. {
+                break;
+            }
+            if (lo - cursor).abs() > 1e-6 || h0.abs() > 1e-6 || h1.abs() > 1e-6 {
+                return false;
+            }
+            cursor = hi;
+            for (i, (a, b, paint)) in bands(side).into_iter().enumerate() {
+                if color == rgb(paint).rgb() {
+                    covered[i] += (hi.min(b) - lo.max(a)).max(0.);
+                }
+            }
+        }
+        cursor >= 8.
+            && bands(side)
+                .into_iter()
+                .zip(covered)
+                .all(|((a, b, _), length)| (length - (b - a)).abs() < 1e-5)
+    }
+
+    // Rebuild an otherwise identical tile with either a single lifted cut
+    // or a paved-over header course. Keep all original triangle indices.
+    fn damaged(tile: &Mesh, side: f64, lift: bool) -> Mesh {
+        let mut copy = Mesh::new();
+        let trim = rgb(bands(side)[3].2).rgb();
+        for v in tile.vertices() {
+            let mut p = v.position;
+            if lift && p.z == -40. && (p.x * side - 5.62).abs() < 1e-5 {
+                p.y += 0.03;
+            }
+            copy.push_vertex(p, rgb(0xffffff).rgb().unwrap());
+        }
+        for tri in tile.triangles() {
+            let color = if !lift && tri.color == trim {
+                rgb(Finish::Walk.color(7., 40.)).rgb()
+            } else {
+                tri.color
+            };
+            copy.push_triangle(tri.indices, color);
+        }
+        copy
+    }
+
+    #[test]
+    fn meridian_seam_rejects_lifted_gutter_and_missing_inlay() {
+        for (tx, side) in [(-1, -1.), (0, 1.)] {
+            for tz in [0, 1] {
+                let tile = ground(tx, tz);
+                assert!(continuous(&tile, side), "tile {tx},{tz}");
+                assert!(!continuous(&damaged(&tile, side, true), side));
+                assert!(!continuous(&damaged(&tile, side, false), side));
+            }
+        }
+    }
+
+    // Orthogonal, graded control: compare every referenced cut to the
+    // opposite tile's 2 m support segment, allowing different subdivisions.
+    #[test]
+    fn graded_seam_follows_opposite_survey_in_both_directions() {
+        let tiles = [ground(-6, 5), ground(-5, 5)];
+        let mut cuts = 0;
+        for i in 0..2 {
+            let opposite: Vec<_> = tiles[1 - i]
+                .vertices()
+                .iter()
+                .take(21 * 21)
+                .map(|v| v.position)
+                .filter(|p| p.x == -200.)
+                .collect();
+            assert_eq!(opposite.len(), 21);
+            for tri in tiles[i].triangles() {
+                for id in tri.indices {
+                    let p = tiles[i].vertices()[id as usize].position;
+                    if p.x != -200. {
+                        continue;
+                    }
+                    let segment = opposite
+                        .windows(2)
+                        .find(|s| s[0].z >= p.z && p.z >= s[1].z)
+                        .unwrap();
+                    let (a, b) = (segment[0], segment[1]);
+                    let t = (p.z - a.z) / (b.z - a.z);
+                    let support = a.y + t * (b.y - a.y);
+                    assert!((support - p.y).abs() < 1e-7, "{p:?} vs {support}");
+                    cuts += usize::from(t > 0. && t < 1.);
+                }
+            }
+        }
+        assert!(cuts > 0);
+    }
+
+    // Project the rendered pixels back onto the level rail apron. Exclude
+    // boundary pixels: at grazing angles the exact edge can round either way.
+    // The two halves must agree on each band, not just have similar coverage.
+    fn capture(tiles: &[Mesh], eye: Vec3) -> FrameBuffer {
+        let area = Rect::new(0, 0, 640, 200);
+        let camera = Camera::new(eye, Vec3::new(5.9, 0., -40.))
+            .fov(48_f64.to_radians())
+            .clip(0.08, 200.);
+        let view = View::new(&camera, area.size(), 2.).unwrap();
+        let env = Environment {
+            sky: rgb(0).rgb().unwrap(),
+            ambient: 1.,
+            light: DirectionalLight {
+                direction: Vec3::new(0., -1., 0.),
+                color: rgb(0).rgb().unwrap(),
+            },
+            fog: Fog::None,
+        };
+        let mut frame = FrameBuffer::new();
+        frame.resize(area.size());
+        let mut raster = Rasterizer::new();
+        raster.begin(&mut frame, &view, &env);
+        for tile in tiles {
+            raster.draw(&mut frame, &view, &env, tile, &Instance::IDENTITY);
+        }
+        raster.finish(&mut frame, &env);
+        let lens = view.lens();
+        let mut counts = [[0usize; 2]; 3];
+        let mut colors = [None; 3];
+        let probes = bands(1.);
+        for y in 0..400 {
+            for x in 0..640 {
+                let ray = lens
+                    .basis
+                    .forward
+                    .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
+                    .add_scaled(lens.basis.up, (lens.cy - f64::from(y) - 0.5) / lens.fy);
+                if ray.y >= 0. {
+                    continue;
+                }
+                let p = eye.add_scaled(ray, -eye.y / ray.y);
+                if (p.z + 40.).abs() > 1.8 || !(5.45..7.5).contains(&p.x) {
+                    continue;
+                }
+                assert!(frame.depth(x, y).is_some(), "hole at {p:?} from {eye:?}");
+                for (i, (lo, hi, _)) in probes.into_iter().skip(1).enumerate() {
+                    if p.x > lo + 0.03 && p.x < hi - 0.03 {
+                        let pixel = frame.pixel(x, y).unwrap();
+                        assert_eq!(*colors[i].get_or_insert(pixel), pixel, "{p:?} {eye:?}");
+                        counts[i][usize::from(p.z < -40.)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            counts.iter().flatten().all(|&n| n > 0),
+            "{eye:?} {counts:?}"
+        );
+        assert_ne!(colors[0], colors[1]);
+        assert_ne!(colors[1], colors[2]);
+        assert_ne!(colors[0], colors[2]);
+        println!("{eye:?} edge/gutter/inlay samples either side: {counts:?}");
+        frame
+    }
+
+    const EYES: [(&str, [f64; 3]); 3] = [
+        ("close", [5.9, 2.2, -37.]),
+        ("oblique", [-6., 4., -32.]),
+        ("far", [-12., 23., 48.]),
+    ];
+
+    #[test]
+    fn close_oblique_and_far_paving_continuity() {
+        let tiles = [ground(0, 0), ground(0, 1)];
+        for (_, [x, y, z]) in EYES {
+            capture(&tiles, Vec3::new(x, y, z));
+        }
+    }
+
+    #[test]
+    #[ignore = "write isolated BMUX seam views for inspection"]
+    fn paving_seam_captures() {
+        let tiles = [ground(0, 0), ground(0, 1)];
+        std::fs::create_dir_all("target/citylife/paving").unwrap();
+        for (name, [x, y, z]) in EYES {
+            let frame = capture(&tiles, Vec3::new(x, y, z));
+            let mut ppm = b"P6\n640 400\n255\n".to_vec();
+            for row in 0..400 {
+                for col in 0..640 {
+                    let pixel = frame.pixel(col, row).map_or([0; 3], |p| [p.r, p.g, p.b]);
+                    ppm.extend_from_slice(&pixel);
+                }
+            }
+            std::fs::write(format!("target/citylife/paving/{name}.ppm"), ppm).unwrap();
+        }
+    }
+}

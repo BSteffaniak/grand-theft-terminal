@@ -110,6 +110,8 @@ pub(super) fn enclosed(x: f32, z: f32) -> bool {
 
 #[derive(Clone, Copy)]
 pub struct Section {
+    #[cfg(test)]
+    street: Street,
     pub lanes: Ground,
     pub strips: [(f32, Ground); 5],
     #[cfg(feature = "client")]
@@ -235,6 +237,8 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         ]
     };
     Section {
+        #[cfg(test)]
+        street,
         lanes,
         strips,
         #[cfg(feature = "client")]
@@ -254,4 +258,300 @@ fn door_run(x: f32, z: f32) -> bool {
             (u - p.entry).abs() < 2. && v <= -p.house.d() * 0.5 && -v <= p.house.d() * 0.5 + p.run
         })
     })
+}
+
+#[cfg(test)]
+mod profiles {
+    use super::*;
+    use Street::*;
+
+    // The lane envelope is centred on the 2.2 m through movement, not
+    // the whole paved half-width (which also has room for a turn pocket).
+    fn fits(s: Section) -> bool {
+        use Use::*;
+        let [(g, _), (k, curb), (_, lip), (w, walk), (m, margin)] = s.strips;
+        let mut last = LANE_EDGE;
+        for (edge, _) in s.strips {
+            if !(last < edge && edge <= REACH) {
+                return false;
+            }
+            last = edge;
+        }
+        for offset in [2.2 - 1.7, 2.2 + 1.7] {
+            if s.at(offset) != Some(s.lanes) {
+                return false;
+            }
+        }
+        if matches!(s.street, Country | Hill) {
+            let gravel = Ground::new(Shoulder, Finish::Gravel);
+            return curb == gravel
+                && lip == gravel
+                && walk == gravel
+                && w - g >= 1.8
+                && m - w >= 1.8
+                && (matches!(margin.usage, Ditch | Approach | Passage)
+                    || (s.street == Hill && margin == Ground::new(Sidewalk, Finish::Stone)));
+        }
+        matches!(curb.usage, Curb | Drop)
+            && matches!(lip.usage, Drop | Sidewalk)
+            && walk.usage == Sidewalk
+            && (1.8..=6.).contains(&(w - k))
+            && (s.street != Market || curb.usage == Drop)
+    }
+
+    // Maximum expansion is the market's 3 m over a 16 m approach. Check
+    // both opening and closing, not merely the widths at the two ends.
+    fn tapered(a: Section, b: Section, run: f32) -> bool {
+        (a.strips[3].0 - b.strips[3].0).abs() <= run * (3. / 16.) + 0.002
+    }
+
+    #[test]
+    fn meridian_landing_rejects_a_step_and_a_pinched_walk() {
+        for x in [-7.7, 7.7] {
+            let at = |z| section(x, z, road_distance(x, z));
+            let landing = at(69.);
+            let wide = at(53.);
+            assert_eq!(landing.street, Avenue);
+            assert_eq!(wide.street, Avenue);
+            assert!((landing.strips[3].0 - 8.5).abs() < 0.002);
+            assert!((wide.strips[3].0 - 10.).abs() < 0.002);
+            for direction in [-1., 1.] {
+                let start = if direction > 0. { 53. } else { 69. };
+                let mut prev = at(start);
+                for i in 1..=32 {
+                    let next = at(start + direction * 0.5 * i as f32);
+                    assert!(fits(next) && tapered(prev, next, 0.5));
+                    prev = next;
+                }
+            }
+            assert!(!tapered(landing, wide, 0.5));
+            assert!(!tapered(wide, landing, 0.5));
+            let mut pinched = landing;
+            pinched.strips[3].0 = pinched.strips[1].0 + 1.79;
+            assert!(!fits(pinched));
+        }
+    }
+
+    #[test]
+    fn basalt_rejects_a_city_curb_across_the_ditch() {
+        let (_, road) = road_routes().find(|r| r.0 == "Basalt Pass").unwrap();
+        for side in [-1., 1.] {
+            let mut checked = 0;
+            for pair in road.windows(2).take_while(|p| p[0].z < 2850.) {
+                let (a, b) = (pair[0], pair[1]);
+                let scale = 9. * side / a.dist(b);
+                let x = a.x + scale * (b.z - a.z);
+                let z = a.z - scale * (b.x - a.x);
+                let (actual, Some(mut s)) = survey(x, z, road_distance(x, z)) else {
+                    continue;
+                };
+                if actual.usage != Use::Ditch || s.street != Country {
+                    continue;
+                }
+                assert!(fits(s));
+                s.strips[1].1 = ground(6.2, 40.);
+                assert_eq!(s.at(6.2).unwrap().usage, Use::Curb);
+                assert!(!fits(s));
+                checked += 1;
+            }
+            assert!(checked > 0);
+        }
+    }
+
+    #[test]
+    fn cloud_road_keeps_the_stone_path_on_one_side() {
+        let (_, road) = road_routes().find(|r| r.0 == "Cloud Road").unwrap();
+        let mut checked = 0;
+        for pair in road.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (u, v) = ((b.x - a.x) / a.dist(b), (b.z - a.z) / a.dist(b));
+            let point = |d: f32| ((a.x + b.x) * 0.5 + d * v, (a.z + b.z) * 0.5 - d * u);
+            // Skip junctions owned by another alignment or a passage.
+            let samples = [9., -9.].map(|d| {
+                let (x, z) = point(d);
+                let offset = road_distance(x, z);
+                let (g, s) = survey(x, z, offset);
+                ((offset - d.abs()).abs() < 0.002
+                    && s.is_some_and(|p| p.street == Hill)
+                    && g.usage != Use::Passage)
+                    .then_some(g)
+            });
+            if let [Some(right), Some(left)] = samples {
+                assert_eq!(right, Ground::new(Use::Sidewalk, Finish::Stone), "{a:?}");
+                assert!(matches!(left.usage, Use::Ditch | Use::Approach), "{a:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Sample {
+        p: Pos,
+        profile: Section,
+        surface: Use,
+    }
+
+    impl Sample {
+        fn changed(self, next: Self) -> bool {
+            let (a, b) = (self.profile, next.profile);
+            a.street != b.street
+                || self.surface != next.surface
+                || a.lanes != b.lanes
+                || a.strips != b.strips
+        }
+    }
+
+    #[derive(Default)]
+    struct Counts {
+        samples: usize,
+        cuts: usize,
+        changes: usize,
+        abrupt: usize,
+        steep: usize,
+        constrained: usize,
+        curb_probes: usize,
+        rolled: usize,
+        lane_probes: usize,
+        lane_grades: usize,
+        max_lane_grade: f32,
+        max_grade: f32,
+    }
+
+    // Keep the physical side fixed when reversing. Use the actual distance
+    // query and final sampler: a crossing street can own the offset point,
+    // and a passage or driveway can legitimately bridge the drainage strip.
+    #[test]
+    #[ignore = "regional B03 profile census; serial release with --nocapture"]
+    fn regional_profile_changes_both_directions() {
+        let mut coverage = BTreeMap::new();
+        let mut routes = 0;
+        let mut total = Counts::default();
+        for (name, road) in road_routes() {
+            routes += 1;
+            for side in [-1., 1.] {
+                let mut samples = Vec::new();
+                for pair in road.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let length = a.dist(b);
+                    assert!(length >= 0.1, "{name} {a:?}");
+                    let (u, v) = ((b.x - a.x) / length, (b.z - a.z) / length);
+                    // Same longitudinal metre and limits as verify_drive,
+                    // on the traffic offset and both edges of a 3.4 m lane.
+                    for offset in [0.5, 2.2, 3.9] {
+                        let x = a.x + side * v * offset;
+                        let z = a.z - side * u * offset;
+                        let grade = (height(x + u * 0.5, z + v * 0.5)
+                            - height(x - u * 0.5, z - v * 0.5))
+                        .abs();
+                        assert!(grade.is_finite());
+                        total.max_lane_grade = total.max_lane_grade.max(grade);
+                        let limit = if name == "Lantern Drive" { 0.06 } else { 0.08 };
+                        total.lane_probes += 1;
+                        total.lane_grades += usize::from(grade > limit);
+                    }
+                    let steps = length.ceil() as usize;
+                    for i in 0..=steps {
+                        let t = length * i as f32 / steps as f32;
+                        let x = a.x + u * t + side * v * 7.7;
+                        let z = a.z + v * t - side * u * 7.7;
+                        let d = road_distance(x, z);
+                        let (surface, section) = survey(x, z, d);
+                        total.samples += 1;
+                        let Some(profile) = section else {
+                            assert_eq!(surface.usage, Use::RailCut);
+                            total.cuts += 1;
+                            samples.push(None);
+                            continue;
+                        };
+                        assert!(fits(profile), "{name} {x},{z} {:?}", profile.strips);
+                        let p = Pos::new(x, height(x, z), z);
+                        assert!(p.y.is_finite());
+                        // A painted band is not a raised curb. Measure the
+                        // actual ground delta; it includes natural crossfall.
+                        if profile.strips[1].1.usage == Use::Curb && (d - 7.7).abs() < 0.002 {
+                            let at = |r: f32| {
+                                let shift = side * (r - 7.7);
+                                height(x + v * shift, z - u * shift)
+                            };
+                            let rise = at(profile.strips[1].0) - at(profile.strips[0].0);
+                            total.curb_probes += 1;
+                            total.rolled += usize::from((0.10..=0.15).contains(&rise));
+                        }
+                        let width = profile.strips[3].0 - profile.strips[1].0;
+                        if matches!(profile.street, Market | Avenue) && width < 3. {
+                            total.constrained += 1;
+                        }
+                        let row = coverage
+                            .entry((profile.street as u8, side as i8))
+                            .or_insert((profile.street, 0usize, f32::INFINITY, 0f32));
+                        row.1 += 1;
+                        let clear = match profile.street {
+                            Country | Hill => profile.strips[3].0 - profile.strips[0].0,
+                            _ => width,
+                        };
+                        row.2 = row.2.min(clear);
+                        row.3 = row.3.max(clear);
+                        samples.push(Some(Sample {
+                            p,
+                            profile,
+                            surface: surface.usage,
+                        }));
+                    }
+                }
+                for reverse in [false, true] {
+                    if reverse {
+                        samples.reverse();
+                    }
+                    for pair in samples.windows(2) {
+                        let [Some(a), Some(b)] = pair else { continue };
+                        if !a.changed(*b) {
+                            continue;
+                        }
+                        total.changes += 1;
+                        let run = a.p.dist(b.p);
+                        let rise = b.p.y - a.p.y;
+                        let steep = rise.abs() > run / 12. + 0.001;
+                        if run > 0. {
+                            total.max_grade = total.max_grade.max((rise / run).abs());
+                        }
+                        let abrupt = !tapered(a.profile, b.profile, run);
+                        if (steep && total.steep < 6) || (abrupt && total.abrupt < 6) {
+                            println!(
+                                "{name} side={side} reverse={reverse} {:?} {:?} -> {:?} {:?} run={run} rise={rise} abrupt={abrupt}",
+                                a.p, a.profile.street, b.p, b.profile.street
+                            );
+                        }
+                        total.abrupt += usize::from(abrupt);
+                        total.steep += usize::from(steep);
+                    }
+                }
+            }
+        }
+        println!(
+            "B03 routes={routes} side stations={} rail cuts={} constrained busy walks={} \
+             directed changes={} abrupt={} over 1:12={} max grade={} \
+             coverage (class,side): count/min/max clear or shoulder {coverage:?}",
+            total.samples,
+            total.cuts,
+            total.constrained,
+            total.changes,
+            total.abrupt,
+            total.steep,
+            total.max_grade
+        );
+        println!(
+            "B03 10–15 cm ground rises={}/{} lane grade exceptions={}/{} max={}",
+            total.rolled,
+            total.curb_probes,
+            total.lane_grades,
+            total.lane_probes,
+            total.max_lane_grade
+        );
+        // This is a defect inventory, not acceptance. A change from a
+        // footway to a hard park boundary, for example, also gets flagged.
+        assert_eq!(coverage.len(), 12);
+        assert!(total.curb_probes > 0 && total.constrained > 0);
+        assert!(total.changes > 0);
+    }
 }

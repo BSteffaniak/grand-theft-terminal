@@ -262,6 +262,31 @@ pub fn draw_look(
                 );
             }
         }
+        // Rail speed can bring nine new tiles and all four horizon panels
+        // into view on one frame. Warm at most one mesh per preceding draw.
+        if let Some(id) = p.train.filter(|&id| id < crate::transit::TRAIN_COUNT) {
+            let now = crate::transit::train_pos(game.tick, id);
+            let ahead = crate::transit::train_pos(game.tick.saturating_add(60), id);
+            let nx = ((p.pos.x + (ahead.x - now.x)) / 40.).floor() as i32;
+            let nz = ((p.pos.z + (ahead.z - now.z)) / 40.).floor() as i32;
+            if (nx, nz) != (tx, tz)
+                && (nx - tx).abs() <= 1
+                && (nz - tz).abs() <= 1
+                && !pass.horizon.prepare((nx, nz))
+            {
+                'warm: for x in nx - 4..=nx + 4 {
+                    for z in nz - 4..=nz + 4 {
+                        if ((x - tx).abs() > 4 || (z - tz).abs() > 4)
+                            && let std::collections::btree_map::Entry::Vacant(slot) =
+                                pass.tiles.entry((x, z))
+                        {
+                            slot.insert(ground(x, z));
+                            break 'warm;
+                        }
+                    }
+                }
+            }
+        }
         pass.horizon.draw(
             (tx, tz),
             &mut pass.raster,

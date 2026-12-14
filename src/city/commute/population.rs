@@ -246,6 +246,62 @@ mod tests {
     }
 
     #[test]
+    fn split_crossings_conserve_each_tick_of_release_lunch_and_night() {
+        // Swap split observers every second, including across each
+        // materialization/despawn tick of the three waves.
+        let eyes = (-10..=10)
+            .map(|row| ground(row as f32 * 480. + 20., 14.))
+            .collect::<Vec<_>>();
+        let mut seen = [false; 126];
+        for (day, minute) in [(0, 465), (0, 690), (0, 1020), (0, 1260), (5, 840)] {
+            let start = day * super::super::DAY + at(minute);
+            for tick in start - 30..=start + 4 * 450 + u64::from(CORNER) + 30 {
+                let mut expected = BTreeMap::new();
+                for (wave, group) in region(tick) {
+                    if group.street.is_some() {
+                        for row in -10_i32..=10 {
+                            if row.rem_euclid(3) == wave {
+                                for id in group.ids(row) {
+                                    assert!(expected.insert(id, group.activity).is_none());
+                                }
+                            }
+                        }
+                    }
+                }
+                let snapshot = |split: bool| {
+                    let mut bodies = BTreeMap::new();
+                    for (row, &eye) in eyes.iter().enumerate() {
+                        let far = Pos::new(eye.x - 120., eye.y, eye.z);
+                        let mut views = [eye, far];
+                        if split && (tick / 30 + row as u64) % 2 == 1 {
+                            views.reverse();
+                        }
+                        for view in views {
+                            local(tick, view, |id, activity, w, p| {
+                                assert_eq!(view, eye);
+                                let pose = [p.x, p.y, p.z, w.yaw].map(f32::to_bits);
+                                assert!(bodies.insert(id, (activity, pose, w.walking)).is_none());
+                            });
+                        }
+                    }
+                    let mut hash = DefaultHasher::new();
+                    tick.hash(&mut hash);
+                    bodies.hash(&mut hash);
+                    (bodies, hash.finish())
+                };
+                let reference = snapshot(false);
+                assert_eq!(snapshot(true), reference, "split at {tick}");
+                assert_eq!(reference.0.len(), expected.len());
+                for (&id, &(activity, _, _)) in &reference.0 {
+                    assert_eq!(expected[&id], activity);
+                    seen[(id - 321_000) as usize] = true;
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
     fn regional_counts_match_unique_local_ids_through_release_and_night() {
         for (minute, expected, activity) in [
             (465, 14, Walk),

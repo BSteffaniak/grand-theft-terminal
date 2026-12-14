@@ -58,8 +58,17 @@ pub(super) fn incident(changes: &mut BTreeMap<String, i32>, _tick: u64, p: Pos) 
         changes.insert(INCIDENT.into(), LIFETIME);
     } else {
         let dm = |m: f32| (m * 10.).round() as i32;
-        let key = format!("{REGION}{}/{}/{}", dm(p.x), dm(p.y), dm(p.z));
-        changes.insert(key, LIFETIME);
+        let suffix = format!("{}/{}/{}", dm(p.x), dm(p.y), dm(p.z));
+        changes.insert(format!("{REGION}{suffix}"), LIFETIME);
+        // Persist the tangent once, not a route index or a camera-relative
+        // pose. Keep the warning/cordon wire format unchanged.
+        if let Some(yaw) = approach_heading(p) {
+            let angle = yaw.rem_euclid(TAU);
+            changes.insert(
+                format!("{UNIT}{suffix}"),
+                (angle * 100_000.).round() as i32 + 1,
+            );
+        }
     }
 }
 
@@ -102,7 +111,117 @@ pub(super) fn cordons(g: &Game) -> impl Iterator<Item = Pos> + '_ {
     regional(&g.changes).filter_map(|(p, left)| (left <= CLOSED).then_some(p))
 }
 
+const UNIT: &str = "service/street/responder/";
+const REGIONAL_DONE: &str = "service/street/regional-assisted";
+const ARRIVAL: i32 = 60;
+const RELEASE: i32 = ARRIVAL + 120;
+
+// Select the nearest surveyed chord, approach on its right-hand lane and
+// stop short of the obstruction. Never cross the cones to leave the scene.
+fn approach_heading(p: Pos) -> Option<f32> {
+    let mut best = None;
+    let mut distance = 7.;
+    for w in world::road_routes().flat_map(|(_, road)| road.windows(2)) {
+        let (a, b) = (w[0], w[1]);
+        if (a.x - p.x).abs() > 12. || (a.z - p.z).abs() > 12. {
+            continue;
+        }
+        let (x, z) = (b.x - a.x, b.z - a.z);
+        let t = (((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z)).clamp(0., 1.);
+        let q = Pos::new(a.x + x * t, p.y, a.z + z * t);
+        if q.dist(p) < distance {
+            distance = q.dist(p);
+            let reverse = (p.x - q.x) * z < (p.z - q.z) * x;
+            best = Some(x.atan2(z) + if reverse { PI } else { 0. });
+        }
+    }
+    best
+}
+
+fn unit(p: Pos, bearing: i32, n: i32) -> Option<Car> {
+    if !(1..=RELEASE + ARRIVAL).contains(&n) || !(1..=628_320).contains(&bearing) {
+        return None;
+    }
+    let d = 6. + (ARRIVAL - n).max(n - RELEASE).max(0) as f32 * 0.2;
+    let yaw = (bearing - 1) as f32 / 100_000.;
+    let (s, c) = yaw.sin_cos();
+    let (x, z) = (p.x - d * s, p.z - d * c);
+    Some(Car {
+        pos: Pos::new(x, world::drive_height(x, z, p.y), z),
+        yaw,
+        color: 0xf7f1da,
+        ..Default::default()
+    })
+}
+
+fn crew_key(p: Pos) -> String {
+    format!("{UNIT}{:.0}/{:.0}/{:.0}", p.x * 10., p.y * 10., p.z * 10.)
+}
+
+pub(super) fn regional_units(g: &Game) -> impl Iterator<Item = Car> + '_ {
+    regional(&g.changes).filter_map(|(p, _)| {
+        let key = crew_key(p);
+        unit(p, get(g, &key), get(g, &format!("{key}/progress")))
+    })
+}
+
+fn advance_units(g: &mut Game) {
+    let calls: Vec<_> = regional(&g.changes).collect();
+    for (p, left) in calls {
+        let key = crew_key(p);
+        let Some(&bearing) = g.changes.get(&key) else {
+            continue;
+        };
+        let progress = format!("{key}/progress");
+        if left == 1 || get(g, &progress) == RELEASE + ARRIVAL {
+            g.changes.remove(&key);
+            g.changes.remove(&progress);
+            continue;
+        }
+        let previous = get(g, &progress);
+        if !(0..=RELEASE + ARRIVAL).contains(&previous) {
+            continue;
+        }
+        let next = previous + 1;
+        let Some(c) = unit(p, bearing, next) else {
+            continue;
+        };
+        let near = |q: Pos| q.dist(c.pos) < 5.5 && (q.y - c.pos.y).abs() < 1.8;
+        if world::road_distance(c.pos.x, c.pos.z) > world::urban::streets::LANE_EDGE
+            || world::solid(c.pos)
+            || crate::transit::trench(c.pos.x, c.pos.z)
+            || g.cars.iter().any(|b| near(b.pos))
+            || g.players.iter().any(|u| near(u.pos))
+            || closures(g).any(near)
+            || traffic::vehicles(g)
+                .iter()
+                .flatten()
+                .any(|(b, _)| near(b.pos))
+            || curb::dispatch::round_bodies(g)
+                .iter()
+                .flatten()
+                .any(|(b, _)| near(b.pos))
+            || regional(&g.changes).any(|(other, _)| {
+                if p == other || other.dist(c.pos) > 24. {
+                    return false;
+                }
+                let key = crew_key(other);
+                unit(other, get(g, &key), get(g, &format!("{key}/progress")))
+                    .is_some_and(|b| near(b.pos))
+            })
+        {
+            continue;
+        }
+        set(g, &progress, next);
+        if next == RELEASE {
+            let total = get(g, REGIONAL_DONE).saturating_add(1);
+            set(g, REGIONAL_DONE, total);
+        }
+    }
+}
+
 fn advance_regional(g: &mut Game) {
+    advance_units(g);
     let mut expired = Vec::new();
     for (key, remaining) in g.changes.range_mut::<str, _>((Included(REGION), Unbounded)) {
         if !key.starts_with(REGION) {
@@ -294,6 +413,36 @@ mod tests {
         advance_calls(&mut g, WARNING);
         assert!(closures(&g).next().is_none());
         assert!(!g.changes.keys().any(|k| k.starts_with(REGION)));
+    }
+
+    #[test]
+    fn two_regional_crews_wait_for_access_and_reopen_once() {
+        let mut g = Game::default();
+        for z in [105., 155.] {
+            incident(&mut g.changes, 0, ground(2.2, z));
+        }
+        assert_eq!(closures(&g).count(), 2);
+        advance_calls(&mut g, WARNING - 1);
+        assert_eq!(cordons(&g).count(), 0);
+        advance_calls(&mut g, 1);
+        assert_eq!(cordons(&g).count(), 2);
+        let bodies: Vec<_> = regional_units(&g).collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].pos.dist(bodies[1].pos) > 40.);
+        g.cars.push(bodies[0].clone());
+        advance_calls(&mut g, 200);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        assert_eq!(regional_units(&g).next().unwrap().pos, bodies[0].pos);
+        let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        g.cars.clear();
+        advance_calls(&mut g, CLOSED - 201);
+        assert_eq!(get(&g, REGIONAL_DONE), 2);
+        assert_eq!(regional_units(&g).count(), 0);
+        assert_eq!(cordons(&g).count(), 2);
+        advance_calls(&mut g, 1);
+        assert_eq!(closures(&g).count(), 0);
+        assert_eq!(regional_units(&g).count(), 0);
+        assert_eq!(get(&g, REGIONAL_DONE), 2);
     }
 
     #[test]

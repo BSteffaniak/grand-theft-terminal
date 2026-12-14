@@ -39,9 +39,27 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
 pub(super) struct Horizon {
     center: Option<(i32, i32)>,
     sides: [Mesh; 4],
+    next: Option<((i32, i32), Vec<Mesh>)>,
 }
 
 impl Horizon {
+    // Spread the survey over approach frames. A missed prediction only
+    // discards work: the visible mesh must always match the current tile.
+    pub(super) fn prepare(&mut self, center: (i32, i32)) -> bool {
+        if self.center == Some(center) {
+            return false;
+        }
+        if self.next.as_ref().is_none_or(|(key, _)| *key != center) {
+            self.next = Some((center, Vec::with_capacity(4)));
+        }
+        let (_, sides) = self.next.as_mut().unwrap();
+        if sides.len() == 4 {
+            return false;
+        }
+        sides.push(side_mesh(center.0, center.1, sides.len()));
+        true
+    }
+
     pub(super) fn draw(
         &mut self,
         center: (i32, i32),
@@ -52,7 +70,15 @@ impl Horizon {
     ) {
         if self.center != Some(center) {
             let (x, z) = center;
-            self.sides = std::array::from_fn(|side| side_mesh(x, z, side));
+            let mut ready = self
+                .next
+                .take()
+                .filter(|(key, _)| *key == center)
+                .map(|(_, s)| s)
+                .unwrap_or_default()
+                .into_iter();
+            self.sides =
+                std::array::from_fn(|side| ready.next().unwrap_or_else(|| side_mesh(x, z, side)));
             self.center = Some(center);
         }
         for mesh in &self.sides {
@@ -179,6 +205,117 @@ mod tests {
             let [a, b, c] = tri.indices.map(|i| north.vertices()[i as usize].position);
             assert!((b - a).cross(c - a).y > 0.);
         }
+    }
+
+    // Resolve a fixed road witness in the triangles actually submitted, not
+    // by querying material() at the witness (which misses coarse aliasing).
+    fn asphalt_at(mesh: &Mesh, x: f64, z: f64) -> Option<bool> {
+        use bmux_tui_components::world::Vec3;
+        for tri in mesh.triangles() {
+            let [a, b, c] = tri.indices.map(|i| mesh.vertices()[i as usize].position);
+            let edge = |p: Vec3, q: Vec3| (q.x - p.x) * (-z - p.z) - (q.z - p.z) * (x - p.x);
+            let det = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+            if det.abs() > 1e-9
+                && [edge(a, b), edge(b, c), edge(c, a)]
+                    .iter()
+                    .all(|v| v * det.signum() >= -1e-8)
+            {
+                return Some(
+                    [0x464e59, 0x373f48]
+                        .iter()
+                        .any(|&p| tri.color == rgb(p).rgb()),
+                );
+            }
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "K05 serial sweep: 1 m geometry probes, every horizon re-centre"]
+    fn kilometre_road_water_and_bridge_handoffs() {
+        // Retreat due south of Meridian. The fixed lane sample changes mesh
+        // only at a tile-centre handoff. Count losses AND returns separately.
+        let near = super::super::ground(0, 1);
+        let mut road = asphalt_at(&near, 2.2, 40.7).unwrap();
+        assert!(road);
+        let mut losses = 0;
+        let mut returns = 0;
+        let mut gaps = 0;
+        let mut transitions = 0;
+        let mut last = 1;
+        for d in 0..=1000 {
+            let tz = ((40.7 - f64::from(d)) / 40.).floor() as i32;
+            if tz == last {
+                continue;
+            }
+            last = tz;
+            transitions += 1;
+            let present = if tz >= -3 {
+                asphalt_at(&near, 2.2, 40.7)
+            } else {
+                asphalt_at(&side_mesh(0, tz, 0), 2.2, 40.7)
+            };
+            if present != Some(road) {
+                println!("Meridian 2.2,40.7 at {d}m: asphalt {road} -> {present:?}");
+            }
+            gaps += usize::from(present.is_none());
+            let next = present.unwrap_or(false);
+            losses += usize::from(road && !next);
+            returns += usize::from(!road && next);
+            road = next;
+        }
+        println!(
+            "Meridian handoffs={transitions} pavement losses={losses} returns={returns} holes={gaps}"
+        );
+        assert_eq!(transitions, 25);
+        assert_eq!(gaps, 0);
+
+        // Independently retreat west from Harbor, keeping the same tide.
+        // Require both the shaded channel under the span and open water
+        // beyond its fascia, plus deck support. This is a submission probe,
+        // not a claim that distant or occluded pixels remain identifiable.
+        let mut g = crate::fresh(1);
+        g.tick = 81_000;
+        let mut blocks = Vec::new();
+        let mut last_count = None;
+        let mut switches = 0;
+        let mut missing = [0usize; 3];
+        for d in 0..=1000 {
+            let eye = Pos::new(4880. - d as f32, 25., 240.);
+            g.players[0].pos = eye;
+            blocks.clear();
+            world::blocks(&g, 0, &mut blocks);
+            let mut found = [false; 3];
+            let mut deck = 0;
+            for b in &blocks {
+                let covers = |x: f32| {
+                    (b.pos.x - x).abs() <= b.size.x * 0.5
+                        && (b.pos.z - 240.).abs() <= b.size.z * 0.5
+                };
+                match b.color {
+                    0x194450 => found[0] |= covers(4880.),
+                    0x287784 => found[1] |= covers(4866.),
+                    0x67707a if (b.pos.x - 4880.).abs() < 0.1 => {
+                        deck += 1;
+                        found[2] |= covers(4880.) && (b.pos.y + b.size.y * 0.5 - 6.).abs() < 0.01;
+                    }
+                    _ => {}
+                }
+            }
+            for (n, hit) in missing.iter_mut().zip(found) {
+                *n += usize::from(!hit);
+            }
+            if last_count.is_some_and(|n| n != deck) {
+                switches += 1;
+                println!("Harbor at {d}m: deck parts {last_count:?} -> {deck}");
+            }
+            last_count = Some(deck);
+        }
+        println!(
+            "Harbor: 1001 stations, detail switches={switches} missing shade/open/deck={missing:?}"
+        );
+        assert!(switches > 0);
+        assert_eq!(missing, [0; 3]);
     }
 
     #[test]

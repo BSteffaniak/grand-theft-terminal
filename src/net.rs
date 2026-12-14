@@ -1438,6 +1438,16 @@ mod tests {
 
     #[test]
     fn reconnect_split_during_two_moving_services() -> io::Result<()> {
+        moving_services(0)
+    }
+
+    #[test]
+    #[ignore = "serial TLS load: two split households and 98 other clients"]
+    fn hundred_mixed_reconnect() -> io::Result<()> {
+        moving_services(98)
+    }
+
+    fn moving_services(extra: usize) -> io::Result<()> {
         let root = env::temp_dir().join(format!(
             "gtt-services-{}-{}",
             std::process::id(),
@@ -1481,9 +1491,32 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?.to_string();
         let dir = root.clone();
-        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 4));
+        let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 4 + extra));
         let result = (|| -> io::Result<_> {
             let join = |id| Remote::join(&addr, 2, "test".into(), cert.clone(), id);
+            let mut crowd = Vec::new();
+            // Bound each join wave so loading the crowd does not consume
+            // the entire stop window or trigger the unrelated roof shift.
+            for first in (0..extra).step_by(8) {
+                let mut joins = Vec::new();
+                for n in first..(first + 8).min(extra) {
+                    let addr = addr.clone();
+                    let cert = cert.clone();
+                    joins.push(thread::spawn(move || {
+                        Remote::join(&addr, 1, "test".into(), cert, [n as u8; 32])
+                    }));
+                }
+                for join in joins {
+                    let (mut client, view, seats) = join.join().unwrap()?;
+                    assert!(!view.changes.contains_key("places:0:jade"));
+                    client.step(vec![Input {
+                        turn: 0.25,
+                        forward: if seats[0] % 2 == 0 { 1. } else { 0. },
+                        ..Default::default()
+                    }])?;
+                    crowd.push(client);
+                }
+            }
             let (split, before, _) = join(secret)?;
             let (mut workers, _, _) = join(other)?;
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -1512,6 +1545,13 @@ mod tests {
             let (_replacement, after, seats) = join(secret)?;
             drop(workers);
             let (_workers, rejoined, ids) = join(other)?;
+            let (up, down) = crowd
+                .iter()
+                .map(|r| r.bytes.totals())
+                .fold((0, 0), |(a, b), (u, d)| (a + u, b + d));
+            eprintln!(
+                "moving reconnect: {extra} additional clients, TLS upload={up}, download={down}"
+            );
             Ok((before, paid, after, seats, rejoined, ids))
         })();
         fs::write(root.join("STOP"), [])?;
@@ -1540,7 +1580,7 @@ mod tests {
             assert_eq!(view.changes["service/bus/0/load"], 1);
             assert_eq!(view.changes["service/ferry/1"], tickets[1]);
         }
-        assert_eq!(after.players.len(), 4);
+        assert_eq!(after.players.len(), 4 + extra);
         assert_eq!(after.changes["places:0:jade"], tickets[0]);
         for seat in seats {
             assert_ne!(after.players[seat].pos, before.players[seat].pos);

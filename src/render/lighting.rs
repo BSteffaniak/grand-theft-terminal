@@ -40,6 +40,12 @@ pub(super) fn luminous(color: u32) -> bool {
         )
 }
 
+// Only the comparison capture can switch back to the original pools.
+#[cfg(test)]
+thread_local! {
+    static ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn collect(
     lights: &mut Vec<PointLight>,
     blocks: &[Block],
@@ -73,6 +79,21 @@ pub(super) fn collect(
     let reserved = lights.len();
     let origin = point(eye);
     let range = |light: &PointLight| (light.position - origin).length();
+    // scene::with_avatar scales the wet-road reflection plates by wetness.
+    // Spread the existing pools across the dark gaps, with less peak glare.
+    // The plates themselves never emit; do not displace a lamp or headlight.
+    let wet = if !indoor && sun < 0.5 {
+        blocks
+            .iter()
+            .filter(|b| b.color == 0x68859a && b.size.y == 0.016)
+            .map(|b| (b.size.x / 1.6).clamp(0., 1.))
+            .fold(0., f32::max)
+    } else {
+        0.
+    };
+    let spread = f64::from(wet * smooth(1. - 2. * sun));
+    #[cfg(test)]
+    let spread = if ORIGINAL.get() { 0. } else { spread };
     for b in blocks {
         if !fixture(b.color) || (b.pos.y - eye.y).abs() > 6. || b.pos.dist(eye) >= 36. {
             continue;
@@ -87,8 +108,9 @@ pub(super) fn collect(
                 _ => (mix(0xffd689, district_light(b.pos), 0.35), 9.5, 0.54 * dark),
             }
         };
+        let radius = radius * (1. + 0.30 * spread);
         let light = PointLight::new(pos, rgb(color).rgb().unwrap(), radius)
-            .intensity(power)
+            .intensity(power * (1. - 0.16 * spread))
             .bands(16);
         // Keep neighbouring fixtures outside the frustum; their pools can still
         // enter it. A distant station canopy must not crowd out the nearest lamp.
@@ -126,5 +148,222 @@ mod tests {
         );
         collect(&mut lights, &blocks, eye, false, daylight(1.), None);
         assert!(lights.is_empty());
+    }
+
+    #[test]
+    fn wet_approach_spreads_only_existing_pools() {
+        let mut g = crate::fresh(1);
+        g.tick = 1_801_000;
+        let eye = Pos::new(0., 0., 108.);
+        g.players[0].pos = eye;
+        assert!(crate::env::rain_at(g.tick, eye.x, eye.z));
+        let mut blocks = crate::scene::blocks(&g, 0);
+        let mut wet = Vec::new();
+        let mut dry = Vec::new();
+        collect(&mut wet, &blocks, eye, false, 0., None);
+        assert!(!wet.is_empty() && wet.len() <= BUDGET);
+        blocks.retain(|b| b.color != 0x68859a);
+        collect(&mut dry, &blocks, eye, false, 0., None);
+        assert_eq!(wet.len(), dry.len());
+        for (a, b) in wet.iter().zip(&dry) {
+            assert_eq!(a.position, b.position);
+            assert!(a.radius > b.radius && a.intensity < b.intensity);
+        }
+        let paint = [0x68859a, 0xddd8c7, 0xffbf54, 0xdcd6bf, 0xece5cf];
+        assert!(paint.iter().all(|&c| !luminous(c)));
+        let panels = paint.map(|c| Block::new(eye, 1.6, 0.016, 2.8, c));
+        collect(&mut wet, &panels, eye, false, 0., None);
+        assert!(wet.is_empty());
+    }
+
+    #[test]
+    fn station_exit_tracks_nearest_pools_and_daylight_cutoff() {
+        let mut g = crate::fresh(1);
+        g.tick = 1_801_000;
+        let mut lights = Vec::new();
+        let mut canopy = 0;
+        for i in 0..=12 {
+            let eye = Pos::new(0., 0., 7. + i as f32 * 0.5);
+            g.players[0].pos = eye;
+            let blocks = crate::scene::blocks(&g, 0);
+            let mut distances: Vec<_> = blocks
+                .iter()
+                .filter(|b| {
+                    fixture(b.color) && (b.pos.y - eye.y).abs() <= 6. && b.pos.dist(eye) < 36.
+                })
+                .map(|b| (point(b.pos) - point(eye)).length())
+                .collect();
+            distances.sort_by(f64::total_cmp);
+            distances.truncate(BUDGET);
+            collect(&mut lights, &blocks, eye, false, 0., None);
+            let mut actual: Vec<_> = lights
+                .iter()
+                .map(|l| (l.position - point(eye)).length())
+                .collect();
+            actual.sort_by(f64::total_cmp);
+            assert_eq!(actual, distances, "{eye:?}");
+            canopy += usize::from(blocks.iter().any(|b| {
+                b.color == 0xffedbb
+                    && b.size.x == 20.
+                    && lights.iter().any(|l| l.position == point(b.pos))
+            }));
+            collect(&mut lights, &blocks, eye, false, daylight(1.), None);
+            assert!(lights.is_empty());
+        }
+        println!("Salt exit: station canopy selected at {canopy}/13 poses");
+        assert!(canopy > 0);
+    }
+
+    use crate::render::{Look, PASSES, PaintCx, Rect, draw_look};
+    use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+    use std::{fmt::Write, fs};
+
+    fn split(g: &crate::model::Game, pitch: f32, glyph: bool) -> Buffer {
+        let mut output = Buffer::empty(Rect::new(0, 0, 80, 24));
+        for seat in 0..2 {
+            draw_look(
+                &mut PaintCx::new(&mut Frame::new(&mut output)),
+                Rect::new(40 * seat as u16, 0, 40, 24),
+                g,
+                seat,
+                glyph,
+                true,
+                Look {
+                    pitch,
+                    ..Look::default()
+                },
+            );
+        }
+        output
+    }
+
+    // Count dim and hot lower-field samples, horizontal edges and ink
+    // separation after terminal quantization. These are not recognition scores.
+    fn inspect(buf: &Buffer, glyph: bool) -> (String, [usize; 5]) {
+        let mut ansi = String::new();
+        let mut stats = [0; 5];
+        let luma = |r: u8, g: u8, b: u8| {
+            (54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b)) / 256
+        };
+        for y in 0..24 {
+            let mut prev = 0;
+            for x in 0..80 {
+                let cell = buf.get(Point::new(x, y)).unwrap();
+                let bg = cell.style.bg.unwrap().rgb().unwrap();
+                let fg = cell.style.fg.and_then(|c| c.rgb()).unwrap_or(bg);
+                let ch = cell.symbol.as_str();
+                write!(
+                    ansi,
+                    "\x1b[38;2;{};{};{};48;2;{};{};{}m{ch}",
+                    fg.r, fg.g, fg.b, bg.r, bg.g, bg.b
+                )
+                .unwrap();
+                if y >= 12 && x < 40 {
+                    let a = luma(fg.r, fg.g, fg.b);
+                    let b = luma(bg.r, bg.g, bg.b);
+                    let value = if ch == " " { b } else { (a + b) / 2 };
+                    stats[0] += usize::from(value < 24);
+                    stats[1] += usize::from(value > 190);
+                    stats[2] += usize::from(x > 0 && value.abs_diff(prev) >= 16);
+                    if glyph && ch != " " {
+                        stats[3] += 1;
+                        stats[4] += usize::from(a.abs_diff(b) >= 48);
+                    }
+                    prev = value;
+                }
+            }
+            ansi.push_str("\x1b[0m\n");
+        }
+        (ansi, stats)
+    }
+
+    #[test]
+    #[ignore = "serial 80x24 wet night split; distribute numbered ANSI pairs without key"]
+    fn wet_night_blind_pairs_and_exit_trace() {
+        use std::f32::consts::PI;
+        let root = "target/citylife/night";
+        fs::create_dir_all(root).unwrap();
+        let mut key = String::from(
+            "id\toriginal\tview\ttick\tpos\tyaw\tpitch\tglyph\tpools\tdim/hot/edges/ink/strong\n",
+        );
+        let mut id = 0_u64;
+        let mut changed = 0;
+        let mut approach = [[0; 5]; 2];
+        let tick = 1_801_000;
+        let mut roof = Pos::new(504., 0., 19.);
+        roof.y = crate::world::roof(roof).unwrap();
+        let views = [
+            ("approach", Pos::new(0., 0., 108.), 0., 0.14),
+            ("underpass", Pos::new(0., 0., 119.), 0., 0.38),
+            ("street", Pos::new(25., 0., 87.6), -1.9, 0.),
+            ("roof", roof, PI, -0.12),
+            ("train", crate::transit::passenger(tick, 0, 3., 0.), 0., 0.),
+            ("station", Pos::new(0., 0., 13.), PI, 0.),
+            ("exit", Pos::new(0., 0., 7.), 0., 0.),
+        ];
+        for (name, start, yaw, pitch) in views {
+            let frames = match name {
+                "exit" => 13,
+                "train" => 4,
+                _ => 1,
+            };
+            for glyph in [false, true] {
+                let mut baseline = Vec::new();
+                for original in [true, false] {
+                    // Clear both seats' temporal history once per trajectory.
+                    PASSES.with_borrow_mut(Vec::clear);
+                    ORIGINAL.set(original);
+                    let mut g = crate::fresh(2);
+                    for i in 0..frames {
+                        g.tick = tick + i * 3;
+                        let mut pos = start;
+                        if name == "exit" {
+                            pos.z += i as f32 * 0.5;
+                        } else if name == "train" {
+                            pos = crate::transit::passenger(g.tick, 0, 3., 0.);
+                        }
+                        for (seat, p) in g.players.iter_mut().enumerate() {
+                            p.pos = pos;
+                            p.train = (name == "train").then_some(0);
+                            p.yaw = yaw + seat as f32 * PI;
+                            if seat == 1 {
+                                p.pos.x += 0.85 * yaw.cos();
+                                p.pos.z -= 0.85 * yaw.sin();
+                            }
+                        }
+                        let (ansi, stats) = inspect(&split(&g, pitch, glyph), glyph);
+                        let pools = PASSES.with_borrow(|passes| passes[0].lights.len());
+                        assert!(pools <= BUDGET);
+                        if name == "approach" && !glyph {
+                            approach[usize::from(!original)] = stats;
+                        }
+                        let number = id + i;
+                        let variant = if original == number.is_multiple_of(3) {
+                            'a'
+                        } else {
+                            'b'
+                        };
+                        fs::write(format!("{root}/{number:03}{variant}.ansi"), &ansi).unwrap();
+                        writeln!(
+                            key,
+                            "{number:03}{variant}\t{original}\t{name}\t{}\t{pos:?}\t{yaw}\t{pitch}\t{glyph}\t{pools}\t{stats:?}",
+                            g.tick
+                        )
+                        .unwrap();
+                        if original {
+                            baseline.push(ansi);
+                        } else if baseline[i as usize] != ansi {
+                            changed += 1;
+                        }
+                    }
+                    ORIGINAL.set(false);
+                }
+                id += frames;
+            }
+        }
+        fs::write(format!("{root}/key.tsv"), key).unwrap();
+        println!("Meridian solid original/new dim, hot, edges, ink, strong: {approach:?}");
+        println!("80x24 split: {changed}/{id} pairs differ; inspect both seats");
+        assert!(changed > 0);
     }
 }

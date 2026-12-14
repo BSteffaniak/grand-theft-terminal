@@ -25,6 +25,11 @@ pub(crate) fn near_stop(p: Pos) -> bool {
         .any(|s| s.p.dist(p) < 14.)
 }
 
+#[cfg(test)]
+pub(crate) fn switchback_bay() -> Pos {
+    ROUTES[0].stops[3].p
+}
+
 pub fn lantern() -> Pos {
     ROUTES[0].stops[1].p
 }

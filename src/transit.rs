@@ -42,7 +42,7 @@ const TRAINS: usize = 20;
 const CAPACITY: usize = 12;
 const TRACK: f32 = 2.2;
 
-#[cfg(feature = "client")]
+#[cfg(any(test, feature = "client"))]
 pub fn stations() -> impl Iterator<Item = (Pos, &'static str)> {
     LINES.into_iter().flat_map(|line| {
         line.stops().iter().enumerate().map(move |(index, &name)| {

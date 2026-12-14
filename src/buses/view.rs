@@ -1,5 +1,11 @@
 use super::*;
 
+// A dwell is not a boarding opportunity when the vehicle is full.
+// Use the same dispatch and transfer-inclusive load for map and street.
+pub(super) fn dwell_load(g: &Game, r: &Route, k: usize) -> Option<usize> {
+    r.doors(k, g.tick).map(|(id, _)| load(g, id))
+}
+
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let eye = g.players[seat].pos;
     for r in ROUTES.iter() {
@@ -29,8 +35,8 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             part(0., 2.53, -0.8, 0.3, 0.06, 2.4, 0xffedc6);
             part(-0.8, 1.4, 1.8, 0.09, 2.8, 0.09, 0x34414a);
             part(-0.8, 2.95, 1.8, 0.12, 0.9, 1.24, r.color);
-            let light = match r.doors(k, g.tick) {
-                Some((id, _)) if load(g, id) >= CAPACITY => 0xff5946,
+            let light = match dwell_load(g, r, k) {
+                Some(n) if n >= CAPACITY => 0xff5946,
                 Some(_) => 0x7affbe,
                 None => 0xffbc4f,
             };

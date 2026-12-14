@@ -8,8 +8,8 @@ pub(in crate::world) mod works;
 
 const LEVEL: f32 = -0.32;
 const AXIS: f32 = 240.;
-// Head creek, mill canal, turning basin and open estuary. The former mill
-// sill is drowned: no fictitious uphill flow or tidal step at the joins.
+// Head creek, mill canal, turning basin and open estuary. Only the mill
+// cut retains a head on ebb; all downstream seams share the same stage.
 const REACHES: [(f32, f32, f32); 4] = [
     (4480., 4624., 12.),
     (4624., 4704., 20.),
@@ -327,9 +327,231 @@ pub(super) fn fixture(x: f32, z: f32, pad: f32) -> Option<f32> {
         .map(|f| f.h)
 }
 
-pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
-    bank::emit(eye, out);
+// Fleet deck is 40 cm above the residual tide. The drowned mill crest
+// retains the head creek on ebb; flood water can overtop it. The canal,
+// basin and estuary share one continuous plane and one clock.
+fn tide(tick: u64) -> f32 {
+    crate::ferry::fleet(tick).next().expect("port fleet").y - 0.4
+}
+
+fn stage(x: f32, sea: f32) -> f32 {
+    if x < REACHES[1].0 {
+        sea.max(LEVEL)
+    } else {
+        sea
+    }
+}
+
+const FOAM: u32 = 0xb0e4df;
+const GLINT: u32 = 0x68a7ab;
+const LAMP: u32 = 0xffda86;
+
+// Trace the stern along actual past poses, including curved departures.
+// No track is stored, so a join or replay gets the same short wake.
+fn surface_detail(eye: Pos, tick: u64, sea: f32, out: &mut Vec<Block>) {
+    let night = crate::env::light(tick) < 0.5;
+    for (id, boat) in crate::ferry::fleet(tick).enumerate() {
+        if eye.dist(boat) > 240. {
+            continue;
+        }
+        let mut fleck = |x, z, width, color| {
+            if inset(x, z) > 5. && !pier(x, z) {
+                out.push(Block::new(
+                    Pos::new(x, sea + 0.015, z),
+                    width,
+                    0.02,
+                    0.22,
+                    color,
+                ));
+            }
+        };
+        for side in [-1., 1.] {
+            // Short broken reflections of the two cabin ends on each beam.
+            for sign in [-1., 1.] {
+                for i in 0..3 {
+                    let d = i as f32;
+                    fleck(
+                        boat.x + sign * 3.3,
+                        boat.z + side * (2.25 + d * 0.45),
+                        1.4 - d * 0.4,
+                        if night { LAMP } else { GLINT },
+                    );
+                }
+            }
+        }
+        for lag in [15, 30, 45, 60] {
+            let Some(t) = tick.checked_sub(lag) else {
+                continue;
+            };
+            let past = crate::ferry::fleet(t).nth(id).unwrap();
+            let distance = boat.dist(past);
+            if distance < 1. {
+                continue;
+            }
+            let (dx, dz) = ((past.x - boat.x) / distance, (past.z - boat.z) / distance);
+            let stern = (4.6 * dx.abs() + 2. * dz.abs()) + 0.5;
+            for side in [-1., 1.] {
+                let spread = side * (1. + distance * 0.22);
+                fleck(
+                    past.x + dx * stern - dz * spread,
+                    past.z + dz * stern + dx * spread,
+                    0.9,
+                    FOAM,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn water_tiles(tick: u64) -> Vec<Block> {
+    let mut out = Vec::new();
+    emit(Pos::new(4730., 2., AXIS), tick, &mut out);
+    out.retain(|b| matches!(b.color, 0x194450 | 0x287784) && b.size.y == 0.1);
+    out.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+    out
+}
+
+#[test]
+fn creek_to_estuary_has_no_gaps_backfalls_or_shade_leaks() {
+    let connected = |tiles: &[Block]| {
+        let mut end = 4480.;
+        let mut previous = f32::INFINITY;
+        for b in tiles {
+            let left = b.pos.x - b.size.x * 0.5;
+            let top = b.pos.y + b.size.y * 0.5;
+            if left != end || top > previous + 0.0001 || b.pos.z != AXIS {
+                return false;
+            }
+            end = left + b.size.x;
+            previous = top;
+        }
+        end == 5000.
+    };
+    for tick in [0, 81_000, 162_000, 243_000, 324_000] {
+        let mut tiles = water_tiles(tick);
+        assert!(connected(&tiles));
+        for i in 4480..5000 {
+            let x = i as f32 + 0.5;
+            let b = tiles
+                .iter()
+                .find(|b| (b.pos.x - x).abs() < b.size.x * 0.5)
+                .unwrap();
+            let w = match i {
+                4480..4624 => 12.,
+                4624..4704 => 20.,
+                4704..4800 => 40.,
+                _ => 50.,
+            };
+            assert_eq!(b.size.z, 2. * w);
+            let shade = (4540..4548).contains(&i) || (4871..4889).contains(&i);
+            assert_eq!(b.color == 0x194450, shade, "{tick} x={x}");
+            let level = b.pos.y + 0.05;
+            assert!((level - stage(x, tide(tick))).abs() < 0.0001);
+            for sign in [-1., 1.] {
+                let edge = AXIS + sign * w;
+                assert!(super::height(x, edge) > level && reserved(x, edge));
+                assert!(super::nearby(Pos::new(x, 0., edge)).is_none());
+                if i >= 4488 {
+                    assert!(super::height(x, AXIS + sign * 3.) < level - 2.);
+                }
+            }
+        }
+        tiles[1].pos.y += 0.1;
+        assert!(!connected(&tiles), "uphill control");
+        tiles.remove(1);
+        assert!(!connected(&tiles), "missing reach control");
+    }
+}
+
+#[test]
+fn high_water_excludes_road_stakes_tunnel_and_basement() {
+    let tiles = water_tiles(81_000);
+    let flooded = |p: Pos| {
+        tiles.iter().any(|b| {
+            (p.x - b.pos.x).abs() <= b.size.x * 0.5
+                && (p.z - b.pos.z).abs() <= b.size.z * 0.5
+                && p.y <= b.pos.y + b.size.y * 0.5
+        })
+    };
+    let mut crossings = 0;
+    for (name, road) in routes() {
+        for pair in road.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            for t in [0., 0.5, 1.] {
+                let x = a.x + (b.x - a.x) * t;
+                let z = a.z + (b.z - a.z) * t;
+                let y = super::drive_height(x, z, a.y);
+                assert!(!flooded(Pos::new(x, y, z)), "{name} at {x},{z}");
+                if deep(x, z) {
+                    crossings += 1;
+                    assert!(flooded(Pos::new(x, super::height(x, z), z)));
+                    assert!(vehicle_blocked(x, z) && y > 3.);
+                }
+            }
+        }
+    }
+    assert!(crossings > 100);
+    for x in -96..=-72 {
+        for z in -68..=-28 {
+            let (x, z) = (x as f32, z as f32);
+            let floor = super::garage::cut(x, z).unwrap();
+            assert!(!flooded(Pos::new(x, floor, z)));
+            assert!(flooded(Pos::new(4750., floor, AXIS)), "breach control");
+        }
+    }
+    for x in 4480..=5000 {
+        for z in [0., BORE] {
+            let x = x as f32;
+            assert!(!flooded(Pos::new(x, -8., z)));
+            assert_eq!(bed(x, z, 0.), 0.);
+        }
+    }
+}
+
+#[test]
+fn moving_ferries_leave_wakes_and_night_reflections_at_both_tides() {
+    // Tidal extrema fall halfway through a sailing. One tide later the
+    // fleet repeats its directions but the sun is twelve hours out of phase.
+    for (start, expected) in [(81_000, -0.25), (243_000, -0.39)] {
+        for tick in [start, start + 324_000] {
+            let sea = tide(tick);
+            assert!((sea - expected).abs() < 0.001);
+            let night = crate::env::light(tick) < 0.5;
+            assert_eq!(night, tick >= 324_000);
+            for (t, underway) in [(tick, true), (tick + 700, false)] {
+                let mut out = Vec::new();
+                emit(Pos::new(4850., 2., AXIS), t, &mut out);
+                let has = |color| out.iter().any(|b| b.color == color);
+                assert_eq!(has(FOAM), underway);
+                assert_eq!(has(LAMP), night);
+                assert_eq!(has(GLINT), !night);
+                for boat in crate::ferry::fleet(t) {
+                    assert!(out.iter().any(|b| {
+                        b.color == (if night { LAMP } else { GLINT })
+                            && b.pos.dist(boat) < 5.
+                            && (boat.y - b.pos.y - 0.385).abs() < 0.001
+                    }));
+                }
+                for b in out
+                    .iter()
+                    .filter(|b| matches!(b.color, FOAM | GLINT | LAMP))
+                {
+                    assert!(deep(b.pos.x, b.pos.z) && !pier(b.pos.x, b.pos.z));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
+    if eye.x < REACHES[0].0 - 1250. {
+        return;
+    }
+    let sea = tide(tick);
+    bank::emit(eye, sea, out);
     for (a, b, w) in REACHES {
+        let level = stage(a, sea);
         if (eye.x - eye.x.clamp(a, b)).hypot(eye.z - AXIS) > 1250. {
             continue;
         }
@@ -348,7 +570,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
             }
             let mid = (x + end) * 0.5;
             out.push(Block::new(
-                Pos::new(mid, LEVEL - 0.05, AXIS),
+                Pos::new(mid, level - 0.05, AXIS),
                 end - x,
                 0.1,
                 2. * w,
@@ -365,7 +587,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
                         0xb6ab91,
                     ));
                     out.push(Block::new(
-                        Pos::new(mid, LEVEL + 0.01, edge - sign * 4.),
+                        Pos::new(mid, level + 0.01, edge - sign * 4.),
                         end - x,
                         0.04,
                         0.28,
@@ -376,6 +598,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
             x = end;
         }
     }
+    surface_detail(eye, tick, sea, out);
     for (x, bank, w, d) in PIERS {
         if (x - eye.x).hypot(bank - eye.z) > 500. {
             continue;

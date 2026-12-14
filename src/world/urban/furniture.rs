@@ -374,3 +374,83 @@ fn bakery_reading_ledge_jump_and_leave() {
     }
     assert!(!player.perched && !player.gait.airborne && player.pos.z < 10.);
 }
+
+#[test]
+fn curb_incident_paper_racks_and_bench_round_trip() {
+    use crate::city::{street_prompt, street_ride};
+    use crate::model::{Input, Player};
+
+    let at = |z| Pos::new(8.5, height(8.5, z), z);
+    let mut g = Game::default();
+    g.players.push(Player {
+        pos: at(29.),
+        ..Default::default()
+    });
+    let press = |g: &mut Game| {
+        assert!(street_ride(
+            g,
+            0,
+            Input {
+                action: 'e',
+                ..Default::default()
+            }
+        ));
+    };
+    press(&mut g);
+    assert!(g.players[0].msg.contains("Morning edition"));
+    g.changes.insert("service/street/incident".into(), 120);
+    g.changes.insert("service/street/site".into(), 40);
+    press(&mut g);
+    assert!(g.players[0].msg.contains("emergency access"));
+    for z in [34., 48., 61., 48., 34., 29.] {
+        let p = &mut g.players[0];
+        p.pos = walk(p.pos, 0., z - p.pos.z, g.tick);
+        assert!(p.pos.dist(at(z)) < 0.002 && (p.pos.y - at(z).y).abs() < 0.002);
+        let prompt = street_prompt(&g, 0).unwrap();
+        if z == 48. {
+            assert_eq!(prompt, "E sit");
+            press(&mut g);
+            assert_eq!(street_prompt(&g, 0).as_deref(), Some("E stand up"));
+            press(&mut g);
+            assert!(g.players[0].pos.dist(at(z)) < 0.002);
+        } else if z == 29. {
+            assert!(prompt.contains("Meridian Post"));
+        } else {
+            assert!(prompt.contains("rent bike"));
+        }
+    }
+    // Same controller, but aimed through the solid bench instead of past it.
+    assert!(walk(at(48.), 1.5, 0., g.tick).x < 9.6);
+}
+
+#[test]
+fn curb_lantern_shelter_and_jade_rack_clearance() {
+    let stop = crate::buses::lantern();
+    let mut g = Game::default();
+    g.players.push(crate::model::Player {
+        pos: stop,
+        ..Default::default()
+    });
+    let mut scene = Vec::new();
+    crate::buses::blocks(&g, 0, &mut scene);
+    let pad = scene
+        .iter()
+        .find(|b| b.color == 0xbdb6a1 && b.pos.dist(stop) < 0.81)
+        .unwrap();
+    // Follow the actual shelter heading, not an axis-aligned bounding box.
+    for side in [-0.6, 0., 0.6] {
+        let d = Pos::new(side, 0., -3.).rotated(pad.yaw, 0., 0.);
+        let step = Pos::new(0., 0., 3.).rotated(pad.yaw, 0., 0.);
+        for (x, z, dx, dz) in [
+            (stop.x + d.x, stop.z + d.z, step.x, step.z),
+            (31., 72. + side, 6., 0.),
+            (8. + side, 27., 0., 37.),
+            (-8. + side, 19., 0., 45.),
+        ] {
+            let start = Pos::new(x, height(x, z), z);
+            let end = walk(start, dx, dz, 0);
+            assert!(end.dist(Pos::new(x + dx, 0., z + dz)) < 0.002, "{end:?}");
+            assert!(walk(end, -dx, -dz, 0).dist(start) < 0.002);
+        }
+    }
+}

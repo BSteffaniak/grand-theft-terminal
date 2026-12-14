@@ -624,7 +624,158 @@ fn commute_cycle(g: &mut Game) {
         set(g, COMMUTE, next);
     }
 }
+// One unclaimed coupe, three straight-in stalls at Copper Quay. Positive
+// state selects the inbound gate, negative the same gate in reverse. The
+// wheel solver owns the pose throughout entry, dwell and departure.
+const COPPER: usize = 137;
+const GATE: &str = "service/copper/gate";
+const DWELL: &str = "service/copper/dwell";
+const PARKED: &str = "service/copper/parked";
+const EXITED: &str = "service/copper/done";
+const RETRIES: &str = "service/copper/retries";
+
+fn increment(g: &mut Game, key: &str) {
+    if let Some(n) = g.changes.get_mut(key) {
+        *n = n.saturating_add(1);
+    } else {
+        set(g, key, 1);
+    }
+}
+
+fn copper(g: &mut Game) {
+    let Some(c) = g.cars.get(COPPER) else {
+        return;
+    };
+    let gate = get(g, GATE);
+    if gate == 0 && (g.tick == 0 || !g.tick.is_multiple_of(150)) {
+        return;
+    }
+    if !c.traffic
+        || c.color != PAINT[COPPER * 3 % 8]
+        || g.players
+            .iter()
+            .any(|p| p.car == Some(COPPER) || p.owned.contains(&COPPER))
+    {
+        if gate != 0 {
+            set(g, GATE, 0);
+            set(g, DWELL, 0);
+        }
+        return;
+    }
+    if gate == 0 {
+        let slot = g.tick / 900 * 900;
+        let m = env::minutes(slot);
+        let weekend = crate::places::day(slot) % 7 >= 5;
+        let interval = match (weekend, m) {
+            (false, 420..=539 | 960..=1110) => 900,
+            (true, 600..=959) => 1800,
+            _ => 7200,
+        };
+        if g.tick - slot > 300 || !slot.is_multiple_of(interval) {
+            return;
+        }
+        // As with port dispatch, never replace a visible or claimed car.
+        // Check the entire ramp plus the stall on its actual level, not
+        // the projected footprint of parked cars two storeys away.
+        if g.players.iter().any(|p| p.pos.dist(c.pos) < 115.) {
+            return;
+        }
+        for offset in 0..3 {
+            let lane = ((slot / 900 + offset) % 3) as i32;
+            let side = (lane - 1) as f32;
+            let x = -84. + 8. * side;
+            let entry = ground(x, -74.);
+            let blocks = |p: Pos| {
+                (p.x - x).abs() < 2.5
+                    && (-79.0..=-31.).contains(&p.z)
+                    && (p.y - side * ((p.z + 68.) / 6.).clamp(0., 4.)).abs() < 2.
+            };
+            if g.cars
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i != COPPER && blocks(b.pos))
+                || g.players
+                    .iter()
+                    .any(|p| blocks(p.pos) || p.pos.dist(entry) < 115.)
+                || world::solid(Pos { y: 0.62, ..entry })
+            {
+                continue;
+            }
+            let mut car = Car {
+                pos: entry,
+                color: c.color,
+                traffic: true,
+                ..Default::default()
+            };
+            drive::settle(&mut car, COPPER);
+            g.cars[COPPER] = car;
+            set(g, GATE, lane + 1);
+            return;
+        }
+        increment(g, RETRIES);
+        return;
+    }
+    if !(-3..=3).contains(&gate) {
+        set(g, GATE, 0);
+        set(g, DWELL, 0);
+        return;
+    }
+    let side = (gate.abs() - 2) as f32;
+    if (c.pos.x + 84. - side * 8.).abs() > 2. || !(-80.0..-28.).contains(&c.pos.z) {
+        set(g, GATE, 0);
+        set(g, DWELL, 0);
+        return;
+    }
+    if gate > 0 && c.pos.z >= -37. && (c.pos.y - side * 4.).abs() < 0.1 && c.speed.abs() < 0.05 {
+        let n = get(g, DWELL);
+        if n == 0 {
+            increment(g, PARKED);
+        }
+        if n >= 120 {
+            set(g, GATE, -gate);
+            set(g, DWELL, 0);
+        } else {
+            increment(g, DWELL);
+        }
+    } else if gate < 0 && c.pos.z < -72. && c.pos.y.abs() < 0.1 && c.speed.abs() < 0.05 {
+        increment(g, EXITED);
+        set(g, GATE, 0);
+    }
+}
+
+fn copper_input(g: &Game, gate: i32, district: &[Option<(Car, usize)>]) -> Input {
+    let c = &g.cars[COPPER];
+    let dir = if gate > 0 { 1. } else { -1. };
+    let remaining = if gate > 0 {
+        -36. - c.pos.z
+    } else {
+        c.pos.z + 73.
+    };
+    let obstacle = |p: Pos| {
+        let dz = (p.z - c.pos.z) * dir;
+        (p.x - c.pos.x).abs() < 2.4 && (p.y - c.pos.y).abs() < 2. && (0.0..8.).contains(&dz)
+    };
+    let stop = remaining <= 0.75
+        || g.cars
+            .iter()
+            .enumerate()
+            .any(|(id, b)| id != COPPER && obstacle(b.pos))
+        || g.players.iter().any(|p| obstacle(p.pos))
+        || district.iter().flatten().any(|(b, _)| obstacle(b.pos));
+    let target = if stop {
+        0.
+    } else {
+        (remaining * 3.).sqrt().min(4.5) * dir
+    };
+    Input {
+        forward: ((target - c.speed) * 1.4).clamp(-1., 1.),
+        handbrake: stop && c.speed.abs() < 0.25,
+        ..Default::default()
+    }
+}
+
 pub(super) fn step(g: &mut Game) {
+    copper(g);
     commute_cycle(g);
     open_port(g);
     if get(g, RIDER) == 0 {
@@ -684,6 +835,282 @@ pub(super) fn bypass_clear(g: &Game, id: usize) -> bool {
                 .any(|q| q.pos.dist(p) < 1.8 && (q.pos.y - p.y).abs() < 2.)
     })
 }
+// Loaded vehicles need a clear receiving length as well as a gap in
+// crossing traffic. Reserve the major road first. On the open span the
+// two streams have independent reservations, even at identical X/Z.
+fn freight_conflict(a: Pos, b: Pos) -> bool {
+    (a.y - b.y).abs() < 2.2 && (a.x - b.x).abs() < 8. && (a.z - b.z).abs() < 8.
+}
+
+fn quay_yield(g: &Game, id: usize, cmd: &mut Input) {
+    let c = &g.cars[id];
+    let p = c.pos;
+    if !(4490.0..=4870.).contains(&p.x) || !(50.0..=158.).contains(&p.z) {
+        return;
+    }
+    let (s, k) = c.yaw.sin_cos();
+    // The service road crosses both collector pairs. The long east/west
+    // bypass also has slip traffic joining in the two flat end tapers.
+    let north = k.abs() > 0.9 && (p.x - 4680.).abs() < 5.;
+    let slip =
+        s.abs() > 0.75 && k.abs() > 0.05 && (p.x - 4680.).abs() > 130. && (p.z - 100.).abs() > 4.;
+    if !north && !slip {
+        return;
+    }
+    for b in &g.cars {
+        if (b.pos.x - p.x).abs() > 36. || (b.pos.z - p.z).abs() > 36. {
+            continue;
+        }
+        let (bs, bk) = b.yaw.sin_cos();
+        if bs.abs() < 0.9 || (slip && (b.pos.z - 100.).abs() > 4.) {
+            continue;
+        }
+        let d = if north {
+            (b.pos.z - p.z) / k
+        } else {
+            (100. - p.z) / k
+        };
+        if !(5.0..30.).contains(&d) {
+            continue;
+        }
+        let at = Pos::new(p.x + s * d, p.y, p.z + k * d);
+        // Reserve the whole crossing, not just the instant our centre
+        // reaches it. A laden van braking at the yield line still needs
+        // time to clear its rear before the next priority vehicle arrives.
+        let speed = c.speed.max(5.);
+        let t = d / speed;
+        let other = Pos::new(
+            b.pos.x + bs * b.speed * t,
+            b.pos.y,
+            b.pos.z + bk * b.speed * t,
+        );
+        let crossing = if north && (at.y - b.pos.y).abs() < 2.2 {
+            // Project the major vehicle's swept X interval while our
+            // centre traverses the 8 m clearance cell on either side.
+            let vx = bs * b.speed;
+            let start = b.pos.x + vx * (d - 8.).max(0.) / speed;
+            let end = b.pos.x + vx * (d + 8.) / speed;
+            start.min(end) < at.x + 8. && start.max(end) > at.x - 8.
+        } else {
+            false
+        };
+        if crossing || freight_conflict(at, other) {
+            brake(cmd, c, d - 8.);
+        }
+    }
+}
+
+#[test]
+fn loaded_quay_merge_throughput_and_tail_against_at_grade() {
+    // Equal 30 Hz arrivals of loaded 4.96 m vans. Follow the surveyed
+    // centrelines with a common longitudinal model (8 m/s cruise, 2 m/s²
+    // laden acceleration, 5 m/s² braking). Only the control flattens the
+    // overpass. Keep waiting arrivals in the tail until there is space.
+    let roads: BTreeMap<_, _> = world::port_routes().collect();
+    let upper = roads["Quay bypass"];
+    let lower = roads["Quay service"];
+    assert_eq!((upper[90].x, lower[22].z), (4680., 100.));
+    assert!(upper[90].y - lower[22].y > 5.);
+    let run = |flat: bool| {
+        let mut g = Game::default();
+        let mut queues: [Vec<usize>; 2] = Default::default();
+        let mut passed = [0_usize; 2];
+        let mut waiting = [0_usize; 2];
+        let mut tail = 0;
+        let mut offered = 0;
+        for tick in 0..3600 {
+            for lane in 0..2 {
+                let major = lane == 0;
+                let (start, yaw) = if major {
+                    (upper[70], PI / 2.)
+                } else {
+                    (lower[2], 0.)
+                };
+                if tick % 42 == 0 {
+                    offered += 1;
+                    waiting[lane] += 1;
+                }
+                let q = &mut queues[lane];
+                if waiting[lane] > 0 && q.last().is_none_or(|&id| g.cars[id].pos.dist(start) >= 12.)
+                {
+                    let id = g.cars.len();
+                    g.cars.push(Car {
+                        pos: Pos {
+                            y: if flat { 0. } else { start.y },
+                            ..start
+                        },
+                        speed: 8.,
+                        yaw,
+                        ..Default::default()
+                    });
+                    q.push(id);
+                    waiting[lane] -= 1;
+                }
+                let mut front = None;
+                for &id in q.iter() {
+                    let mut cmd = Input {
+                        forward: 1.,
+                        ..Default::default()
+                    };
+                    if !major {
+                        quay_yield(&g, id, &mut cmd);
+                    }
+                    let c = &mut g.cars[id];
+                    if let Some(p) = front {
+                        brake(&mut cmd, c, c.pos.dist(p) - 8.);
+                    }
+                    let accel = if cmd.handbrake {
+                        -5.
+                    } else if cmd.forward < 0. {
+                        5. * cmd.forward
+                    } else {
+                        2. * cmd.forward
+                    };
+                    c.speed = (c.speed + accel / 30.).clamp(0., 8.);
+                    if major {
+                        c.pos.x += c.speed / 30.;
+                        if !flat {
+                            c.pos.y = world::drive_height(c.pos.x, c.pos.z, c.pos.y);
+                        }
+                    } else {
+                        c.pos.z += c.speed / 30.;
+                    }
+                    front = Some(c.pos);
+                }
+                if let Some(&id) = q.first()
+                    && g.cars[id].pos.dist(start) > 56.
+                {
+                    passed[lane] += 1;
+                    q.remove(0);
+                    g.cars[id].pos = Pos::default();
+                }
+                let slow = q.iter().filter(|&&id| g.cars[id].speed < 4.).count();
+                tail = tail.max((waiting[lane] + slow) * 8);
+            }
+        }
+        let pending = waiting.iter().sum::<usize>() + queues.iter().map(Vec::len).sum::<usize>();
+        assert_eq!(offered, passed.iter().sum::<usize>() + pending);
+        (offered, passed, tail)
+    };
+    let (a, through, tail) = run(false);
+    let (b, control, flat_tail) = run(true);
+    eprintln!(
+        "{a} offered: elevated {through:?}, tail {tail}m; flat {control:?}, tail {flat_tail}m"
+    );
+    assert_eq!(a, b);
+    assert!(through[0] == control[0] && through[1] > control[1] && tail < flat_tail);
+
+    // West yard slip converges on the bypass. A following truck inside
+    // the taper has priority; a distant one must not hold the collector.
+    let slip = roads["West yard slip"];
+    let p = slip[13];
+    let q = slip[12];
+    let yaw = (q.x - p.x).atan2(q.z - p.z);
+    let (s, k) = yaw.sin_cos();
+    let d = (100. - p.z) / k;
+    assert!((5.0..30.).contains(&d));
+    let mut merge = Game::default();
+    merge.cars.resize(5, Car::default());
+    merge.cars[1] = Car {
+        pos: p,
+        yaw,
+        speed: 8.,
+        ..Default::default()
+    };
+    for offset in [0., 24.] {
+        merge.cars[4] = Car {
+            pos: Pos::new(p.x + s * d + d + offset, 0., 100.),
+            yaw: -PI / 2.,
+            speed: 8.,
+            ..Default::default()
+        };
+        let cmd = govern(
+            &merge,
+            1,
+            Input {
+                forward: 1.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cmd.forward < 0., offset == 0.);
+    }
+
+    // Live governor: a truck closing on the lower slip must give way;
+    // the same pair at the bridge must not stop for the other layer.
+    let mut g = Game::default();
+    g.cars.resize(5, Car::default());
+    for (z, y, yield_now) in [(72., 0., true), (100., upper[90].y, false)] {
+        g.cars[1] = Car {
+            pos: Pos::new(4680., 0., z - 12.),
+            speed: 8.,
+            ..Default::default()
+        };
+        g.cars[4] = Car {
+            pos: Pos::new(4668., y, z),
+            yaw: PI / 2.,
+            speed: 8.,
+            ..Default::default()
+        };
+        let cmd = govern(
+            &g,
+            1,
+            Input {
+                forward: 1.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cmd.forward < 0., yield_now);
+        // At centre arrival the next truck is still 12 m short. It
+        // reaches the clearance envelope before our rear clears it.
+        for (behind, overlaps) in [(12., true), (20., false)] {
+            g.cars[4].pos.x = 4668. - behind;
+            let mut input = Input {
+                forward: 1.,
+                ..Default::default()
+            };
+            quay_yield(&g, 1, &mut input);
+            assert_eq!(input.forward < 0., yield_now && overlaps);
+        }
+    }
+}
+
+#[test]
+fn regional_completed_court_turnover_tracks_peak_and_weekend() {
+    // Follow actual dispatch bodies through dwell and release, not the
+    // demand weights. Equal 16-minute windows start on a service boundary.
+    let audit = |day: u64, minute: u64| {
+        let mut g = Game::default();
+        let start = day * DAY + (minute - 350) * 450;
+        let mut regions = BTreeMap::new();
+        let mut destination = None;
+        for tick in start..start + 7200 {
+            g.tick = tick;
+            let before = get(&g, "service/street/court-done");
+            curb::dispatch::step(&mut g);
+            let n = get(&g, "service/street/court");
+            if n == 1 {
+                destination = None;
+            } else if n == 200 {
+                let (car, _) = curb::dispatch::vehicles(&g)[0].clone().unwrap();
+                destination = Some(world::neighborhood(car.pos));
+            }
+            if get(&g, "service/street/court-done") > before {
+                let area = destination.take().expect("completed without parking");
+                *regions.entry(area).or_insert(0) += 1;
+            }
+        }
+        let total = get(&g, "service/street/court-done");
+        assert_eq!(total, regions.values().sum::<i32>());
+        eprintln!("day {day} minute {minute}: {total} completed {regions:?}");
+        total
+    };
+    let morning = audit(0, 478);
+    let evening = audit(0, 1022);
+    let saturday = audit(5, 478);
+    let lunch = audit(5, 718);
+    assert!(morning > saturday && evening > saturday && lunch > saturday && saturday > 0);
+}
+
 #[cfg(test)]
 pub(in crate::city) fn govern(g: &Game, id: usize, cmd: Input) -> Input {
     govern_fleet(g, id, cmd, &curb::dispatch::vehicles(g))
@@ -695,6 +1122,12 @@ pub(in crate::city) fn govern_fleet(
     district: &[Option<(Car, usize)>],
 ) -> Input {
     let c = &g.cars[id];
+    if id == COPPER {
+        let gate = get(g, GATE);
+        if gate != 0 {
+            return copper_input(g, gate, district);
+        }
+    }
     if c.pos.x > 4480.
         && let Some(&(_, route, _)) = PORT.iter().find(|&&(slot, _, _)| slot == id)
     {
@@ -704,6 +1137,9 @@ pub(in crate::city) fn govern_fleet(
         }
     } else if c.traffic {
         lanes::guide(g, id, &mut cmd, district);
+    }
+    if c.pos.x > 4480. {
+        quay_yield(g, id, &mut cmd);
     }
     // Don't enter the box behind a stopped tail that leaves no room to exit.
     let mut gap = f32::INFINITY;

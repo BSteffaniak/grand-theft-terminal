@@ -336,3 +336,273 @@ fn districts_have_real_frontage_and_a_range_of_scales() {
     }
     assert!(counts["Exchange"].2 > 0 && counts["Exchange"].3 > 15);
 }
+
+// K02: keep the proposed layer. walk() alone can silently settle a stale
+// origin onto a different floor, and Pos::dist deliberately ignores Y.
+fn cart_edge(a: Pos, b: Pos) -> Result<f32, &'static str> {
+    let run = a.dist(b);
+    if !(0.001..=0.72).contains(&run) {
+        return Err("disconnect");
+    }
+    let rise = (a.y - b.y).abs();
+    if rise > run / 12. + 0.0001 {
+        return Err("grade");
+    }
+    for (p, q) in [(a, b), (b, a)] {
+        if !contact(p, 0).is_some_and(|y| (y - p.y).abs() < 0.002) {
+            return Err("layer");
+        }
+        let end = walk(p, q.x - p.x, q.z - p.z, 0);
+        if end.dist(q) > 0.002 || (end.y - q.y).abs() > 0.002 {
+            return Err("clearance");
+        }
+    }
+    Ok(rise / run)
+}
+
+#[test]
+fn k02_rejects_deleted_link_steep_edge_and_shifted_layer() {
+    let at = |z| Pos::new(8., height(8., z), z);
+    let (a, b, c) = (at(29.), at(29.5), at(30.));
+    assert!(cart_edge(a, b).is_ok() && cart_edge(b, c).is_ok());
+    assert_eq!(cart_edge(a, c), Err("disconnect"));
+    let shelf = |x, z| Pos::new(x, height(x, z), z);
+    assert!(cart_edge(shelf(4664., 259.), shelf(4664., 258.5)).is_ok());
+    assert_eq!(
+        cart_edge(shelf(4650., 259.), shelf(4650., 258.5)),
+        Err("grade")
+    );
+    let up = |p: Pos| Pos {
+        y: p.y + STOREY,
+        ..p
+    };
+    assert_eq!(cart_edge(up(a), up(b)), Err("layer"));
+}
+
+// Measure successive pairs of wheel tracks. Contact already expands obstacles
+// by R; report only the contiguous width proved, capped at the 1.8 m target.
+#[derive(Default)]
+struct CartSurvey {
+    count: usize,
+    joined: usize,
+    min_width: Option<f32>,
+    max_grade: f32,
+    max_observed: f32,
+    examples: Vec<(Pos, &'static str)>,
+    turns: usize,
+    failures: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl CartSurvey {
+    fn sweep(&mut self, path: &[Pos], offset: f32, platform: bool) -> Result<(), &'static str> {
+        use urban::Use::*;
+        let mut last = None;
+        for pair in path.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let run = a.dist(b);
+            if !(0.001..=0.72).contains(&run) {
+                return Err("disconnect");
+            }
+            let (nx, nz) = ((b.z - a.z) / run, (a.x - b.x) / run);
+            let wheel = |p: Pos| {
+                if offset == 0. {
+                    return p;
+                }
+                let (x, z) = (p.x + nx * offset, p.z + nz * offset);
+                Pos::new(x, height(x, z), z)
+            };
+            let (p, q) = (wheel(a), wheel(b));
+            if let Some(prev) = last
+                && p.dist(prev) > 0.002
+            {
+                // Sweep the wheel between headings, not just the two straights.
+                let n = (prev.dist(p) / 0.2).ceil() as usize;
+                let mut from = prev;
+                for i in 1..=n {
+                    let t = i as f32 / n as f32;
+                    let x = prev.x + (p.x - prev.x) * t;
+                    let z = prev.z + (p.z - prev.z) * t;
+                    let to = Pos::new(x, height(x, z), z);
+                    let grade = cart_edge(from, to).map_err(|_| "turn")?;
+                    self.max_grade = self.max_grade.max(grade);
+                    from = to;
+                }
+                self.turns += 1;
+            }
+            last = Some(q);
+            for point in [p, q] {
+                // Platform aprons are outside the street ledger. The onward
+                // section must be public even when ordinary feet can cross.
+                if !(platform && point.dist(path[0]) <= 8.5
+                    || matches!(
+                        urban::ground(point.x, point.z).usage,
+                        Sidewalk | Shoulder | Drop | Crossing | Passage | Approach | Forecourt
+                    ))
+                {
+                    return Err("land");
+                }
+            }
+            self.max_observed = self.max_observed.max((q.y - p.y).abs() / p.dist(q));
+            let grade = cart_edge(p, q)?;
+            self.max_grade = self.max_grade.max(grade);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, path: &[Pos], platform: bool) {
+        self.count += 1;
+        let mut width = 0.;
+        for offset in [0., 0.29, 0.9 - R] {
+            let result = self.sweep(path, offset, platform).and_then(|()| {
+                if offset == 0. {
+                    Ok(())
+                } else {
+                    self.sweep(path, -offset, platform)
+                }
+            });
+            if let Err(reason) = result {
+                if self.examples.len() < 5 {
+                    self.examples.push((path[0], reason));
+                }
+                *self.failures.entry(reason).or_default() += 1;
+                break;
+            }
+            width = 2. * (offset + R);
+        }
+        if width > 0. {
+            self.min_width = Some(self.min_width.map_or(width, |old| old.min(width)));
+        }
+        self.joined += usize::from(width >= 1.799);
+    }
+
+    fn report(&self, label: &str, expected: usize) {
+        eprintln!(
+            "K02 {label}: full-width={}/{} min traversable tested width={:.2}m max accepted grade={:.3}% max sampled straight grade={:.3}% wheel turns={} first failures={:?} origins={:?}",
+            self.joined,
+            self.count,
+            self.min_width.unwrap_or_default(),
+            100. * self.max_grade,
+            100. * self.max_observed,
+            self.turns,
+            self.failures,
+            self.examples
+        );
+        assert_eq!(self.count, expected);
+        assert_eq!(
+            self.joined + self.failures.values().sum::<usize>(),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "regional fixed onward walks; run serially with --nocapture"]
+fn k02_regional_verge_continuations() {
+    let mut survey = CartSurvey::default();
+    for (id, door) in urban::door_inventory() {
+        let path = urban::street_exit(door).unwrap_or_else(|| panic!("door {id:08x}"));
+        // Keep the arrival, the turn and the existing 3 m verge run. Extend
+        // that exact heading another 12 m, without searching for a door pair.
+        let b = *path.last().unwrap();
+        // ceil(length / grid) can add a sample on oblique runs.
+        let start = path
+            .iter()
+            .rposition(|p| (p.dist(b) - 3.).abs() < 0.002)
+            .unwrap_or_else(|| panic!("missing verge run at {id:08x}"));
+        let a = path[start];
+        let mut route = path[start.saturating_sub(1)..].to_vec();
+        for i in 1..=48 {
+            let x = b.x + (b.x - a.x) * i as f32 / 12.;
+            let z = b.z + (b.z - a.z) * i as f32 / 12.;
+            route.push(Pos::new(x, height(x, z), z));
+        }
+        survey.record(&route, false);
+    }
+    survey.report("door tangents", 1601);
+    assert!(survey.joined > 0);
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn k02_rail_platforms_to_frontage() {
+    let mut survey = CartSurvey::default();
+    for (station, _) in crate::transit::stations() {
+        let north = station.z != 0. && station.z != -960.;
+        for side in [-1., 1.] {
+            for direction in [-1., 1.] {
+                let point = |along: f32, across: f32| {
+                    let (u, v) = (direction * along, side * across);
+                    let (x, z) = if north {
+                        (station.x - v, station.z + u)
+                    } else {
+                        (station.x + u, station.z + v)
+                    };
+                    Pos::new(x, height(x, z), z)
+                };
+                let mut route: Vec<_> = (0..=38).map(|i| point(i as f32 * 0.2, 6.)).collect();
+                route.extend((1..=60).map(|i| point(7.6, 6. + i as f32 * 0.25)));
+                survey.record(&route, true);
+            }
+        }
+    }
+    survey.report("rail side/direction", 36 * 4);
+    assert!(survey.joined > 0);
+}
+
+#[test]
+fn k02_water_boundary_quarter_metre_clearance() {
+    // Independent survey of the four dredged reaches (4 m shelf inset).
+    // Probe 12.5 cm either side, including returns and pier corners. At
+    // bridges we want the lower contact, not a snap to the upper road.
+    let open = |x: f32, z: f32| {
+        let half = if x > 4804. {
+            46.
+        } else if x > 4708. {
+            36.
+        } else if x > 4628. {
+            16.
+        } else {
+            8.
+        };
+        x > 4484.
+            && (z - 240.).abs() < half
+            && !(((x - 4736.).abs() <= 2. || (x - 4780.).abs() <= 2.) && z >= 262.
+                || (x - 4940.).abs() <= 4. && z >= 264.)
+    };
+    let mut edges = 0;
+    let mut failures = Vec::new();
+    for i in 0..2064 {
+        let x = 4484.125 + i as f32 * 0.25;
+        for j in 0..368 {
+            let z = 194.125 + j as f32 * 0.25;
+            if !open(x, z) {
+                continue;
+            }
+            for (dx, dz) in [(0.25, 0.), (-0.25, 0.), (0., 0.25), (0., -0.25)] {
+                let (u, v) = (x + dx, z + dz);
+                if u > 5000. || open(u, v) {
+                    continue;
+                }
+                edges += 1;
+                let wet = Pos::new(x, height(x, z), z);
+                // The final half-step can land exactly on a closed pier edge.
+                let mut bank = Pos::new(u, height(u, v), v);
+                if let Some(y) = contact(bank, 0) {
+                    bank.y = y;
+                    let end = walk(bank, -dx, -dz, 0);
+                    if contact(wet, 0).is_none() && !open(end.x, end.z) && end.dist(bank) <= 0.126 {
+                        continue;
+                    }
+                }
+                failures.push((bank, wet));
+            }
+        }
+    }
+    eprintln!(
+        "K02 water failures={}/{edges} first={:?}",
+        failures.len(),
+        failures.first()
+    );
+    assert_eq!(edges, 1224 * 4);
+    assert!(failures.is_empty());
+}

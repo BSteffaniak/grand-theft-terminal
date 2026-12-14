@@ -433,3 +433,60 @@ impl Pose {
         Pos::new(self.p.x + v.x, self.p.y + v.y, self.p.z + v.z)
     }
 }
+
+#[test]
+#[ignore = "one complete circuit per line, every movement tick"]
+fn swept_coach_envelopes_and_obstacle_controls() {
+    // Inverse of Pose::local. Include the overhangs beyond both axles.
+    let intersects = |b: &Pose, p: Pos| {
+        let v = Pos::new(p.x - b.p.x, p.y - b.p.y, p.z - b.p.z).unrotated(b.yaw, b.pitch, b.roll);
+        v.x.abs() <= 1.25 && v.z.abs() <= 5.9 && (0.2..=3.06).contains(&v.y)
+    };
+    let mut entries = 0;
+    let mut affected = Vec::new();
+    for r in ROUTES.iter() {
+        let mut samples = 0;
+        let mut hits = 0;
+        let mut turns = 0;
+        for k in 0..r.stops.len() {
+            let (_, c) = r.doors(k, r.boards[k][0]).unwrap();
+            let parked = r.pose(c, c.start);
+            let mid = r.pose(c, c.close + (c.end - c.close) / 2);
+            let obstruction = mid.local(1., 1., 5.6);
+            assert!(!intersects(&parked, obstruction));
+            let mut rejected = false;
+            for tick in c.close..c.end {
+                let b = r.pose(c, tick);
+                assert!(b.pitch.is_finite() && b.roll.is_finite());
+                assert!(b.wheels.iter().all(|y| y.is_finite()));
+                rejected |= intersects(&b, obstruction);
+                assert!(!intersects(&b, b.local(0., 6., 0.)));
+                // Compare the rotating body, not just the tyre centreline,
+                // against fixed world obstacles. Retain failed samples.
+                let mut collision = false;
+                for x in [-1.25, 0., 1.25] {
+                    for z in [-5.9, -3.4, 0., 3.4, 5.9] {
+                        collision |= world::solid(b.local(x, 0.8, z));
+                    }
+                }
+                if collision {
+                    if hits == 0 {
+                        eprintln!("F03 {} first contact bay={k} t={tick} {:?}", r.name, b.p);
+                    }
+                    hits += 1;
+                }
+                samples += 1;
+            }
+            assert!(rejected, "{} {k} missed planted obstacle", r.name);
+            turns += usize::from(r.turning(k));
+            entries += 1;
+        }
+        eprintln!("F03 {} turns={turns} solid ticks={hits}/{samples}", r.name);
+        assert!(samples > 0);
+        if hits > 0 {
+            affected.push((r.name, hits));
+        }
+    }
+    assert_eq!(entries, 46);
+    assert!(affected.is_empty(), "coach body contacts: {affected:?}");
+}

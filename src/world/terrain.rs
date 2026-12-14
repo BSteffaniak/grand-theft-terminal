@@ -15,9 +15,9 @@ pub(super) fn deck(x: f32) -> f32 {
     layers::LEGACY.top(x)
 }
 
-pub(super) fn emit(eye: Pos, out: &mut Vec<crate::model::Block>) {
+pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<crate::model::Block>) {
     garage::emit(eye, out);
-    port::emit(eye, out);
+    port::emit(eye, tick, out);
     structures::emit(eye, out);
     hillside::emit(eye, out);
 }

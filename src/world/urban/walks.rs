@@ -362,3 +362,130 @@ pub(super) fn connection(plot: &Plot) -> Option<Vec<Pos>> {
     path.extend(detour);
     Some(path)
 }
+
+#[cfg(test)]
+mod destinations {
+    use super::*;
+
+    // Replay the proposed chain, not just the two endpoints. A dropped
+    // sample must not become a long walk command across an obstruction.
+    fn legal(path: &[Pos]) -> bool {
+        let Some(&start) = path.first() else {
+            return false;
+        };
+        let mut p = start;
+        supported(p)
+            && path[1..].iter().all(|&q| {
+                let run = p.dist(q);
+                if run > 0.72 || (q.y - p.y).abs() > run / 12. + 0.001 || !supported(q) {
+                    return false;
+                }
+                p = walk(p, q.x - p.x, q.z - p.z, 0);
+                p.dist(q) <= EPS && (p.y - q.y).abs() <= EPS
+            })
+    }
+
+    #[test]
+    fn ridge_destinations_reject_shortcuts_and_stair_landings() {
+        let home = surface_point(24., 18.);
+        let other = surface_point(184., 18.);
+        let mut trip = accessible_walk(home, other).expect("second Ridge entrance");
+        assert_eq!((trip[0], *trip.last().unwrap()), (home, other));
+        assert!(legal(&trip));
+        trip.reverse();
+        assert!(legal(&trip));
+        let mut crossing = accessible_walk(surface_point(7.7, 71.), surface_point(-7.7, 71.))
+            .expect("Meridian drop");
+        assert!(legal(&crossing));
+        let middle = crossing.len() / 2;
+        crossing.drain(middle - 2..middle + 2);
+        assert!(!legal(&crossing));
+        // An actual supported point on the apartment stair is not a public
+        // destination. At the same XZ, neither is the ground below it.
+        let stair = walk(surface_point(14., 22.), 0., 0.5, 0);
+        assert!(stair.y > 0.1 && contact(stair, 0).is_some());
+        for bad in [
+            stair,
+            surface_point(14., 22.5),
+            surface_point(24., 27.),
+            surface_point(-360., 0.),
+            Pos {
+                y: home.y + 5.,
+                ..home
+            },
+        ] {
+            assert!(accessible_walk(home, bad).is_none(), "{bad:?}");
+            assert!(accessible_walk(bad, home).is_none(), "{bad:?}");
+        }
+        // Two legal sidewalks don't license a mid-block street crossing.
+        let (a, b) = (surface_point(-7.7, 40.), surface_point(7.7, 40.));
+        assert!(supported(a) && supported(b));
+        assert!(line(a, b).is_none());
+    }
+
+    #[test]
+    #[ignore = "regional door pairs; run serially with --nocapture"]
+    fn regional_legal_destinations() {
+        let exits: Vec<_> = LAND
+            .plots
+            .iter()
+            .map(|plot| {
+                let path = connection(plot).unwrap_or_else(|| panic!("{:08x}", plot.house.seed));
+                (plot.house.seed, *path.last().unwrap(), path)
+            })
+            .collect();
+        assert_eq!(exits.len(), 1601);
+        let mut linked = vec![false; exits.len()];
+        let mut candidates = 0;
+        let mut pairs = 0;
+        let mut rejected = 0;
+        let mut metres = 0.;
+        for (i, (id, a, out)) in exits.iter().enumerate() {
+            if linked[i] {
+                continue;
+            }
+            // Bound the local search. A short chord is only a proposal:
+            // line checks both wheels, public use and support at every step.
+            let mut nearby: Vec<_> = exits
+                .iter()
+                .enumerate()
+                .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 100.)
+                .collect();
+            nearby.sort_by(|(_, x), (_, y)| a.dist(x.1).total_cmp(&a.dist(y.1)));
+            candidates += usize::from(!nearby.is_empty());
+            for (j, (other, b, back)) in nearby {
+                let Some(join) = line(*a, *b) else {
+                    rejected += 1;
+                    continue;
+                };
+                let mut path = out.clone();
+                path.extend(join.into_iter().skip(1));
+                path.extend(back.iter().rev().skip(1).copied());
+                assert_eq!(path[0], out[0]);
+                assert_eq!(path.last(), back.first());
+                assert!(legal(&path), "{id:08x} to {other:08x}");
+                path.reverse();
+                assert!(legal(&path), "{other:08x} to {id:08x}");
+                metres += path.windows(2).map(|w| w[0].dist(w[1])).sum::<f32>();
+                linked[i] = true;
+                linked[j] = true;
+                pairs += 1;
+                break;
+            }
+        }
+        let reached = linked.iter().filter(|&&ok| ok).count();
+        let unresolved: Vec<_> = exits
+            .iter()
+            .zip(linked)
+            .filter_map(|((id, _, _), ok)| (!ok).then_some(*id))
+            .collect();
+        eprintln!(
+            "B08 distinct doors linked={reached}/{} pairs={pairs}/{candidates} local searches, \
+             rejected chords={rejected}, one-way={metres:.1}m unresolved={} first={:08x?}",
+            exits.len(),
+            unresolved.len(),
+            &unresolved[..unresolved.len().min(12)]
+        );
+        assert!(pairs > 0 && reached + unresolved.len() == exits.len());
+    }
+}

@@ -781,6 +781,31 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
             let old = car.clone();
             let w = supports(&car, s, |p| patch(p, g.tick));
             integrate(&mut car, s, input, w, dt);
+            // Distant traffic skips the expensive perimeter solver. Don't let
+            // its centre cut through a pier or a building on a bend. Slide
+            // along the clear axis, keeping suspension on its prior layer.
+            if !near && !parked {
+                let occupied = |p: Pos| world::solid(Pos::new(p.x, p.y + 0.6, p.z));
+                if occupied(car.pos) && !occupied(old.pos) {
+                    let along_x = Pos {
+                        x: car.pos.x,
+                        ..old.pos
+                    };
+                    let along_z = Pos {
+                        z: car.pos.z,
+                        ..old.pos
+                    };
+                    car.pos = if !occupied(along_x) {
+                        along_x
+                    } else if !occupied(along_z) {
+                        along_z
+                    } else {
+                        car.speed = 0.;
+                        car.lateral = 0.;
+                        old.pos
+                    };
+                }
+            }
             if near || parked || car.pos.x.abs() > 4956. || car.pos.z.abs() > 3916. {
                 wall(&mut car, &old, s, trains);
             }

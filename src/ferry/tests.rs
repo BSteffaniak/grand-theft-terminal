@@ -78,29 +78,61 @@ fn late_ferry_rider_misses_bus_without_disrupting_next_departure() {
 
 #[test]
 fn excursion_and_return() {
-    let mut g = game(Steps, 1);
-    for (leg, to) in [Works, Mouth, Steps].into_iter().enumerate() {
-        assert!(prompt(&g, 0).unwrap().contains(to.name()));
-        assert!(ride(&mut g, 0, e()));
-        let end = (leg as u64 + 1) * LEG;
-        while g.tick < end - 1 {
-            g.tick += 1;
-            let before = g.players[0].pos;
-            let input = if g.tick % LEG == DWELL {
-                e()
-            } else {
-                Input::default()
-            };
-            assert!(ride(&mut g, 0, input));
-            assert!(ticket(&g, 0).is_some());
-            assert!(before.dist(g.players[0].pos) < 0.4);
+    for slot in [0, 66, 202] {
+        let mut g = game(Steps, 1);
+        g.tick = slot * LEG;
+        for to in [Works, Mouth, Steps] {
+            sail(&mut g, to);
         }
-        g.tick = end;
-        assert!(ride(&mut g, 0, e()));
-        assert_eq!(g.players[0].pos, to.gate());
-        assert!(ticket(&g, 0).is_none());
+        assert_eq!(g.players[0].pos, landing());
     }
-    assert_eq!(g.players[0].pos, landing());
+}
+
+#[test]
+fn incoming_launch_diverts_at_both_tides() {
+    for slot in [70, 198] {
+        let mut g = game(Mouth, 1);
+        g.tick = slot * LEG;
+        assert!(prompt(&g, 0).unwrap().contains(Relief.name()));
+        sail(&mut g, Relief);
+        let mut closed = game(Steps, 1);
+        closed.tick = g.tick;
+        assert!(!ride(&mut closed, 0, e()));
+        assert_eq!(ticket(&closed, 0), None);
+        sail(&mut g, Works);
+    }
+}
+
+fn sail(g: &mut Game, to: Stop) {
+    let start = g.tick;
+    assert!(prompt(g, 0).unwrap().contains(to.name()));
+    assert!(ride(g, 0, e()));
+    let seat = ticket(g, 0).unwrap();
+    for elapsed in 1..LEG {
+        g.tick += 1;
+        let before = g.players[0].pos;
+        let input = if elapsed == DWELL {
+            e()
+        } else {
+            Input::default()
+        };
+        assert!(ride(g, 0, input));
+        assert_eq!(ticket(g, 0), Some(seat));
+        let p = g.players[0].pos;
+        assert!(before.dist(p) < 0.4 && (p.y - deck(g.tick)).abs() < 0.001);
+        if start >= 66 * LEG {
+            assert!(if start < TIDE / 2 {
+                p.y > 0.14
+            } else {
+                p.y < 0.02
+            });
+        }
+    }
+    g.tick += 1;
+    assert!(ride(g, 0, e()));
+    assert_eq!(g.players[0].pos, to.gate());
+    assert_eq!(ticket(g, 0), None);
+    eprintln!("{start} → {}: {to:?}, deck {:.3}m", g.tick, deck(g.tick));
 }
 
 #[test]

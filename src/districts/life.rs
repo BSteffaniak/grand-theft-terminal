@@ -524,3 +524,182 @@ fn path(points: &[(f32, f32)], mut meters: f32, back: bool) -> (f32, f32, f32, b
     let &(x, d) = points.last().unwrap();
     (x, d, 0., false)
 }
+
+#[cfg(test)]
+mod resident_ledger {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn at(day: u64, minute: u64) -> u64 {
+        (day * 1440 + minute - 350) * MINUTE
+    }
+
+    fn roster(program: &Program) -> BTreeSet<u32> {
+        let mut ids = BTreeSet::new();
+        let mut seats = BTreeSet::new();
+        program.visitors(|v| {
+            assert!(ids.insert(v.id));
+            if v.seated {
+                assert!(seats.insert((v.p.x.to_bits(), v.p.z.to_bits())));
+            }
+        });
+        assert_eq!(ids.len(), program.count());
+        assert!(seats.len() <= program.window.capacity as usize);
+        if let Some(v) = program.indoor() {
+            assert!(ids.insert(v.id));
+        }
+        ids
+    }
+
+    #[test]
+    fn weekday_weekend_release_receipts_and_teardown() {
+        let site = |kind| *SITES.iter().find(|s| s.kind == kind).unwrap();
+        for day in [0, 5] {
+            let mut g = Game {
+                tick: at(day, 365),
+                ..Default::default()
+            };
+            dispatch(&mut g);
+            let receipt = g.changes.clone();
+            dispatch(&mut g);
+            assert_eq!(g.changes, receipt);
+            for (m, expected) in [(472, Class), (732, Lunch), (902, Pickup), (1034, Shift)] {
+                g.tick = at(day, m);
+                let mut ids = BTreeSet::new();
+                let mut doors = 0;
+                for &s in SITES.iter() {
+                    let p = Program::new(&g, s);
+                    let group = roster(&p);
+                    for id in group {
+                        assert!(ids.insert(id), "duplicate {id} at {}", s.name);
+                    }
+                    p.visitors(|v| doors += usize::from(v.p.dist(s.door) < 1.));
+                }
+                let kind = if matches!(m, 472 | 902) {
+                    School
+                } else {
+                    Exchange
+                };
+                let pulse = Program::new(&g, site(kind));
+                assert_eq!(pulse.activity() == expected, day == 0);
+                assert_eq!(
+                    Program::new(&g, site(Lantern)).stock,
+                    18 - ((m - 365) / 60) as i32
+                );
+                assert_eq!(g.changes, receipt);
+                eprintln!(
+                    "day={day} minute={m} distinct={} at doors={doors}",
+                    ids.len()
+                );
+            }
+            for (m, state) in [(1358, Dinner), (1362, Sweep), (1375, Closed)] {
+                g.tick = at(day, m);
+                let p = Program::new(&g, site(Lantern));
+                assert_eq!(p.activity(), state);
+                assert_eq!(roster(&p).is_empty(), state == Closed);
+            }
+            if day == 5 {
+                for (m, state) in [(950, Fair), (962, Sweep), (990, Closed)] {
+                    g.tick = at(day, m);
+                    dispatch(&mut g);
+                    let p = Program::new(&g, site(Guild));
+                    assert_eq!(p.activity(), state);
+                    assert_eq!(p.collected, state == Closed);
+                    assert_eq!(roster(&p).is_empty(), state == Closed);
+                    if p.collected {
+                        assert!(p.cue().contains("lane open"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_shelter_keeps_the_same_party_and_seats() {
+        let site = *SITES.iter().find(|s| s.kind == Lantern).unwrap();
+        let mut g = Game {
+            tick: at(0, 365),
+            ..Default::default()
+        };
+        dispatch(&mut g);
+        // Hold the same batch, slots and dwell time. Change only the local
+        // weather clock to compare both extremes of the shelter transition.
+        g.tick = at(0, 1024);
+        let mut p = Program::new(&g, site);
+        let mut snapshots = [None, None];
+        for dt in (0..=24_300).step_by(90) {
+            p.tick = g.tick + dt;
+            let mut group = Vec::new();
+            p.visitors(|v| group.push(v));
+            if group.len() == 10
+                && group
+                    .iter()
+                    .all(|v| !v.moving && v.sheltered == p.raining())
+            {
+                snapshots[usize::from(p.raining())] = Some(group);
+            }
+            if snapshots.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        let [dry, wet] = snapshots.map(Option::unwrap);
+        assert_eq!(dry.iter().filter(|v| v.seated).count(), 10);
+        assert_eq!(wet.iter().filter(|v| v.sheltered).count(), 10);
+        for (i, v) in wet.iter().enumerate() {
+            assert_eq!(dry[i].id, v.id);
+            assert!(v.p.dist(dry[i].p) > 2.);
+            assert!(wet[..i].iter().all(|other| v.p.dist(other.p) > 0.9));
+        }
+        assert_eq!(roster(&p).len(), 10);
+    }
+
+    #[test]
+    fn party_enters_and_leaves_each_reserved_place_once() {
+        let site = *SITES.iter().find(|s| s.kind == Lantern).unwrap();
+        let mut g = Game {
+            tick: at(0, 365),
+            ..Default::default()
+        };
+        dispatch(&mut g);
+        let start = at(0, 1020);
+        let mut entered = BTreeSet::new();
+        let mut left = BTreeSet::new();
+        let mut previous = BTreeSet::new();
+        let mut crossings = std::collections::BTreeMap::<u32, (bool, usize)>::new();
+        let mut capacity = 0;
+        // The last slot leaves on the first tick of the next batch.
+        for dt in 0..=12 * MINUTE {
+            g.tick = start + dt;
+            let p = Program::new(&g, site);
+            let active = if dt == 12 * MINUTE {
+                let next = roster(&p);
+                assert!(next.is_disjoint(&entered));
+                BTreeSet::new()
+            } else {
+                p.visitors(|v| {
+                    let (s, c) = site.yaw.sin_cos();
+                    let outside = (v.p.x - site.door.x) * s + (v.p.z - site.door.z) * c < 0.;
+                    let state = crossings.entry(v.id).or_insert((false, 0));
+                    if outside != state.0 {
+                        assert!(v.p.dist(site.door) < 0.06);
+                        state.0 = outside;
+                        state.1 += 1;
+                    }
+                });
+                roster(&p)
+            };
+            for &id in active.difference(&previous) {
+                assert!(entered.insert(id));
+            }
+            for &id in previous.difference(&active) {
+                assert!(left.insert(id));
+            }
+            capacity = capacity.max(active.len());
+            previous = active;
+        }
+        assert_eq!((capacity, entered.len()), (10, 10));
+        assert_eq!(entered, left);
+        assert_eq!(crossings.len(), 10);
+        assert!(crossings.values().all(|&v| v == (false, 2)));
+    }
+}

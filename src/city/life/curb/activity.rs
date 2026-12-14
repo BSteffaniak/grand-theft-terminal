@@ -2,6 +2,193 @@
 //! All fittings stay on the existing bench, never in the bay or walking line.
 use super::*;
 
+// A single local cab on the straight, surveyed Lookout lane. Persist metre
+// addresses rather than indices into a changing curb or dispatch inventory.
+const OWNER: &str = "service/lookout/rider";
+const FROM: &str = "service/lookout/from";
+const TO: &str = "service/lookout/to";
+const PROGRESS: &str = "service/lookout/step";
+const STOPS: [i32; 7] = [4600, 4640, 4680, 4720, 4760, 4800, 4840];
+
+fn rank(p: Pos) -> Option<i32> {
+    STOPS.into_iter().find(|&x| near(p, (x as f32, 443.)))
+}
+
+fn selection(i: usize, x: i32) -> String {
+    format!("service/lookout/select/{i}/{x}")
+}
+
+fn choice(g: &Game, i: usize, x: i32, delta: i32) -> i32 {
+    let available: Vec<_> = STOPS.into_iter().filter(|&n| n != x).collect();
+    let selected = get(g, &selection(i, x));
+    let index = available
+        .iter()
+        .position(|&n| n == selected)
+        .unwrap_or_else(|| {
+            let dir = if g.players[i].yaw.sin() < 0. { -1 } else { 1 };
+            available
+                .iter()
+                .position(|&n| n == x + dir * 40)
+                .unwrap_or(0)
+        });
+    available[(index as i32 + delta).rem_euclid(available.len() as i32) as usize]
+}
+
+pub(super) fn aboard(g: &Game, i: usize) -> bool {
+    get(g, OWNER) == i as i32 + 1
+}
+
+pub(super) fn cab_prompt(g: &Game, i: usize) -> Option<String> {
+    if aboard(g, i) {
+        return Some(format!("Lookout {} · E cancel", get(g, TO)));
+    }
+    if g.players[i].pos.x < 4480. || get(g, &mode(i)) != 0 {
+        return None;
+    }
+    let x = rank(g.players[i].pos)?;
+    Some(format!(
+        "Lookout {} · A/D+E address · E hail ${FARE}",
+        choice(g, i, x, 0)
+    ))
+}
+
+fn bay(x: i32) -> Pos {
+    ground(x as f32, 440.7)
+}
+
+fn blocked(g: &Game, i: usize, p: Pos) -> bool {
+    occupied(g, p, 3.5) || service_obstacle(g, p) || crowded(g, i, p)
+}
+
+fn body(from: i32, to: i32, step: i32) -> Car {
+    let direction = (to - from).signum() as f32;
+    let length = (to - from).abs() as f32;
+    let d = (step as f32 * 0.2).min(length);
+    let merge = (d.min(length - d) / 10.).min(1.);
+    let z = 440.7 - merge * (4.7 + direction * 2.2);
+    Car {
+        pos: ground(from as f32 + d * direction, z),
+        yaw: direction * PI / 2.,
+        color: 0xffbc39,
+        ..Default::default()
+    }
+}
+
+fn clear(g: &mut Game) {
+    for key in [OWNER, FROM, TO, PROGRESS] {
+        set(g, key, 0);
+    }
+}
+
+pub(super) fn cab_input(g: &mut Game, i: usize, input: Input) -> bool {
+    let owner = get(g, OWNER);
+    let e = input.action == 'e';
+    if owner == i as i32 + 1 {
+        let (from, to) = (get(g, FROM), get(g, TO));
+        let step = get(g, PROGRESS);
+        let cancel = e || g.players[i].cash < FARE || blocked(g, i, bay(to));
+        if cancel {
+            clear(g);
+            g.players[i].pos = ground(from as f32, 443.);
+            g.players[i].say(g.tick, "Lookout cancelled · no fare");
+            return true;
+        }
+        let car = body(from, to, step + 1);
+        if blocked(g, i, car.pos) {
+            return true;
+        }
+        if step + 1 >= (to - from).abs() * 5 {
+            let landing = ground(to as f32, 443.);
+            if crowded(g, i, landing) {
+                return true;
+            }
+            clear(g);
+            g.players[i].pos = landing;
+            g.players[i].cash -= FARE;
+            g.players[i].say(g.tick, "Lookout arrival · $6");
+        } else {
+            set(g, PROGRESS, step + 1);
+            g.players[i].pos = car.pos;
+            g.players[i].pos.y += 0.55;
+        }
+        return true;
+    }
+    if !e || get(g, &mode(i)) != 0 {
+        return false;
+    }
+    let Some(from) = rank(g.players[i].pos) else {
+        return false;
+    };
+    if input.strafe.abs() > 0.5 {
+        let to = choice(g, i, from, input.strafe.signum() as i32);
+        set(g, &selection(i, from), to);
+        return true;
+    }
+    let to = choice(g, i, from, 0);
+    if owner != 0 || g.players[i].cash < FARE || blocked(g, i, bay(from)) || blocked(g, i, bay(to))
+    {
+        g.players[i].say(g.tick, "Lookout busy or need $6");
+        return true;
+    }
+    set(g, OWNER, i as i32 + 1);
+    set(g, FROM, from);
+    set(g, TO, to);
+    set(g, PROGRESS, 0);
+    g.players[i].drift = [0.; 2];
+    true
+}
+
+pub(super) fn travel_draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
+    if eye.x < 4480. {
+        return;
+    }
+    if get(g, OWNER) != 0 {
+        let car = body(get(g, FROM), get(g, TO), get(g, PROGRESS));
+        if eye.dist(car.pos) < 100. {
+            drive::vehicle(out, &car, 0, eye.dist(car.pos) < 55.);
+        }
+    }
+    for x in STOPS {
+        let p = ground(x as f32, 443.);
+        if eye.dist(p) < 90. {
+            out.push(Block::new(
+                Pos::new(p.x, p.y + 1., p.z),
+                0.1,
+                2.,
+                0.1,
+                0x344851,
+            ));
+            out.push(Block::new(
+                Pos::new(p.x, p.y + 2., p.z),
+                1.,
+                0.4,
+                0.2,
+                0xffbc39,
+            ));
+        }
+    }
+    for (j, (x, z)) in HARBOR.into_iter().enumerate() {
+        if eye.dist(ground(x, z)) > 80. {
+            continue;
+        }
+        for slot in 0..3 {
+            let p = ground(x + 1., z + (slot - 1) as f32);
+            let color = if slot < bikes(g, RACKS.len() + j) {
+                0x198974
+            } else {
+                0x344851
+            };
+            out.push(Block::new(
+                Pos::new(p.x, p.y + 0.45, p.z),
+                0.35,
+                0.9,
+                0.55,
+                color,
+            ));
+        }
+    }
+}
+
 pub(super) fn at_bench(s: Site, p: Pos) -> bool {
     let (sin, cos) = s.yaw.sin_cos();
     !s.garage() && (p.x - s.kiosk.x) * sin + (p.z - s.kiosk.z) * cos > 0.7

@@ -227,6 +227,64 @@ mod tests {
         }
     }
     #[test]
+    fn copper_full_retries_then_parks_and_exits_on_live_wheels() {
+        for side in [-1., 0., 1.] {
+            let mut g = crate::fresh(1);
+            g.tick = (480 - 350) * 450;
+            // Retain a real unclaimed traffic handle; isolate the three
+            // approach stalls from unrelated through traffic.
+            for (id, c) in g.cars.iter_mut().enumerate() {
+                if id != 137 {
+                    *c = Car {
+                        pos: Pos::new(1000. + id as f32 * 8., 0., 0.),
+                        ..Default::default()
+                    };
+                }
+            }
+            for id in 0..3 {
+                let level = id as f32 - 1.;
+                g.cars[id].pos = Pos::new(X + level * 8., level * RISE, Z + 32.);
+            }
+            // Dispatch outside both view bubbles, then follow the car
+            // from the pedestrian exit once it has taken the reservation.
+            let mut observer = g.players.pop().unwrap();
+            observer.pos = Pos::new(X + 15., 0., Z + 32.);
+            let count = |g: &Game, key: &str| g.changes.get(key).copied().unwrap_or(0);
+            crate::city::tick(&mut g, &[]);
+            assert_eq!(count(&g, "service/copper/retries"), 1);
+            assert_eq!(count(&g, "service/copper/done"), 0);
+            assert_eq!(count(&g, "service/copper/parked"), 0);
+            g.cars[(side + 1.) as usize].pos = Pos::new(400., 0., 0.);
+            let mut stopped = 0;
+            let mut entered = false;
+            for _ in 0..1500 {
+                g.tick += 1;
+                crate::city::tick(&mut g, &[]);
+                if g.players.is_empty() && count(&g, "service/copper/gate") != 0 {
+                    g.players.push(observer.clone());
+                }
+                let c = &g.cars[137];
+                if (c.pos.x - (X + side * 8.)).abs() < 0.5 && c.pos.z > Z {
+                    entered = true;
+                    let h = drive_height(c.pos.x, c.pos.z, c.pos.y);
+                    assert!((h - c.pos.y).abs() < 0.32, "{c:?}");
+                    if c.pos.z > Z + 30. && c.speed.abs() < 0.05 {
+                        assert!((c.pos.y - side * RISE).abs() < 0.08);
+                        stopped += 1;
+                    }
+                }
+                if count(&g, "service/copper/done") > 0 {
+                    assert!(c.pos.z < Z - 2. && c.pos.y.abs() < 0.1);
+                    break;
+                }
+            }
+            assert!(entered && stopped >= 90, "{side}: {:?}", g.cars[137]);
+            assert_eq!(count(&g, "service/copper/parked"), 1);
+            assert_eq!(count(&g, "service/copper/done"), 1);
+        }
+    }
+
+    #[test]
     fn garage_drive_park_and_retrieve() {
         for side in [-1., 0., 1.] {
             let pos = Pos::new(X + side * 8., 0., Z - 9.);

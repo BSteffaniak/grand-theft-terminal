@@ -195,3 +195,148 @@ pub(super) fn brute(x: f32, z: f32) -> f32 {
         .fold(f32::INFINITY, f32::min)
         .sqrt()
 }
+
+#[test]
+fn every_metre_of_deep_edge_blocks_entry_and_recovers_to_a_walkable_exit() {
+    use super::{drive_height, height, port, solid};
+    use crate::world::walk;
+    // Trace all four neighbours of every metre cell, including the headwall,
+    // widening returns and both sides and tips of the three pier cutouts.
+    // The open sea at x=5000 is a map limit, not a walkable bank.
+    let open = |x, z| port::deep(x, z) && port::landing(x, z).is_none();
+    let mut edges = 0;
+    for i in 4480..5000 {
+        for j in 190..290 {
+            let (x, z) = (i as f32 + 0.5, j as f32 + 0.5);
+            if !open(x, z) {
+                continue;
+            }
+            let y = height(x, z);
+            assert_eq!(drive_height(x, z, y), y);
+            assert!(solid(Pos::new(x, y + 0.62, z)), "wet tyre at {x},{z}");
+            for (dx, dz) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+                let (u, v) = (x + dx, z + dz);
+                if u > 5000. || open(u, v) {
+                    continue;
+                }
+                edges += 1;
+                let h = port::landing(u, v).unwrap_or_else(|| height(u, v));
+                let bank = Pos::new(u, h, v);
+                assert_eq!(crate::world::contact(bank, 0), Some(h), "{bank:?}");
+                let stop = walk(bank, -dx, -dz, 0);
+                assert!(
+                    !open(stop.x, stop.z) && stop.dist(bank) < 0.51,
+                    "{bank:?} → {stop:?}"
+                );
+                let wet = Pos::new(x, y, z);
+                let safe = port::rescue(wet).expect("immersed feet");
+                assert_eq!(walk(wet, 0., 0., 0), safe, "{wet:?}");
+                assert_eq!(port::stranded(safe), None);
+                let sign = (safe.z - 240.).signum();
+                let dry = walk(safe, 0., sign * 3., 0);
+                assert!(
+                    dry.y == 0. && dry.dist(safe) > 2.9,
+                    "{wet:?} → {safe:?} → {dry:?}"
+                );
+            }
+        }
+    }
+    // Two 516 m banks, 92 m of end/return walls, 2*(14+14+22) m pier sides.
+    assert_eq!(edges, 1224);
+}
+
+#[test]
+fn marina_to_pier_kitchen_and_basin_landing_after_dark() {
+    use crate::world::{interact, prompt, walk};
+    let mut g = crate::fresh(1);
+    g.tick = 450 * 970;
+    let landing = crate::ferry::landing();
+    let west = Pos::new(4736., 0., 263.);
+    let kitchen = Pos::new(4768., 0., 283.);
+    let route = [
+        west,
+        Pos::new(west.x, 0., 282.),
+        Pos::new(kitchen.x, 0., 282.),
+        kitchen,
+        Pos::new(kitchen.x, 0., 282.),
+        Pos::new(landing.x, 0., 282.),
+        landing,
+    ];
+    g.players[0].pos = west;
+    g.players[0].hp = 85;
+    let cash = g.players[0].cash;
+    let mut scene = Vec::new();
+    crate::world::blocks(&g, 0, &mut scene);
+    let hulls = scene
+        .iter()
+        .filter(|b| b.color == 0x48718b && b.pos.dist(west) < 15.)
+        .count();
+    assert_eq!(hulls, 2);
+    assert!(
+        scene
+            .iter()
+            .any(|b| b.color == 0xffdf91 && b.pos.dist(kitchen) < 3.)
+    );
+    for &goal in route.iter().chain(route.iter().rev().skip(1)) {
+        let p = g.players[0].pos;
+        let q = walk(p, goal.x - p.x, goal.z - p.z, g.tick);
+        assert!(
+            q.dist(goal) < 0.05 && q.y == 0.,
+            "{p:?} → {q:?}, wanted {goal:?}"
+        );
+        g.players[0].pos = q;
+        g.tick += (p.dist(q) * 10.).ceil() as u64;
+        assert!(crate::env::light(g.tick) < 0.2);
+        if goal == kitchen {
+            assert!(prompt(&g, 0).unwrap().contains("fish supper"));
+            assert!(interact(&mut g, 0));
+            assert_eq!((g.players[0].hp, g.players[0].cash), (100, cash - 6));
+        } else if goal == landing || goal == west {
+            assert!(crate::ferry::prompt(&g, 0).is_some());
+        }
+    }
+    // Two dry exits from the public promenade, independent of the boats.
+    for x in [west.x, landing.x] {
+        let q = walk(Pos::new(x, 0., 282.), 0., 12., g.tick);
+        assert!(q.z > 293.9 && q.y == 0.);
+    }
+}
+
+#[test]
+fn quay_jumps_recover_but_the_customs_fence_has_no_shortcut() {
+    use crate::world::{motion, walk};
+    for (x, z, sign) in [
+        (4736., 262.2, -1.),
+        (4780., 262.2, -1.),
+        (4940., 264.2, -1.),
+        (4772., 199.8, 1.),
+    ] {
+        let mut p = crate::model::Player {
+            pos: Pos::new(x, 0., z),
+            ..Default::default()
+        };
+        let mut crossed = false;
+        for tick in 0..48 {
+            motion(&mut p, 0., sign * 0.2, tick == 0, tick);
+            crossed |= p.gait.airborne && (p.pos.z - z) * sign > 4.3;
+            if crossed && !p.gait.airborne {
+                break;
+            }
+        }
+        assert!(crossed && !p.gait.airborne && !p.perched, "{:?}", p.pos);
+        assert!(!super::port::deep(p.pos.x, p.pos.z));
+        assert_eq!(p.msg, "Back on the quay • deep water");
+        assert_eq!(walk(p.pos, 0., -sign * 3., 0).y, 0.);
+    }
+    for (x, z, dx, dz) in [
+        (4756., 134., 0., 12.),
+        (4768., 178., -12., 0.),
+        (4760., 196., 0., -12.),
+        (4699., 160., 12., 0.),
+    ] {
+        let start = Pos::new(x, 0., z);
+        let stop = walk(start, dx, dz, 0);
+        assert!(stop.dist(start) < 2., "{start:?} → {stop:?}");
+        assert!(super::solid(Pos::new(x + dx / 6., 0.62, z + dz / 6.)));
+    }
+}

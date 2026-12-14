@@ -54,6 +54,35 @@ pub(super) fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
     RIDGE.section(x, z, pad)
 }
 
+#[test]
+fn midnight_portal_walk_keeps_the_bore_below_the_roof() {
+    use crate::world::walk;
+    let midnight = (1440 - 350) * 450;
+    for dir in [-1., 1.] {
+        let mut p = Pos::new(RIDGE.x - dir * 60., 0., BORE + dir * 6.);
+        let mut blocks = Vec::new();
+        emit(p, &mut blocks);
+        for i in 1..=960 {
+            let tick = midnight + i;
+            assert!(crate::env::light(tick) < 0.1);
+            p = walk(p, dir * 0.125, 0., tick);
+            let u = (p.x - RIDGE.x).abs();
+            assert_eq!(p.y, 0.);
+            if u < 48. {
+                assert_eq!(super::ceiling(p), Some(CLEAR - super::layers::BODY));
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b.color == 0xffedbb && b.pos.dist(p) < 5.)
+                );
+            } else if u > 49. {
+                assert_eq!(super::ceiling(p), None);
+            }
+        }
+        assert_eq!(p.x, RIDGE.x + dir * 60.);
+    }
+}
+
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
     let range = (eye.x - RIDGE.x).hypot(eye.z - BORE);
     if range > 1400. {

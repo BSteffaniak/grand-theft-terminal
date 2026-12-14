@@ -13,6 +13,80 @@ const SITE: &str = "service/street/site";
 const TICKET: &str = "places:1:bus:queue";
 const RIDER: &str = "places:1:jade";
 
+const LIMIT: u64 = 30 * 450;
+
+// Keep spatial order across frames. Most cars move less than a metre,
+// so insertion sort and the narrow X sweep avoid a quadratic fleet scan.
+struct Alarms {
+    order: Vec<usize>,
+    last: Vec<Pos>,
+    blocked: Vec<bool>,
+    samples: u64,
+    overlaps: u64,
+    clips: u64,
+    jumps: u64,
+    relocations: u64,
+}
+
+impl Alarms {
+    fn new(g: &Game) -> Self {
+        Self {
+            order: (0..g.cars.len()).collect(),
+            last: g.cars.iter().map(|c| c.pos).collect(),
+            blocked: vec![false; g.cars.len()],
+            samples: 0,
+            overlaps: 0,
+            clips: 0,
+            jumps: 0,
+            relocations: 0,
+        }
+    }
+
+    fn tick(&mut self, g: &Game) {
+        for i in 0..self.order.len() {
+            let id = self.order[i];
+            let p = g.cars[id].pos;
+            let old = self.last[id];
+            if self.samples == 0 || old != p {
+                let blocked = crate::world::solid(Pos::new(p.x, p.y + 0.6, p.z));
+                if blocked && !self.blocked[id] {
+                    eprintln!(
+                        "K04 solid entry tick={} car={id} at {p:?} from {old:?}",
+                        g.tick
+                    );
+                }
+                self.blocked[id] = blocked;
+                if (p.x - old.x).abs().max((p.z - old.z).abs()) > 4. {
+                    self.relocations += 1;
+                } else if (p.y - old.y).abs() > 2.5 {
+                    self.jumps += 1;
+                }
+                self.last[id] = p;
+            }
+            self.clips += u64::from(self.blocked[id]);
+            let mut j = i;
+            while j > 0 && g.cars[self.order[j - 1]].pos.x > p.x {
+                self.order[j] = self.order[j - 1];
+                j -= 1;
+            }
+            self.order[j] = id;
+        }
+        for (i, &id) in self.order.iter().enumerate() {
+            let p = self.last[id];
+            for &other in &self.order[i + 1..] {
+                let q = self.last[other];
+                if q.x - p.x >= 1.5 {
+                    break;
+                }
+                if (p.y - q.y).abs() < 2. && (p.x - q.x).powi(2) + (p.z - q.z).powi(2) < 2.25 {
+                    self.overlaps += 1;
+                }
+            }
+        }
+        self.samples += g.cars.len() as u64;
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct Ledger {
     road_ticks: u64,
@@ -24,6 +98,10 @@ struct Ledger {
     peak_queue: usize,
     max_age: u64,
     stuck: usize,
+    overdue: usize,
+    cleared: Option<u64>,
+    resumed: Option<u64>,
+    queue_ticks: u64,
     missed: usize,
     incidents: usize,
     detours: usize,
@@ -44,6 +122,11 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
     let mut now = BTreeMap::new();
     let mut queue = 0;
     let mut aboard = 0;
+    log.overdue = 0;
+    let mut seats = Vec::new();
+    if let Some(&bus) = g.changes.get(RIDER) {
+        seats.push((bus, g.changes["places:1:bus:seat"]));
+    }
     for (key, &state) in &g.changes {
         let Some(slot) = key.strip_prefix("service/bus/rail/") else {
             continue;
@@ -53,6 +136,15 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
         log.max_age = log.max_age.max(age);
         queue += usize::from(state == -2);
         aboard += usize::from(state >= 0);
+        if age > LIMIT {
+            log.overdue += 1;
+            log.stuck += usize::from(age == LIMIT + 1);
+        }
+        if state >= 0 {
+            let seat = g.changes[&format!("service/bus/slot/{start}")];
+            assert!(!seats.contains(&(state, seat)), "duplicate at {}", g.tick);
+            seats.push((state, seat));
+        }
         now.insert(start, state);
         let previous = old.remove(&start);
         if previous == Some(state) {
@@ -83,9 +175,10 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
     for (&start, &state) in old.iter() {
         assert!(state <= -3, "lost transfer {start} at {}", g.tick);
         log.finished += 1;
-        log.stuck += usize::from(g.tick - start > 30 * 450);
+        log.stuck += usize::from(g.tick - start == LIMIT + 1);
         log.transitions.push((g.tick, start, None));
     }
+    log.queue_ticks += queue as u64;
     log.peak_queue = log.peak_queue.max(queue);
     assert_eq!(log.spawned, log.finished + now.len());
     assert_eq!(log.boarded, log.alighted + aboard);
@@ -117,6 +210,7 @@ fn replay(near: bool) -> Ledger {
     let mut queued = None;
     let mut detouring = false;
     let fleet = g.cars.len();
+    let mut alarms = Alarms::new(&g);
     let mut moving_ticks = 0;
     let mut t = 0;
     // Include next morning's first pickup and drop-off. Track yesterday's
@@ -139,6 +233,9 @@ fn replay(near: bool) -> Ledger {
         if bypass && !detouring {
             assert!(g.changes.contains_key(INCIDENT));
             log.detours += 1;
+        }
+        if detouring && !bypass {
+            log.resumed = Some(t);
         }
         detouring = bypass;
         // A queued rider has priority over the monitor, which will see
@@ -202,6 +299,10 @@ fn replay(near: bool) -> Ledger {
             }
         }
         crate::city::tick(&mut g, &[]);
+        if log.incidents > 0 && !g.changes.contains_key(INCIDENT) && !g.changes.contains_key(SITE) {
+            log.cleared.get_or_insert(t);
+        }
+        alarms.tick(&g);
         log.road_ticks += 1;
         assert_eq!(g.cars.len(), fleet, "fleet at tick {t}");
         let mut moving = false;
@@ -220,12 +321,134 @@ fn replay(near: bool) -> Ledger {
         "near={near} fleet={fleet} road_ticks={} moving_ticks={moving_ticks}",
         log.road_ticks
     );
+    assert_eq!(alarms.samples, log.road_ticks * fleet as u64);
+    eprintln!(
+        "near={near} car_ticks={} close_pairs={} solid_centres={} layer_jumps={} relocations={} queue_ticks={} cleared={:?} resumed={:?}",
+        alarms.samples,
+        alarms.overlaps,
+        alarms.clips,
+        alarms.jumps,
+        alarms.relocations,
+        log.queue_ticks,
+        log.cleared,
+        log.resumed
+    );
     assert_eq!(log.road_ticks, DAY + 9001);
     assert!(moving_ticks > DAY);
     assert!(!detouring && !g.changes.contains_key(INCIDENT) && !g.changes.contains_key(SITE));
     assert!(queued.is_none() && !g.changes.contains_key(RIDER));
     assert!(roster.keys().all(|&start| start >= DAY));
     log
+}
+
+#[test]
+fn moving_split_seats_survive_host_reload_and_observer_crossings() {
+    // Authority-side complement to the TLS reconnect test. Both households
+    // board the same two services; neither seat may be handed out twice.
+    let mut g = fresh(4);
+    let board = Input {
+        action: 'e',
+        ..Default::default()
+    };
+    for pair in g.players.as_chunks_mut::<2>().0 {
+        pair[0].pos = Pos::new(25., crate::world::height(25., 87.6), 87.6);
+        pair[1].pos = crate::ferry::landing();
+    }
+    crate::advance(&mut g, &[board; 4]);
+    let tickets = |g: &Game| {
+        [
+            "places:0:jade",
+            "places:2:jade",
+            "places:0:bus:seat",
+            "places:2:bus:seat",
+            "service/ferry/1",
+            "service/ferry/3",
+        ]
+        .map(|key| g.changes[key])
+    };
+    let ids = tickets(&g);
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[2], ids[3]);
+    assert_ne!(ids[4], ids[5]);
+    let load = format!("service/bus/{}/load", ids[0]);
+    for _ in 0..330 {
+        crate::advance(&mut g, &[]);
+    }
+    g.changes.insert(INCIDENT.into(), 630);
+    g.changes.insert(SITE.into(), 48);
+    let mut restored: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    let before = [g.players[0].pos, g.players[1].pos];
+    let mut blocks = Vec::new();
+    for tick in 0..90 {
+        blocks.clear();
+        buses::blocks(&restored, (tick / 15) % 2, &mut blocks);
+        for state in [&mut g, &mut restored] {
+            crate::advance(state, &[]);
+            assert_eq!(tickets(state), ids);
+            assert_eq!(state.changes[&load], 2);
+            assert_eq!(state.changes[SITE], 48);
+        }
+        assert_eq!(restored.changes, g.changes);
+        for (a, b) in restored.players.iter().zip(&g.players) {
+            assert_eq!(a.pos, b.pos);
+        }
+    }
+    for (p, player) in before.into_iter().zip(&g.players) {
+        assert!(p.dist(player.pos) > 0.1);
+    }
+}
+
+#[test]
+fn fleet_alarms_distinguish_bridge_clip_and_contact() {
+    let mut g = fresh(0);
+    g.cars.truncate(2);
+    g.cars[0].pos = Pos::new(4680., 0., 100.);
+    g.cars[1].pos = Pos::new(4679.5, 6., 100.);
+    let mut alarms = Alarms::new(&g);
+    alarms.tick(&g);
+    assert_eq!((alarms.overlaps, alarms.jumps), (0, 0));
+    g.cars[1].pos = Pos::new(4680.5, 0., 100.);
+    alarms.tick(&g);
+    assert_eq!((alarms.overlaps, alarms.jumps), (1, 1));
+    let clips = alarms.clips;
+    g.cars[0].pos = Pos::new(10.25, 0., 120.); // inside the west/east bridge abutment
+    alarms.tick(&g);
+    assert!(alarms.clips > clips);
+    assert_eq!(
+        (alarms.samples, alarms.relocations, alarms.overlaps),
+        (6, 1, 1)
+    );
+}
+
+#[test]
+fn stalled_transfer_alarms_before_retirement_then_recovers_on_foot() {
+    // Freeze a platform waiter at the deadline. Let normal dispatch,
+    // not test-side removal, choose the fallback and retire the walk.
+    let mut g = fresh(0);
+    let mut roster = BTreeMap::from([(0, -2)]);
+    let mut log = Ledger {
+        spawned: 1,
+        ..Default::default()
+    };
+    let key = "service/bus/rail/0";
+    g.changes.insert(key.into(), -2);
+    g.tick = LIMIT;
+    transfers(&g, &mut roster, &mut log);
+    assert_eq!((log.stuck, log.overdue), (0, 0));
+    g.tick += 1;
+    transfers(&g, &mut roster, &mut log);
+    assert_eq!((log.stuck, log.overdue, log.finished), (1, 1, 0));
+    for _ in 0..LIMIT {
+        g.tick += 1;
+        buses::advance(&mut g);
+        transfers(&g, &mut roster, &mut log);
+        if !roster.contains_key(&0) {
+            break;
+        }
+    }
+    assert!(log.transitions.contains(&(LIMIT + 2, 0, Some(-3))));
+    assert!(!g.changes.contains_key(key));
+    assert_eq!((log.stuck, log.overdue), (1, 0));
 }
 
 #[test]
@@ -264,12 +487,22 @@ fn actual_service_day() {
     );
     assert!(log.boarded > 0 && log.alighted > 0 && log.peak_queue > 0);
     assert!(log.walked > 0 && log.finished > 0);
-    assert_eq!(log.stuck, 0);
+    assert_eq!((log.stuck, log.overdue, bunches), (0, 0, 0));
+    let cleared = log.cleared.expect("incident never cleared");
+    let resumed = log.resumed.expect("detour never ended");
+    assert!((NIGHT + 496..DAY).contains(&cleared));
+    assert!((NIGHT + 496..DAY).contains(&resumed));
+    assert!(log.transitions.iter().any(|&(t, start, state)| {
+        t > resumed.max(cleared) && start >= DAY && matches!(state, Some(..=-4))
+    }));
     assert_eq!(log.missed, 1);
     assert_eq!(log.player_waits.len(), 2);
     assert!(log.player_waits[1] > 36_000 && log.riding_samples > 0);
     assert!(*log.openings.last().unwrap() > DAY);
     assert_eq!(log.eta_errors, 0);
     assert_eq!(log.detours, 1);
-    assert_eq!((log.door_obstructions, log.layer_jumps), (0, 0));
+    assert_eq!(
+        (log.conflict_samples, log.door_obstructions, log.layer_jumps),
+        (0, 0, 0)
+    );
 }

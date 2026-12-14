@@ -1,5 +1,5 @@
-//! J03. Start on the actual High Lantern roof or the step-free forecourt.
-//! No change of clock, pose, contract stage or mode after the initial fixture.
+//! J03 outings start on the actual High Lantern roof or the step-free forecourt.
+//! J02 uses separate destination fixtures to isolate the exact close tick.
 use super::*;
 use crate::{ferry, places};
 
@@ -11,13 +11,94 @@ fn key(action: char) -> Input {
 }
 
 fn select(t: &mut Trip, name: &str) {
-    for _ in 0..20 {
+    for _ in 0..64 {
         t.step(key('j'));
         if t.game.players[0].job == name {
             return;
         }
     }
     panic!("missing {name}");
+}
+
+#[test]
+fn competing_consignments_straddle_close_and_reload_unpaid() {
+    for (name, open, close, receipt, amount) in [
+        ("Market setup", 350_u64, 540_u64, places::STALL, 260),
+        (
+            "Noon parcel",
+            690,
+            750,
+            "service/rooftop-market/parcel",
+            175,
+        ),
+        (
+            "Night food",
+            1200,
+            1360,
+            "service/first-rise/night-food",
+            135,
+        ),
+    ] {
+        let mut ready = fresh(2);
+        ready.tick = (open - 350) * 450;
+        let cash = ready.players[0].cash;
+        for i in 0..2 {
+            ready.players[i].pos = buses::lantern();
+            for _ in 0..64 {
+                crate::jobs::act(&mut ready, i, 'j');
+                if ready.players[i].job == name {
+                    break;
+                }
+            }
+            assert_eq!(ready.players[i].job, name);
+            crate::jobs::act(&mut ready, i, 'f');
+            if name == "Market setup" {
+                ready.players[i].pos = places::market_roof();
+                crate::jobs::act(&mut ready, i, 'f');
+            }
+        }
+        ready.tick += 90;
+        for i in 0..2 {
+            if name == "Noon parcel" {
+                crate::jobs::act(&mut ready, i, 'f');
+            }
+            ready.players[i].pos = ready.players[i].goal.unwrap();
+        }
+        let end = (close - 350) * 450;
+        for tick in [end - 1, end, end + 1, (open + 1440 - 350) * 450] {
+            let mut g = ready.clone();
+            g.tick = tick - 1;
+            let paid = tick < end;
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    g = round_trip(&g);
+                }
+                crate::advance(&mut g, &[key('f'); 2]);
+                assert_eq!(
+                    g.changes.get(receipt).copied(),
+                    paid.then_some(0),
+                    "{name} {tick}"
+                );
+                for (i, p) in g.players.iter().enumerate() {
+                    let winner = paid && i == 0;
+                    assert_eq!(p.cash, cash + if winner { amount } else { 0 });
+                    assert_eq!(p.score, u32::from(winner));
+                    if !winner {
+                        assert_eq!(p.job, "Return crate");
+                        assert_eq!(p.goal, Some(buses::lantern()));
+                    }
+                }
+            }
+            // Separate return fixture: even correct disposal cannot earn pay.
+            for p in &mut g.players {
+                p.pos = buses::lantern();
+            }
+            crate::advance(&mut g, &[key('f'); 2]);
+            assert!(g.players.iter().all(|p| p.job.is_empty()));
+            assert_eq!(g.players[1].cash, cash);
+            assert_eq!(g.players[0].cash, cash + if paid { amount } else { 0 });
+        }
+    }
 }
 
 #[test]
@@ -54,6 +135,12 @@ fn missed_volley_retry_and_park_opening() {
     assert_eq!(t.game.players[0].job, "Park sprint");
     t.idle(initial.tick + 450 - t.game.tick);
     assert_eq!(env::clock(t.game.tick), "16:00");
+    t.step(key('f'));
+    assert_eq!(t.game.players[0].job, "Sprint turn");
+    t.idle(300);
+    assert_eq!(t.game.players[0].job, "Park sprint");
+    assert!(!t.game.changes.contains_key("jobs:0:sprint"));
+    assert_eq!(t.game.players[0].cash, cash + 65);
     t.step(key('f'));
     assert_eq!(t.game.players[0].job, "Sprint turn");
     t.walk_to(-80., 420.);
@@ -118,6 +205,9 @@ fn over_the_market_edge_is_not_a_quay_landing() {
     let p = &t.game.players[0];
     assert!(!p.gait.airborne && !p.perched && p.hp > 0);
     assert!(p.pos.dist(world::spawn()) < 0.1, "{:?}", p.pos);
+    assert_eq!(p.cash, initial.players[0].cash);
+    assert_eq!(p.score, initial.players[0].score);
+    assert!(p.job.is_empty() && p.goal.is_none());
     assert!(!t.game.changes.contains_key("jobs:0:quay"));
     t.replay(initial);
 }
@@ -202,6 +292,12 @@ fn excursion(roof: bool) {
             "{}",
             cue(&t)
         );
+        if i == 1 {
+            t.step(key('f'));
+            assert_eq!(t.game.players[0].job, "Basin Steps");
+            assert_eq!(t.game.players[0].cash, cash);
+            assert!(!t.game.changes.contains_key("jobs:0:quay"));
+        }
     }
     t.interact();
     assert_eq!(t.game.players[0].pos, ferry::landing());
@@ -219,6 +315,11 @@ fn excursion(roof: bool) {
     assert_eq!(t.game.players[0].cash, cash + 360);
     assert!(t.game.players[0].job.is_empty());
     assert!(t.game.changes.contains_key("jobs:0:quay"));
+    assert_eq!(t.script.iter().any(|cmd| cmd.handbrake), roof);
+    t.game = round_trip(&t.game);
+    t.step(key('f'));
+    assert_eq!(t.game.players[0].cash, cash + 360);
+    assert_eq!(t.game.players[0].score, initial.players[0].score + 1);
     t.replay(initial);
 }
 

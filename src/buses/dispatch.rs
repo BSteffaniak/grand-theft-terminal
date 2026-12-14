@@ -449,3 +449,113 @@ pub(super) fn times(r: &Route, k: usize, tick: u64) -> String {
         alternative
     )
 }
+
+#[test]
+#[ignore = "full day door edges and demand; run serially with --nocapture"]
+fn observed_doors_under_demand_and_terminal_recovery() {
+    let mut entries = 0;
+    for r in ROUTES.iter() {
+        let mut openings = vec![Vec::new(); r.stops.len()];
+        let mut delays = Vec::new();
+        let mut recovered = 0;
+        let mut riders = 0;
+        // Discover arrivals from the live coach clock, not the board index.
+        // Independent duty per coach: unload, then admit a wave of 1..12.
+        for id in r.first..r.first + r.fleet {
+            let mut g = Game {
+                players: vec![Player::default(); CAPACITY],
+                ..Default::default()
+            };
+            let e = Input {
+                action: 'e',
+                ..Default::default()
+            };
+            let mut aboard = 0;
+            let mut last_delay = 0;
+            let mut destination = 0;
+            for tick in 0..=DAY {
+                let Some(c) = r.call(id, tick) else {
+                    continue;
+                };
+                if tick % DAY != c.start {
+                    continue;
+                }
+                g.tick = tick;
+                let p = r.stops[c.k].p;
+                if aboard > 0 {
+                    assert_eq!(c.k, destination);
+                    for i in 0..aboard {
+                        assert!(ride(&mut g, i, e));
+                        assert_eq!(g.players[i].pos, p);
+                    }
+                    assert_eq!(load(&g, id), 0);
+                    recovered += usize::from(last_delay > 0 && c.delay == 0);
+                    aboard = 0;
+                }
+                if c.last || tick == DAY {
+                    continue;
+                }
+                let wave = 1 + (openings[c.k].len() + c.k) % CAPACITY;
+                for i in 0..wave {
+                    g.players[i].pos = p;
+                    assert!(ride(&mut g, i, e));
+                    assert_eq!(g.changes[&key(i)], id as i32);
+                }
+                assert_eq!(load(&g, id), wave);
+                openings[c.k].push((tick, c.close, c.delay));
+                delays.push(c.delay);
+                last_delay = c.delay;
+                destination = r.next(c.k);
+                aboard = wave;
+                riders += wave;
+            }
+            assert_eq!(aboard, 0);
+        }
+        let mut bunches = 0;
+        let mut restored = 0;
+        for (k, calls) in openings.iter_mut().enumerate() {
+            entries += 1;
+            calls.sort_unstable();
+            assert!(calls.len() >= 2);
+            let gaps: Vec<_> = calls.windows(2).map(|w| w[1].0 - w[0].0).collect();
+            let mut sorted = gaps.clone();
+            sorted.sort_unstable();
+            let median = sorted[sorted.len() / 2];
+            let mut bunched = false;
+            for gap in gaps {
+                if gap * 2 < median {
+                    bunches += 1;
+                    bunched = true;
+                } else if bunched && gap <= median * 2 {
+                    restored += 1;
+                    bunched = false;
+                }
+            }
+            for (i, &(_, close, _)) in calls.iter().enumerate() {
+                let next = |n: usize| {
+                    let (start, _, delay) = calls[n % calls.len()];
+                    (start + DAY * (n / calls.len()) as u64, delay)
+                };
+                let (a, late) = next(i + 1);
+                let (b, _) = next(i + 2);
+                let observed = [a - close, b - close];
+                assert_eq!(r.arrivals(k, close), observed, "{} {k} {close}", r.name);
+                let [one, two] = observed.map(|d| d.div_ceil(30));
+                let text = times(r, k, close);
+                assert!(text.starts_with(&format!("{one}s / {two}s · +{}s ·", late / 30)));
+            }
+        }
+        delays.sort_unstable();
+        let p95 = delays[(delays.len() * 95).div_ceil(100) - 1];
+        eprintln!(
+            "F04 {} calls={} riders={riders} p95 delay={p95} ticks bunch gaps={bunches} \
+             restored episodes={restored} recovered delays={recovered}",
+            r.name,
+            delays.len()
+        );
+        if r.first != 0 && !r.quay() {
+            assert!(recovered > 0, "{}", r.name);
+        }
+    }
+    assert_eq!(entries, 46);
+}
