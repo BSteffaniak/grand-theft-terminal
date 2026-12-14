@@ -294,7 +294,7 @@ impl Plate {
                 }
             }
         }
-        for &(name, x, z) in world::neighborhood_centers() {
+        for &(name, x, z) in world::quarter_centers() {
             let at = plate.xy(Pos::new(x, 0., z));
             if plate.at(at).is_some() {
                 plate.labels.push(Label {
@@ -783,7 +783,7 @@ mod tests {
         g.players[0].pos = Pos::default();
         let text = capture(&g, Rect::new(0, 0, 144, 56), 4);
         let plate = Plate::new(-72, -28, 144, 56, 40);
-        for &(name, x, z) in world::neighborhood_centers() {
+        for &(name, x, z) in world::quarter_centers() {
             let at = plate.xy(Pos::new(x, 0., z));
             assert!(plate.labels.iter().any(|l| l.text == name && l.at == at));
             assert!(text.contains(name), "{name}");

@@ -1,9 +1,10 @@
 //! Occupied building geometry. All dimensions here are metres in the parcel frame.
 use super::*;
+use crate::model::Shape;
+use Idiom::*;
 
 const SLAB: f32 = 0.18;
 const WALL: f32 = 0.22;
-const STEEL: u32 = 0x536674;
 
 fn distance(Rect(x, z, w, d): Rect, (u, v): (f32, f32)) -> f32 {
     ((u - x).abs() - w * 0.5)
@@ -59,22 +60,13 @@ impl Building<'_> {
         self.out.last_mut().unwrap()
     }
 
-    fn slab(&mut self, f: i32) {
+    fn slab(&mut self, f: i32, level: i32) {
         // The ceiling of the lower plate continues out under a setback terrace.
         let roof = f == self.h.floors;
         let plate = self.h.plate((f - 1).max(0));
         let y = self.h.y(f);
-        let color = if roof {
-            0x899698
-        } else {
-            match self.plan.family {
-                Family::Home | Family::Flats => 0xb58c69,
-                Family::Hotel => 0x976f62,
-                Family::Industrial => 0x929a98,
-                Family::Clinic => 0xbacac7,
-                _ => 0xc1b39c,
-            }
-        };
+        let style = self.h.style();
+        let color = if roof { 0x899698 } else { style.floor };
         // Ground continues across the courtyard and under the first stair,
         // but the moving car supplies its own floor even at the lowest stop.
         let holes = [
@@ -85,8 +77,16 @@ impl Building<'_> {
         // Keep the ground finish above the coplanar terrain mesh. Only the
         // rendered top moves; slab underside and walking datum stay fixed.
         let finish = if f == 0 { 0.015 } else { 0. };
+        // Only the occupied room needs a separate soffit material. Both
+        // layers use the exact same cut so no lining crosses a shaft.
+        let lined = f == level + 1 && distance(plate, self.eye) < 14.;
         cut(plate, &holes, &mut |r| {
-            self.add(r, y - SLAB, SLAB + finish, color);
+            if lined {
+                self.add(r, y - SLAB, SLAB - 0.04, style.ceiling);
+                self.add(r, y - 0.04, 0.04, color);
+            } else {
+                self.add(r, y - SLAB, SLAB + finish, color);
+            }
         });
     }
 
@@ -98,11 +98,12 @@ impl Building<'_> {
             self.plan.family,
             Family::Home | Family::Flats | Family::Hotel
         );
-        let (spacing, pier, paint): (f32, f32, u32) = match self.plan.family {
-            Family::Industrial => (6., 0.76, 0x8c9999),
-            Family::Hall => (4.8, 0.55, 0xcfbfa4),
-            _ if domestic => (3.3, 0.85, 0xd1bba1),
-            _ => (4., 0.26, 0x93a6ab),
+        let paint = self.h.style().wall;
+        let (spacing, pier): (f32, f32) = match self.plan.family {
+            Family::Industrial => (6., 0.76),
+            Family::Hall => (4.8, 0.55),
+            _ if domestic => (3.3, 0.85),
+            _ => (4., 0.26),
         };
         let bottom = self.h.y(first);
         let top = self.h.y(end) - SLAB;
@@ -172,59 +173,411 @@ impl Building<'_> {
         let h = self.h;
         let y = h.y(0);
         let top = h.y(h.floors);
+        let style = h.style();
         if let Some(r @ Rect(x, z, _, d)) = self.plan.court {
-            self.enclosure(r, 2.4, 0xbab19b);
+            self.enclosure(r, 2.4, style.wall);
             self.add(
                 Rect(x, z - d / 2., 2.4, 0.16),
                 y + 2.55,
                 top - SLAB - y - 2.55,
-                0xbab19b,
+                style.wall,
             );
         }
         if let Some(r @ Rect(x, z, _, d)) = self.plan.lift {
             let (car, docked) = h.cabin(tick);
-            self.enclosure(r, 2., STEEL);
-            self.add(r, car - 0.14, 0.14, 0xc6a46e);
-            self.add(r, car + 2.42, 0.1, 0xfbe7b1);
+            let near = distance(r, self.eye) < 14.;
+            self.enclosure(r, 2., style.wall);
+            self.add(r, car - 0.14, 0.14, style.floor);
+            self.add(r, car + 2.42, 0.1, style.ceiling);
+            if near && (level - h.floor(car)).abs() <= 1 {
+                self.cabin(r, car, docked, style);
+            }
+            let front = Rect(x, z - d / 2., 2., 0.16);
             for f in 0..h.floors {
                 let y = h.y(f);
-                let front = Rect(x, z - d / 2., 2., 0.16);
-                self.add(front, y + 2.3, h.rise(f) - 2.3, STEEL);
-                if !docked || (car - y).abs() > 0.1 {
-                    self.add(front, y, 2.3, 0x8a9ba8);
+                self.add(front, y + 2.3, h.rise(f) - 2.3, style.wall);
+                let open = docked && (car - y).abs() <= 0.1;
+                if near && f == level {
+                    self.portal(front, y, open, style);
+                } else if !open {
+                    self.add(front, y, 2.3, style.trim);
                 }
             }
         }
         if let Some(r @ Rect(x, z, w, d)) = self.plan.stair {
             for s in [-1., 1.] {
-                self.add(Rect(x + s * w / 2., z, 0.14, d), y, top - y + 1., 0xaca698);
+                self.add(
+                    Rect(x + s * w / 2., z, 0.14, d),
+                    y,
+                    top - y + 1.,
+                    style.wall,
+                );
             }
-            self.add(Rect(x, z - d / 2., w, 0.14), top, 1., STEEL);
+            self.add(Rect(x, z - d / 2., w, 0.14), top, 1., style.trim);
+            let range = distance(r, self.eye);
             for f in 0..h.floors {
                 let rise = h.rise(f);
                 let y = h.y(f);
-                if (level - f).abs() > 1 || distance(r, self.eye) > 55. {
+                if (level - f).abs() > 1 || range > 32. {
                     self.add(
                         Rect(x, z, w, d.hypot(rise)),
                         y + rise / 2. - 0.2,
                         0.2,
-                        0x999b97,
+                        style.floor,
                     )
                     .pitch = rise.atan2(d);
-                    continue;
+                } else {
+                    self.flight(r, y, rise, style, range < 10. && f <= level);
                 }
-                let n = (rise / 0.18).ceil() as i32;
-                let run = d / n as f32;
-                for i in 0..n {
-                    let tread = Rect(x, z - d / 2. + run * (i as f32 + 0.5), w, run);
-                    let height = y + rise * (i + 1) as f32 / n as f32;
+            }
+        }
+    }
+
+    fn flight(&mut self, Rect(x, z, w, d): Rect, y: f32, rise: f32, s: Style, close: bool) {
+        // Keep each leading edge within one step of the continuous walk plane.
+        let n = (rise / 0.18).ceil() as i32;
+        let run = d / n as f32;
+        let step = rise / n as f32;
+        let (thick, tread, riser) = match s.idiom {
+            Lantern => (0.065, s.wood, Some(s.accent)),
+            Heritage => (0.09, s.wood, Some(s.wall)),
+            Marble => (0.12, s.floor, Some(s.wall)),
+            Terracotta => (0.05, s.floor, Some(s.accent)),
+            Steel => (0.055, s.trim, None),
+            Glass => (0.075, s.ceiling, None),
+            Garden => (0.095, s.wood, None),
+            Alpine => (0.145, s.wood, None),
+            Academic => (0.08, s.floor, Some(s.wood)),
+        };
+        for i in 0..n {
+            let v = z - d / 2. + run * i as f32;
+            let top = y + step * (i + 1) as f32;
+            let cap = if close { thick } else { step };
+            self.add(Rect(x, v + run / 2., w, run), top - cap, cap, tread);
+            if !close {
+                continue;
+            }
+            if let Some(color) = riser {
+                self.add(
+                    Rect(x, v + 0.06, w - 0.14, 0.055),
+                    top - step,
+                    step - cap,
+                    color,
+                );
+            } else if matches!(s.idiom, Steel) {
+                self.add(
+                    Rect(x, v + 0.02, w - 0.14, 0.04),
+                    top - 0.1,
+                    0.045,
+                    s.accent,
+                );
+            }
+        }
+        if !close {
+            return;
+        }
+        let beam = |b: &mut Self, u, offset, width, depth, color| {
+            b.add(
+                Rect(u, z, width, d.hypot(rise)),
+                y + rise / 2. + offset - depth / 2.,
+                depth,
+                color,
+            )
+            .pitch = rise.atan2(d);
+        };
+        // Cantilevered pale treads on a single spine vs paired side carriages.
+        if matches!(s.idiom, Glass) {
+            beam(self, x, -0.12, 0.38, 0.32, s.trim);
+        }
+        for side in [-1., 1.] {
+            let u = x + side * (w / 2. - 0.19);
+            if !matches!(s.idiom, Glass) {
+                beam(self, u, -0.1, 0.16, 0.25, s.trim);
+            }
+            let (width, height, spacing) = match s.idiom {
+                Marble => (0.21, 0.11, 2),
+                Alpine => (0.18, 0.16, 4),
+                Heritage => (0.115, 0.09, 2),
+                Academic => (0.13, 0.07, 3),
+                Lantern => (0.12, 0.09, 4),
+                Garden => (0.105, 0.08, 3),
+                Terracotta => (0.08, 0.06, 2),
+                Steel => (0.07, 0.07, 5),
+                Glass => (0.06, 0.055, 6),
+            };
+            beam(self, u, 0.97, width, height, s.accent);
+            match s.idiom {
+                Glass => beam(self, u, 0.84, 0.04, 0.16, s.ceiling),
+                Lantern => {
+                    for h in [0.34, 0.72] {
+                        beam(self, u, h, 0.075, 0.065, s.wood);
+                    }
+                }
+                Steel => {
+                    for h in [0.27, 0.48, 0.69] {
+                        beam(self, u, h, 0.033, 0.033, s.trim);
+                    }
+                }
+                Academic => beam(self, u, 0.48, 0.09, 0.8, s.wood),
+                Garden => beam(self, u, 0.55, 0.07, 0.19, s.wood),
+                _ => (),
+            }
+            // Evenly distribute newels, including both landing ends. Bound
+            // ornament on long exhibition-hall flights.
+            let bays = ((n + spacing - 1) / spacing).min(12);
+            for i in 0..=bays {
+                let t = (0.5 + (n - 1) as f32 * i as f32 / bays as f32) / n as f32;
+                let v = z + d * (t - 0.5);
+                let base = y + rise * t;
+                let post = |size| Rect(u, v, size, size);
+                let end = i == 0 || i == bays;
+                let size = if end { width.max(0.12) } else { width * 0.65 };
+                let shaft = self.add(post(size), base, 0.97, s.trim);
+                match s.idiom {
+                    Marble | Heritage => {
+                        shaft.shape = Shape::Column;
+                        self.add(post(width), base + 0.14, 0.14, s.wall);
+                    }
+                    Terracotta => {
+                        self.add(post(0.115), base + 0.49, 0.115, s.accent).roll =
+                            std::f32::consts::FRAC_PI_4;
+                    }
+                    Lantern | Alpine if end => {
+                        self.add(post(0.21), base + 0.96, 0.16, s.accent).shape = Shape::Hip;
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    // Applied metalwork on the two landing leaves, car doors and rear lining.
+    // z is the exposed face; normal points toward the viewer.
+    fn panels(&mut self, x: f32, y: f32, z: f32, normal: f32, s: Style) {
+        for sign in [-1., 1.] {
+            let u = x + sign * 0.5;
+            let mut relief = |a: f32, b, w, h, color, angle| {
+                self.add(
+                    Rect(u + sign * a, z + normal * 0.014, w, 0.028),
+                    y + b - h / 2.,
+                    h,
+                    color,
+                )
+                .roll = sign * angle;
+            };
+            match s.idiom {
+                Lantern => {
+                    relief(0., 1.42, 0.48, 0.48, s.accent, std::f32::consts::FRAC_PI_4);
+                    for a in [-0.36, 0.36] {
+                        relief(a, 1.15, 0.045, 2.2, s.wood, 0.);
+                    }
+                }
+                Academic => {
+                    for b in [0.4, 0.9, 1.4, 1.9] {
+                        relief(0., b, 0.71, 0.28, s.wood, 0.);
+                    }
+                }
+                Heritage => {
+                    for (b, h) in [(0.5, 0.62), (1.55, 1.1)] {
+                        relief(0., b, 0.75, h, s.wood, 0.);
+                    }
+                    relief(-0.41, 1.1, 0.045, 0.36, s.accent, 0.);
+                }
+                Marble => {
+                    for a in [-0.26, 0., 0.26] {
+                        relief(a, 1.15, 0.085, 1.92, s.wall, 0.);
+                    }
+                }
+                Terracotta => {
+                    for b in [0.48, 1.15, 1.82] {
+                        relief(0., b, 0.36, 0.36, s.accent, std::f32::consts::FRAC_PI_4);
+                    }
+                }
+                Steel => {
+                    for b in [0.38, 1.92] {
+                        relief(0., b, 0.86, 0.12, s.accent, 0.);
+                    }
+                    relief(0., 1.15, 0.085, 1.51, s.wall, 0.53);
+                }
+                Glass => relief(-0.39, 1.15, 0.055, 2.24, 0xd8ffff, 0.),
+                Garden => {
+                    relief(0., 1.1, 0.04, 1.84, s.wood, 0.);
+                    for i in 0..4 {
+                        let side = if i % 2 == 0 { -1. } else { 1. };
+                        relief(
+                            0.18 * side,
+                            0.62 + 0.38 * i as f32,
+                            0.41,
+                            0.11,
+                            s.accent,
+                            side * 0.62,
+                        );
+                    }
+                }
+                Alpine => {
+                    for b in [0.64, 1.61] {
+                        relief(0., b, 0.12, 1.14, s.wood, if b < 1. { 0.65 } else { -0.65 });
+                    }
+                }
+            }
+        }
+    }
+
+    fn portal(&mut self, Rect(x, z, _, _): Rect, y: f32, open: bool, s: Style) {
+        // All trim stays outside the two-metre opening. The doors themselves
+        // meet at x; the recessed centre joint has solid backing.
+        if !open {
+            self.add(Rect(x, z, 2., 0.12), y, 2.3, s.wood);
+            for sign in [-1., 1.] {
+                self.add(Rect(x + sign * 0.51, z - 0.07, 0.98, 0.02), y, 2.3, s.trim);
+            }
+            self.panels(x, y, z - 0.08, -1., s);
+        }
+        let frame = z - 0.12;
+        for sign in [-1., 1.] {
+            let u = x + sign * 1.14;
+            match s.idiom {
+                Marble | Terracotta => {
+                    self.add(Rect(u, frame, 0.24, 0.24), y, 2.3, s.trim).shape = Shape::Column;
+                    for b in [0., 2.14] {
+                        self.add(Rect(u, frame, 0.28, 0.27), y + b, 0.16, s.wall);
+                    }
+                }
+                Glass | Steel => {
+                    for offset in [0., 0.12] {
+                        self.add(Rect(u - sign * offset, frame, 0.04, 0.11), y, 2.3, s.accent);
+                    }
+                }
+                _ => {
+                    self.add(Rect(u, frame, 0.21, 0.19), y, 2.3, s.wood);
+                }
+            }
+        }
+        self.add(Rect(x, frame, 2.6, 0.2), y + 2.3, 0.15, s.trim);
+        match s.idiom {
+            Lantern => {
+                self.add(Rect(x, frame, 3.15, 0.44), y + 2.45, 0.31, s.accent)
+                    .shape = Shape::Hip;
+                for sign in [-1., 1.] {
                     self.add(
-                        tread,
-                        height - 0.21,
-                        0.21,
-                        if i % 2 == 0 { 0xb6b6a9 } else { 0x9b9d96 },
+                        Rect(x + sign * 1.41, frame, 0.22, 0.22),
+                        y + 2.03,
+                        0.42,
+                        s.accent,
+                    )
+                    .shape = Shape::Drum;
+                }
+            }
+            Academic => {
+                for i in -3..=3 {
+                    self.add(
+                        Rect(x + 0.36 * i as f32, frame, 0.19, 0.21),
+                        y + 2.45,
+                        0.13,
+                        s.wood,
                     );
                 }
+            }
+            Heritage => {
+                for (b, w) in [(2.45, 2.74), (2.54, 2.95)] {
+                    self.add(Rect(x, frame, w, 0.29), y + b, 0.09, s.wood);
+                }
+            }
+            Marble | Alpine => {
+                for sign in [-1., 1.] {
+                    self.add(
+                        Rect(x + sign * 0.71, frame, 1.51, 0.25),
+                        y + 2.57,
+                        0.13,
+                        s.accent,
+                    )
+                    .roll = -sign * 0.27;
+                }
+            }
+            Terracotta => {
+                self.add(Rect(x, frame, 0.36, 0.37), y + 2.31, 0.35, s.accent);
+            }
+            Garden => {
+                self.add(Rect(x, frame, 2.64, 0.29), y + 2.45, 0.29, s.accent)
+                    .shape = Shape::Vault;
+            }
+            Steel => {
+                for i in -4..=4 {
+                    self.add(
+                        Rect(x + i as f32 * 0.27, frame - 0.11, 0.11, 0.03),
+                        y + 2.322,
+                        0.105,
+                        s.accent,
+                    )
+                    .roll = 0.46;
+                }
+            }
+            Glass => {
+                self.add(Rect(x, frame, 2.24, 0.25), y + 2.45, 0.05, s.accent);
+            }
+        }
+        // Call plate and arrival lamp, not a physical button in the path.
+        self.add(Rect(x + 1.43, frame, 0.19, 0.11), y + 1., 0.41, s.trim);
+        self.add(
+            Rect(x + 1.43, frame - 0.07, 0.1, 0.04),
+            y + 1.15,
+            0.1,
+            if open { 0xffef97 } else { s.accent },
+        );
+    }
+
+    fn cabin(&mut self, Rect(x, z, w, d): Rect, y: f32, docked: bool, s: Style) {
+        let back = z + d / 2. - 0.12;
+        self.add(Rect(x, back, w - 0.16, 0.08), y, 2.42, s.trim);
+        self.panels(x, y, back - 0.04, -1., s);
+        if !docked {
+            let face = z - d / 2. + 0.15;
+            for sign in [-1., 1.] {
+                self.add(Rect(x + sign * 0.5, face, 1., 0.08), y, 2.3, s.trim);
+            }
+            self.panels(x, y, face + 0.04, 1., s);
+        }
+        for sign in [-1., 1.] {
+            let u = x + sign * (w / 2. - 0.12);
+            self.add(Rect(u, z, 0.08, d - 0.32), y, 2.42, s.wall);
+            self.add(
+                Rect(u - sign * 0.085, z, 0.09, d - 0.56),
+                y + 0.87,
+                0.09,
+                s.trim,
+            );
+            self.add(Rect(u - sign * 0.02, z, 0.09, d - 0.32), y, 0.22, s.wood);
+        }
+        let console = x + 1.24;
+        let front = z - d / 2.;
+        self.add(
+            Rect(console, front + 0.115, 0.33, 0.07),
+            y + 0.95,
+            0.84,
+            s.trim,
+        );
+        for i in 0..4 {
+            self.add(
+                Rect(console, front + 0.165, 0.15, 0.03),
+                y + 1.04 + 0.18 * i as f32,
+                0.08,
+                s.accent,
+            );
+        }
+        match s.idiom {
+            Steel | Glass | Academic => {
+                for sign in [-1., 1.] {
+                    self.add(
+                        Rect(x + sign * 0.86, z, 0.17, 2.77),
+                        y + 2.36,
+                        0.06,
+                        0xe4fbff,
+                    );
+                }
+            }
+            _ => {
+                self.add(Rect(x, z, 1.16, 1.16), y + 2.23, 0.19, 0xffe1a2)
+                    .shape = Shape::Drum;
             }
         }
     }
@@ -295,7 +648,7 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
     let adjacent = !sheltered || near_stair;
     let mut first = 0;
     for f in 0..h.floors {
-        building.slab(f);
+        building.slab(f, level);
         if f == 0 || f + 1 == h.floors || h.plate(f) != h.plate(f + 1) {
             building.perimeter(first, f + 1);
             first = f + 1;
@@ -307,13 +660,60 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
             building.rooms(g, f);
         }
     }
-    building.slab(h.floors);
+    building.slab(h.floors, level);
     building.cores(g.tick, level);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cores_change_geometry_not_just_colors_and_keep_distant_cost_flat_per_storey() {
+        let h = *sites()
+            .iter()
+            .find(|h| h.landmark() == Some(Landmark::Crown))
+            .unwrap();
+        let mut blocks = Vec::new();
+        let mut b = Building {
+            h,
+            plan: h.layout(),
+            eye: (200., 200.),
+            out: &mut blocks,
+        };
+        b.cores(0, 0);
+        // One ramp, header and (at most) one door per remote storey.
+        assert!(b.out.len() <= 10 + 3 * h.floors as usize);
+        let geometry = |items: &[Block]| {
+            items
+                .iter()
+                .map(|b| (b.shape, b.pos, b.size, b.pitch, b.roll))
+                .collect::<Vec<_>>()
+        };
+        let mut stairs = Vec::new();
+        let mut lifts = Vec::new();
+        for idiom in [
+            Lantern, Heritage, Marble, Terracotta, Steel, Glass, Garden, Alpine, Academic,
+        ] {
+            let style = Style { idiom, ..h.style() };
+            b.out.clear();
+            b.flight(Rect(0., 0., 2.65, 8.), 0., 3.2, style, true);
+            let flight = geometry(b.out);
+            assert!(
+                !stairs.contains(&flight),
+                "{idiom:?} duplicates another stair"
+            );
+            stairs.push(flight);
+            b.out.clear();
+            b.portal(Rect(0., 0., 2., 0.16), 0., false, style);
+            let portal = geometry(b.out);
+            assert!(
+                !lifts.contains(&portal),
+                "{idiom:?} duplicates another portal"
+            );
+            lifts.push(portal);
+        }
+    }
 
     #[test]
     fn tower_lift_opens_only_at_the_car_and_roof_caps_the_shaft() {
@@ -330,8 +730,8 @@ mod tests {
             out: &mut blocks,
         };
         building.cores(0, 0);
-        building.slab(1);
-        building.slab(h.floors);
+        building.slab(1, 0);
+        building.slab(h.floors, 0);
         let occupied = |u: f32, y: f32, v: f32| {
             blocks.iter().any(|b| {
                 let (a, c) = h.metric(b.pos);

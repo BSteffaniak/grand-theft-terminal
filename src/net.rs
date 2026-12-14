@@ -19,7 +19,7 @@ use std::{
 };
 
 // Map coordinates, traffic routes and interior collision must match the host.
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 
@@ -264,7 +264,15 @@ fn assign(game: &mut Game, id: &str, count: usize, cap: usize) -> Option<Vec<usi
 
 // Explicit public allowlist. Positions retain the actor index, not the
 // actor's inventory, finances, messages, task state or reconnect identity.
-type Pose = (Pos, f32, Option<usize>, Option<usize>, u16, bool);
+type Pose = (
+    Pos,
+    f32,
+    Option<usize>,
+    Option<usize>,
+    u16,
+    bool,
+    crate::model::Gait,
+);
 #[derive(Serialize, Deserialize)]
 struct Public {
     tick: u64,
@@ -317,7 +325,7 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
         poses: game
             .players
             .iter()
-            .map(|p| (p.pos, p.yaw, p.car, p.train, p.stride, p.moving))
+            .map(|p| (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait))
             .collect(),
         world: game
             .changes
@@ -591,7 +599,8 @@ mod client {
             players: public
                 .poses
                 .into_iter()
-                .map(|(pos, yaw, car, train, stride, moving)| Player {
+                .map(|(pos, yaw, car, train, stride, moving, gait)| Player {
+                    gait,
                     stride,
                     moving,
                     pos,
@@ -906,6 +915,29 @@ mod tests {
     };
 
     #[test]
+    fn public_gait_matches_owner() -> io::Result<()> {
+        let mut game = crate::fresh(2);
+        crate::advance(
+            &mut game,
+            &[Input {
+                strafe: 1.,
+                run: true,
+                ..Default::default()
+            }; 2],
+        );
+        let frame = observation(&game, &[0], public_frame(&game)?)?;
+        let mut wire = vec![];
+        send(&mut wire, &frame.public, SNAPSHOT)?;
+        send(&mut wire, &frame.private, SNAPSHOT)?;
+        let (view, _) = client::read_frame(&mut &wire[..])?;
+        for (a, b) in game.players.iter().zip(&view.players) {
+            assert!(a.moving && a.gait.run > 0);
+            assert_eq!((a.stride, a.moving, a.gait), (b.stride, b.moving, b.gait));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn car_wire_round_trip_and_bounds() -> io::Result<()> {
         let mut game = crate::fresh(1);
         game.cars = vec![
@@ -948,7 +980,7 @@ mod tests {
     #[test]
     fn protocol_bounds_and_seat_ownership() -> io::Result<()> {
         let mut hello = Hello {
-            version: 5,
+            version: VERSION - 1,
             count: 2,
             token: "test".into(),
             secret: [1; 32],

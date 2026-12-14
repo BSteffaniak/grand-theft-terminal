@@ -2,12 +2,21 @@
 //! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
 mod plan;
+mod style;
+#[cfg(feature = "client")]
+pub use style::quarter;
+use style::*;
+#[cfg(feature = "client")]
+pub fn quarter_centers() -> impl Iterator<Item = &'static (&'static str, f32, f32)> {
+    neighborhood_centers().iter().chain(style::QUARTERS.iter())
+}
 mod view;
 #[cfg(feature = "client")]
 pub use plan::landmarks;
 use plan::*;
 mod circulation;
 mod errands;
+mod finishes;
 mod fitout;
 mod frontages;
 mod grand_rooms;

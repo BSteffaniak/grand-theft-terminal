@@ -38,16 +38,7 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
         let p = &g.players[id];
         let d = eye.dist(p.pos);
         if p.car.is_none() && d <= 140. {
-            let phase = f32::from(p.stride) * std::f32::consts::TAU / 65536.;
-            crate::people::person(
-                out,
-                p.pos,
-                p.yaw,
-                1_000_000 + id as u32,
-                phase,
-                p.moving,
-                d < 24.,
-            );
+            crate::people::avatar(out, p, id, d < 24.);
         }
     };
     for id in 0..g.players.len() {

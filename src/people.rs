@@ -1,5 +1,6 @@
 //! Articulation in metres, with the ground between the feet as the root.
-use crate::model::{Block, Pos, Shape};
+use crate::model::{Block, Gait, Player, Pos, Shape};
+use std::f32::consts::{PI, TAU};
 
 const PLAYER: u32 = 1_000_000;
 const SKIN: [u32; 7] = [
@@ -31,6 +32,42 @@ pub(crate) fn person(
     moving: bool,
     near: bool,
 ) {
+    let gait = Gait {
+        weight: if moving { Gait::STEPS } else { 0 },
+        ..Default::default()
+    };
+    draw(out, feet, yaw, id, phase, gait, near);
+}
+
+pub(crate) fn avatar(out: &mut Vec<Block>, p: &Player, seat: usize, near: bool) {
+    let phase = f32::from(p.stride) * TAU / 65536.;
+    draw(
+        out,
+        p.pos,
+        p.yaw + f32::from(p.gait.heading).to_radians(),
+        PLAYER + seat as u32,
+        phase,
+        p.gait,
+        near,
+    );
+}
+
+// Phase zero is mid-stance. In contact, cancel root travel exactly. During
+// recovery a cubic matches that velocity at both ends, lifting the heel early.
+fn step(t: f32, gait: Gait) -> (f32, f32, f32) {
+    let (weight, run) = gait.blend();
+    let length = gait.cycle();
+    let stance = 0.52 - 0.28 * run;
+    let half = stance * 0.5;
+    let u = ((t - half) / (1. - stance)).clamp(0., 1.);
+    let reach = length * (u * u * (3. - 2. * u) - t);
+    let arc = (PI * u).sin().max(0.);
+    let lift = arc * (0.135 + run * (0.27 + 0.075 * (TAU * u).sin()));
+    let pitch = arc * (0.55 - u) * (-0.65 - run * 1.65);
+    (weight * reach, weight * lift, weight * pitch)
+}
+
+fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Gait, near: bool) {
     use Shape::*;
     let player = id >= PLAYER;
     // Mix adjacent street IDs before selecting independent wardrobe details.
@@ -65,9 +102,21 @@ pub(crate) fn person(
         b.pitch = pitch;
         out.push(b);
     };
-    let (stride, swing) = if moving { phase.sin_cos() } else { (0., 0.) };
-    let hip = 0.95 - 0.046 * stride * stride;
-    let lean = if moving { 0.038 } else { 0. };
+    let (weight, run) = gait.blend();
+    let (stride, swing) = (weight * phase.sin(), weight * phase.cos());
+    let mut hip = 0.95 - 0.046 * stride * stride;
+    let lean = weight * (0.038 + 0.125 * run);
+    let mut targets = [(0., 0., 0.); 2];
+    if player {
+        // Walk vaults over the support leg; running compresses it then rebounds.
+        let bob = phase.sin().powi(2);
+        hip = 0.95 + weight * (-0.1 * bob + run * (0.195 * bob - 0.12));
+        for (i, target) in targets.iter_mut().enumerate() {
+            *target = step((phase / TAU + i as f32 * 0.5).fract(), gait);
+            let (reach, lift, _) = *target;
+            hip = hip.min(0.08 + lift + (0.878_f32.powi(2) - reach * reach).max(0.).sqrt());
+        }
+    }
     let width = 0.43 * build;
     part(
         Trousers,
@@ -144,11 +193,12 @@ pub(crate) fn person(
         }
         _ => (),
     }
+    let pack = if player { lean * 0.5 } else { lean };
     if bag {
         part(
             Satchel,
             0x253044,
-            v(0., hip + 0.282, lean - 0.178),
+            v(0., hip + 0.282, pack - 0.178),
             v(0.298, 0.395, 0.192),
             -lean,
         );
@@ -156,14 +206,14 @@ pub(crate) fn person(
             part(
                 Satchel,
                 top,
-                v(0., hip + 0.215, lean - 0.268),
+                v(0., hip + 0.215, pack - 0.268),
                 v(0.212, 0.171, 0.084),
                 -lean,
             );
             part(
                 Sole,
                 trim,
-                v(0., hip + 0.23, lean - 0.308),
+                v(0., hip + 0.23, pack - 0.308),
                 v(0.143, 0.018, 0.015),
                 0.,
             );
@@ -234,11 +284,20 @@ pub(crate) fn person(
                 );
             }
         }
-        // Solve two equal leg links to a ground-relative ankle target. Only
-        // the returning foot lifts; the stance sole stays flush with the road.
+        // Solve two equal leg links to the ankle; use the simpler sinusoidal
+        // walk for pedestrians, whose phase comes from their route schedule.
         let x = side * 0.093 * build;
         let lift = (side * swing).max(0.).powi(2);
-        let ankle = v(x, 0.08 + 0.134 * lift, 0.265 * stride * side);
+        let (reach, height, pitch) = if player {
+            targets[usize::from(side > 0.)]
+        } else {
+            (
+                0.265 * stride * side,
+                0.134 * lift,
+                lift * (0.42 * side * stride - 0.18),
+            )
+        };
+        let ankle = v(x, 0.08 + height, reach);
         let drop = hip - ankle.y;
         let bend = (drop.hypot(ankle.z) / 0.88).min(1.).acos();
         let line = ankle.z.atan2(drop);
@@ -261,7 +320,6 @@ pub(crate) fn person(
             v(0.144 * build, 0.49, 0.162),
             shin,
         );
-        let pitch = lift * (0.42 * side * stride - 0.18);
         part(
             Sneaker,
             0x27252d,
@@ -283,11 +341,12 @@ pub(crate) fn person(
         let shoulder = v(
             side * (width * 0.48 + 0.016),
             hip + 0.466,
-            lean - 0.038 * side * stride,
+            lean * if player { 0.82 } else { 1. } - (0.038 + run * 0.026) * side * stride,
         );
-        let arm = -0.09 - 0.43 * side * stride;
+        let pump = run * weight;
+        let arm = -0.09 - 0.52 * pump - (0.43 + 0.39 * run) * side * stride;
         let elbow = along(shoulder, arm, 0.303, 0.);
-        let lower = arm + 0.24 + 0.13 * swing.abs();
+        let lower = arm + 0.24 + 0.13 * swing.abs() + pump * (1.14 - 0.17 * side * stride);
         let wrist = along(elbow, lower, 0.259, 0.);
         let short = !coat && !player && bits & 64 != 0;
         let sleeve = if player { trim } else { top };
@@ -340,6 +399,83 @@ mod tests {
         let mut parts = Vec::new();
         person(&mut parts, Pos::default(), yaw, PLAYER, phase, moving, near);
         parts
+    }
+
+    fn player_pose(stride: u16, run: u8) -> Vec<Block> {
+        let mut parts = Vec::new();
+        let p = Player {
+            stride,
+            moving: true,
+            gait: Gait {
+                weight: Gait::STEPS,
+                run,
+                heading: 0,
+            },
+            ..Default::default()
+        };
+        avatar(&mut parts, &p, 0, true);
+        parts
+    }
+
+    #[test]
+    fn gait_contact_flight_and_joint_motion() {
+        for run in [0, Gait::STEPS] {
+            let mut flight = 0;
+            let mut max_lift = 0_f32;
+            let mut previous: Option<f32> = None;
+            let cycle = Gait {
+                run,
+                ..Default::default()
+            }
+            .cycle();
+            for i in 0..128 {
+                let parts = player_pose(i * 512, run);
+                let mut contacts = 0;
+                for sole in parts
+                    .iter()
+                    .filter(|b| b.shape == Shape::Sole && b.color == 0xd9d3bf)
+                {
+                    let bottom = sole.pos.y
+                        - (sole.size.y * sole.pitch.cos() + sole.size.z * sole.pitch.sin().abs())
+                            * 0.5;
+                    assert!(bottom >= -1e-5);
+                    contacts += usize::from(bottom < 1e-5);
+                    max_lift = max_lift.max(bottom);
+                    if sole.pos.x < 0. && i < 15 {
+                        assert!(bottom < 1e-5);
+                        let world_z = sole.pos.z + f32::from(i) * cycle / 128.;
+                        assert!((world_z - 0.062).abs() < 1e-5);
+                    }
+                }
+                flight += usize::from(contacts == 0);
+                let head = parts.iter().find(|b| b.shape == Shape::Face).unwrap().pos.y;
+                if let Some(last) = previous {
+                    assert!((head - last).abs() < 0.025);
+                }
+                previous = Some(head);
+            }
+            if run == 0 {
+                assert_eq!(flight, 0);
+                assert!(max_lift < 0.16);
+            } else {
+                assert!(flight > 25);
+                assert!(max_lift > 0.35);
+            }
+        }
+        let walk = player_pose(16384, 0);
+        let run = player_pose(16384, Gait::STEPS);
+        let pitch = |parts: &[Block], shape| parts.iter().find(|b| b.shape == shape).unwrap().pitch;
+        assert!(pitch(&run, Shape::Jacket) < pitch(&walk, Shape::Jacket) - 0.1);
+        for side in [-1., 1.] {
+            let limb = |shape| {
+                run.iter()
+                    .find(|b| b.shape == shape && b.pos.x * side > 0. && b.size.x > 0.07)
+                    .unwrap()
+            };
+            assert!(limb(Shape::Forearm).pitch - limb(Shape::Sleeve).pitch > 1.);
+            assert!(limb(Shape::Hand).pos.z * side < -0.12);
+            assert!(limb(Shape::Sneaker).pos.z * side > 0.4);
+        }
     }
 
     #[test]

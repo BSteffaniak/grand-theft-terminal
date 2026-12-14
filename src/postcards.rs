@@ -126,6 +126,29 @@ fn draw(cx: &mut PaintCx<'_, '_>, g: &Game, first: bool, pitch: f32) {
     );
 }
 
+#[test]
+#[ignore = "compare player walk and run at matched phases from the side"]
+fn stride_sheet() {
+    sheet("strides", PLAY, 4, 2, |i, cx| {
+        let mut g = crate::fresh(2);
+        g.tick = 157500;
+        let viewer = Pos::new(0., world::height(0., 0.), 0.);
+        g.players[0].pos = viewer;
+        g.players[0].yaw = 0.;
+        let p = &mut g.players[1];
+        p.pos = Pos::new(0., world::height(0., 3.), 3.);
+        p.yaw = std::f32::consts::FRAC_PI_2;
+        p.moving = true;
+        p.gait = Gait {
+            weight: Gait::STEPS,
+            run: if i >= 4 { Gait::STEPS } else { 0 },
+            heading: 0,
+        };
+        p.stride = ((i % 4) * 8192) as u16;
+        draw(cx, &g, true, -0.23);
+    });
+}
+
 // For 3ab7bbee5b33, replace src/postcards.rs with everything above the
 // `// New city` line, then run the same command. For pose measurements,
 // also copy the test-only LAST_POSE declaration and assignment into camera().

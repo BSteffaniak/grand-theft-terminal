@@ -56,6 +56,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                             frontages::emit(h, eye, out);
                         }
                         if near < 24. {
+                            finishes::emit(h, eye, out);
                             residents::emit(g, h, eye, out);
                         }
                     }
@@ -305,8 +306,29 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             c,
         ))
     };
+    let style = h.style();
+    let domestic = matches!(
+        h.purpose(h.floor(eye.y)),
+        "Home apartment" | "Alley flats" | "Garden terrace" | "Gallery tenement"
+    );
     let top = h.y(h.floors);
     let (lift, docked) = h.cabin(g.tick);
+    // A lined cabin instead of a bare platform in the original station buildings.
+    for side in [-1., 1.] {
+        add(
+            9. + 1.91 * side,
+            lift + 0.12,
+            -1.,
+            0.08,
+            2.65,
+            3.88,
+            style.wood,
+        );
+        add(9. + 1.83 * side, lift + 0.94, -1., 0.09, 0.06, 3.7, BRASS);
+    }
+    add(9., lift + 0.38, 0.89, 2.5, 2., 0.06, style.trim);
+    add(9., lift + 0.46, 0.84, 2.34, 1.84, 0.05, 0x8ba5ac);
+    add(9., lift + 2.83, -1., 2.4, 0.06, 1.2, 0xffedce);
     add(9., lift - 0.15, -1., 4., 0.15, 4., BRASS);
     add(9., lift + 2.9, -1., 4., 0.15, 4., BRASS);
     // Only the +Z end of the stair cutout opens onto the terrace.
@@ -327,7 +349,59 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             add(0., y, 0., 24., STOREY, 18., paint);
             continue;
         }
-        let floor = if f == 0 { 0xbba694 } else { 0x8e6a54 };
+        let floor = if f == 0 {
+            style.floor
+        } else if domestic && f == f0 {
+            style.wood
+        } else {
+            0x8e6a54
+        };
+        if f == f0 && !h.on_roof(eye) {
+            // First Rise's timber apartments sit above a tiled bakery. Keep
+            // the stair and lift cutouts clear and all trim behind existing walls.
+            let beams = if domestic { 6 } else { 3 };
+            for i in 0..beams {
+                let z = (i as f32 + 0.5) * 18. / beams as f32 - 9.;
+                add(
+                    -0.5,
+                    y + 3.25,
+                    z,
+                    15.,
+                    0.16,
+                    0.19,
+                    if domestic { style.wood } else { style.trim },
+                );
+            }
+            for side in [-1., 1.] {
+                for (x, width) in [(-4.8, 6.4), (4.3, 5.4)] {
+                    add(x, y + 0.02, side * 8.81, width, 0.20, 0.18, style.trim);
+                }
+                add(-0.5, y + 2.72, side * 8.81, 15., 0.13, 0.18, style.wood);
+                for i in 0..8 {
+                    let offset = 1.68 + i as f32 * 0.71;
+                    add(
+                        side * offset,
+                        y + 0.02,
+                        0.,
+                        0.035,
+                        0.009,
+                        17.7,
+                        if domestic { 0x452c22 } else { style.ceiling },
+                    );
+                    if !domestic {
+                        add(
+                            -0.5,
+                            y + 0.02,
+                            side * offset,
+                            15.,
+                            0.009,
+                            0.035,
+                            style.ceiling,
+                        );
+                    }
+                }
+            }
+        }
         // Slabs leave independent openings for the west stairs and east lift.
         for (x, z, w, d) in [
             (-0.5, 0., 15., 18.),
@@ -415,8 +489,25 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
                 4.,
                 0.22,
                 0.5,
-                if step % 2 == 0 { 0xa6a9ab } else { 0x95989a },
-            )
+                if domestic && f == f0 {
+                    style.wood
+                } else if step % 2 == 0 {
+                    style.floor
+                } else {
+                    style.trim
+                },
+            );
+            if f == f0 && domestic {
+                add(
+                    -10.,
+                    y + STOREY * (n + 1.) / 20.,
+                    -4.75 + n * 0.5,
+                    1.65,
+                    0.012,
+                    0.5,
+                    0x8c4139,
+                );
+            }
         }
         if f == 0 {
             add(-10., y, 5., 4., 1., 0.15, BRASS)

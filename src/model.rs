@@ -46,8 +46,30 @@ impl Pos {
         (self.x - b.x).hypot(self.z - b.z)
     }
 }
+/// Authoritative animation state, stepped at 30 Hz, never at render time.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gait {
+    pub weight: u8,
+    pub run: u8,
+    pub heading: i8, // degrees relative to look yaw, backpedalling handled by phase
+}
+impl Gait {
+    pub const STEPS: u8 = 5;
+    pub fn blend(self) -> (f32, f32) {
+        let ease = |n: u8| {
+            let t = f32::from(n.min(Self::STEPS)) / f32::from(Self::STEPS);
+            t * t * (3. - 2. * t)
+        };
+        (ease(self.weight), ease(self.run))
+    }
+    pub fn cycle(self) -> f32 {
+        1.55 + 1.7 * self.blend().1
+    }
+}
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Player {
+    #[serde(default)]
+    pub gait: Gait,
     // One turn per stride; quantised for stable network/replay poses.
     #[serde(default)]
     pub stride: u16,
@@ -72,6 +94,43 @@ pub struct Player {
     pub visited: Vec<String>,
 }
 impl Player {
+    pub fn step_gait(&mut self, origin: Pos, run: bool) {
+        let travel = self.pos.dist(origin);
+        self.moving = travel > 0.0001;
+        let gait = &mut self.gait;
+        let ramp = |n: u8, active| {
+            if active {
+                n.saturating_add(1).min(Gait::STEPS)
+            } else {
+                n.saturating_sub(1)
+            }
+        };
+        gait.weight = ramp(gait.weight, self.moving);
+        gait.run = ramp(gait.run, self.moving && run);
+        let steer = |target: i8| {
+            target.clamp(
+                gait.heading.saturating_sub(18),
+                gait.heading.saturating_add(18),
+            )
+        };
+        if !self.moving {
+            gait.heading = steer(0);
+            return;
+        }
+        let local =
+            Pos::new(self.pos.x - origin.x, 0., self.pos.z - origin.z).unrotated(self.yaw, 0., 0.);
+        // A pure strafe may pick up a tiny longitudinal component from world rounding.
+        let reverse = local.z < -0.01 * travel;
+        let sign = if reverse { -1. } else { 1. };
+        let angle = (local.x * sign).atan2(local.z.abs()).to_degrees().round() as i8;
+        gait.heading = steer(angle);
+        let delta = (travel * 65536. / gait.cycle()).round() as u16;
+        self.stride = if reverse {
+            self.stride.wrapping_sub(delta)
+        } else {
+            self.stride.wrapping_add(delta)
+        };
+    }
     pub fn say(&mut self, t: u64, s: impl Into<String>) {
         self.msg = s.into();
         self.until = t + 120;

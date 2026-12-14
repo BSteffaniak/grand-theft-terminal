@@ -75,6 +75,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
     let Rect(cx, cz, width, depth) = h.plate(f);
     let purpose = h.purpose(f);
     let family = use_on_floor(layout.family, purpose, f);
+    let style = h.style();
     let variant = (h.seed >> 7) & 3;
     let front = (cz - depth * 0.5 + 3.36).max(layout.service.1 + 0.86);
     let d = cz + depth * 0.5 - 0.34 - front;
@@ -99,8 +100,6 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                 w = w.min(offset - size * 0.5 - 1.56);
             }
         }
-        let accent =
-            [0x42716b, 0xa85243, 0x435e87, 0xad793c][(h.seed.wrapping_add(f as u32) % 4) as usize];
         let mut wing = Wing {
             emit: &mut emit,
             origin: (origin, front),
@@ -108,7 +107,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
             w,
             d,
             ceiling: h.rise(f) - 0.18,
-            accent,
+            style,
         };
         if w < 3.3 {
             // Narrow strip between two circulation routes: don't squeeze
@@ -194,7 +193,7 @@ struct Wing<F> {
     w: f32,
     d: f32,
     ceiling: f32,
-    accent: u32,
+    style: Style,
 }
 
 impl<F: FnMut(Fixture)> Wing<F> {
@@ -231,7 +230,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
 
     fn living(&mut self, x: f32, z: f32) {
         self.seat(x, z, 1.94, -1.);
-        self.part(Rect(x, z + 1.23, 1.06, 0.54), 0., 0.41, OAK, Shape::Bevel);
+        self.part(
+            Rect(x, z + 1.23, 1.06, 0.54),
+            0.,
+            0.41,
+            self.style.wood,
+            self.edge(),
+        );
     }
 
     fn house(&mut self, split: f32) {
@@ -239,7 +244,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         self.wall(Rect(w, (split + d) * 0.5, 0.14, d - split));
         if self.sign < 0. {
             // Utility wing: passage turns behind the coat cupboard.
-            self.block(Rect(w - 0.47, 1.34, 0.64, 2.25), 2.05, TIMBER);
+            self.block(Rect(w - 0.47, 1.34, 0.64, 2.25), 2.05, self.style.wood);
             self.partition(false, split, (0., w), 1.03, 1.12);
             self.wall(Rect(0., (split + d) * 0.5, 0.14, d - split));
             if w >= 5. {
@@ -257,7 +262,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         if w >= 6. && split > 4.95 {
             self.dining(w - 1.57, 1.99);
         }
-        self.kitchen(w - 1.51, split - 0.57);
+        self.kitchen(w - 1.51, split - 0.57, 1.);
         self.partition(false, split, (0., w), 1.28, 1.1);
         self.wall(Rect(0., (split + d) * 0.5, 0.14, d - split));
         if w >= 6.45 {
@@ -266,7 +271,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
         self.bed(w - 1.48, d - 1.29, 1.62);
         if w >= 4. {
-            self.block(Rect(0.58, d - 1.24, 0.74, 1.93), 2.1, OAK);
+            self.block(Rect(0.58, d - 1.24, 0.74, 1.93), 2.1, self.style.wood);
         }
     }
 
@@ -285,9 +290,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
             if w >= 5.3 {
                 self.washroom(z);
                 if guest {
-                    self.block(Rect(1., z + 0.5, 1.38, 0.61), 2.04, TIMBER);
+                    self.block(Rect(1., z + 0.5, 1.38, 0.61), 2.04, self.style.wood);
                 } else {
-                    self.kitchen(1.62, z + 0.53);
+                    self.kitchen(1.62, z + 0.53, -1.);
                 }
             } else {
                 self.sink(w - 0.63, z + 0.52);
@@ -324,7 +329,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
             self.wall(Rect(0., (end + d) * 0.5, 0.14, d - end));
             self.wall(Rect(w, (end + d) * 0.5, 0.14, d - end));
             if food {
-                self.kitchen(1.6, d - 0.58);
+                self.kitchen(1.6, d - 0.58, 1.);
             } else {
                 self.shelf(0.5, d - 1.25, books);
             }
@@ -504,7 +509,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         self.wall(Rect(0., end + 1.68, 0.14, 3.36));
         self.wall(Rect(w, end + 1.68, 0.14, 3.36));
         if banquet {
-            self.kitchen(1.53, d - 0.6);
+            self.kitchen(1.53, d - 0.6, 1.);
         } else {
             self.shelf(0.53, d - 1.47, true);
         }
@@ -561,7 +566,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
                         Rect(x - 0.63, z, 0.46, 0.59),
                         1.02,
                         0.36,
-                        self.accent,
+                        self.style.accent,
                         Shape::Box,
                     );
                 }
@@ -642,7 +647,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn wall(&mut self, rect: Rect) {
-        self.block(rect, self.ceiling, 0xdccfb7);
+        self.block(rect, self.ceiling, self.style.wall);
     }
 
     // Full-height separation, not a fence. Door position is the centre of
@@ -663,23 +668,164 @@ impl<F: FnMut(Fixture)> Wing<F> {
         if b < span.1 {
             self.wall(piece(b, span.1));
         }
-        self.part(piece(a, b), 2.18, self.ceiling - 2.18, TIMBER, Shape::Box);
+        // Casings sit on the wall side of the jambs. Only the lintel
+        // crosses the door, even where a wet room has very short returns.
+        use Idiom::*;
+        let s = self.style;
+        let (jamb, lintel, overhang, shape) = match s.idiom {
+            Lantern => (0.09, 0.12, 0.22, Shape::Box),
+            Heritage => (0.12, 0.19, 0.06, Shape::Bevel),
+            Marble => (0.16, 0.16, 0.07, Shape::Column),
+            Terracotta => (0.13, 0.24, 0.02, Shape::Bevel),
+            Steel => (0.06, 0.15, 0., Shape::Box),
+            Glass => (0.04, 0.05, 0., Shape::Box),
+            Garden => (0.08, 0.09, 0.12, Shape::Drum),
+            Alpine => (0.17, 0.21, 0.1, Shape::Box),
+            Academic => (0.1, 0.14, 0.04, Shape::Box),
+        };
+        let casing = |lo, hi| {
+            let mut rect = piece(lo, hi);
+            if along_z {
+                rect.2 = 0.21;
+            } else {
+                rect.3 = 0.21;
+            }
+            rect
+        };
+        for (lo, hi) in [(a - jamb, a), (b, b + jamb)] {
+            self.part(casing(lo, hi), 0.01, 2.17, s.wood, shape);
+        }
+        let cap = casing(a - jamb - overhang, b + jamb + overhang);
+        self.part(cap, 2.18, lintel, s.trim, Shape::Box);
+        let mut top = 2.18 + lintel;
+        if matches!(s.idiom, Lantern | Glass | Academic) {
+            self.part(piece(a, b), top, 0.36, s.accent, Shape::Glass);
+            self.part(cap, top + 0.36, 0.05, s.wood, Shape::Box);
+            top += 0.41;
+        }
+        self.part(piece(a, b), top, self.ceiling - top, s.wall, Shape::Box);
+    }
+
+    fn edge(&self) -> Shape {
+        use Idiom::*;
+        match self.style.idiom {
+            Marble | Garden => Shape::Drum,
+            Heritage | Terracotta => Shape::Bevel,
+            Glass => Shape::Glass,
+            _ => Shape::Box,
+        }
+    }
+
+    // A bed uses the same joinery as a chair, with a taller headboard.
+    fn backrest(&mut self, x: f32, z: f32, width: f32, base: f32, height: f32) {
+        use Idiom::*;
+        let s = self.style;
+        let panel = Rect(x, z, width, 0.14);
+        match s.idiom {
+            Lantern | Garden | Academic => {
+                let post = if matches!(s.idiom, Garden) {
+                    Shape::Drum
+                } else {
+                    Shape::Box
+                };
+                for side in [-1., 1.] {
+                    self.part(
+                        Rect(x + side * (width * 0.5 - 0.08), z, 0.08, 0.1),
+                        base,
+                        height,
+                        s.wood,
+                        post,
+                    );
+                }
+                self.part(panel, base + height, 0.1, s.trim, Shape::Box);
+                if !matches!(s.idiom, Garden) {
+                    let span = if matches!(s.idiom, Lantern) {
+                        width * 0.25
+                    } else {
+                        width - 0.24
+                    };
+                    self.part(Rect(x, z, span, 0.08), base, height, s.accent, Shape::Box);
+                }
+            }
+            Heritage | Terracotta => {
+                self.part(panel, base, height, s.wood, Shape::Box);
+                let crown = if matches!(s.idiom, Heritage) {
+                    Shape::Hip
+                } else {
+                    Shape::Vault
+                };
+                self.part(panel, base + height, 0.17, s.wood, crown);
+            }
+            Steel | Glass => {
+                self.part(
+                    Rect(x, z, width * 0.21, 0.08),
+                    base,
+                    height * 0.38,
+                    s.trim,
+                    Shape::Box,
+                );
+                self.part(
+                    panel,
+                    base + height * 0.38,
+                    height * 0.62,
+                    s.accent,
+                    self.edge(),
+                );
+            }
+            Marble => self.part(panel, base, height, s.trim, Shape::Vault),
+            Alpine => self.part(panel, base, height * 0.8, s.wood, Shape::Box),
+        }
     }
 
     fn seat(&mut self, x: f32, z: f32, width: f32, back: f32) {
-        self.part(Rect(x, z, width, 0.6), 0., 0.45, self.accent, Shape::Bevel);
         self.part(
-            Rect(x, z + back * 0.21, width, 0.16),
+            Rect(x, z, width, 0.6),
+            0.,
             0.45,
-            0.47,
-            self.accent,
+            self.style.accent,
             Shape::Bevel,
         );
+        self.backrest(x, z + back * 0.22, width, 0.45, 0.47);
+        if width > 1. {
+            for side in [-1., 1.] {
+                self.part(
+                    Rect(x + side * (width * 0.5 - 0.08), z - back * 0.06, 0.16, 0.4),
+                    0.45,
+                    0.22,
+                    self.style.wood,
+                    self.edge(),
+                );
+            }
+        }
     }
 
     fn table(&mut self, x: f32, z: f32, width: f32) {
-        self.block(Rect(x, z, width, 0.8), 0.65, TIMBER);
-        self.part(Rect(x, z, width, 0.8), 0.65, 0.09, OAK, Shape::Bevel);
+        use Idiom::*;
+        let s = self.style;
+        let r = Rect(x, z, width, 0.8);
+        // The low foot retains the entire collision and interaction footprint.
+        self.part(r, 0., 0.16, s.wood, Shape::Bevel);
+        let (offset, w, d, shape) = match s.idiom {
+            Marble => (0., 0.46, 0.46, Shape::Column),
+            Terracotta => (0., 0.53, 0.53, Shape::Drum),
+            Glass => (0., 0.25, 0.55, Shape::Bevel),
+            Lantern | Steel => (0.41, 0.07, 0.62, Shape::Box),
+            Garden | Heritage => (0.34, 0.18, 0.36, Shape::Column),
+            Alpine | Academic => (0.32, 0.26, 0.66, Shape::Box),
+        };
+        for side in [-1., 1.] {
+            self.part(
+                Rect(x + side * offset * width, z, w, d),
+                0.16,
+                0.49,
+                s.trim,
+                shape,
+            );
+            if offset == 0. {
+                break;
+            }
+        }
+        self.part(r, 0.65, 0.09, s.wood, self.edge());
     }
 
     fn desk(&mut self, x: f32, z: f32) {
@@ -705,17 +851,24 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn bed(&mut self, x: f32, z: f32, width: f32) {
-        self.block(Rect(x, z, width, 2.), 0.31, TIMBER);
-        self.part(Rect(x, z, width, 2.), 0.31, 0.23, LINEN, Shape::Bevel);
+        self.block(Rect(x, z, width, 2.), 0.31, self.style.wood);
+        self.backrest(x, z + 0.92, width, 0.31, 0.92);
         self.part(
-            Rect(x, z - 0.23, width, 1.45),
-            0.54,
-            0.09,
-            self.accent,
+            Rect(x, z - 0.08, width, 1.84),
+            0.31,
+            0.23,
+            LINEN,
             Shape::Bevel,
         );
         self.part(
-            Rect(x, z + 0.68, width * 0.8, 0.44),
+            Rect(x, z - 0.29, width, 1.35),
+            0.54,
+            0.09,
+            self.style.accent,
+            Shape::Bevel,
+        );
+        self.part(
+            Rect(x, z + 0.62, width * 0.8, 0.39),
             0.54,
             0.14,
             LINEN,
@@ -724,31 +877,64 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn sink(&mut self, x: f32, z: f32) {
-        self.block(Rect(x, z, 0.7, 0.62), 0.82, TILE);
+        self.block(Rect(x, z, 0.7, 0.62), 0.82, self.style.wood);
         self.part(Rect(x, z, 0.68, 0.6), 0.82, 0.09, LINEN, Shape::Bevel);
         self.part(
             Rect(x, z - 0.05, 0.48, 0.34),
             0.91,
             0.016,
             STEEL,
-            Shape::Bevel,
+            self.edge(),
         );
         self.part(Rect(x, z + 0.2, 0.07, 0.08), 0.91, 0.21, SLATE, Shape::Box);
     }
 
-    fn kitchen(&mut self, x: f32, z: f32) {
+    fn kitchen(&mut self, x: f32, z: f32, back: f32) {
+        use Idiom::*;
+        let s = self.style;
         self.sink(x - 0.88, z);
         self.block(Rect(x, z, 1., 0.62), 0.9, SLATE);
+        self.part(
+            Rect(x, z - back * 0.316, 0.79, 0.02),
+            0.18,
+            0.47,
+            s.trim,
+            Shape::Glass,
+        );
         for dx in [-0.24, 0.24] {
             self.part(Rect(x + dx, z, 0.31, 0.31), 0.9, 0.04, STEEL, Shape::Drum);
         }
+        // Stove canopy and flue, backed onto the room's service wall.
+        let (hood, height, flue) = match s.idiom {
+            Lantern => (Shape::Roof, 0.27, 0.38),
+            Heritage | Alpine => (Shape::Hip, 0.37, 0.51),
+            Terracotta => (Shape::Vault, 0.44, 0.33),
+            Marble | Garden => (Shape::Drum, 0.16, 0.26),
+            Steel | Glass => (self.edge(), 0.08, 0.31),
+            Academic => (Shape::Box, 0.34, 0.86),
+        };
+        self.part(Rect(x, z, 1., 0.62), 1.73, height, s.accent, hood);
+        self.part(
+            Rect(x, z, flue, 0.24),
+            1.73 + height * 0.5,
+            self.ceiling - (1.73 + height * 0.5),
+            s.trim,
+            Shape::Box,
+        );
         self.block(Rect(x + 0.9, z, 0.74, 0.68), 1.89, LINEN);
-        self.part(Rect(x + 0.9, z, 0.74, 0.68), 1.89, 0.06, STEEL, Shape::Box);
+        self.part(Rect(x + 0.9, z, 0.76, 0.7), 1.32, 0.05, STEEL, Shape::Box);
+        self.part(
+            Rect(x + 0.64, z - back * 0.36, 0.06, 0.05),
+            0.61,
+            0.57,
+            s.trim,
+            Shape::Box,
+        );
     }
 
     fn counter(&mut self, x: f32, z: f32) {
-        self.block(Rect(x, z, 2.3, 0.74), 0.82, TIMBER);
-        self.part(Rect(x, z, 2.3, 0.74), 0.82, 0.08, LINEN, Shape::Box);
+        self.block(Rect(x, z, 2.3, 0.74), 0.82, self.style.wood);
+        self.part(Rect(x, z, 2.3, 0.74), 0.82, 0.08, LINEN, self.edge());
         self.part(
             Rect(x + 0.68, z, 0.44, 0.37),
             0.9,
@@ -759,19 +945,75 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn shelf(&mut self, x: f32, z: f32, books: bool) {
-        self.block(Rect(x, z, 0.52, 1.64), 0.18, TIMBER);
-        self.part(Rect(x + 0.21, z, 0.1, 1.64), 0.18, 1.6, TIMBER, Shape::Box);
-        for i in 0..4 {
-            let y = 0.18 + i as f32 * 0.4;
-            for (j, c) in [self.accent, OAK, TILE].into_iter().enumerate() {
-                let r = Rect(x - 0.05, z + (j as f32 - 1.) * 0.5, 0.34, 0.43);
-                if books {
-                    self.part(r, y, 0.31, c, Shape::Box);
-                } else {
-                    self.part(r, y, 0.24, c, Shape::Drum);
-                }
+        use Idiom::*;
+        let s = self.style;
+        let board = Rect(x, z, 0.52, 1.64);
+        self.block(board, 0.18, s.wood);
+        // Open racks, enclosed bookcases and offset display shelves share
+        // a footprint. Keep a bounded number of stock groups per tier.
+        let (tiers, pitch, support, depth) = match s.idiom {
+            Lantern => (4, 0.43, 0.11, 0.11),
+            Heritage => (4, 0.4, 0.09, 0.52),
+            Marble => (3, 0.49, 0.14, 0.14),
+            Terracotta => (3, 0.44, 0.12, 0.48),
+            Garden => (3, 0.41, 0.08, 0.08),
+            Alpine => (3, 0.51, 0.15, 0.52),
+            Academic => (5, 0.37, 0.08, 0.52),
+            Steel | Glass => (4, 0.4, 0., 0.),
+        };
+        // Stop the uprights under the crown; inset each board between
+        // them so the exposed ends don't share coplanar faces.
+        let height = tiers as f32 * pitch - 0.06;
+        if support == 0. {
+            self.part(
+                Rect(x + 0.21, z, 0.1, 1.64),
+                0.18,
+                height,
+                s.trim,
+                self.edge(),
+            );
+        } else {
+            for side in [-1., 1.] {
+                self.part(
+                    Rect(x, z + side * (0.82 - support / 2.), depth, support),
+                    0.18,
+                    height,
+                    s.trim,
+                    if depth < 0.2 { self.edge() } else { Shape::Box },
+                );
             }
-            self.part(Rect(x, z, 0.52, 1.64), y + 0.34, 0.06, OAK, Shape::Box);
+        }
+        let span = 1.64 - 2. * support;
+        let step = span / 3.;
+        let shelf = if support == 0. {
+            Rect(x - 0.05, z, 0.42, span)
+        } else {
+            Rect(x, z, 0.52, span)
+        };
+        for i in 0..tiers {
+            let y = 0.18 + i as f32 * pitch;
+            for (j, c) in [s.accent, OAK, s.wall].into_iter().enumerate() {
+                let r = Rect(x - 0.04, z + (j as f32 - 1.) * step, 0.34, step - 0.05);
+                let fill = [0.74, 0.56, 0.69][(i + j) % 3];
+                self.part(
+                    r,
+                    y,
+                    pitch * fill,
+                    c,
+                    if books { Shape::Box } else { Shape::Drum },
+                );
+            }
+            self.part(
+                if i + 1 == tiers { board } else { shelf },
+                y + pitch - 0.06,
+                0.06,
+                s.wood,
+                if matches!(s.idiom, Glass) {
+                    Shape::Glass
+                } else {
+                    Shape::Box
+                },
+            );
         }
     }
 }
@@ -779,6 +1021,70 @@ impl<F: FnMut(Fixture)> Wing<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joinery_changes_geometry_not_clearance() {
+        use Idiom::*;
+        let mut footprints = Vec::new();
+        let mut designs = [const { Vec::new() }; 6];
+        for idiom in [
+            Lantern, Heritage, Marble, Terracotta, Steel, Glass, Garden, Alpine, Academic,
+        ] {
+            // Deliberately remove colour as a source of variation.
+            let style = Style {
+                idiom,
+                wall: 0,
+                floor: 0,
+                wood: 0,
+                trim: 0,
+                accent: 0,
+                ceiling: 0,
+            };
+            let mut hits = Vec::new();
+            for (i, variants) in designs.iter_mut().enumerate() {
+                let mut geometry = Vec::new();
+                let mut wing = Wing {
+                    emit: |p: Fixture| {
+                        if p.solid {
+                            hits.push(p.rect);
+                        }
+                        if i == 5 && p.base < 2.18 {
+                            assert!((p.rect.0 - 2.).abs() - p.rect.2 * 0.5 >= 0.54 - 0.001);
+                        }
+                        geometry.push((p.rect, p.base, p.height, p.shape));
+                    },
+                    origin: (0., 0.),
+                    sign: 1.,
+                    w: 4.,
+                    d: 4.,
+                    ceiling: 2.87,
+                    style,
+                };
+                match i {
+                    0 => wing.bed(2., 2., 1.54),
+                    1 => wing.seat(2., 2., 1.94, -1.),
+                    2 => wing.desk(2., 2.),
+                    3 => wing.kitchen(2., 2., 1.),
+                    4 => wing.shelf(2., 2., true),
+                    _ => wing.partition(false, 1., (0., 4.), 2., 1.08),
+                }
+                if matches!(idiom, Lantern | Heritage | Marble | Terracotta) {
+                    assert!(!variants.contains(&geometry), "{idiom:?} fixture {i}");
+                }
+                if !variants.contains(&geometry) {
+                    variants.push(geometry);
+                }
+            }
+            if footprints.is_empty() {
+                footprints = hits;
+            } else {
+                assert_eq!(hits, footprints);
+            }
+        }
+        for variants in designs {
+            assert!(variants.len() >= 6);
+        }
+    }
 
     #[test]
     fn ordinary_clearance_and_furniture() {

@@ -31,6 +31,12 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 
 In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
+### Walk the neighborhoods
+
+Hold **Shift + W** to run. The avatar blends over five simulation ticks, using actual distance traveled for foot placement. Walking and running have separate stance times, arm swing, knee lift and torso lean. A blocked character settles back to standing.
+
+Open **M** and compare Greektown (585, −245) around Marble Arch with Little Italy (105, 362), Chinatown and Old Town. Look at rooflines and entrances first, then compare floor inlays, joinery, ceiling treatments, stairs and lift cabins. Neighborhood materials follow the whole address; building use influences the details. These are architectural districts over existing streets, not replacement roads or new transit stops.
+
 ### Find a landmark
 
 Open the atlas with **M** (player 2: **.**). Tap **W/S** (↑/↓) to zoom in/out. Outdoors, north is up. Indoors the closest view is your current floor, aligned to the building; the legend tells you which compass direction is up. Zoom out to see streets and rail again.
@@ -60,7 +66,7 @@ See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets
 
 ## Saves and self-hosting
 
-**Checkpoint v5 · network protocol v6.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
+**Checkpoint v5 · network protocol v7.** Upgrade client and host together. Back up before upgrading: v1–v4 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v5).
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 

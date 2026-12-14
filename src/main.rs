@@ -77,7 +77,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
             p.yaw = (p.yaw + cmd.turn * 0.076 + cmd.look_yaw).rem_euclid(std::f32::consts::TAU);
         }
         let origin = p.pos;
-        p.moving = false;
+        let mut on_foot = false;
         let mut action = cmd.action;
         if p.car.is_none() {
             let riding = transit::ride(g, i, cmd);
@@ -96,17 +96,8 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                     (c * cmd.forward - s * cmd.strafe) * speed,
                     g.tick,
                 );
-                let travel = origin.dist(p.pos);
-                if travel > 0.0001 {
-                    p.moving = true;
-                    let delta =
-                        (travel * 65536. / if cmd.run { 2.35 } else { 1.65 }).round() as u16;
-                    p.stride = if cmd.forward < 0. {
-                        p.stride.wrapping_sub(delta)
-                    } else {
-                        p.stride.wrapping_add(delta)
-                    };
-                }
+                on_foot = true;
+                p.step_gait(origin, cmd.run);
                 if action == 'e' {
                     // A closed door must not turn a boarding attempt into car theft.
                     if let Some(board) = transit::prompt(g, i) {
@@ -117,6 +108,10 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                     }
                 }
             }
+        }
+        if !on_foot {
+            let p = &mut g.players[i];
+            p.step_gait(p.pos, false);
         }
         if action == 'f' && places::buy_breakfast(g, i) {
             action = '\0';
@@ -390,6 +385,52 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gait_controls_and_mid_blend_replay() {
+        let mut game = fresh(1);
+        let mut cmd = Input {
+            strafe: 1.,
+            ..Default::default()
+        };
+        let start = game.players[0].clone();
+        for _ in 0..Gait::STEPS {
+            advance(&mut game, &[cmd]);
+        }
+        let p = &game.players[0];
+        assert_eq!(p.yaw, start.yaw);
+        assert_eq!(p.gait.heading, 90);
+        assert_eq!(p.gait.blend(), (1., 0.));
+        assert!((p.pos.dist(start.pos) - 3.1 / 6.).abs() < 0.001);
+        let (blocks, first) = scene::with_avatar(&game, 0);
+        assert!((blocks[first].yaw - p.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        cmd.run = true;
+        cmd.strafe = 0.;
+        cmd.forward = -1.;
+        let before = p.stride;
+        advance(&mut game, &[cmd]);
+        let p = &game.players[0];
+        assert!(before.wrapping_sub(p.stride) < 9000 && p.stride != before);
+        assert!((0.01..0.99).contains(&p.gait.blend().1));
+        let mut replay: Game = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        for _ in 1..Gait::STEPS {
+            advance(&mut game, &[cmd]);
+            advance(&mut replay, &[cmd]);
+            assert_eq!(hash(&game), hash(&replay));
+        }
+        assert_eq!(game.players[0].gait.blend(), (1., 1.));
+        let stopped = game.players[0].stride;
+        for _ in 0..Gait::STEPS {
+            advance(
+                &mut game,
+                &[Input {
+                    run: true,
+                    ..Default::default()
+                }],
+            );
+        }
+        assert_eq!(game.players[0].stride, stopped);
+        assert_eq!(game.players[0].gait, Gait::default());
+    }
     #[test]
     fn replay_is_not_affected_by_observers() {
         let mut a = fresh(2);

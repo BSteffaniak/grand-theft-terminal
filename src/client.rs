@@ -821,7 +821,7 @@ fn draw(
     } else {
         "CLEAR"
     };
-    let district = crate::world::neighborhood(p.pos);
+    let district = crate::world::quarter(p.pos);
     let place = crate::world::purpose(p.pos).unwrap_or(district);
     let heading = DIR[compass(p.yaw)];
     let mode = if let Some(c) = p.car.and_then(|i| g.cars.get(i)) {
@@ -969,7 +969,7 @@ fn draw(
                 );
                 if index {
                     let mut names = String::new();
-                    for &(name, x, z) in crate::world::neighborhood_centers() {
+                    for &(name, x, z) in crate::world::quarter_centers() {
                         let dir = DIR[compass((x - p.pos.x).atan2(z - p.pos.z))];
                         names.push_str(&format!("{name} {dir}  "));
                     }
@@ -1008,7 +1008,7 @@ fn draw(
                 .or_else(|| {
                     p.goal
                         .or(p.home)
-                        .map(|q| format!("{} {}", crate::world::neighborhood(q), bearing(p.pos, q)))
+                        .map(|q| format!("{} {}", crate::world::quarter(q), bearing(p.pos, q)))
                 })
                 .unwrap_or_else(|| {
                     crate::transit::stations()
@@ -1079,7 +1079,7 @@ fn phone(
         Some(q) => format!(
             "{}  {}  {}",
             p.job,
-            crate::world::neighborhood(q),
+            crate::world::quarter(q),
             bearing(p.pos, q)
         ),
         None if !p.job.is_empty() => p.job.clone(),
