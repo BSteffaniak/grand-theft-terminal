@@ -1,0 +1,377 @@
+//! Lantern consignments share one daily order across seats; sightseeing is personal.
+use super::{Game, HZ, Player, Pos, cancel, pay, stage};
+use crate::{buses, env::minutes, ferry, places};
+
+pub(super) const MARKET: &str = "Market setup";
+pub(super) const NIGHT: &str = "Night food";
+pub(super) const ROOF: &str = "Roof to quay";
+const CRATES: &str = "Market crates";
+const SETUP: &str = "Raise stall";
+const FOOD: &str = "Hot rolls";
+const RETURN: &str = "Return crate";
+const QUAY: &str = "Basin Steps";
+const RESTOCK: &str = "service/first-rise/night-food";
+const WORK: u64 = 3 * HZ;
+
+struct Order {
+    receipt: &'static str,
+    open: u32,
+    close: u32,
+}
+fn order(job: &str) -> Option<Order> {
+    match job {
+        MARKET | CRATES | SETUP => Some(Order {
+            receipt: places::STALL,
+            open: 350,
+            close: 540,
+        }),
+        NIGHT | FOOD => Some(Order {
+            receipt: RESTOCK,
+            open: 1200,
+            close: 1360,
+        }),
+        _ => None,
+    }
+}
+impl Order {
+    fn available(&self, g: &Game) -> bool {
+        (self.open..self.close).contains(&minutes(g.tick)) && !claimed(g, self.receipt)
+    }
+}
+fn claimed(g: &Game, key: &str) -> bool {
+    g.changes
+        .get(key)
+        .is_some_and(|&d| d >= places::day(g.tick))
+}
+fn excursion(i: usize) -> String {
+    format!("jobs:{i}:quay")
+}
+pub(super) fn active(job: &str) -> bool {
+    matches!(job, ROOF | QUAY | RETURN) || order(job).is_some()
+}
+fn at(p: &Player, a: Pos) -> bool {
+    p.car.is_none()
+        && p.train.is_none()
+        && !p.gait.airborne
+        && !p.perched
+        && p.pos.dist(a) < 1.4
+        && (p.pos.y - a.y).abs() < 0.4
+}
+
+// Run even on idle ticks and aboard transit. Never let yesterday's cargo
+// become eligible when the same window reopens after a save or absence.
+pub(super) fn advance(g: &mut Game, i: usize) {
+    let p = &g.players[i];
+    // F is suppressed while perched. A controlled landing on the market's
+    // front parapet can start the route hands-free, but flying past cannot.
+    if p.job == ROOF
+        && p.perched
+        && !p.gait.airborne
+        && p.hp > 0
+        && p.car.is_none()
+        && p.train.is_none()
+        && p.goal.is_some_and(|a| {
+            (p.pos.x - a.x).abs() < 6.
+                && (p.pos.z - a.z).abs() < 5.
+                && (p.pos.y - a.y - 1.).abs() < 0.02
+        })
+        && !claimed(g, &excursion(i))
+    {
+        return start_walk(g, i);
+    }
+    if !matches!(p.job.as_str(), CRATES | FOOD | SETUP) {
+        return;
+    }
+    let t = g.tick;
+    if places::day(p.job_start) != places::day(t) || !order(&p.job).unwrap().available(g) {
+        let p = &mut g.players[i];
+        stage(p, RETURN, buses::lantern(), t);
+        p.say(t, "Order closed • F return crate to Lantern • no pay");
+    } else if p.job == SETUP && !at(p, places::market_roof()) {
+        stage(&mut g.players[i], CRATES, places::market_roof(), t);
+    }
+}
+
+pub(super) fn interact(g: &mut Game, i: usize) {
+    let t = g.tick;
+    let p = &g.players[i];
+    if p.job == ROOF && at(p, places::market_entrance()) {
+        return start_walk(g, i);
+    }
+    if !p.goal.is_some_and(|a| at(p, a)) {
+        let hint = super::prompt(g, i);
+        return g.players[i].say(t, hint);
+    }
+    let job = p.job.as_str();
+    if let Some(o) = order(job)
+        && !o.available(g)
+    {
+        let hint = super::prompt(g, i);
+        return g.players[i].say(t, hint);
+    }
+    if job == QUAY && claimed(g, &excursion(i)) {
+        return cancel(&mut g.players[i]);
+    }
+    let day = places::day(t);
+    let p = &mut g.players[i];
+    match p.job.as_str() {
+        MARKET | NIGHT => {
+            p.job_start = t;
+            if p.job == MARKET {
+                stage(p, CRATES, places::market_roof(), t);
+                p.say(t, "Crates loaded • Rooftop Market by 09:00 • west stairs");
+            } else {
+                stage(p, FOOD, places::bakery(), t);
+                p.say(t, "Hot rolls loaded • First Rise by 22:40");
+            }
+        }
+        CRATES => {
+            p.job_start = t;
+            stage(p, SETUP, places::market_roof(), t);
+            p.say(t, "Stay by stall 3s • F to open");
+        }
+        SETUP if t.saturating_sub(p.job_start) >= WORK => {
+            g.changes.insert(places::STALL.into(), day);
+            pay(g, i, 260);
+        }
+        FOOD => {
+            let stock = g.changes.entry(places::STOCK.into()).or_default();
+            if *stock >= 16 {
+                return p.say(t, "First Rise full • wait for a sale");
+            }
+            *stock += 1;
+            g.changes.insert(RESTOCK.into(), day);
+            pay(g, i, 135);
+        }
+        RETURN => {
+            cancel(p);
+            p.say(t, "Crate returned • J new order");
+        }
+        ROOF => start_walk(g, i),
+        QUAY => {
+            g.changes.insert(excursion(i), day);
+            pay(g, i, 360);
+        }
+        _ => (),
+    }
+}
+fn start_walk(g: &mut Game, i: usize) {
+    let t = g.tick;
+    if claimed(g, &excursion(i)) {
+        return g.players[i].say(t, "Quay stamp collected today");
+    }
+    let p = &mut g.players[i];
+    stage(p, QUAY, ferry::landing(), t);
+    p.say(t, "Basin Steps • eastbound rail to X4800 • F at ferry");
+}
+
+pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
+    let p = &g.players[i];
+    let a = if p.job == ROOF && (p.pos.y - a.y).abs() > 0.5 {
+        places::market_entrance()
+    } else {
+        a
+    };
+    let task = match p.job.as_str() {
+        ROOF => "Market roof/street or jump to front rim",
+        QUAY => "Basin Steps ferry",
+        RETURN => "Lantern return • unpaid",
+        MARKET => "Lantern crates",
+        NIGHT => "Lantern rolls",
+        CRATES => "Market roof • west stairs",
+        SETUP if g.tick.saturating_sub(p.job_start) < WORK => return "Stay by stall 3s".into(),
+        SETUP => "Open stall",
+        _ => "First Rise",
+    };
+    let mut hint = format!(
+        "F {task} {:.0}m ΔX{:+.0} Z{:+.0}",
+        p.pos.dist(a),
+        a.x - p.pos.x,
+        a.z - p.pos.z
+    );
+    if let Some(o) = order(&p.job) {
+        if claimed(g, o.receipt) {
+            return "Order filled today • J next".into();
+        }
+        let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        if !o.available(g) {
+            return format!("{} • {}–{} • J next", p.job, clock(o.open), clock(o.close));
+        }
+        hint = format!("By {} • {hint}", clock(o.close));
+    }
+    hint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{jobs::act, world};
+
+    fn select(g: &mut Game, i: usize, name: &str) {
+        for _ in super::super::MENU {
+            act(g, i, 'j');
+            if g.players[i].job == name {
+                return;
+            }
+        }
+        panic!("missing {name}");
+    }
+    fn game(minute: u64) -> Game {
+        Game {
+            tick: (minute - 350) * 450,
+            players: vec![
+                Player {
+                    hp: 100,
+                    pos: buses::lantern(),
+                    ..Player::default()
+                };
+                2
+            ],
+            ..Game::default()
+        }
+    }
+
+    #[test]
+    fn setup_requires_continuous_roof_work_and_pays_once() {
+        let mut g = game(350);
+        select(&mut g, 0, MARKET);
+        act(&mut g, 0, 'f');
+        let roof = places::market_roof();
+        g.players[0].pos = Pos {
+            y: places::market_entrance().y,
+            ..roof
+        };
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, CRATES);
+        g.players[0].pos = roof;
+        act(&mut g, 0, 'f');
+        g.tick += WORK - 1;
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].cash, 0);
+        g.players[0].pos.x += 3.;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].job, CRATES);
+        g.players[0].pos = roof;
+        act(&mut g, 0, 'f');
+        let pending = g.players[0].clone();
+        g.tick += WORK;
+        act(&mut g, 0, 'f');
+        assert!(claimed(&g, places::STALL));
+        assert_eq!(g.players[0].cash, 260);
+        g.players[1] = pending;
+        act(&mut g, 1, 'f');
+        assert_eq!(g.players[1].cash, 0);
+        assert_eq!(g.players[1].job, RETURN);
+    }
+
+    #[test]
+    fn idle_expiry_and_next_day_replay_require_unpaid_return() {
+        for (job, open, close) in [(MARKET, 350, 540), (NIGHT, 1200, 1360)] {
+            for minute in [close, open + 1440] {
+                let mut g = game(open);
+                select(&mut g, 0, job);
+                act(&mut g, 0, 'f');
+                g.players[0].pos = g.players[0].goal.unwrap();
+                g.tick = (minute - 350) * 450;
+                act(&mut g, 0, '\0');
+                assert_eq!(g.players[0].job, RETURN);
+                assert_eq!(g.players[0].goal, Some(buses::lantern()));
+                act(&mut g, 0, 'f');
+                assert_eq!(g.players[0].job, RETURN);
+                g.players[0].pos = buses::lantern();
+                act(&mut g, 0, 'f');
+                assert!(g.players[0].job.is_empty());
+                assert_eq!(g.players[0].cash, 0);
+                assert!(!g.changes.contains_key(places::STOCK));
+            }
+        }
+    }
+
+    #[test]
+    fn night_order_opens_on_clock_and_restocks_once_across_seats() {
+        let mut g = game(1199);
+        select(&mut g, 0, NIGHT);
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].job, NIGHT);
+        g.tick += 450;
+        select(&mut g, 1, NIGHT);
+        for i in 0..2 {
+            act(&mut g, i, 'f');
+            assert_eq!(g.players[i].job, FOOD);
+            g.players[i].pos = places::bakery();
+        }
+        for i in [0, 0, 1] {
+            act(&mut g, i, 'f');
+        }
+        assert_eq!(g.players[0].cash, 135);
+        assert_eq!(g.players[1].cash, 0);
+        assert_eq!(g.changes[places::STOCK], 1);
+        assert!(claimed(&g, RESTOCK));
+    }
+
+    #[test]
+    fn rim_requires_contact_and_a_normal_jump_at_the_quay_is_safe() {
+        let mut g = game(350);
+        select(&mut g, 0, ROOF);
+        let mut rim = places::market_roof();
+        rim.z -= 3.;
+        rim.y += 1.;
+        g.players[0].pos = rim;
+        g.players[0].gait.airborne = true;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].job, ROOF);
+        g.players[0].gait.airborne = false;
+        g.players[0].perched = true;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].job, QUAY);
+        g.players[0].perched = false;
+        g.players[0].pos = ferry::landing();
+        for frame in 0..40 {
+            g.tick += 1;
+            world::motion(&mut g.players[0], 0., 0., frame == 0, g.tick);
+            if !g.players[0].gait.airborne {
+                assert!(frame > 0);
+                break;
+            }
+            act(&mut g, 0, 'f');
+        }
+        assert!(at(&g.players[0], ferry::landing()));
+        assert_eq!(g.players[0].hp, 100);
+        assert_eq!(g.players[0].cash, 0);
+    }
+
+    #[test]
+    fn roof_and_step_free_start_require_a_safe_ferry_landing() {
+        for start in [places::market_roof(), places::market_entrance()] {
+            let mut g = game(350);
+            select(&mut g, 0, ROOF);
+            g.players[0].pos = start;
+            act(&mut g, 0, 'f');
+            let gate = ferry::landing();
+            assert_eq!(g.players[0].goal, Some(gate));
+            let p = &mut g.players[0];
+            p.pos = Pos {
+                y: gate.y + 5.,
+                ..gate
+            };
+            p.gait.airborne = true;
+            act(&mut g, 0, 'f');
+            assert_eq!(g.players[0].cash, 0);
+            for _ in 0..40 {
+                g.tick += 1;
+                world::motion(&mut g.players[0], 0., 0., false, g.tick);
+                act(&mut g, 0, '\0');
+                if !g.players[0].gait.airborne {
+                    break;
+                }
+            }
+            assert!((1..100).contains(&g.players[0].hp));
+            assert!(at(&g.players[0], gate));
+            assert_eq!(g.players[0].cash, 0);
+            act(&mut g, 0, 'f');
+            act(&mut g, 0, 'f');
+            assert_eq!(g.players[0].cash, 360);
+            assert_eq!(g.players[0].score, 1);
+        }
+    }
+}

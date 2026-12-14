@@ -1,7 +1,23 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
-use super::{Pos, cell, deck, nearby, street};
+use super::{Pos, cell, nearby, street};
+mod layers;
+mod port;
+mod structures;
+pub(super) use layers::{ceiling, support as outdoor_support};
+pub(super) use port::{rescue, reserved, stranded};
+
+pub(super) fn deck(x: f32) -> f32 {
+    layers::LEGACY.top(x)
+}
+
+pub(super) fn emit(eye: Pos, out: &mut Vec<crate::model::Block>) {
+    port::emit(eye, out);
+    structures::emit(eye, out);
+}
 mod network;
 pub use network::road_routes;
+#[cfg(test)]
+mod crossings;
 #[cfg(test)]
 mod tests;
 pub(super) const SCARPS: &[Hill] = &include!("../../data/terrain-scarps.in");
@@ -126,36 +142,27 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
 /// Bare ground including local foundation cuts; bridge decks are separate.
 pub fn height(x: f32, z: f32) -> f32 {
     // A rotated foundation may cross the flat railway apron boundary.
-    super::foundation(x, z, grade(x, z))
+    port::bed(x, z, super::foundation(x, z, grade(x, z)))
 }
 
 /// Dry tyre friction factor and rolling deceleration, m/s². There is no
 /// hard road edge; vehicle contact and extent are handled separately.
 pub fn surface(x: f32, z: f32) -> (f32, f32) {
-    let d = road_distance(x, z);
-    if d <= 6. || (x.abs() <= 30. && (z - 120.).abs() <= 2.5) {
-        (1., 0.14)
-    } else if d <= 9. {
-        (0.86, 0.25)
-    } else if let Some(finish) = super::finish(x, z, d) {
-        finish.grip()
-    } else if d <= 12. || (matches!(super::zone(x, z), 0..=2) && !park(x, z)) {
-        (0.67, 0.64)
+    wet_surface(x, z, 0.)
+}
+pub fn wet_surface(x: f32, z: f32, wet: f32) -> (f32, f32) {
+    let material = if layers::paved(x, z) {
+        super::urban::Finish::Asphalt
     } else {
-        (0.51, 1.05)
-    }
+        super::urban::ground(x, z).material
+    };
+    material.contact(wet)
 }
 
 /// Follow the same support through a crossing, without snapping a vehicle
 /// on the lower street to the span above. Ramps are solid embankments.
 pub fn drive_height(x: f32, z: f32, previous_y: f32) -> f32 {
-    if x.abs() <= 30. && (z - 120.).abs() <= 2.5 {
-        let y = deck(x);
-        if x.abs() >= 10. || previous_y > y - 2.5 {
-            return y;
-        }
-    }
-    height(x, z)
+    layers::tyre(x, z, previous_y).unwrap_or_else(|| height(x, z))
 }
 
 pub(super) fn verify_drive() -> Result<(), String> {
@@ -198,18 +205,9 @@ pub fn solid(p: Pos) -> bool {
         || !z.is_finite()
         || x.abs() > 5000.
         || z.abs() > 4000.
-        || crate::transit::trench(x, z)
+        || layers::blocked(p)
     {
         return true;
-    }
-    if x.abs() <= 30. && (z - 120.).abs() <= 2.6 {
-        let top = deck(x);
-        if ((z - 120.).abs() >= 2.4 && y >= top - 0.5 && y <= top + 1.1)
-            || (x.abs() >= 10. && y < top - 0.45)
-            || (y >= top - 0.5 && y < top - 0.05 && x.abs() < 10.)
-        {
-            return true;
-        }
     }
     if let Some(h) = nearby(p)
         && h.contains(p, 0.1)

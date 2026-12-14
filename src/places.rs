@@ -178,7 +178,7 @@ fn paid_key(i: usize, place: &Place) -> String {
     format!("places:{i}:paid:{}", place.name)
 }
 // Calendar starts at 05:50; credits renew at midnight, not on reconnect.
-fn day(tick: u64) -> i32 {
+pub(crate) fn day(tick: u64) -> i32 {
     ((tick / 450 + 350) / 1440) as i32
 }
 fn work_key(i: usize) -> String {
@@ -193,7 +193,19 @@ fn progress(g: &Game, i: usize, n: usize) -> i32 {
     }
 }
 
-const STOCK: &str = "city/first-rise/stock";
+pub(crate) const STOCK: &str = "city/first-rise/stock";
+pub(crate) const STALL: &str = "service/rooftop-market/setup";
+
+pub(crate) fn bakery() -> Pos {
+    TOUR[0].target()
+}
+pub(crate) fn market_roof() -> Pos {
+    TOUR[1].target()
+}
+pub(crate) fn market_entrance() -> Pos {
+    let b = TOUR[1].base();
+    Pos::new(b.x, b.y, b.z - 11.)
+}
 
 pub fn breakfast(g: &Game, i: usize) -> Option<String> {
     let p = &g.players[i];
@@ -433,6 +445,12 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             0.0
         };
         if canopy > 0. {
+            // Hang the produce banners overhead, clear of walking and jumping.
+            if g.changes.get(STALL) == Some(&day(g.tick)) && minutes(g.tick) < 1200 {
+                for (x, color) in [(-3., 0xe45b34), (0., 0xffb831), (3., 0x76ba56)] {
+                    add(x, roof + canopy - 0.45, -7.6, 2.9, 0.45, 0.1, color);
+                }
+            }
             for x in [-4.6, 4.6] {
                 for z in [-7.6, 1.6] {
                     add(x, roof, z, 0.28, canopy, 0.28, ink);

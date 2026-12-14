@@ -3,6 +3,8 @@
 //! PNGs are also exported automatically on macOS via /usr/bin/sips.
 //! Native 200x64 cells, 2:1 aspect, 59° vertical, 1.63 m eyes, zoom 1.
 //! Keep sheets unfiltered (nearest neighbour when enlarging).
+mod citylife;
+
 use crate::{model::*, render, world};
 use bmux_tui::{
     buffer::Buffer,

@@ -10,7 +10,7 @@ pub(super) struct Crossing {
     pub phase: u64,
 }
 impl Crossing {
-    fn light(self, t: u64, axis: usize) -> Light {
+    pub(super) fn light(self, t: u64, axis: usize) -> Light {
         match (t % 600 + self.phase + 300 * axis as u64) % 600 {
             0..=233 => Light::Green,
             234..=269 => Light::Amber,
@@ -39,9 +39,9 @@ impl Crossing {
         }
         None
     }
-    fn render(self, out: &mut Vec<Block>, t: u64) {
+    fn render(self, out: &mut Vec<Block>, g: &Game) {
         for (axis, yaw) in self.headings.into_iter().enumerate() {
-            let color = match self.light(t, axis) {
+            let color = match life::override_light(g, self.center, self.light(g.tick, axis)) {
                 Light::Green => 0x42ff87,
                 Light::Amber => 0xffbd27,
                 Light::Red => 0xff2924,
@@ -142,7 +142,11 @@ fn crossing(a: Pos, b: Pos, c: Pos, d: Pos) -> Option<Pos> {
     if !(0.0..=1.).contains(&t) || !(0.0..=1.).contains(&q) {
         return None;
     }
-    Some(Pos::new(a.x + t * x, 0., a.z + t * z))
+    let y = a.y + t * (b.y - a.y);
+    if (y - (c.y + q * (d.y - c.y))).abs() > 0.65 {
+        return None;
+    }
+    Some(Pos::new(a.x + t * x, y, a.z + t * z))
 }
 impl Streets {
     fn compile() -> Self {
@@ -212,10 +216,11 @@ impl Streets {
         }
         city
     }
-    pub fn render(&self, eye: Pos, t: u64, out: &mut Vec<Block>) {
+    pub fn render(&self, eye: Pos, g: &Game, out: &mut Vec<Block>) {
+        let t = g.tick;
         for j in &self.crossings {
             if eye.dist(j.center) < 100. {
-                j.render(out, t);
+                j.render(out, g);
             }
         }
         for (index, walk) in self.walks.iter().enumerate() {
@@ -243,6 +248,15 @@ pub(super) fn streets() -> &'static Streets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_junction_for_disconnected_or_stacked_chords() {
+        let a = Pos::new(-3., 0., 0.);
+        let b = Pos::new(3., 0., 0.);
+        let cross = |x, y| crossing(a, b, Pos::new(x, y, -3.), Pos::new(x, y, 3.));
+        assert!(cross(0., 0.).is_some());
+        assert!(cross(0., 5.).is_none());
+        assert!(cross(4., 0.).is_none());
+    }
     #[test]
     fn local_trips_and_lights_follow_survey() {
         let city = streets();

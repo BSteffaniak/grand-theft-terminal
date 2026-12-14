@@ -2,7 +2,9 @@ mod buses;
 mod city;
 #[cfg(feature = "client")]
 mod client;
+mod districts;
 mod env;
+mod ferry;
 mod jobs;
 #[cfg(test)]
 mod journey;
@@ -72,6 +74,8 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         })
         .collect();
     g.tick += 1;
+    buses::advance(g);
+    districts::advance(g);
     for (i, cmd) in controls.iter().copied().enumerate() {
         let p = &mut g.players[i];
         if p.car.is_none() {
@@ -82,7 +86,10 @@ fn advance(g: &mut Game, inputs: &[Input]) {
         let mut action = cmd.action;
         if p.car.is_none() {
             let available = !p.gait.airborne && !p.perched;
-            let bus = available && buses::ride(g, i, cmd);
+            let bus = available
+                && (buses::ride(g, i, cmd)
+                    || ferry::ride(g, i, cmd)
+                    || city::street_ride(g, i, cmd));
             if bus {
                 action = '\0';
             }
@@ -150,6 +157,8 @@ fn prompt(g: &Game, i: usize) -> String {
     if p.car.is_none()
         && p.train.is_none()
         && let Some(text) = buses::prompt(g, i)
+            .or_else(|| ferry::prompt(g, i))
+            .or_else(|| city::street_prompt(g, i))
     {
         return text;
     }
@@ -163,7 +172,7 @@ fn prompt(g: &Game, i: usize) -> String {
     }
     let hint = jobs::prompt(g, i);
     if hint.is_empty() {
-        places::guide(g, i)
+        districts::prompt(g, i).unwrap_or_else(|| places::guide(g, i))
     } else {
         hint
     }

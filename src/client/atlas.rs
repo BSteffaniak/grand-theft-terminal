@@ -1,8 +1,9 @@
 //! North-up survey. Static plates include a panning margin; live marks never enter the cache.
 use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, style};
-use crate::{transit, world};
+use crate::{buses, ferry, transit, world};
 use bmux_tui::style::Color::{self, Rgb};
 use std::cell::RefCell;
+use world::urban::{self, Use};
 
 pub(super) const SCALES: [u16; 7] = [2, 5, 10, 20, 40, 80, 160];
 const ROAD: Color = Rgb(255, 207, 130);
@@ -88,6 +89,7 @@ struct Plate {
     w: i32,
     h: i32,
     scale: i32,
+    layer: Layer,
     tiles: Vec<Tile>,
     labels: Vec<Label>,
 }
@@ -166,6 +168,7 @@ impl Plate {
             w,
             h,
             scale,
+            layer: Layer::Survey,
             tiles: Vec::with_capacity((w * h) as usize),
             labels: Vec::new(),
         };
@@ -451,6 +454,21 @@ pub(super) fn draw(
     scale: u16,
     site: Option<(&'static str, Pos)>,
 ) {
+    map(cx, r, g, id, local, scale, site, Layer::Survey, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn map(
+    cx: &mut PaintCx<'_, '_>,
+    r: Rect,
+    g: &Game,
+    id: usize,
+    local: usize,
+    scale: u16,
+    site: Option<(&'static str, Pos)>,
+    layer: Layer,
+    guide: Option<&Journey>,
+) {
     let p = &g.players[id];
     // Keep one bounded static plate per local seat even on very large displays.
     let r = if r.width > 320 || r.height > 128 {
@@ -471,9 +489,11 @@ pub(super) fn draw(
         let entry = &mut cache[local];
         if !entry
             .as_ref()
-            .is_some_and(|p| p.contains(left, top, w, h, s))
+            .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
         {
-            *entry = Some(Plate::new(left, top, w, h, s));
+            let mut plate = Plate::new(left, top, w, h, s);
+            plate.survey(layer);
+            *entry = Some(plate);
         }
         let plate = entry.as_ref().unwrap();
         let (ox, oy) = (left - plate.left, top - plate.top);
@@ -579,6 +599,34 @@ pub(super) fn draw(
             .paint(cx, r.x + i as u16, r.y + j as u16);
         }
     };
+    if let Some(a) = guide {
+        for &q in &a.path {
+            mark(q, '·', MINT);
+        }
+    }
+    if s <= 10 && w >= 24 || guide.is_some() {
+        for (q, open) in buses::atlas::stops(g.tick) {
+            mark(q, 'b', if open { MINT } else { ROAD });
+        }
+        for q in buses::atlas::vehicles(g.tick) {
+            mark(q, 'B', GOLD);
+        }
+        mark(ferry::landing(), 'P', COAST);
+        for q in ferry::fleet(g.tick) {
+            mark(q, 'F', RIDGE);
+        }
+        if let Some(q) = incident(g) {
+            mark(q, '!', ROSE);
+        }
+        if guide.is_some() {
+            let walk = crossing_open(g);
+            mark(
+                Pos::new(6.6, 0., 72.),
+                if walk { 'W' } else { '!' },
+                if walk { MINT } else { ROSE },
+            );
+        }
+    }
     for (i, q) in g.players.iter().enumerate() {
         if i != id {
             mark(q.pos, '+', ROSE);
@@ -587,7 +635,11 @@ pub(super) fn draw(
     if let Some(q) = p.home {
         mark(q, 'H', MINT);
     }
-    if let Some(q) = site.map(|(_, q)| q).or(p.goal) {
+    if let Some(q) = guide
+        .and_then(|a| a.target)
+        .or_else(|| site.map(|(_, q)| q))
+        .or(p.goal)
+    {
         let (qx, qy) = project(q, s);
         let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
         let factor = ((w / 2 - 1) as f32 / dx.abs())
@@ -610,10 +662,443 @@ pub(super) fn draw(
     mark(p.pos, ARROWS[compass(p.yaw)], PAPER);
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layer {
+    #[default]
+    Survey,
+    Ground,
+    Deck,
+}
+impl Layer {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Survey => Self::Ground,
+            Self::Ground => Self::Deck,
+            Self::Deck => Self::Survey,
+        }
+    }
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Survey => "N↑",
+            Self::Ground => "Ground",
+            Self::Deck => "Deck",
+        }
+    }
+}
+
+impl Plate {
+    // Keep the labelled survey unchanged. Detailed plates are rebuilt only on a
+    // layer/scale change or when the player leaves the panning margin.
+    fn survey(&mut self, layer: Layer) {
+        self.layer = layer;
+        if layer == Layer::Survey || self.scale > 10 {
+            return;
+        }
+        for (n, t) in self.tiles.iter_mut().enumerate() {
+            let x = ((self.left + n as i32 % self.w) * self.scale) as f32;
+            let z = (-(self.top + n as i32 / self.w) * 2 * self.scale) as f32;
+            if let Some(ink) = surface(x, z, layer) {
+                t.ink = ink;
+            }
+        }
+        self.labels.retain(|l| l.rank <= 1);
+    }
+}
+
+fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
+    let y = world::height(x, z);
+    let deck = world::drive_height(x, z, f32::MAX);
+    let (ch, fg, bg) = if layer == Layer::Deck && deck > y + 0.2 {
+        ('╬', ROAD, SLATE_DECK)
+    } else {
+        use Use::*;
+        match urban::ground(x, z).usage {
+            ChannelBed => {
+                // Contact on a pier stays at sea level; the dredged bed has
+                // no walking support and a stranded player moves to shore.
+                let p = Pos::new(x, 0., z);
+                let q = world::walk(p, 0., 0., 0);
+                if q.dist(p) < 0.01 && q.y.abs() < 0.01 && y < -0.6 {
+                    ('#', ROAD, INK)
+                } else {
+                    ('≈', RIDGE, Rgb(18, 54, 81))
+                }
+            }
+            RailCut => {
+                // The cut ends where the street covers the track again. Probe
+                // along the line, not across its banks.
+                let vertical = transit::trench(x, z - 6.) || transit::trench(x, z + 6.);
+                let (dx, dz) = if vertical { (0., 4.) } else { (2., 0.) };
+                let mouth = !transit::trench(x - dx, z - dz) || !transit::trench(x + dx, z + dz);
+                (
+                    if mouth {
+                        '∩'
+                    } else if vertical {
+                        '║'
+                    } else {
+                        '═'
+                    },
+                    RIDGE,
+                    INK,
+                )
+            }
+            Quay => ('#', ROAD, INK),
+            Park => ('♣', MINT, Rgb(23, 65, 48)),
+            BackCourt | Garden => ('×', ROOF, Rgb(62, 43, 47)),
+            Works => ('!', GOLD, INK),
+            Sidewalk | Forecourt | Passage | Approach | Threshold | Drop | Campus => {
+                ('·', PAPER, Rgb(55, 68, 76))
+            }
+            Crossing => ('░', PAPER, INK),
+            Cycle => ('=', MINT, INK),
+            Curb => ('▴', ROAD, INK),
+            Road if deck > y + 0.2 => ('∩', ROAD, INK),
+            _ => return None,
+        }
+    };
+    Some(Ink { ch, fg, bg })
+}
+const SLATE_DECK: Color = Rgb(77, 55, 33);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Guide {
+    #[default]
+    Off,
+    Bus,
+    Rail,
+    Ferry,
+    Walk,
+    Changes,
+}
+impl Guide {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Bus,
+            Self::Bus => Self::Rail,
+            Self::Rail => Self::Ferry,
+            Self::Ferry => Self::Walk,
+            Self::Walk => Self::Changes,
+            Self::Changes => Self::Off,
+        }
+    }
+}
+pub(super) struct Journey {
+    pub lines: Vec<String>,
+    pub hint: String,
+    target: Option<Pos>,
+    path: Vec<Pos>,
+}
+
+// The Jade call button publishes its countdown in the replicated street state.
+fn crossing_open(g: &Game) -> bool {
+    g.changes
+        .get("service/street/walk")
+        .is_some_and(|t| (46..=255).contains(t))
+}
+
+fn incident(g: &Game) -> Option<Pos> {
+    if *g.changes.get("service/street/incident")? <= 0 {
+        return None;
+    }
+    let z = *g.changes.get("service/street/site")? as f32;
+    Some(Pos::new(2.9, world::height(2.9, z), z))
+}
+
+// The boarding zone extends 12 m on either side of the centre line. Infer
+// orientation from adjacent stations, including the two lines at Switchback.
+fn platform(p: Pos) -> (&'static str, Pos) {
+    let stations: Vec<_> = transit::stations().collect();
+    stations
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(q, name))| {
+            let vertical = [i.wrapping_sub(1), i + 1]
+                .into_iter()
+                .filter_map(|j| stations.get(j))
+                .any(|(a, _)| a.x == q.x && (a.z - q.z).abs() == 480.);
+            [-1., 1.].map(move |side| {
+                let mut exit = q;
+                if vertical {
+                    exit.x += side * 8.;
+                } else {
+                    exit.z += side * 8.;
+                }
+                exit.y = world::height(exit.x, exit.z);
+                (name, exit)
+            })
+        })
+        .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+        .expect("rail stations")
+}
+
+// Replay short segments with the same support and obstruction tests as input.
+// Never advertise a straight-line bearing as a verified accessible transfer.
+fn leg(
+    mut p: Pos,
+    end: Pos,
+    tick: u64,
+    step_free: bool,
+    closed: Option<Pos>,
+    path: &mut Vec<Pos>,
+) -> bool {
+    let n = (p.dist(end) / 0.45).ceil().max(1.) as usize;
+    let dx = (end.x - p.x) / n as f32;
+    let dz = (end.z - p.z) / n as f32;
+    for _ in 0..n {
+        let q = world::walk(p, dx, dz, tick);
+        if (q.x - p.x - dx).abs() > 0.01
+            || (q.z - p.z - dz).abs() > 0.01
+            || closed.is_some_and(|a| a.dist(q) < 4.)
+        {
+            return false;
+        }
+        let usage = urban::ground(q.x, q.z).usage;
+        if matches!(
+            usage,
+            Use::Works | Use::BackCourt | Use::Garden | Use::Building
+        ) || step_free
+            && (matches!(usage, Use::Curb | Use::Ditch | Use::TreePit)
+                || (q.y - p.y).abs() > 0.01 + q.dist(p) / 12.)
+        {
+            return false;
+        }
+        path.push(q);
+        p = q;
+    }
+    true
+}
+
+fn route(p: Pos, q: Pos, tick: u64, step_free: bool, closed: Option<Pos>) -> Vec<Pos> {
+    if p.dist(q) > 150. {
+        return vec![];
+    }
+    let mut path = Vec::new();
+    let mut bends = vec![
+        vec![],
+        vec![Pos::new(p.x, p.y, q.z)],
+        vec![Pos::new(q.x, p.y, p.z)],
+    ];
+    // An incident can bisect an otherwise straight walk. Try both flanks
+    // before falling back to an unverified bearing.
+    if let Some(c) = closed.filter(|c| c.dist(p) + c.dist(q) < p.dist(q) + 32.) {
+        for offset in [-7., 7.] {
+            bends.push(vec![
+                Pos::new(c.x + offset, p.y, p.z),
+                Pos::new(c.x + offset, p.y, q.z),
+            ]);
+            bends.push(vec![
+                Pos::new(p.x, p.y, c.z + offset),
+                Pos::new(q.x, p.y, c.z + offset),
+            ]);
+        }
+    }
+    for via in bends {
+        path.clear();
+        if via.into_iter().chain([q]).all(|end| {
+            leg(
+                *path.last().unwrap_or(&p),
+                end,
+                tick,
+                step_free,
+                closed,
+                &mut path,
+            )
+        }) && path
+            .last()
+            .is_some_and(|a| a.dist(q) < 0.05 && (a.y - q.y).abs() < 0.15)
+        {
+            return path;
+        }
+    }
+    vec![]
+}
+
+pub(super) fn journey(
+    g: &Game,
+    id: usize,
+    local: usize,
+    v: super::View,
+    site: Option<(&'static str, Pos)>,
+    w: u16,
+    h: u16,
+) -> Option<Journey> {
+    let p = g.players[id].pos;
+    let closed = incident(g);
+    let (target, mut board) = match v.guide {
+        Guide::Off => return None,
+        Guide::Bus => (
+            Some(buses::atlas::stop(p)),
+            buses::atlas::onboard(g, id).unwrap_or_else(|| buses::board(g.tick, p)),
+        ),
+        Guide::Rail => {
+            let (name, q) = platform(p);
+            (
+                Some(q),
+                transit::prompt(g, id).unwrap_or_else(|| {
+                    format!("Rail · {name} platform · opposite side for reverse service")
+                }),
+            )
+        }
+        Guide::Ferry => (
+            Some(ferry::landing()),
+            ferry::prompt(g, id).unwrap_or_else(|| "Ferry · pier entrance".into()),
+        ),
+        Guide::Walk => (
+            site.map(|s| s.1),
+            site.map_or("Select site or job", |s| s.0).into(),
+        ),
+        Guide::Changes => {
+            let mut text = if closed.is_some() {
+                "Meridian incident · use west side".to_string()
+            } else {
+                "Meridian clear".into()
+            };
+            text += if crossing_open(g) {
+                " · Jade WALK"
+            } else {
+                " · Jade wait"
+            };
+            for cue in [
+                crate::city::street_prompt(g, id),
+                crate::districts::prompt(g, id),
+                ferry::prompt(g, id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                text += &format!(" · {cue}");
+            }
+            (closed, text)
+        }
+    };
+    let mut path = vec![];
+    let mode = if v.stairs { "Walk" } else { "Step-free" };
+    let hint = if let Some(q) = target {
+        let bearing = super::bearing(p, q);
+        if v.guide == Guide::Changes {
+            format!("Incident {bearing}")
+        } else if buses::atlas::onboard(g, id).is_some()
+            || g.players[id].train.is_some()
+            || g.changes.contains_key(&format!("service/ferry/{id}"))
+        {
+            "Alight before walking".into()
+        } else {
+            path = route(p, q, g.tick, !v.stairs, closed);
+            if path.is_empty() {
+                format!("{mode} unverified · bearing {bearing}")
+            } else {
+                format!(
+                    "{mode} {} · target {bearing}",
+                    super::bearing(p, path[path.len().min(10) - 1])
+                )
+            }
+        }
+    } else {
+        "R / ] next trip".into()
+    };
+    board = super::seat_text(&board, local);
+    let mut lines = vec![String::new()];
+    for word in board.split_whitespace() {
+        if lines.last().unwrap().chars().count() + word.chars().count() + 1 >= usize::from(w - 1) {
+            lines.push(String::new());
+        }
+        let line = lines.last_mut().unwrap();
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.truncate(usize::from(h - 6));
+    Some(Journey {
+        target,
+        path,
+        hint,
+        lines,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+    #[test]
+    fn upper_deck_and_canal_are_different_plates() {
+        assert_eq!(surface(4544., 240., Layer::Deck).unwrap().ch, '╬');
+        assert_ne!(surface(4544., 240., Layer::Ground).map(|i| i.ch), Some('╬'));
+    }
+
+    #[test]
+    fn same_column_is_not_a_step_free_transfer() {
+        let mut p = Pos::new(4680., 0., 100.);
+        p.y = world::height(p.x, p.z);
+        let upper = Pos::new(p.x, world::drive_height(p.x, p.z, f32::MAX), p.z);
+        assert!(upper.y > p.y + 2.);
+        assert!(route(p, upper, 0, true, None).is_empty());
+    }
+
+    #[test]
+    fn ferry_marks_move_with_snapshot_and_replay() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = ferry::landing();
+        g.tick = 0;
+        let start = ferry::fleet(g.tick).collect::<Vec<_>>();
+        assert_eq!(start.len(), 3);
+        g.tick = 720;
+        assert!(
+            ferry::fleet(g.tick)
+                .zip(&start)
+                .any(|(a, b)| a.dist(*b) > 1.)
+        );
+        g.tick = 0;
+        assert_eq!(start, ferry::fleet(g.tick).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn detour_and_restoration_follow_the_reloaded_incident() {
+        let mut g = crate::fresh(1);
+        let street = |z| Pos::new(2.9, world::height(2.9, z), z);
+        let (p, q) = (street(32.), street(48.));
+        let direct = route(p, q, 0, false, None);
+        assert!(!direct.is_empty());
+        g.changes.insert("service/street/site".into(), 40);
+        g.changes.insert("service/street/incident".into(), 200);
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let around = route(p, q, 0, false, incident(&loaded));
+        assert!(!around.is_empty() && around.iter().all(|a| a.dist(street(40.)) >= 4.));
+        loaded.changes.remove("service/street/incident");
+        assert_eq!(direct, route(p, q, 0, false, incident(&loaded)));
+    }
+
+    #[test]
+    fn snapshot_controls_closure_and_crossing() {
+        let mut g = crate::fresh(1);
+        g.changes.insert("service/street/site".into(), 40);
+        g.changes.insert("service/street/incident".into(), 200);
+        g.changes.insert("service/street/walk".into(), 46);
+        assert_eq!(incident(&g).unwrap().z, 40.);
+        assert!(crossing_open(&g));
+        let saved: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        g.changes.remove("service/street/incident");
+        g.changes.insert("service/street/walk".into(), 45);
+        assert!(!crossing_open(&g));
+        assert!(incident(&g).is_none());
+        assert!(incident(&saved).is_some());
+    }
+
+    #[test]
+    fn bus_guide_uses_dispatch_board_and_fits_split_height() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = buses::lantern();
+        let v = super::super::View {
+            guide: Guide::Bus,
+            ..Default::default()
+        };
+        let a = journey(&g, 0, 0, v, None, 48, 17).unwrap();
+        assert_eq!(a.lines.join(" "), buses::board(g.tick, g.players[0].pos));
+        assert!(a.lines.iter().all(|l| l.chars().count() < 48));
+        assert!(journey(&g, 0, 0, v, None, 24, 8).unwrap().lines.len() <= 2);
+    }
+
     fn rotated_house() -> (Pos, f32) {
         let mut found = None;
         world::buildings(-2000., -1600., 2000., 1600., |p, _, _| {

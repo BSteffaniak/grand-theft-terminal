@@ -1,141 +1,103 @@
-//! Cut paving into the graded triangles rather than raising decals above them.
-use super::{Mesh, Pos, horizon, mix, rgb, world};
-use std::{collections::BTreeMap, sync::OnceLock};
+//! Clip the same cross-section used for ground contact into graded triangles.
+use super::{Mesh, horizon, rgb};
+use crate::world::urban::{self, Finish, Use, streets::LANE_EDGE};
 
-// Only shared survey stakes are junctions. Do not connect neighbouring routes
-// by proximity: the end of one polyline may be on a different street.
-pub(super) fn junctions(tx: i32, tz: i32) -> Vec<Pos> {
-    static STAKES: OnceLock<Vec<Pos>> = OnceLock::new();
-    let all = STAKES.get_or_init(|| {
-        let mut seen = BTreeMap::new();
-        let mut nodes = Vec::new();
-        for (id, (_, route)) in world::road_routes().enumerate() {
-            for &p in route {
-                if !world::downtown(p.x, p.z) {
-                    continue;
-                }
-                let key = ((p.x * 100.).round() as i32, (p.z * 100.).round() as i32);
-                let (first, added) = seen.entry(key).or_insert((id, false));
-                if *first != id && !*added {
-                    nodes.push(p);
-                    *added = true;
-                }
-            }
-        }
-        nodes
-    });
-    let cx = (tx * 40 + 20) as f32;
-    let cz = (tz * 40 + 20) as f32;
-    all.iter()
-        .copied()
-        .filter(|p| (p.x - cx).abs() < 32. && (p.z - cz).abs() < 32.)
-        .collect()
-}
-
-const ASPHALT: u32 = 0x464e59;
 const ZEBRA: u32 = 0xddd8c7;
 const CENTRE: u32 = 0xffbf54;
 
-pub(super) fn panel(
-    mesh: &mut Mesh,
-    offsets: &[f32],
-    ids: [u32; 4],
-    x: f32,
-    z: f32,
-    d: f32,
-    nodes: &[Pos],
-) {
-    let urban = world::downtown(x, z);
-    let [p, q, r, s] = ids.map(|i| mesh.vertices()[i as usize].position);
-    let height = ((p.y + q.y + r.y + s.y) * 0.25) as f32;
-    let land = if let Some(finish) = world::finish(x, z, d) {
-        finish.color(x, z)
-    } else if urban {
-        if d < 12. {
-            0x978568
-        } else {
-            mix(0x497960, 0xa0ad6f, ((height + 12.) / 104.).clamp(0., 1.))
-        }
-    } else {
+pub(super) fn panel(mesh: &mut Mesh, offsets: &[f32], ids: [u32; 4], x: f32, z: f32, d: f32) {
+    let (face, section) = urban::paving(x, z, d);
+    if face.usage == Use::RailCut {
+        return;
+    }
+    let natural = || {
+        let [p, q, r, s] = ids.map(|i| mesh.vertices()[i as usize].position);
+        let height = ((p.y + q.y + r.y + s.y) * 0.25) as f32;
         let slope = ((q.y - p.y + r.y - s.y) / (2. * (q.x - p.x)))
             .hypot((s.y - p.y + r.y - q.y) / (2. * (s.z - p.z)));
         horizon::material(x, z, height, slope as f32)
     };
-    let verge = if urban {
-        0xaaa398
-    } else {
-        mix(land, 0xa08b71, 0.72)
+    let color = |g: urban::Ground| match g.usage {
+        Use::Field | Use::Park => natural(),
+        Use::Curb => 0xd1c7b4,
+        Use::Cycle => 0x97554a,
+        Use::Ditch => 0x675c40,
+        _ => g.material.color(x, z),
     };
-    let mut color = land;
-    if d <= 11. {
-        let distance2 = nodes
-            .iter()
-            .map(|p| (p.x - x).powi(2) + (p.z - z).powi(2))
-            .fold(f32::INFINITY, f32::min);
-        // Reserve the intersection box; at each approach, zebra bars follow
-        // signed cross-street offsets, not world X/Z or an assumed compass heading.
-        let along2 = distance2 - d * d;
-        let cross = urban && (64.0..100.).contains(&along2);
-        let center = if along2 < 100. { ASPHALT } else { CENTRE };
-        let wear = if cross {
-            ZEBRA
-        } else if urban {
-            0x404752
-        } else {
-            ASPHALT
-        };
-        let curb = if urban { 0xd1c7b4 } else { verge };
-        let bands = [
-            (-9., land),
-            (-6.6, verge),
-            (-6., curb),
-            (-5.62, 0x343b47),
-            (-5.42, 0xdcd6bf),
-            (-4., ASPHALT),
-            (-3., wear),
-            (-2., ASPHALT),
-            (-1., wear),
-            (-0.16, ASPHALT),
-            (0.16, center),
-            (1., ASPHALT),
-            (2., wear),
-            (3., ASPHALT),
-            (4., wear),
-            (5.42, ASPHALT),
-            (5.62, 0xdcd6bf),
-            (6., 0x343b47),
-            (6.6, curb),
-            (9., verge),
-            (f32::INFINITY, land),
-        ];
+    let [a, b, c, e] = ids;
+    if let Some(section) = section {
         let values = ids.map(|i| offsets[i as usize]);
         let lo = values.into_iter().fold(f32::INFINITY, f32::min);
         let hi = values.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        // Signed distances can flip abruptly where two different roads win.
-        // The unsigned survey is still continuous: never stripe that boundary.
-        color = if d <= 6. {
-            ASPHALT
-        } else if d <= 9. {
-            verge
-        } else {
-            land
-        };
-        if hi - lo <= 3. && lo < 9. && hi > -9. {
+        // Signed offsets jump at the bisector of unrelated alignments.
+        // Do not interpolate a stripe or a phantom road across that jump.
+        if hi - lo <= 3. {
+            let road = color(section.lanes);
+            let bar = if section.lanes.usage == Use::Crossing {
+                ZEBRA
+            } else {
+                road
+            };
+            let stop = if section.stop { 0xece5cf } else { road };
+            let inbound = if section.stop { stop } else { bar };
+            let center = if section.center { CENTRE } else { road };
+            let line = if section.lanes.material == Finish::Setts {
+                road
+            } else {
+                0xdcd6bf
+            };
+            let [(g, gutter), (k, curb), (t, touch), (w, walk), (m, margin)] =
+                section.strips.map(|(r, g)| (r, color(g)));
+            let land = if lo < -m || hi >= m {
+                color(urban::hinterland(x, z, d))
+            } else {
+                margin
+            };
+            let bands = [
+                (-m, land),
+                (-w, margin),
+                (-t, walk),
+                (-k, touch),
+                (-g, curb),
+                (-LANE_EDGE, gutter),
+                (-5.42, line),
+                (-5., stop),
+                (-4., inbound),
+                (-3., stop),
+                (-2., inbound),
+                (-1., stop),
+                (-0.16, inbound),
+                (0.16, center),
+                (1., bar),
+                (2., road),
+                (3., bar),
+                (4., road),
+                (5., bar),
+                (5.42, road),
+                (LANE_EDGE, line),
+                (g, gutter),
+                (k, curb),
+                (t, touch),
+                (w, walk),
+                (m, margin),
+                (f32::INFINITY, land),
+            ];
             let start = bands.partition_point(|&(limit, _)| limit <= lo);
-            color = bands[start].1;
             if hi > bands[start].0 {
-                let [a, b, c, d] = ids;
-                for tri in [[a, b, c], [a, c, d]] {
+                for tri in [[a, b, c], [a, c, e]] {
                     cut(mesh, offsets, tri, &bands[start..]);
                 }
                 return;
             }
+            let paint = rgb(bands[start].1).rgb();
+            mesh.push_triangle([a, b, c], paint);
+            mesh.push_triangle([a, c, e], paint);
+            return;
         }
     }
-    let [a, b, c, d] = ids;
-    let paint = rgb(color).rgb();
+    let paint = rgb(color(face)).rgb();
     mesh.push_triangle([a, b, c], paint);
-    mesh.push_triangle([a, c, d], paint);
+    mesh.push_triangle([a, c, e], paint);
 }
 
 // Clipping a triangle by parallel bands leaves at most five vertices. Keep

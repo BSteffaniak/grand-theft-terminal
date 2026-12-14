@@ -1050,6 +1050,25 @@ mod tests {
     }
 
     #[test]
+    fn jade_legacy_checkpoint_rebuilds_public_load_but_keeps_seat_private() -> io::Result<()> {
+        let mut game = crate::fresh(2);
+        game.changes.insert("places:0:jade".into(), 0);
+        game.changes.insert("places:0:bus:bell".into(), 1);
+        crate::advance(&mut game, &[]);
+        for seat in [0, 1] {
+            let frame = observation(&game, &[seat], public_frame(&game)?)?;
+            let mut wire = Vec::new();
+            send(&mut wire, &frame.public, SNAPSHOT)?;
+            send(&mut wire, &frame.private, SNAPSHOT)?;
+            let (view, _) = client::read_frame(&mut &wire[..])?;
+            assert_eq!(view.players[0].pos, game.players[0].pos);
+            assert_eq!(view.changes["service/bus/0/load"], 1);
+            assert_eq!(view.changes.contains_key("places:0:jade"), seat == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wire_is_private_by_default() -> io::Result<()> {
         let mut game = crate::fresh(12);
         for i in [0, 1, 2, 10, 11] {

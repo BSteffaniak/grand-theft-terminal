@@ -2,6 +2,8 @@
 use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
+mod rounds;
+
 const HZ: u64 = 30;
 const PRICE: i32 = 350;
 const DEED: i32 = 750;
@@ -15,6 +17,9 @@ const MENU: &[&str] = &[
     "Pixel Pop",
     "Relay",
     "Lantern Drive",
+    rounds::MARKET,
+    rounds::NIGHT,
+    rounds::ROOF,
     "Duel",
 ];
 
@@ -425,6 +430,8 @@ fn cycle(g: &mut Game, i: usize) {
     p.goal = match p.job.as_str() {
         "Rail mail" => Some(street((p.pos.x / 480.).round().clamp(-10., 10.) * 480., 8.)),
         "Lantern Drive" => Some(lantern(0)),
+        rounds::MARKET | rounds::NIGHT => Some(crate::buses::lantern()),
+        rounds::ROOF => Some(crate::places::market_roof()),
         "Crew" | "Duel" | "Boost" => None,
         "Pixel Pop" => Some(leg(p.pos, 10.)),
         _ => Some(closest_road(p.pos).ground()),
@@ -753,13 +760,15 @@ fn action(g: &mut Game, i: usize) {
 }
 
 pub fn act(g: &mut Game, i: usize, action_key: char) {
-    let Some(p) = g.players.get_mut(i) else {
+    if i >= g.players.len() {
         return;
-    };
+    }
     let t = g.tick;
     if let Some(life) = g.changes.get_mut(&format!("jobs:{i}:burst")) {
         *life = (*life - 1).max(0);
     }
+    rounds::advance(g, i);
+    let p = &mut g.players[i];
     let seconds = limit(&p.job);
     if seconds > 0 && t.saturating_sub(p.job_start) >= seconds * HZ {
         cancel(p);
@@ -793,6 +802,7 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
     }
     match action_key {
         'e' => enter_exit(g, i),
+        'f' if rounds::active(&p.job) => rounds::interact(g, i),
         'f' => action(g, i),
         'b' => garage(g, i, true),
         'k' => garage(g, i, false),
@@ -806,6 +816,9 @@ pub fn prompt(g: &Game, i: usize) -> String {
         return String::new();
     };
     if let Some(a) = p.goal {
+        if rounds::active(&p.job) {
+            return rounds::prompt(g, i, a);
+        }
         let left = limit(&p.job).saturating_sub(g.tick.saturating_sub(p.job_start) / HZ);
         let instruction = match p.job.as_str() {
             "Taxi" | "Circuit" | "Lantern Drive" if p.car.is_none() => "Need car",
@@ -972,7 +985,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let road_heading = |a: Pos| closest_road(a).heading();
     let heading = pilot.map_or_else(
         || {
-            if matches!(p.job.as_str(), "Rail mail" | "Express") {
+            if rounds::active(&p.job) || matches!(p.job.as_str(), "Rail mail" | "Express") {
                 0.
             } else {
                 p.goal.map_or(0., road_heading)

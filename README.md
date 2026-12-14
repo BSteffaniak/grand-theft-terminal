@@ -31,9 +31,11 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 
 In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
-### Jade Street local
+### City services
 
-Look for the teal shelters on Jade Street, starting near (25, 88) north of Salt Exchange. Stand by a shelter to see the next departures. Press **E** while the bus is stopped to board, then **E** at a stop to get out. The pilot service covers four locations through Chinatown to Switchback North. It runs on a fixed clock, not a traffic-aware dispatcher. Queues are visual, not simulated passengers.
+Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. The five lines follow timetables, not live traffic detours. At an available origin bay, **J** starts a guided relief shift: **E** loads, **W/S** accelerate and brake, **J** quits.
+
+Open **M** for the atlas. **Q** changes layers, **R** cycles trip guidance, and **3** toggles access guidance (second seat: **[**, **]**, **8**). Walking checks are local, not a guarantee of a continuous accessible route. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
 
 ### Jumping and health
 

@@ -10,7 +10,7 @@ const DAY: u64 = 1440 * 450; // starts at 05:50, exactly 360 service slots
 const RETURN: u64 = DAY / 3;
 const WALK_TICKS: u64 = 22;
 const TO_SHOP: u64 = (2 + 24 + 13) * WALK_TICKS;
-const STOCK: &str = "city/first-rise/stock";
+pub(super) const STOCK: &str = "city/first-rise/stock";
 const RECEIPT: &str = "city/first-rise/receipt";
 
 // Two neighbours per station: the worker and the express courier.

@@ -67,11 +67,10 @@ struct Patch {
     drag: f32,
 }
 fn patch(p: Pos, t: u64) -> Patch {
-    let (dry, drag) = world::surface(p.x, p.z);
-    let wet = env::wet(t, p.x, p.z);
+    let (mu, drag) = world::wet_surface(p.x, p.z, env::wet(t, p.x, p.z));
     Patch {
         y: world::drive_height(p.x, p.z, p.y),
-        mu: dry * (1. - wet * 0.36),
+        mu,
         drag,
     }
 }
@@ -412,6 +411,11 @@ impl Lanes {
                     }
                     let q = lane[(n + 1) % lane.len()];
                     let dot = ((q.x - p.x) * s + (q.z - p.z) * k) / p.dist(q).max(0.001);
+                    // Never relocalize onto an opposing lane just because
+                    // its centre line happens to be closer at a turn.
+                    if dot < 0. {
+                        continue;
+                    }
                     let cost = distance + 18. * (1. - dot);
                     if cost < best {
                         best = cost;
@@ -437,7 +441,8 @@ fn lanes() -> &'static Lanes {
 }
 fn seed_candidate(fleet: &[Car], p: Pos, yaw: f32, traffic: bool) -> Option<Car> {
     let d = world::road_distance(p.x, p.z);
-    if d > 6.05
+    if (!traffic && life::reserved(p))
+        || d > 6.05
         || (!traffic && d < 4.8)
         || (traffic && d > 3.)
         || fleet.iter().any(|c| c.pos.dist(p) < 9.)
@@ -741,6 +746,7 @@ fn substeps(c: &Car) -> usize {
 }
 
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
+    let service = life::vehicles(g);
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
         let c = &g.cars[id];
@@ -762,7 +768,7 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
                 ..Default::default()
             }
         } else {
-            pilot(c, g.tick)
+            life::govern(g, id, pilot(c, g.tick))
         };
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
@@ -777,11 +783,31 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
             if near || parked || car.pos.x.abs() > 4956. || car.pos.z.abs() > 3916. {
                 wall(&mut car, &old, s, trains);
             }
+            // Guided services hold their reservation. Resolve wheel traffic
+            // against their actual oriented bodies, including across a reload.
+            if car.pos.x.abs() < 42. && (5.0..85.).contains(&car.pos.z) {
+                for (body, class) in service.iter().flatten() {
+                    if let Some(h) = contact(&car, s, body, spec(*class)) {
+                        let closing = velocity(&car, h, 0.);
+                        if closing < -7. {
+                            life::incident(&mut g.changes, g.tick, car.pos);
+                        }
+                        car.pos.x += h.nx * h.depth;
+                        car.pos.z += h.nz * h.depth;
+                        if closing < 0. {
+                            impulse(&mut car, s, h, 0., -closing * s.mass);
+                        }
+                    }
+                }
+            }
             for (j, b) in g.cars.iter_mut().enumerate() {
                 if j == id || (b.pos.x - car.pos.x).abs() > 5.5 {
                     continue;
                 }
                 if let Some(h) = contact(&car, s, b, spec(j)) {
+                    if velocity(&car, h, 0.) - velocity(b, h, 0.) < -7. {
+                        life::incident(&mut g.changes, g.tick, car.pos);
+                    }
                     collide(&mut car, s, b, spec(j), h);
                 }
             }

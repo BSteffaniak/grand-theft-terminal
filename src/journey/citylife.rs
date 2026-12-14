@@ -1,0 +1,287 @@
+//! Inputs only after fixture placement. No map, HUD or prompt-driven steering.
+use super::*;
+use crate::{buses, model::Pos};
+
+impl Trip {
+    fn idle(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            self.step(Input::default());
+        }
+    }
+
+    // Replay from the original state without checkpoints, navigation feedback or
+    // reloads. A renderer watching a different seat must not change the outcome.
+    fn replay(&self, mut initial: Game) {
+        for input in &self.script {
+            advance(&mut initial, &[*input]);
+            if initial.tick.is_multiple_of(90) {
+                assert!(!scene::blocks(&initial, 1).is_empty());
+            }
+        }
+        assert_eq!(crate::hash(&initial), crate::hash(&self.game));
+        println!(
+            "{} inputs, tick {}, end {:?}, hash {:016x}",
+            self.script.len(),
+            initial.tick,
+            initial.players[0].pos,
+            crate::hash(&initial)
+        );
+    }
+}
+
+#[test]
+fn bakery_before_work_and_home_after_reload() {
+    let mut t = downstairs(0);
+    let cash = t.game.players[0].cash;
+    t.walk_to(24., 21.);
+    t.idle(30);
+    assert_eq!(t.game.players[0].cash, cash);
+    t.game = round_trip(&t.game);
+    t.idle(60);
+    let worker = &t.game.players[0];
+    assert!(worker.visited.iter().any(|v| v == "First Rise Bakery"));
+    assert!(worker.cash > cash);
+    let paid = worker.cash;
+    t.game = round_trip(&t.game);
+    t.idle(90);
+    assert_eq!(t.game.players[0].cash, paid);
+    t.walk_to(24., 27.);
+    t.walk_to(18., 27.);
+    for floor in 1..=5 {
+        t.walk_to(18., 21.);
+        t.walk_to(14., 21.);
+        t.walk_to(14., 33.);
+        assert!((t.game.players[0].pos.y - floor as f32 * 3.6).abs() < 0.01);
+        t.walk_to(18., 33.);
+    }
+    t.walk_to(18., 27.);
+    t.walk_to(24., 27.);
+    t.walk_to(24., 33.);
+    assert!((t.game.players[0].pos.y - world::spawn().y).abs() < 0.01);
+    t.replay(fresh(2));
+}
+
+#[test]
+fn held_jump_reload_cannot_launch_twice() {
+    let mut initial = fresh(2);
+    initial.players[0].pos = Pos::new(24., world::height(24., 37.5), 37.5);
+    initial.players[0].yaw = 0.;
+    let mut t = Trip {
+        game: initial.clone(),
+        script: vec![],
+    };
+    for i in 0..130 {
+        let held = (40..90).contains(&i);
+        t.step(Input {
+            forward: if held && i >= 54 { -0.04 } else { 1. },
+            handbrake: held,
+            ..Input::default()
+        });
+        let p = &t.game.players[0];
+        match i {
+            39 => assert!(p.pos.z < 39.1),
+            52 => {
+                assert!(p.gait.airborne);
+                t.game = round_trip(&t.game);
+            }
+            89 => {
+                assert!(p.perched && !p.gait.airborne);
+                assert!((p.pos.y - world::height(24., 40.) - 0.85).abs() < 0.01);
+            }
+            129 => assert!(!p.perched && !p.gait.airborne && p.hp == 100 && p.pos.z > 40.),
+            _ => {}
+        }
+    }
+    t.replay(initial);
+}
+
+#[test]
+fn same_crossing_both_directions_without_layer_swap() {
+    let base = world::height(0., 120.);
+    for deck in [false, true] {
+        let mut initial = fresh(2);
+        let start = if deck {
+            Pos::new(-8., base + 5., 120.)
+        } else {
+            Pos::new(0., world::height(0., 112.), 112.)
+        };
+        initial.players[0].pos = start;
+        let mut t = Trip {
+            game: initial.clone(),
+            script: vec![],
+        };
+        for sign in [-1., 1.] {
+            for step in 1..=80 {
+                t.step(Input {
+                    forward: if deck { 0. } else { sign },
+                    strafe: if deck { sign } else { 0. },
+                    run: true,
+                    ..Input::default()
+                });
+                let p = t.game.players[0].pos;
+                let y = if deck {
+                    base + 5.
+                } else {
+                    world::height(p.x, p.z)
+                };
+                assert!((p.y - y).abs() < 0.01, "tick {}: {p:?}", t.game.tick);
+                if step == 40 {
+                    assert!(p.dist(Pos::new(0., y, 120.)) < 0.05, "{p:?}");
+                    t.game = round_trip(&t.game);
+                }
+            }
+        }
+        assert!(t.game.players[0].pos.dist(start) < 0.05);
+        t.replay(initial);
+    }
+}
+
+fn jade_curb() -> Pos {
+    Pos::new(25., world::height(25., 87.6), 87.6)
+}
+
+#[test]
+fn full_bus_keeps_thirteenth_rider_at_curb() {
+    let mut game = fresh(13);
+    for p in &mut game.players {
+        p.pos = jade_curb();
+    }
+    let board = Input {
+        action: 'e',
+        ..Input::default()
+    };
+    advance(&mut game, &[board; 13]);
+    for i in 0..12 {
+        assert_eq!(
+            buses::prompt(&game, i).as_deref(),
+            Some("E leave · Salt Exchange North")
+        );
+    }
+    assert!(buses::prompt(&game, 12).unwrap().starts_with("Full"));
+    assert_eq!(game.players[12].pos, jade_curb());
+    // The next interaction releases a space before the waiting seat acts.
+    let mut inputs = [Input::default(); 13];
+    inputs[0] = board;
+    inputs[12] = board;
+    advance(&mut game, &inputs);
+    assert_eq!(
+        buses::prompt(&game, 12).as_deref(),
+        Some("E leave · Salt Exchange North")
+    );
+    assert!(game.players[0].pos.dist(jade_curb()) < 3.);
+}
+
+#[test]
+fn jade_closed_door_then_full_loop_and_save() {
+    let mut initial = fresh(2);
+    initial.players[0].pos = jade_curb();
+    const LEG: u64 = 930;
+    initial.tick = 149; // E is evaluated on tick 150, after the doors close.
+    let mut t = Trip {
+        game: initial.clone(),
+        script: vec![],
+    };
+    let cue = |g: &Game| buses::prompt(g, 0).unwrap_or_default();
+    assert!(cue(&t.game).starts_with("E board"));
+    t.interact();
+    assert!(!cue(&t.game).starts_with("E board"));
+    assert_eq!(t.game.players[0].pos, jade_curb());
+    t.idle(3 * LEG - 150);
+    assert!(cue(&t.game).starts_with("E board Jade 1 → Lantern Court"));
+    t.interact();
+    t.idle(400);
+    t.interact(); // a mid-block exit must not drop us into traffic
+    assert_eq!(cue(&t.game), "Jade 1 → Lantern Court");
+    assert!(t.game.players[0].pos.x < initial.players[0].pos.x - 20.);
+    t.game = round_trip(&t.game);
+    for (i, name) in [
+        "Lantern Court",
+        "Chinatown Gate",
+        "Switchback North",
+        "Chinatown Gate",
+        "Lantern Court",
+        "Salt Exchange North",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let arrival = (4 + i as u64) * LEG;
+        while t.game.tick < arrival {
+            let prev = t.game.players[0].pos;
+            t.step(Input::default());
+            assert!(
+                prev.dist(t.game.players[0].pos) < 0.8,
+                "jump at {}",
+                t.game.tick
+            );
+        }
+        assert_eq!(cue(&t.game), format!("E leave · {name}"));
+    }
+    t.interact();
+    assert!(cue(&t.game).starts_with("E board"));
+    assert!(t.game.players[0].pos.dist(initial.players[0].pos) < 3.);
+    t.replay(initial);
+}
+
+#[test]
+fn apartment_to_lantern_via_salt_exchange() {
+    let mut initial = fresh(2);
+    initial.tick = 49_500;
+    assert_eq!(env::clock(initial.tick), "07:40");
+    let mut t = downstairs(initial.tick);
+    // Follow the east side of Meridian Street from the station forecourt.
+    for (x, z) in [
+        (24., 15.),
+        (7.6, 15.),
+        (7.6, 45.),
+        (7.6, 75.),
+        (7.6, 87.6),
+        (25., 87.6),
+    ] {
+        t.walk_to(x, z);
+    }
+    let departure = 19 * 2790;
+    assert!((50_370..departure).contains(&t.game.tick));
+    t.interact();
+    assert!(buses::prompt(&t.game, 0).unwrap().starts_with("Queued"));
+    t.idle(departure - t.game.tick);
+    assert!(
+        buses::prompt(&t.game, 0)
+            .unwrap()
+            .starts_with("E board Jade 1")
+    );
+    t.interact();
+    t.idle(929);
+    assert_eq!(
+        buses::prompt(&t.game, 0).as_deref(),
+        Some("E leave · Lantern Court")
+    );
+    t.interact();
+    let p = t.game.players[0].pos;
+    assert!((p.x + 135.).abs() < 18. && !world::inside(p));
+    assert!((p.y - world::height(p.x, p.z)).abs() < 0.05);
+    assert!(!buses::prompt(&t.game, 0).unwrap().starts_with("E leave"));
+    t.replay(initial);
+}
+
+#[test]
+fn rainy_midnight_has_no_phantom_jade_boarding() {
+    let mut g = fresh(1);
+    g.tick = 1_801_000;
+    let p = jade_curb();
+    g.players[0].pos = p;
+    assert!(env::rain_at(g.tick, p.x, p.z) && env::light(g.tick) < 0.2);
+    advance(
+        &mut g,
+        &[Input {
+            action: 'e',
+            ..Input::default()
+        }],
+    );
+    assert_eq!(g.players[0].pos, p);
+    let cue = buses::prompt(&g, 0).unwrap();
+    assert!(
+        cue.contains("Night 4") && !cue.starts_with("E board"),
+        "{cue}"
+    );
+}

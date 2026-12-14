@@ -8,18 +8,7 @@ const LAUNCH: f32 = 5.9;
 // Query the top below a descending foot, not the nearest storey (which
 // would teleport a falling player into a room). Guard rails are vaultable.
 fn outdoor(q: Pos, feet: f32, tick: u64) -> Option<f32> {
-    if crate::transit::trench(q.x, q.z) {
-        return None;
-    }
-    let mut top = height(q.x, q.z);
-    if q.x.abs() <= 30. && (q.z - 120.).abs() < 2.5 + R {
-        let bridge = deck(q.x);
-        if feet >= bridge - 0.01 {
-            top = bridge;
-        } else if q.x.abs() > 10. || feet + 1.85 > bridge - 0.25 {
-            return None;
-        }
-    }
+    let mut top = terrain::outdoor_support(Pos { y: feet, ..q }, true)?;
     if let Some(h) = nearby(q) {
         let roof = h.y(h.floors);
         let (x, z) = h.metric(q);
@@ -105,7 +94,23 @@ pub(crate) fn motion(p: &mut Player, dx: f32, dz: f32, pressed: bool, tick: u64)
         }
     }
     p.vertical_speed = (p.vertical_speed - GRAVITY * DT).max(-55.);
+    let overhead = terrain::ceiling(q);
     q.y += p.vertical_speed * DT;
+    if let Some(limit) = overhead
+        && q.y > limit
+    {
+        q.y = limit;
+        p.vertical_speed = p.vertical_speed.min(0.);
+    }
+    if let Some(safe) = terrain::rescue(q) {
+        p.pos = safe;
+        p.vertical_speed = 0.;
+        p.gait.airborne = false;
+        p.perched = false;
+        p.jump_floor = None;
+        p.say(tick, "Back on the quay • deep water");
+        return;
+    }
     if let Some(y) = p.jump_floor
         && let Some(h) = nearby(q)
     {

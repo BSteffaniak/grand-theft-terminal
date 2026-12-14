@@ -1,0 +1,168 @@
+//! Extra structures only. The short city span is still emitted by view.
+use super::layers::{Kind, SPANS, Span};
+use crate::model::{Block, Pos};
+
+const IRON: u32 = 0x32465a;
+const STONE: u32 = 0xb7a58c;
+const OXIDE: u32 = 0xbc5535;
+
+impl Span {
+    fn size(self, length: f32, height: f32, width: f32) -> Pos {
+        if self.along_x() {
+            Pos::new(length, height, width)
+        } else {
+            Pos::new(width, height, length)
+        }
+    }
+    // Anchor along the top face. In particular rolling about the centre of
+    // the box leaves a visible gap above the bearing at each grade change.
+    fn beam(
+        self,
+        out: &mut Vec<Block>,
+        from: (f32, f32),
+        to: (f32, f32),
+        v: f32,
+        section: (f32, f32),
+        color: u32,
+    ) {
+        let (a, low) = from;
+        let (b, high) = to;
+        let (depth, width) = section;
+        let slope = (high - low).atan2(b - a);
+        let (pitch, roll) = if self.along_x() {
+            (0., slope)
+        } else {
+            (slope, 0.)
+        };
+        out.push(Block::part(
+            self.point((a + b) * 0.5, (low + high) * 0.5, v),
+            Pos::new(0., -depth * 0.5, 0.),
+            self.size((b - a).hypot(high - low), depth, width),
+            color,
+            0.,
+            pitch,
+            roll,
+        ));
+    }
+    fn panel(self, out: &mut Vec<Block>, a: f32, b: f32, detail: bool) {
+        let u = (a + b) * 0.5;
+        let (ya, yb) = (self.top(a), self.top(b));
+        let deck = if self.kind == Kind::Arch {
+            0x968578
+        } else {
+            0x67707a
+        };
+        let ramp = u.abs() > self.opening;
+        let width = self.half_width * 2.;
+        let depth = if ramp { 0.4 } else { self.thickness(u) };
+        self.beam(out, (a, ya), (b, yb), 0., (depth, width), deck);
+        if ramp && ya.min(yb) > 0. {
+            let h = ya.min(yb);
+            let size = self.size(b - a, h, width);
+            out.push(Block::new(
+                self.point(u, h * 0.5, 0.),
+                size.x,
+                h,
+                size.z,
+                STONE,
+            ));
+        }
+        for v in [-self.half_width, self.half_width] {
+            let h = self.guard();
+            self.beam(
+                out,
+                (a, ya + h),
+                (b, yb + h),
+                v,
+                (h, 0.2),
+                if self.kind == Kind::Arch { STONE } else { IRON },
+            );
+        }
+        if self.kind == Kind::Harbor {
+            self.beam(out, (a, ya + 1.5), (b, yb + 1.5), 5., (1.5, 0.3), IRON);
+            self.beam(
+                out,
+                (a, ya + 0.02),
+                (b, yb + 0.02),
+                7.,
+                (0.02, 3.6),
+                0x348078,
+            );
+        }
+        if detail && self.kind != Kind::Rail {
+            self.beam(
+                out,
+                (a, ya + 0.025),
+                (b, yb + 0.025),
+                if self.kind == Kind::Harbor { -2. } else { 0. },
+                (0.02, 0.15),
+                0xffce71,
+            );
+        }
+    }
+    fn draw(self, out: &mut Vec<Block>, detail: bool) {
+        let t = self.opening;
+        let mut a = -self.end();
+        while a < self.end() {
+            let b = if a < -t || a >= t {
+                // Short chords on both vertical curves; longer runs on
+                // the straight part where only the masonry fill steps.
+                let limit = if a < -t { -t } else { self.end() };
+                let step = if !detail {
+                    16.
+                } else if limit - a <= 4. || limit - a > self.ramp - 4. {
+                    1.
+                } else {
+                    4.
+                };
+                (a + step).min(limit)
+            } else if self.kind == Kind::Arch {
+                (a + 2.).min(t)
+            } else {
+                t
+            };
+            self.panel(out, a, b, detail);
+            a = b;
+        }
+        for sign in [-1., 1.] {
+            let joint = self.size(0.22, 0.04, self.half_width * 2.);
+            out.push(Block::new(
+                self.point(sign * t, self.rise, 0.),
+                joint.x,
+                joint.y,
+                joint.z,
+                IRON,
+            ));
+            if self.kind == Kind::Freight {
+                out.push(Block::new(
+                    self.point(sign * 18., 2.5, 0.),
+                    1.6,
+                    5.,
+                    12.,
+                    STONE,
+                ));
+            }
+        }
+        // Through truss: both chords sit outside the two traffic lanes
+        // and cycle strip, with no tower or pier in the shipping envelope.
+        if self.kind == Kind::Harbor {
+            for side in [-self.half_width, self.half_width] {
+                self.beam(out, (-t, 16.), (t, 16.), side, (0.65, 0.4), OXIDE);
+                for i in 0..16 {
+                    let a = -t + i as f32 * 8.;
+                    let (lo, hi) = if i % 2 == 0 { (7., 16.) } else { (16., 7.) };
+                    self.beam(out, (a, lo), (a + 8., hi), side, (0.45, 0.38), OXIDE);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    for span in SPANS {
+        let range = (eye.x - span.x).hypot(eye.z - span.z) - span.end();
+        if range < 1200. {
+            span.draw(out, range < 180.);
+        }
+    }
+}

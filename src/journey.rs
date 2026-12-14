@@ -6,6 +6,9 @@ use crate::{
 };
 use std::{fs, path::PathBuf, time::SystemTime};
 
+mod citylife;
+mod release;
+
 struct SaveDir(PathBuf);
 
 impl Drop for SaveDir {
@@ -203,13 +206,13 @@ fn drive_across_grass_with_a_parked_save() {
     assert_eq!(surface(end), asphalt);
 }
 
-#[test]
-fn sixth_floor_to_rooftop_market_after_missing_a_train() {
+fn downstairs(start: u64) -> Trip {
+    let mut game = fresh(2);
+    game.tick = start;
     let mut trip = Trip {
-        game: fresh(2),
+        game,
         script: Vec::new(),
     };
-    let home = trip.game.players[1].pos;
     let spawn = trip.game.players[0].pos;
     assert!(world::inside(spawn));
     assert!((spawn.y - 18.).abs() < 0.01);
@@ -230,6 +233,13 @@ fn sixth_floor_to_rooftop_market_after_missing_a_train() {
     }
     trip.walk_to(18., 27.);
     trip.walk_to(24., 27.);
+    trip
+}
+
+#[test]
+fn sixth_floor_to_rooftop_market_after_missing_a_train() {
+    let mut trip = downstairs(0);
+    let home = fresh(2).players[1].pos;
     trip.walk_to(24., 15.);
     let street = trip.game.players[0].pos;
     assert!(!world::inside(street));

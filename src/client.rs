@@ -45,6 +45,8 @@ struct View {
     first: bool,
     panel: Panel,
     atlas_zoom: usize,
+    layer: atlas::Layer,
+    guide: atlas::Guide,
     site: usize,
     contrast: bool,
     calm: bool,
@@ -146,6 +148,12 @@ impl Controls {
             } else if self.view.panel == Panel::Map && i < 4 && phase == Phase::Press {
                 let n = crate::world::landmarks().len() + 1;
                 self.view.site = (self.view.site + if i == 2 { n - 1 } else { 1 }) % n;
+            } else if self.view.panel == Panel::Map && phase == Phase::Press {
+                match i {
+                    4 => self.view.layer = self.view.layer.next(),
+                    5 => self.view.guide = self.view.guide.next(),
+                    _ => {}
+                }
             } else if self.view.panel == Panel::Phone && i < 2 {
                 self.view.scroll = if i == 0 {
                     self.view.scroll.saturating_sub(1)
@@ -887,7 +895,10 @@ fn draw(
                     }
                 }
             }
-            let prompt = seat_text(&crate::prompt(g, id), local);
+            let prompt = seat_text(
+                &crate::buses::atlas::onboard(g, id).unwrap_or_else(|| crate::prompt(g, id)),
+                local,
+            );
             let reminder = if local == 0 {
                 "WASD · Tab help · M map"
             } else {
@@ -944,7 +955,18 @@ fn draw(
         }
         Panel::Phone => phone(cx, area, g, id, local, accent, v),
         Panel::Map => {
-            let plan = floor.filter(|_| v.atlas_zoom == 0);
+            let plan = floor.filter(|_| {
+                v.atlas_zoom == 0 && v.guide == atlas::Guide::Off && v.layer == atlas::Layer::Survey
+            });
+            let guide = atlas::journey(
+                g,
+                id,
+                local,
+                v,
+                site.or_else(|| p.goal.map(|q| ("Goal", q))),
+                w,
+                h,
+            );
             // The first level is the room plan indoors. Outside use the extra
             // step for a full-region overview on compact split screens.
             let scale = if floor.is_some() {
@@ -957,16 +979,24 @@ fn draw(
             } else {
                 // Dense streets can leave no uninterrupted space for a name.
                 // Keep a bearing index on roomy maps without obscuring roads.
-                let index = w >= 96 && h >= 20 && scale >= 10;
-                atlas::draw(
+                let index = guide.is_none() && w >= 96 && h >= 20 && scale >= 10;
+                let rows = guide.as_ref().map_or(0, |a| a.lines.len() as u16);
+                atlas::map(
                     cx,
-                    Rect::new(0, 1, w, h - 3 - u16::from(index)),
+                    Rect::new(0, 1, w, h - 3 - u16::from(index) - rows),
                     g,
                     id,
                     local,
                     scale,
                     site,
+                    v.layer,
+                    guide.as_ref(),
                 );
+                if let Some(a) = &guide {
+                    for (j, line) in a.lines.iter().enumerate() {
+                        bar(cx, w, h - 2 - rows + j as u16, line, MINT, INK);
+                    }
+                }
                 if index {
                     let mut names = String::new();
                     for &(name, x, z) in crate::world::quarter_centers() {
@@ -996,8 +1026,14 @@ fn draw(
                         DIR[compass(f.yaw)]
                     )
                 } else {
+                    let keys = if local == 0 {
+                        "Q layer R trip 3 access"
+                    } else {
+                        "[ layer ] trip 8 access"
+                    };
                     format!(
-                        "N↑ {zoom}  {select}  T stop  ◆ train  * goal  H home  + crew  ▪ building  ♠ woods  ∧ steep  ═ rail  ─ road  Esc back"
+                        "{} {keys}  {zoom}  {select}  b bay B bus F ferry T rail ◆ train * goal",
+                        v.layer.name()
                     )
                 },
                 PAPER,
@@ -1028,6 +1064,14 @@ fn draw(
                         p.pos.y,
                         instructions.unwrap_or_else(|| "No route".into()),
                         site.map_or("", |(name, _)| name)
+                    )
+                } else if let Some(a) = &guide {
+                    a.hint.clone()
+                } else if v.layer != atlas::Layer::Survey {
+                    format!(
+                        "Feet {:+.1}m · ground {:+.1}m  · paving × yard ♣ park ≈ canal # pier ! works ╬ deck",
+                        p.pos.y,
+                        crate::world::height(p.pos.x, p.pos.z)
                     )
                 } else {
                     format!(
@@ -1301,6 +1345,17 @@ mod tests {
             assert_eq!(boarded, !stairs);
             assert_eq!(flights, if stairs { 5 } else { 0 });
         }
+    }
+    #[test]
+    fn split_map_controls_are_independent() {
+        let mut d = desk();
+        for (t, k) in ['.', '[', ']'].into_iter().enumerate() {
+            d.event(key(Key::Char(k)), Phase::Press, t as u64);
+        }
+        assert_eq!(d.seats[1].view.layer, atlas::Layer::Ground);
+        assert_eq!(d.seats[1].view.guide, atlas::Guide::Bus);
+        assert_eq!(d.seats[0].view.layer, atlas::Layer::Survey);
+        assert_eq!(d.seats[0].view.guide, atlas::Guide::Off);
     }
     #[test]
     fn map_site_selection_is_local_and_wraps_through_off() {

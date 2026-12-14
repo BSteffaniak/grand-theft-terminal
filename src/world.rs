@@ -12,7 +12,8 @@ use style::*;
 pub fn quarter_centers() -> impl Iterator<Item = &'static (&'static str, f32, f32)> {
     neighborhood_centers().iter().chain(style::QUARTERS.iter())
 }
-mod urban;
+pub(crate) mod urban;
+#[cfg(feature = "client")]
 pub use urban::finish;
 mod view;
 #[cfg(feature = "client")]
@@ -35,7 +36,10 @@ mod atlas;
 pub use atlas::*;
 #[cfg(test)]
 mod survey;
-pub use view::blocks;
+pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    view::blocks(g, seat, out);
+    terrain::emit(g.players[seat].pos, out);
+}
 #[cfg(feature = "client")]
 pub(crate) use view::skyline;
 #[cfg(test)]
@@ -134,7 +138,9 @@ pub fn neighborhood(p: Pos) -> &'static str {
         "Countryside"
     }
 }
-pub use terrain::{drive_height, height, road_distance, road_routes, solid, surface};
+#[cfg(test)]
+pub use terrain::surface;
+pub use terrain::{drive_height, height, road_distance, road_routes, solid, wet_surface};
 
 #[derive(Clone, Copy, Debug)]
 struct House {
@@ -369,6 +375,7 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
                 if b.abs() > 22.
                     && (b + 960.).abs() > 21.
                     && (a + 480.).abs() > 20.
+                    && !terrain::reserved(a, b)
                     && road_distance(a, b) > 14.
                     && (a - x - 40.).abs() > 3.
                     && settlement::close(a, b)
@@ -394,32 +401,9 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
         }
     }
 }
-fn deck(x: f32) -> f32 {
-    // Two-metre vertical curves at each end of a short legacy ramp.
-    let d = (30. - x.abs()).clamp(0., 20.);
-    let rise = if d < 2. {
-        d * d / 4.
-    } else if d > 18. {
-        18. - (20. - d).powi(2) / 4.
-    } else {
-        d - 1.
-    };
-    height(0., 120.) + 5. * rise / 18.
-}
+use terrain::deck;
 fn contact(p: Pos, t: u64) -> Option<f32> {
-    if crate::transit::trench(p.x, p.z) {
-        return None;
-    }
-    let ground = height(p.x, p.z);
-    if p.x.abs() <= 30. && (p.z - 120.).abs() < 2.5 + R {
-        let y = deck(p.x);
-        if (p.y - y).abs() < 0.35 {
-            return ((p.z - 120.).abs() < 2.5 - R).then_some(y);
-        }
-        if p.x.abs() > 10. {
-            return None;
-        }
-    }
+    let ground = terrain::outdoor_support(p, false)?;
     if let Some(h) = nearby(p) {
         return support(h, p, t);
     }
@@ -429,6 +413,11 @@ fn contact(p: Pos, t: u64) -> Option<f32> {
 }
 
 pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
+    // A saved ground position can predate the excavation. Airborne
+    // recovery waits for actual immersion; idle walkers have no fall tick.
+    if let Some(safe) = terrain::stranded(p) {
+        p = safe;
+    }
     // Update the support before lateral motion, even on idle ticks.
     if let Some(h) = nearby(p) {
         p = h.carry(p, tick);

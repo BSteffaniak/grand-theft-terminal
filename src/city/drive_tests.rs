@@ -226,6 +226,26 @@ fn meridian_red() -> u64 {
     (900 - (j.phase + 300 * north as u64) % 600) % 600
 }
 #[test]
+fn one_way_lane_rejects_wrong_heading_and_remote_queries() {
+    let mut lanes = Lanes::default();
+    lanes.index(vec![
+        ground(0., 0.),
+        ground(0., 10.),
+        ground(0., 20.),
+        ground(40., 20.),
+        ground(40., 0.),
+    ]);
+    let mut c = Car {
+        pos: ground(0., 10.),
+        ..Default::default()
+    };
+    assert!(lanes.nearest(&c).is_some());
+    c.yaw = PI;
+    assert!(lanes.nearest(&c).is_none());
+    c.pos = ground(300., 0.);
+    assert!(lanes.nearest(&c).is_none());
+}
+#[test]
 fn signal_holds_then_releases() {
     let c = Car {
         pos: ground(2.2, 70.5),

@@ -46,7 +46,6 @@ fn ground(x: i32, z: i32) -> Mesh {
     let mut mesh = Mesh::new();
     let xs = marks(x);
     let zs = marks(z);
-    let junctions = paving::junctions(x, z);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
     let mut offsets = Vec::with_capacity(xs.len() * zs.len());
     let white = rgb(0xffffff).rgb().unwrap();
@@ -61,14 +60,11 @@ fn ground(x: i32, z: i32) -> Mesh {
         for (j, v) in zs.windows(2).enumerate() {
             let a = (u[0] + u[1]) * 0.5;
             let b = (v[0] + v[1]) * 0.5;
-            if crate::transit::trench(a, b) {
-                continue;
-            }
             let d = world::road_distance(a, b);
             let first = j as u32 * stride + i as u32;
             let next = first + stride;
             let ids = [first, first + 1, next + 1, next];
-            paving::panel(&mut mesh, &offsets, ids, a, b, d, &junctions);
+            paving::panel(&mut mesh, &offsets, ids, a, b, d);
         }
     }
     mesh
@@ -640,6 +636,74 @@ mod tests {
                 );
                 assert!(far > 10 && peak < 37);
             });
+        }
+    }
+
+    #[test]
+    fn ground_material_survives_the_detail_boundary() {
+        for (x, z) in [(24., 15.), (0., 40.), (-86., 157.), (40., 40.)] {
+            let face = world::urban::ground(x, z);
+            assert_eq!(
+                horizon::material(x, z, world::height(x, z), 0.),
+                face.material.color(x, z),
+                "{x},{z}"
+            );
+        }
+        // The country control crosses a real road. Neither a warm curb nor
+        // a tactile pad may leak out of the city tile cache.
+        let tile = ground(-30, 37);
+        let mut shoulder = false;
+        for tri in tile.triangles() {
+            let c = tri.color.unwrap();
+            let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+            assert!(!matches!(color, 0xd1c7b4 | 0xe3b45a | 0xddd8c7));
+            shoulder |= matches!(color, 0xa99577 | 0xad9b7f);
+        }
+        assert!(shoulder);
+    }
+
+    #[test]
+    #[ignore = "serial camera survey: print cold tile and first draw costs"]
+    fn ground_cameras() {
+        use std::time::Instant;
+        let area = Rect::new(0, 0, 120, 40);
+        let mut output = Buffer::empty(area);
+        let mut game = crate::fresh(1);
+        use std::f32::consts::{FRAC_PI_2, PI};
+        for (name, x, z, yaw) in [
+            ("First Rise", 24., 15., PI),
+            ("Salt Exchange", 8., 17., 2.9),
+            ("Jade Street", 24., 88., -FRAC_PI_2),
+            ("Lantern Court", -86., 162., 3.15),
+            ("Northlight Works", -804., -139., -2.05),
+            ("Ridge", 3., 240., 0.12),
+            ("train approach", 8., 9., -FRAC_PI_2),
+            ("Basalt Pass", -1185., 1515., -0.7),
+        ] {
+            let p = &mut game.players[0];
+            p.pos = Pos::new(x, world::height(x, z), z);
+            p.yaw = yaw;
+            let start = Instant::now();
+            let tile = ground((x / 40.).floor() as i32, (z / 40.).floor() as i32);
+            eprintln!(
+                "{name} {x},{z} yaw={yaw}: {:?}, {} vertices, {} triangles",
+                start.elapsed(),
+                tile.vertices().len(),
+                tile.triangles().len()
+            );
+            for tick in [170100, 437400] {
+                game.tick = tick;
+                for glyph in [false, true] {
+                    PASSES.with_borrow_mut(Vec::clear);
+                    output.reset(area);
+                    let mut frame = Frame::new(&mut output);
+                    let mut cx = PaintCx::new(&mut frame);
+                    let start = Instant::now();
+                    draw(&mut cx, area, &game, 0, glyph, false);
+                    eprintln!(" {tick} glyph={glyph}: {:?}", start.elapsed());
+                    std::hint::black_box(&output);
+                }
+            }
         }
     }
 

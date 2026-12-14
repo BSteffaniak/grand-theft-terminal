@@ -1,0 +1,430 @@
+use super::*;
+
+const MINUTE: u64 = 450;
+const PROJECT: &str = "service/district/workshop";
+const COLLECTION: &str = "service/district/collection";
+const DELIVERY: &str = "service/district/tea";
+use crate::places::{self, STOCK};
+#[derive(Clone, Copy)]
+pub(super) struct Calendar {
+    pub day: i32,
+    pub minute: u32,
+    pub now: u32,
+}
+impl Calendar {
+    pub fn at(tick: u64) -> Self {
+        let minute = env::minutes(tick);
+        let day = places::day(tick).clamp(0, i32::MAX / 4 - 1);
+        Self {
+            day,
+            minute,
+            now: minute * 450 + (tick % MINUTE) as u32,
+        }
+    }
+    fn weekend(self) -> bool {
+        self.day % 7 >= 5
+    }
+    fn permit(self) -> bool {
+        self.weekend() && (570..990).contains(&self.minute)
+    }
+}
+// Day receipts are public and bounded. Collection waits for the guild
+// service lane to reopen after the fair. Rain
+// suspends steelwork; no catch-up for work never performed on an old save.
+pub(super) fn dispatch(g: &mut Game) {
+    if !g.tick.is_multiple_of(MINUTE) {
+        return;
+    }
+    let c = Calendar::at(g.tick);
+    let key = match c.minute {
+        365..=374 => DELIVERY,
+        600..=609 if !c.permit() => COLLECTION,
+        990..=999 if c.weekend() => COLLECTION,
+        960..=1019 if !c.weekend() => {
+            if g.changes
+                .get(PROJECT)
+                .is_some_and(|&v| v / 4 > c.day || v % 4 == 3)
+            {
+                return;
+            }
+            let p = SITES.iter().find(|s| s.kind == Workshop).unwrap().door;
+            if env::rain_at(g.tick, p.x, p.z) {
+                return;
+            }
+            let stage = g.changes.get(PROJECT).copied().unwrap_or(0).rem_euclid(4);
+            let stamp = (c.day + 1).saturating_mul(4).saturating_add(stage + 1);
+            g.changes.insert(PROJECT.into(), stamp);
+            return;
+        }
+        _ => return,
+    };
+    if g.changes.get(key).copied().unwrap_or(0) > c.day {
+        return;
+    }
+    // A parked car can prevent a drop or leave today's bins behind. The
+    // crew retries for ten city minutes; an upstairs car cannot block it.
+    let kind = if key == DELIVERY { Lantern } else { Guild };
+    let site = SITES.iter().find(|s| s.kind == kind).unwrap();
+    let bay = site.point(8.35, 4.);
+    if g.cars
+        .iter()
+        .any(|car| car.pos.dist(bay) < 3. && (car.pos.y - bay.y).abs() < 2.)
+    {
+        return;
+    }
+    g.changes.insert(key.into(), c.day + 1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activity {
+    Closed,
+    Trade,
+    Lunch,
+    Dinner,
+    Shift,
+    Bell,
+    Fair,
+    Sweep,
+    Games,
+    Class,
+    Study,
+    Load,
+    Pickup,
+    Clean,
+    Build,
+    Train,
+}
+use Activity::*;
+#[derive(Clone, Copy)]
+struct Window {
+    activity: Activity,
+    start: u32,
+    end: u32,
+    capacity: u32,
+}
+fn schedule(kind: Kind, c: Calendar, stage: i32, stock: i32) -> Window {
+    let m = c.minute;
+    let weekday = !c.weekend();
+    let hour = m / 60 * 60;
+    let (activity, start, end, capacity) = match (kind, m) {
+        (Rise, 360..=599) if stock > 0 => (Trade, 360, 600, 3),
+        (Arcade, 350..=1199) if stock > 0 => (Trade, 350, 1200, 7),
+        (Rise, 1080..=1359) if stock > 0 => (Dinner, 1080, 1360, 5),
+        (Rise, 1426..=1439) => (Train, 1426, 1440, 6),
+        (Lantern, 350..=364) => (Load, 350, 365, 3),
+        (Lantern, 365..=659) if stock > 0 => (Trade, 365, 660, 4),
+        (Lantern, 660..=839) if stock > 0 => (Lunch, 660, 840, 8),
+        (Lantern, 1020..=1359) if stock > 0 => (Dinner, 1020, 1360, 10),
+        (Lantern, 1360..=1374) => (Sweep, 1360, 1375, 2),
+        (Guild, 570..=599) if c.permit() => (Load, 570, 600, 3),
+        (Guild, 600..=959) if c.permit() => (Fair, 600, 960, 10),
+        (Guild, 960..=989) if c.permit() => (Sweep, 960, 990, 3),
+        (Guild, 590..=599) if weekday => (Sweep, 590, 600, 2),
+        (Guild, 480..=1199) if m % 60 < 6 => (Bell, hour, hour + 6, 8),
+        (Marble, 690..=869) => (Lunch, 690, 870, 8),
+        (Italy, 1030..=1329) => (Dinner, 1030, 1330, 9),
+        (Italy, 1330..=1344) => (Sweep, 1330, 1345, 2),
+        (Marble, 870..=884) => (Sweep, 870, 885, 2),
+        (Exchange, 495..=519) if weekday => (Shift, 495, 520, 10),
+        (Exchange, 720..=764) if weekday => (Lunch, 720, 765, 7),
+        (Exchange, 1020..=1039) if weekday => (Shift, 1020, 1040, 10),
+        (Exchange, 1220..=1239) if weekday => (Clean, 1220, 1240, 2),
+        (Campus, 480..=1019) if weekday && m % 60 < 8 => (Class, hour, hour + 8, 9),
+        (Campus, 1140..=1289) => (Study, 1140, 1290, 3),
+        (Works, 350..=369 | 830..=849 | 1310..=1329) => {
+            (Shift, m / 480 * 480 + 350, m / 480 * 480 + 370, 8)
+        }
+        (School | Garden, 900..=924) if weekday => (Pickup, 900, 925, 9),
+        (School, 470..=484) if weekday => (Class, 470, 485, 8),
+        (Campus | Garden | School, 840..=1019) if !weekday => (Games, 840, 1020, 8),
+        (Garden, 420..=444) => (Load, 420, 445, 2),
+        (Divide, 540..=599) => (Load, 540, 600, 2),
+        (Divide, 960..=1019) => (Trade, 960, 1020, 3),
+        (Workshop, 480..=959) if weekday && stage < 3 => (Build, 480, 960, 3),
+        (Workshop, 480..=1079) if stage == 3 => (Trade, 480, 1080, 4),
+        _ => (Closed, 0, 0, 0),
+    };
+    Window {
+        activity,
+        start: start * 450,
+        end: end * 450,
+        capacity,
+    }
+}
+
+pub(super) struct Program {
+    pub site: Site,
+    pub tick: u64,
+    pub time: Calendar,
+    pub stock: i32,
+    pub stage: i32,
+    pub collected: bool,
+    window: Window,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Visit {
+    pub id: u32,
+    pub p: Pos,
+    pub yaw: f32,
+    pub moving: bool,
+    pub goods: bool,
+    pub performs: bool,
+    pub sweeping: bool,
+    pub sheltered: bool,
+    pub seated: bool,
+}
+impl Program {
+    pub fn new(g: &Game, site: Site) -> Self {
+        let time = Calendar::at(g.tick);
+        let done = |key: &str| g.changes.get(key).copied() == Some(time.day + 1);
+        let stage = g.changes.get(PROJECT).copied().unwrap_or(0).rem_euclid(4);
+        let stock = match site.kind {
+            Rise => g.changes.get(STOCK).copied().unwrap_or(0).clamp(0, 16),
+            Arcade if g.changes.get(places::STALL) == Some(&time.day) => 1,
+            // Crates from this morning's unloading, one emptied per trading hour.
+            Lantern if done(DELIVERY) => 18 - (time.minute.saturating_sub(365) / 60) as i32,
+            _ => 0,
+        };
+        let mut window = schedule(site.kind, time, stage, stock);
+        if window.activity == Train {
+            // Ridge runs through midnight. Count the last calls of the civil
+            // day rather than inventing a system shutdown or extra riders.
+            let calls = (0..transit::TRAIN_COUNT)
+                .filter(|&id| {
+                    transit::ridge_event(g.tick, id).is_some_and(|(_, from, _, _)| from == 0.)
+                })
+                .count();
+            window.capacity = (calls as u32 * 3).min(10);
+            window.start = time
+                .minute
+                .saturating_sub(((g.tick % transit::LEG) / MINUTE) as u32)
+                * 450;
+            window.end = (window.start + transit::LEG as u32).min(1440 * 450);
+        }
+        Self {
+            site,
+            time,
+            tick: g.tick,
+            stage,
+            stock,
+            collected: done(COLLECTION),
+            window,
+        }
+    }
+    pub fn activity(&self) -> Activity {
+        self.window.activity
+    }
+    pub fn raining(&self) -> bool {
+        let p = self.site.door;
+        env::rain_at(self.tick, p.x, p.z)
+    }
+    pub fn cue(&self) -> String {
+        let a = self.activity();
+        let text = match (self.site.kind, a) {
+            (Arcade, Trade) => "rooftop market · west stairs",
+            (Rise, Trade | Dinner) => return format!("oven counter · {} left", self.stock),
+            (Rise, Closed) if self.stock == 0 => "waiting for flour",
+            (Rise, Train) => "late Ridge departures",
+            (Lantern, Trade | Dinner | Lunch) => {
+                return format!(
+                    "{} · {} crates",
+                    if a == Dinner {
+                        "night tea market"
+                    } else if a == Lunch {
+                        "dumpling lunch"
+                    } else {
+                        "wholesale"
+                    },
+                    self.stock
+                );
+            }
+            (Guild, Fair) => "busker fair · service lane closed until 16:30",
+            (Guild, Load) => "fair setup · collection deferred",
+            (Guild, Sweep) => "sweeper · keep lane clear",
+            (Guild, Bell) => "guild bells · riverside procession",
+            (Guild, Closed) if self.collected => "lane open · recycling collected",
+            (Works, Shift) => "shift handoff · stay outside crane arc",
+            (Works, _) => {
+                if self.tick % 900 < 450 {
+                    "hoist rising"
+                } else {
+                    "hoist lowering"
+                }
+            }
+            (Workshop, _) => {
+                ["fenced plot", "scaffold", "fit-out", "workshop open"][self.stage as usize]
+            }
+            (_, Pickup) => "school release",
+            (_, Games) => "weekend game",
+            (_, Study) => "evening study",
+            (_, Class) => "class change",
+            (_, Clean) => "cleaning crew",
+            (_, Shift) => "office change",
+            (_, Lunch) => "lunch tables",
+            (_, Dinner) => "supper",
+            (_, Load) => "unloading",
+            (_, Sweep) => "washdown",
+            (_, Trade) => "open",
+            _ => "closed",
+        };
+        text.into()
+    }
+    // Long services have successive parties rather than permanent extras. A
+    // seat is held through both walks, even when its occupant takes shelter.
+    fn batch(&self) -> (u32, u32) {
+        let w = self.window;
+        let start = w.start + (self.time.now - w.start) / (12 * 450) * (12 * 450);
+        (start, (start + 12 * 450).min(w.end))
+    }
+    fn slots(&self) -> std::ops::Range<u32> {
+        if self.window.capacity == 0 {
+            return 0..0;
+        }
+        let (start, end) = self.batch();
+        let elapsed = self.time.now - start;
+        let enter = (elapsed / 22 + 1).min(self.window.capacity);
+        // Spacing is reserved both ways: early arrivals take the far seats,
+        // and the closest seats yield the centre aisle first on departure.
+        let left = (self.time.now + self.window.capacity * 22).saturating_sub(end) / 22;
+        0..enter.min(self.window.capacity.saturating_sub(left))
+    }
+    pub fn count(&self) -> usize {
+        self.slots().len() + usize::from(self.worker().is_some())
+    }
+    pub fn visitors(&self, mut emit: impl FnMut(Visit)) {
+        let slots = self.slots();
+        // Each doorway is single file. A new party waits offstage while the
+        // preceding party returns. No per-view spawn or independent indoor ID.
+        for slot in slots {
+            emit(self.guest(slot));
+        }
+        if let Some(worker) = self.worker() {
+            emit(worker);
+        }
+    }
+    fn guest(&self, slot: u32) -> Visit {
+        let a = self.activity();
+        let (start, end) = self.batch();
+        let elapsed = self.time.now - start - slot * 22;
+        let remaining = end.saturating_sub(self.time.now + slot * 22);
+        let i = slot as f32;
+        let side = if slot.is_multiple_of(2) { 1. } else { -1. };
+        let x = side * (6.8 - (slot / 2) as f32 * 1.05);
+        // At a front boundary interpolate toward the newly reserved dry spot
+        // rather than jumping the whole party when the first raindrop falls.
+        let p = self.site.door;
+        let rain = |t| f32::from(u8::from(env::rain_at(t, p.x, p.z)));
+        let edge = self.tick / 90 * 90;
+        let old = rain(edge.saturating_sub(90));
+        let wet = old + (rain(edge) - old) * (self.tick % 90) as f32 / 90.;
+        let d = 4.6 - 2.65 * wet;
+        let busker = a == Fair && slot == 1;
+        let start_d = if matches!(self.site.kind, Marble | Italy | Garden) {
+            5.8
+        } else {
+            -1.
+        };
+        // During building work the delivery enters along the outer edge;
+        // occupants take the clear central entrance once the shop opens.
+        let route = if a == Build {
+            [(side * 8., 5.5), (side * 8., 3.), (x, 3.), (x, d)]
+        } else {
+            [(0., start_d), (0., 3.), (x, 3.), (x, d)]
+        };
+        let progress = elapsed.min(remaining) as f32 / 20.;
+        let (u, v, yaw, moving) = path(&route, progress, remaining < elapsed);
+        let eating = matches!(a, Dinner | Lunch) && matches!(self.site.kind, Marble | Italy);
+        let mut pos = self.site.point(u, v);
+        let mut yaw = self.site.yaw + yaw;
+        let mut moving = moving || (wet > 0. && wet < 1.);
+        if !moving {
+            yaw = if eating {
+                self.site.yaw + PI
+            } else {
+                self.site.yaw - side * FRAC_PI_2
+            };
+            if busker {
+                yaw = self.site.yaw + FRAC_PI_2;
+            }
+            if a == Games && wet == 0. {
+                let phase = (self.tick % 180) as f32 * TAU / 180. + i;
+                pos = self.site.point(u, v + phase.sin() * 0.65);
+                moving = true;
+            }
+        }
+        // A batch has a distinct address within the day; do not alias the
+        // next hour's visitors to the same seat IDs. Stay below avatar IDs.
+        let id = 400_000 + self.site.kind as u32 * 15_000 + (start / 450) * 10 + slot;
+        Visit {
+            id,
+            p: pos,
+            yaw,
+            moving,
+            goods: !busker
+                && matches!(a, Load | Trade | Dinner | Fair | Build)
+                && remaining < elapsed,
+            performs: busker && !moving,
+            sweeping: a == Sweep && !moving,
+            sheltered: v <= 2.5 && u.abs() > 2.,
+            seated: eating && !moving && wet == 0.,
+        }
+    }
+    // Alley Flats -> First Rise -> lunch on the apron -> First Rise -> home.
+    // One identity crosses both doors. Away from a doorway indoor occupancy
+    // is aggregate, never another copy of this walker in the street roster.
+    fn worker(&self) -> Option<Visit> {
+        if self.site.kind != Rise || self.time.weekend() {
+            return None;
+        }
+        let (start, back, lunch) = match self.time.minute {
+            370..=374 => (370, false, false),
+            720..=721 => (720, false, true),
+            722..=749 => (722, false, true),
+            750..=751 => (750, true, true),
+            930..=934 => (930, true, false),
+            _ => return None,
+        };
+        let travel = [(80., -1.2), (80., 4.), (0., 4.), (0., -1.2)];
+        let break_path = [(0., -1.2), (0., 3.), (-5., 3.)];
+        let route: &[(f32, f32)] = if lunch { &break_path } else { &travel };
+        let length = if lunch { 9.2 } else { 90.4 };
+        let meters = if start == 722 {
+            length
+        } else {
+            (self.time.now - start * 450) as f32 / 20.
+        };
+        if meters > length && (!lunch || back) {
+            return None;
+        }
+        let (x, d, yaw, moving) = path(route, if back { length - meters } else { meters }, back);
+        Some(Visit {
+            id: 315_000,
+            p: self.site.point(x, d),
+            yaw,
+            moving,
+            goods: back && self.stock > 0,
+            performs: false,
+            sweeping: false,
+            sheltered: false,
+            seated: false,
+        })
+    }
+}
+fn path(points: &[(f32, f32)], mut meters: f32, back: bool) -> (f32, f32, f32, bool) {
+    for pair in points.windows(2) {
+        let (x, d) = pair[0];
+        let (dx, dd) = (pair[1].0 - x, pair[1].1 - d);
+        let length = dx.hypot(dd);
+        if meters < length {
+            return (
+                x + dx * meters / length,
+                d + dd * meters / length,
+                dx.atan2(-dd) + if back { PI } else { 0. },
+                true,
+            );
+        }
+        meters -= length;
+    }
+    let &(x, d) = points.last().unwrap();
+    (x, d, 0., false)
+}

@@ -2,6 +2,7 @@
 mod commute;
 mod drive;
 mod drive_streets;
+mod life;
 use crate::{
     env,
     model::{Block, Car, Game, Input, Pos},
@@ -9,6 +10,7 @@ use crate::{
 };
 pub use commute::passengers;
 use drive_streets::streets;
+pub use life::{street_prompt, street_ride};
 use std::f32::consts::{PI, TAU};
 
 const DT: f32 = 1. / 30.;
@@ -61,6 +63,7 @@ fn rail_conflict(c: &Car, trains: &[Pos]) -> bool {
 
 pub fn tick(g: &mut Game, inputs: &[Input]) {
     commute::trade(g);
+    life::advance(g);
     // Sample train bounds once, outside the per-car loop.
     let trains: [Pos; crate::transit::TRAIN_COUNT] =
         std::array::from_fn(|id| crate::transit::train_pos(g.tick, id));
@@ -158,6 +161,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         return;
     };
     let eye = player.pos;
+    life::blocks(g, eye, out);
     commute::blocks(g, eye, out);
     for (id, c) in g.cars.iter().enumerate() {
         let d = eye.dist(c.pos);
@@ -165,7 +169,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             drive::vehicle(out, c, id, d < 65.);
         }
     }
-    streets().render(eye, g.tick, out);
+    streets().render(eye, g, out);
     if eye.dist(ground(24., 18.)) < 110. {
         for id in 1..8 {
             if let Some(w) = bakery(id, g.tick) {

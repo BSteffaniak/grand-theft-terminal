@@ -1,22 +1,56 @@
-//! Developed ground follows the nearest facade, not a rectangular city mask.
+//! Ground ownership, in metres. Sample the street and its hinterland separately
+//! so a triangle cut at the back of the walk still has a real parcel behind it.
 use super::*;
+use std::{collections::BTreeMap, sync::LazyLock};
+#[cfg(test)]
+mod audit;
+mod faces;
+pub(crate) mod streets;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Finish {
     Walk,
     Brick,
     Stone,
     Yard,
     Square,
+    Asphalt,
+    Setts,
+    Patch,
+    Timber,
+    Gravel,
+    Soil,
+    Grass,
+    Tactile,
 }
 impl Finish {
     pub fn grip(self) -> (f32, f32) {
         match self {
-            Self::Walk | Self::Square => (0.86, 0.25),
+            // Keep the existing verified dry running envelope, including
+            // high-grip stone tables and bonded carriageway repairs.
+            Self::Asphalt | Self::Setts | Self::Patch => (1., 0.14),
+            Self::Walk | Self::Square | Self::Tactile => (0.86, 0.25),
             Self::Stone => (0.80, 0.34),
             Self::Brick => (0.82, 0.32),
             Self::Yard => (0.76, 0.42),
+            Self::Timber => (0.73, 0.36),
+            Self::Gravel => (0.67, 0.64),
+            Self::Soil => (0.55, 0.94),
+            Self::Grass => (0.51, 1.05),
         }
+    }
+    /// Wetness in 0..1. Pass the result directly to the tyre model, without
+    /// multiplying a second time by the legacy rain coefficient.
+    pub fn contact(self, wet: f32) -> (f32, f32) {
+        let (dry, drag) = self.grip();
+        let loss = match self {
+            Self::Brick | Self::Setts | Self::Stone => 0.42,
+            Self::Timber => 0.5,
+            Self::Gravel => 0.27,
+            Self::Grass | Self::Soil => 0.46,
+            _ => 0.36,
+        };
+        (dry * (1. - loss * wet.clamp(0., 1.)), drag)
     }
     #[cfg(feature = "client")]
     pub fn color(self, x: f32, z: f32) -> u32 {
@@ -26,6 +60,14 @@ impl Finish {
             Self::Stone => (5., 0x968d80, 0xa29889),
             Self::Yard => (12., 0x71757a, 0x777b80),
             Self::Square => (8., 0xc7b99e, 0xb7aa94),
+            Self::Asphalt => return 0x464e59,
+            Self::Setts => (3., 0x82756c, 0x8a7d73),
+            Self::Patch => return 0x373f48,
+            Self::Timber => (3., 0x9d7451, 0x926747),
+            Self::Gravel => (9., 0xa99577, 0xad9b7f),
+            Self::Soil => (8., 0x796044, 0x836c50),
+            Self::Grass => (11., 0x678350, 0x708c55),
+            Self::Tactile => return 0xe3b45a,
         };
         let u = ((x * 0.8 + z * 0.6) / scale).floor() as i32;
         let v = ((z * 0.8 - x * 0.6) / scale).floor() as i32;
@@ -33,80 +75,313 @@ impl Finish {
     }
 }
 
-pub fn finish(x: f32, z: f32, d: f32) -> Option<Finish> {
-    use Finish::*;
-    if terrain::park(x, z) || x.abs() > 1700. || z.abs() > 1150. {
-        return None;
-    }
-    let town = terrain::downtown(x, z);
-    if d < 9. && town {
-        return Some(Walk);
-    }
-    // Planted pocket in the middle of the four station-row back courts.
-    if (x - 40.).abs() < 3.5 && (z - 40.).abs() < 23. {
-        return None;
-    }
-    let p = Pos::new(x, 0., z);
-    let area = neighborhood(p);
-    let mut best = f32::INFINITY;
-    let mut use_at = None;
-    for &h in settlement::close(x, z) {
-        let (u, v) = h.metric(p);
-        let side = u.abs() - h.w() / 2.;
-        let end = v.abs() - h.d() / 2.;
-        let edge = side.max(0.).hypot(end.max(0.));
-        if edge > 32. || edge >= best {
-            continue;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Use {
+    RailCut,
+    ChannelBed,
+    Quay,
+    Road,
+    Crossing,
+    Gutter,
+    Curb,
+    Drop,
+    Sidewalk,
+    Cycle,
+    Shoulder,
+    Ditch,
+    TreePit,
+    Building,
+    Threshold,
+    Approach,
+    Forecourt,
+    Passage,
+    Service,
+    BackCourt,
+    Parking,
+    Works,
+    Garden,
+    Park,
+    Campus,
+    Field,
+    Vacant,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ground {
+    pub usage: Use,
+    pub material: Finish,
+    /// Settlement seed. Never use a sector-local array index as an address.
+    pub owner: Option<u32>,
+}
+impl Ground {
+    fn new(usage: Use, material: Finish) -> Self {
+        Self {
+            usage,
+            material,
+            owner: None,
         }
-        let front = v < -h.d() / 2. && side < 1.;
+    }
+    #[cfg(any(test, feature = "client"))]
+    fn finish(self) -> Option<Finish> {
+        match self.usage {
+            Use::Field | Use::Park | Use::RailCut => None,
+            _ => Some(self.material),
+        }
+    }
+}
+
+type Bin = (i32, i32);
+fn bin(x: f32, z: f32) -> Bin {
+    ((x / 20.).floor() as i32, (z / 20.).floor() as i32)
+}
+fn bins(x: f32, z: f32, w: f32, d: f32) -> impl Iterator<Item = Bin> {
+    let (a, b) = bin(x - w, z - d);
+    let (c, e) = bin(x + w, z + d);
+    (a..=c).flat_map(move |i| (b..=e).map(move |j| (i, j)))
+}
+
+struct Plot {
+    house: House,
+    entry: f32,
+    run: f32,
+    district: &'static str,
+    sin: f32,
+    cos: f32,
+}
+impl Plot {
+    fn new(h: House) -> Self {
         let entry = if h.modern() { h.layout().entry } else { 0. };
-        let path = front && (u - entry).abs() < 1.8;
-        let context = neighborhood(h.c);
-        if !town
-            && !path
-            && edge
-                > match context {
-                    "Docklands" => 26.,
-                    "University" => {
-                        if front {
-                            14.
-                        } else {
-                            3.
-                        }
-                    }
-                    "Exchange" | "Old Town" | "Chinatown" => 16.,
-                    _ => 1.5,
-                }
-        {
-            continue;
-        }
-        best = edge;
-        use_at = Some(if path {
-            Walk
-        } else if !front && end > 0. && town {
-            Yard
-        } else {
-            match context {
-                "Chinatown" => Brick,
-                "Old Town" => Stone,
-                "Docklands" => Yard,
-                "University" | "Exchange" => Square,
-                _ => Walk,
+        let (sin, cos) = h.yaw.sin_cos();
+        let door = h.point(entry, h.c.y, -h.d() * 0.5);
+        // Distance to a union of chords is 1-Lipschitz. March to the first
+        // verge, not through a road into the opposite block. Do not extend
+        // a private path through the next house or a railway cutting.
+        let mut run = 0.;
+        while run < 48. {
+            let x = door.x - sin * run;
+            let z = door.z - cos * run;
+            let gap = road_distance(x, z) - 6.;
+            if gap <= 0.
+                || terrain::park(x, z)
+                || crate::transit::trench(x, z)
+                || settlement::close(x, z)
+                    .iter()
+                    .any(|other| other.c != h.c && other.contains(Pos::new(x, 0., z), 1.5))
+            {
+                break;
             }
-        });
-    }
-    use_at.or({
-        if town && d < 30. {
-            Some(match area {
-                "Chinatown" => Brick,
-                "Old Town" => Stone,
-                "Docklands" => Yard,
-                _ => Walk,
-            })
-        } else {
-            None
+            run += gap.clamp(0.5, 2.);
         }
-    })
+        Self {
+            house: h,
+            entry,
+            run,
+            district: neighborhood(h.c),
+            sin,
+            cos,
+        }
+    }
+    fn sample(&self, x: f32, z: f32) -> Option<(u8, f32, Ground)> {
+        use Finish::*;
+        use Use::*;
+        let h = self.house;
+        let (dx, dz) = (x - h.c.x, z - h.c.z);
+        let (u, v) = (dx * self.cos - dz * self.sin, dx * self.sin + dz * self.cos);
+        let side = u.abs() - h.w() * 0.5;
+        let front = -v - h.d() * 0.5;
+        let end = v.abs() - h.d() * 0.5;
+        let dist = side.max(0.).powi(2) + end.max(0.).powi(2);
+        let claim = |rank, usage, material| {
+            Some((
+                rank,
+                dist,
+                Ground {
+                    usage,
+                    material,
+                    owner: Some(h.seed),
+                },
+            ))
+        };
+        let works = self.district == "Docklands" || h.landmark() == Some(Landmark::Works);
+        let market = h.landmark() == Some(Landmark::Court) || self.district == "Chinatown";
+        let apron = if works {
+            Yard
+        } else if market {
+            Brick
+        } else if self.district == "Old Town" {
+            Stone
+        } else {
+            Square
+        };
+        if side <= 0. && end <= 0. {
+            if h.landmark() == Some(Landmark::Court) && u.abs() < 17. && (v - 2.).abs() < 12.5 {
+                return claim(0, BackCourt, Brick);
+            }
+            return claim(0, Building, apron);
+        }
+        if front > 0. && front <= self.run && (u - self.entry).abs() <= 1.6 {
+            return if front <= 2. {
+                claim(1, Threshold, Stone)
+            } else {
+                claim(1, Approach, Walk)
+            };
+        }
+        if dist > 18. * 18. {
+            return None;
+        }
+        if works {
+            return if side > 0. && side < 4. {
+                claim(2, Service, Yard)
+            } else if front > 0. {
+                claim(3, Works, Yard)
+            } else {
+                claim(4, Parking, Gravel)
+            };
+        }
+        let urban = terrain::downtown(h.c.x, h.c.z) || h.landmark().is_some();
+        if front > 0. && side <= 1. && (urban || front <= 2.) {
+            return claim(3, Forecourt, apron);
+        }
+        if side > 0. && side <= 3. && end <= 3. {
+            return claim(3, Passage, if urban { Stone } else { Gravel });
+        }
+        if !urban || self.district == "University" {
+            return (dist <= 64.).then_some((
+                4,
+                dist,
+                Ground {
+                    usage: Garden,
+                    material: Grass,
+                    owner: Some(h.seed),
+                },
+            ));
+        }
+        if v > 0. && end > 0. && side < 1. {
+            return if market && end <= 3. {
+                claim(3, BackCourt, Timber)
+            } else {
+                claim(4, BackCourt, Yard)
+            };
+        }
+        (dist <= 36.).then_some((
+            4,
+            dist,
+            Ground {
+                usage: Service,
+                material: Stone,
+                owner: Some(h.seed),
+            },
+        ))
+    }
+}
+
+// The settlement overlap index ends at the eaves in some sectors. Index
+// the full oriented reservation, including the door run across sector seams.
+#[derive(Default)]
+struct Parcels {
+    plots: Vec<Plot>,
+    index: BTreeMap<Bin, Vec<usize>>,
+}
+static LAND: LazyLock<Parcels> = LazyLock::new(|| {
+    let mut land = Parcels::default();
+    for i in -63..63 {
+        for j in -50..50 {
+            for &h in settlement::lots(i, j) {
+                let p = Plot::new(h);
+                let extension = (p.run - 18.).max(0.) * 0.5;
+                let (w, d) = (h.w() * 0.5 + 18., h.d() * 0.5 + 18. + extension);
+                let (s, c) = (p.sin.abs(), p.cos.abs());
+                for key in bins(
+                    h.c.x - p.sin * extension,
+                    h.c.z - p.cos * extension,
+                    c * w + s * d,
+                    s * w + c * d,
+                ) {
+                    land.index.entry(key).or_default().push(land.plots.len());
+                }
+                land.plots.push(p);
+            }
+        }
+    }
+    land
+});
+
+pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
+    use Finish::*;
+    use Use::*;
+    if terrain::park(x, z) {
+        return Ground::new(Park, Grass);
+    }
+    // Read the terrain owner's reservation and graded bed, not another copy
+    // of the channel widths. The water plane and piers are separate layers.
+    if x > 4400. && terrain::reserved(x, z) {
+        if height(x, z) < 0. {
+            return Ground::new(ChannelBed, Soil);
+        }
+        if (140.0..=200.).contains(&z) && (4700.0..=4800.).contains(&x) {
+            return Ground::new(Quay, Yard);
+        }
+    }
+    // Common between the four protected station-row back courts.
+    if (x - 40.).abs() < 3.5 && (z - 40.).abs() < 23. {
+        return Ground::new(Garden, Grass);
+    }
+    if let Some(ids) = LAND.index.get(&bin(x, z))
+        && let Some((_, _, g)) = ids
+            .iter()
+            .filter_map(|&i| LAND.plots[i].sample(x, z))
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.owner.cmp(&b.2.owner))
+            })
+    {
+        return g;
+    }
+    let district = neighborhood(Pos::new(x, 0., z));
+    if district == "University" {
+        return Ground::new(Campus, Grass);
+    }
+    if terrain::downtown(x, z) {
+        return match district {
+            "Docklands" => Ground::new(Works, Yard),
+            "Chinatown" => Ground::new(Passage, Brick),
+            "Old Town" => Ground::new(Passage, Stone),
+            "Exchange" if d < 28. => Ground::new(Forecourt, Square),
+            _ if d < 16. => Ground::new(Service, Walk),
+            _ if streets::enclosed(x, z) => Ground::new(BackCourt, Yard),
+            _ => Ground::new(Vacant, Gravel),
+        };
+    }
+    Ground::new(Field, Grass)
+}
+
+/// The ground layer only. A rail cut is a void, never a transfer to the
+/// tracks. A bridge's deck is deliberately not part of this layer.
+pub fn ground(x: f32, z: f32) -> Ground {
+    survey(x, z, road_distance(x, z)).0
+}
+fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
+    if crate::transit::trench(x, z) {
+        return (Ground::new(Use::RailCut, Finish::Soil), None);
+    }
+    if d > streets::REACH + 1.5 {
+        return (hinterland(x, z, d), None);
+    }
+    let section = streets::section(x, z, d);
+    let g = section.at(d).unwrap_or_else(|| hinterland(x, z, d));
+    (g, Some(section))
+}
+
+/// Compatibility query for terrain and horizon. Natural land keeps the
+/// terrain renderer's continuous biome shading rather than a flat swatch.
+#[cfg(any(test, feature = "client"))]
+pub fn finish(x: f32, z: f32, d: f32) -> Option<Finish> {
+    survey(x, z, d).0.finish()
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn paving(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
+    survey(x, z, d)
 }
 
 #[test]

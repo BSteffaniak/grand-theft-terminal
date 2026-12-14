@@ -1,0 +1,244 @@
+//! A span is a second support, never a replacement for bare terrain.
+//! Local u follows the centreline, v runs across it. All dimensions in metres.
+use super::{Pos, height, port};
+use crate::world::R;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Legacy,
+    Freight,
+    Arch,
+    Harbor,
+    Rail,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub kind: Kind,
+    pub x: f32,
+    pub z: f32,
+    pub opening: f32,
+    pub ramp: f32,
+    pub half_width: f32,
+    pub rise: f32,
+}
+
+// Keep the legacy vertical curve and its approach ends exactly where old
+// saves expect them. New ramps have four-metre parabolic transitions.
+pub(super) const LEGACY: Span = Span {
+    kind: Kind::Legacy,
+    x: 0.,
+    z: 120.,
+    opening: 10.,
+    ramp: 20.,
+    half_width: 2.5,
+    rise: 5.,
+};
+pub(super) const SPANS: [Span; 4] = [
+    Span {
+        kind: Kind::Freight,
+        x: 4680.,
+        z: 100.,
+        opening: 28.,
+        ramp: 112.,
+        half_width: 6.,
+        rise: 5.8,
+    },
+    Span {
+        kind: Kind::Arch,
+        x: 4544.,
+        z: 240.,
+        opening: 20.,
+        ramp: 64.,
+        half_width: 4.,
+        rise: 3.6,
+    },
+    Span {
+        kind: Kind::Harbor,
+        x: 4880.,
+        z: 240.,
+        opening: 64.,
+        ramp: 120.,
+        half_width: 9.,
+        rise: 6.,
+    },
+    // Ridge open cut, 168 m after the station, before the cover at 176.
+    Span {
+        kind: Kind::Rail,
+        x: 2568.,
+        z: 0.,
+        opening: 6.,
+        ramp: 10.,
+        half_width: 2.5,
+        rise: 0.8,
+    },
+];
+
+impl Span {
+    pub fn along_x(self) -> bool {
+        matches!(self.kind, Kind::Legacy | Kind::Freight)
+    }
+    pub fn point(self, u: f32, y: f32, v: f32) -> Pos {
+        if self.along_x() {
+            Pos::new(self.x + u, y, self.z + v)
+        } else {
+            Pos::new(self.x + v, y, self.z + u)
+        }
+    }
+    pub fn end(self) -> f32 {
+        self.opening + self.ramp
+    }
+    pub fn top(self, u: f32) -> f32 {
+        let d = (self.end() - u.abs()).clamp(0., self.ramp);
+        let ease = match self.kind {
+            Kind::Legacy => 2.,
+            Kind::Rail => 0.,
+            _ => 4.,
+        };
+        let run = if d < ease {
+            d * d / (2. * ease)
+        } else if d > self.ramp - ease {
+            self.ramp - ease - (self.ramp - d).powi(2) / (2. * ease)
+        } else {
+            d - ease * 0.5
+        };
+        let base = if self.kind == Kind::Legacy {
+            height(self.x, self.z)
+        } else {
+            0.
+        };
+        base + self.rise * run / (self.ramp - ease)
+    }
+    pub fn thickness(self, u: f32) -> f32 {
+        match self.kind {
+            Kind::Arch => 0.5 + 1.4 * (u / self.opening).powi(2),
+            Kind::Rail => 0.24,
+            Kind::Legacy => 0.5,
+            _ => 0.8,
+        }
+    }
+    pub fn guard(self) -> f32 {
+        if self.kind == Kind::Legacy { 1. } else { 1.5 }
+    }
+    fn section(self, x: f32, z: f32, pad: f32) -> Option<Section> {
+        let (a, b) = (x - self.x, z - self.z);
+        let (u, v) = if self.along_x() { (a, b) } else { (b, a) };
+        if u.abs() > self.end() || v.abs() > self.half_width + 0.1 + pad {
+            return None;
+        }
+        let top = self.top(u);
+        let pier = self.kind == Kind::Freight && (u.abs() - 18.).abs() <= 0.8 + pad;
+        let fill = u.abs() + pad >= self.opening || pier || self.kind == Kind::Rail;
+        let side = v.abs() >= self.half_width - 0.1 - pad;
+        let divider = self.kind == Kind::Harbor && (v - 5.).abs() <= 0.15 + pad;
+        // The masonry soffit is built in two-metre voussoirs. Clearance
+        // follows the actual underside of the outermost overlapping block.
+        let soffit_at = if self.kind == Kind::Arch {
+            ((u.abs() + pad) / 2.).floor() * 2. + 1.
+        } else {
+            u
+        };
+        Some(Section {
+            top,
+            soffit: top - self.thickness(soffit_at),
+            fill,
+            rail: if side {
+                self.guard()
+            } else if divider {
+                1.5
+            } else {
+                0.
+            },
+            foot_only: self.kind == Kind::Rail,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Section {
+    top: f32,
+    soffit: f32,
+    fill: bool,
+    rail: f32,
+    foot_only: bool,
+}
+fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
+    if x.abs() <= 30. {
+        return LEGACY.section(x, z, pad);
+    }
+    if x < 2565. || (2571.0..4400.).contains(&x) {
+        return None;
+    }
+    SPANS.iter().find_map(|s| s.section(x, z, pad))
+}
+
+/// Upper support is reachable only from its own elevation. A blocked lower
+/// approach keeps its ground reference for the vehicle's body probes; a
+/// wheel touching a retaining wall must not hoist the car above that wall.
+pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
+    section(x, z, 0.)
+        .filter(|s| !s.foot_only && y >= s.top - 0.65)
+        .map(|s| s.top)
+}
+
+pub(super) fn blocked(p: Pos) -> bool {
+    // The driving solver samples at most every 24 cm at ordinary speeds;
+    // expand the thin parapet for body probes so a corner cannot skip it.
+    if let Some(s) = section(p.x, p.z, 0.06) {
+        if s.foot_only {
+            return true;
+        }
+        if p.y >= s.top - 0.05 {
+            return s.rail > 0. && p.y <= s.top + s.rail;
+        }
+        if s.fill || p.y >= s.soffit {
+            return true;
+        }
+        // A low masonry haunch is not a driveable lane. The vehicle
+        // solver sends waist-height probes, not a second roof probe.
+        if s.soffit - height(p.x, p.z) < 2.5 {
+            return true;
+        }
+    }
+    port::vehicle_blocked(p.x, p.z) || crate::transit::trench(p.x, p.z)
+}
+
+pub(in crate::world) const BODY: f32 = 1.85;
+/// Upper limit for ascending feet. Use the same conservative flange envelope
+/// on entry from the side and when jumping vertically inside the opening.
+pub(in crate::world) fn ceiling(p: Pos) -> Option<f32> {
+    section(p.x, p.z, R)
+        .filter(|s| !s.fill && p.y < s.soffit)
+        .map(|s| s.soffit - BODY)
+}
+
+/// None means no legal contact. A jump may land on a parapet, never pass
+/// through it. Walking cannot step sideways through the same parapet.
+pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
+    if let Some(s) = section(p.x, p.z, R) {
+        let step = if airborne { 0.01 } else { 0.3 };
+        if p.y >= s.top - step {
+            if s.rail > 0. && !airborne {
+                return None;
+            }
+            return Some(s.top + s.rail);
+        }
+        if s.fill || p.y + BODY > s.soffit + 0.0001 {
+            return None;
+        }
+    }
+    if port::pier(p.x, p.z) {
+        return Some(0.);
+    }
+    if crate::transit::trench(p.x, p.z) || (!airborne && port::deep(p.x, p.z)) {
+        return None;
+    }
+    if let Some(h) = port::fixture(p.x, p.z, R) {
+        return airborne.then_some(h);
+    }
+    Some(height(p.x, p.z))
+}
+
+pub(super) fn paved(x: f32, z: f32) -> bool {
+    section(x, z, 0.).is_some_and(|s| !s.foot_only) || port::paved(x, z)
+}
