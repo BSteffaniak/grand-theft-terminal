@@ -10,6 +10,7 @@ pub(crate) fn reserved(g: &Game, p: Pos) -> bool {
 }
 
 mod activity;
+pub(super) use activity::reconcile_cab;
 pub(in crate::city) mod dispatch;
 use crate::world::urban::{self, Use as Land};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -398,6 +399,35 @@ mod tests {
         }
         assert_eq!((bikes(&g, 3), bikes(&g, 4)), (2, 2));
         assert_eq!(g.players[0].cash, cash - 4);
+    }
+
+    #[test]
+    fn lookout_releases_stale_rider_on_transfer_or_removal() {
+        let mut g = crate::fresh(2);
+        g.cars.clear();
+        g.players[0].pos = ground(4600., 443.);
+        let cash = g.players[0].cash;
+        assert!(interact(&mut g) && activity::aboard(&g, 0));
+        g.players[0].train = Some(0);
+        let pos = crate::transit::train_pos(g.tick, 0);
+        g.players[0].pos = pos;
+        super::super::advance(&mut g);
+        assert!(!activity::aboard(&g, 0));
+        assert_eq!(g.players[0].pos, pos);
+        assert_eq!(g.players[0].cash, cash);
+        g.players[1].pos = ground(4600., 443.);
+        assert!(street_ride(
+            &mut g,
+            1,
+            Input {
+                action: 'e',
+                ..Default::default()
+            }
+        ));
+        assert!(activity::aboard(&g, 1));
+        g.players.pop();
+        super::super::advance(&mut g);
+        assert!(!activity::aboard(&g, 1));
     }
 
     #[test]

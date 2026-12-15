@@ -37,7 +37,7 @@ pub(super) fn incident(changes: &mut BTreeMap<String, i32>, _tick: u64, p: Pos) 
         && (p.y - world::height(p.x, p.z)).abs() < 1.;
     if !meridian
         && ((p.y - world::drive_height(p.x, p.z, p.y)).abs() >= 1.
-            || world::road_distance(p.x, p.z) > 6.)
+            || (world::road_distance(p.x, p.z) > 6. && nearest(p, true).is_none()))
     {
         return;
     }
@@ -60,15 +60,8 @@ pub(super) fn incident(changes: &mut BTreeMap<String, i32>, _tick: u64, p: Pos) 
         let dm = |m: f32| (m * 10.).round() as i32;
         let suffix = format!("{}/{}/{}", dm(p.x), dm(p.y), dm(p.z));
         changes.insert(format!("{REGION}{suffix}"), LIFETIME);
-        // Persist the tangent once, not a route index or a camera-relative
-        // pose. Keep the warning/cordon wire format unchanged.
-        if let Some(yaw) = approach_heading(p) {
-            let angle = yaw.rem_euclid(TAU);
-            changes.insert(
-                format!("{UNIT}{suffix}"),
-                (angle * 100_000.).round() as i32 + 1,
-            );
-        }
+        // Dispatch after contact collection so both cuts influence the first route.
+        changes.insert(format!("{UNIT}{suffix}"), PENDING);
     }
 }
 
@@ -113,107 +106,293 @@ pub(super) fn cordons(g: &Game) -> impl Iterator<Item = Pos> + '_ {
 
 const UNIT: &str = "service/street/responder/";
 const REGIONAL_DONE: &str = "service/street/regional-assisted";
-const ARRIVAL: i32 = 60;
-const RELEASE: i32 = ARRIVAL + 120;
+const PENDING: i32 = i32::MIN;
+const TREATMENT: i32 = 120;
 
-// Select the nearest surveyed chord, approach on its right-hand lane and
-// stop short of the obstruction. Never cross the cones to leave the scene.
-fn approach_heading(p: Pos) -> Option<f32> {
-    let mut best = None;
-    let mut distance = 7.;
-    for w in world::road_routes().flat_map(|(_, road)| road.windows(2)) {
-        let (a, b) = (w[0], w[1]);
-        if (a.x - p.x).abs() > 12. || (a.z - p.z).abs() > 12. {
-            continue;
+// The ordinary survey is planar; port stakes carry the actual support datum.
+// Keep their handles independent so adding an ordinary road cannot renumber a deck.
+struct Road {
+    points: &'static [Pos],
+    metres: Vec<f32>,
+    layered: bool,
+}
+
+fn roads(layered: bool) -> &'static [Road] {
+    use std::sync::OnceLock;
+    static LAND: OnceLock<Vec<Road>> = OnceLock::new();
+    static PORT: OnceLock<Vec<Road>> = OnceLock::new();
+    let index = if layered { &PORT } else { &LAND };
+    index.get_or_init(|| {
+        let survey = if layered {
+            world::port_routes().collect::<Vec<_>>()
+        } else {
+            world::road_routes().collect()
+        };
+        survey
+            .into_iter()
+            .map(|(_, points)| {
+                let mut metres = vec![0.];
+                for w in points.windows(2) {
+                    metres.push(metres.last().unwrap() + w[0].dist(w[1]));
+                }
+                Road {
+                    points,
+                    metres,
+                    layered,
+                }
+            })
+            .collect()
+    })
+}
+
+impl Road {
+    fn at(&self, m: f32) -> Pos {
+        let i = self
+            .metres
+            .partition_point(|&d| d < m)
+            .clamp(1, self.points.len() - 1);
+        let t = ((m - self.metres[i - 1]) / (self.metres[i] - self.metres[i - 1])).clamp(0., 1.);
+        let (a, b) = (self.points[i - 1], self.points[i]);
+        Pos::new(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t,
+        )
+    }
+
+    fn lane(&self, m: f32, sign: f32) -> Car {
+        let (a, b) = (self.at(m - sign), self.at(m + sign));
+        let p = self.at(m);
+        let mut pos = drive::offset(p, a, b, 2.2, 0.);
+        pos.y = if self.layered {
+            world::drive_height(pos.x, pos.z, p.y)
+        } else {
+            world::height(pos.x, pos.z)
+        };
+        Car {
+            pos,
+            yaw: (b.x - a.x).atan2(b.z - a.z),
+            color: 0xf7f1da,
+            ..Default::default()
         }
-        let (x, z) = (b.x - a.x, b.z - a.z);
-        let t = (((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z)).clamp(0., 1.);
-        let q = Pos::new(a.x + x * t, p.y, a.z + z * t);
-        if q.dist(p) < distance {
-            distance = q.dist(p);
-            let reverse = (p.x - q.x) * z < (p.z - q.z) * x;
-            best = Some(x.atan2(z) + if reverse { PI } else { 0. });
+    }
+}
+
+// Negative handles distinguish routed crews from positive bearings in old saves.
+fn nearest(p: Pos, layered: bool) -> Option<(i32, f32)> {
+    let mut best = None;
+    let mut distance = 6.1;
+    for (id, road) in roads(layered).iter().enumerate() {
+        for (i, w) in road.points.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if (a.x - p.x).abs() > 12. || (a.z - p.z).abs() > 12. {
+                continue;
+            }
+            let (x, z) = (b.x - a.x, b.z - a.z);
+            let t = (((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z)).clamp(0., 1.);
+            let q = Pos::new(a.x + x * t, a.y + (b.y - a.y) * t, a.z + z * t);
+            let y = if layered {
+                q.y
+            } else {
+                world::height(q.x, q.z)
+            };
+            if q.dist(p) < distance && (p.y - y).abs() < 1. {
+                distance = q.dist(p);
+                best = Some((
+                    -(2 * id as i32 + 1 + i32::from(layered)),
+                    road.metres[i] + t * a.dist(b),
+                ));
+            }
         }
     }
     best
 }
 
-fn unit(p: Pos, bearing: i32, n: i32) -> Option<Car> {
-    if !(1..=RELEASE + ARRIVAL).contains(&n) || !(1..=628_320).contains(&bearing) {
-        return None;
+#[derive(Clone, Copy)]
+struct Run {
+    handle: i32,
+    post: i32,
+    travel: i32,
+}
+
+impl Run {
+    fn road(self) -> Option<&'static Road> {
+        let id = (self.handle.checked_neg()? - 1) as usize;
+        roads(id % 2 == 1).get(id / 2)
     }
-    let d = 6. + (ARRIVAL - n).max(n - RELEASE).max(0) as f32 * 0.2;
-    let yaw = (bearing - 1) as f32 / 100_000.;
-    let (s, c) = yaw.sin_cos();
-    let (x, z) = (p.x - d * s, p.z - d * c);
-    Some(Car {
-        pos: Pos::new(x, world::drive_height(x, z, p.y), z),
-        yaw,
-        color: 0xf7f1da,
-        ..Default::default()
-    })
+
+    fn load(g: &Game, key: &str) -> Option<Self> {
+        let handle = get(g, key);
+        match handle {
+            1..=628_320 => Some(Self {
+                handle,
+                post: 0,
+                travel: 60,
+            }),
+            PENDING | 0 => None,
+            ..=-1 => {
+                let post = get(g, &format!("{key}/post")).checked_sub(1)?;
+                let travel = get(g, &format!("{key}/travel"));
+                let run = Self {
+                    handle,
+                    post,
+                    travel,
+                };
+                let end = *run.road()?.metres.last()?;
+                ((1..=246).contains(&travel.unsigned_abs())
+                    && [post, post.saturating_add(travel)]
+                        .into_iter()
+                        .all(|m| (0.0..=end).contains(&(m as f32 * 0.5))))
+                .then_some(run)
+            }
+            _ => None,
+        }
+    }
+
+    fn car(self, p: Pos, n: i32) -> Option<Car> {
+        let arrival = self.travel.abs();
+        if n <= 0 {
+            return None;
+        }
+        let step = n.min(2 * arrival + TREATMENT - n).min(arrival);
+        if step < 0 {
+            return None;
+        }
+        if self.handle > 0 {
+            // Complete an in-flight legacy approach without moving it on load.
+            let yaw = (self.handle - 1) as f32 / 100_000.;
+            let d = 6. + (arrival - step) as f32 * 0.2;
+            let (x, z) = (p.x - d * yaw.sin(), p.z - d * yaw.cos());
+            return Some(Car {
+                pos: Pos::new(x, world::drive_height(x, z, p.y), z),
+                yaw,
+                color: 0xf7f1da,
+                ..Default::default()
+            });
+        }
+        let sign = self.travel.signum();
+        let mut car = self
+            .road()?
+            .lane((self.post + sign * step) as f32 * 0.5, sign as f32);
+        car.spin = step as f32 / 0.68;
+        Some(car)
+    }
+}
+
+fn near(p: Pos, q: Pos) -> bool {
+    p.dist(q) < 5.5 && (p.y - q.y).abs() < 1.8
+}
+
+fn clear(p: Pos) -> bool {
+    !world::solid(Pos::new(p.x, p.y + 0.6, p.z)) && !crate::transit::trench(p.x, p.z)
+}
+
+// Fixed staging points every 100 survey metres, plus the far road end. Take
+// the shortest uncut approach from either direction. Never join roads by
+// proximity, cross the scene, or change a moving crew's post after reload.
+fn route(g: &Game, p: Pos) -> Option<Run> {
+    let (handle, site) = nearest(p, true).or_else(|| nearest(p, false))?;
+    let mut run = Run {
+        handle,
+        post: 0,
+        travel: 0,
+    };
+    let road = run.road()?;
+    let end = (*road.metres.last()? * 2.).floor() as i32;
+    let mut posts: Vec<_> = (0..end).step_by(200).chain([end]).collect();
+    posts.sort_by_key(|&post| (post - (site * 2.).round() as i32).abs());
+    let cuts: Vec<_> = closures(g).collect();
+    for post in posts {
+        let delta = (site * 2.).round() as i32 - post;
+        if !(60..=260).contains(&delta.abs()) {
+            continue;
+        }
+        run.post = post;
+        run.travel = delta - 14 * delta.signum();
+        let mut prev = p;
+        if (1..=run.travel.abs()).rev().all(|n| {
+            let q = run.car(p, n).unwrap().pos;
+            let valid = (q.y - prev.y).abs() < 1.5
+                && (n != run.travel.abs() || q.dist(p) < 12.)
+                && clear(q)
+                && !cuts.iter().any(|&cut| near(q, cut));
+            prev = q;
+            valid
+        }) {
+            return Some(run);
+        }
+    }
+    None
 }
 
 fn crew_key(p: Pos) -> String {
     format!("{UNIT}{:.0}/{:.0}/{:.0}", p.x * 10., p.y * 10., p.z * 10.)
 }
 
+fn crew(g: &Game, p: Pos) -> Option<Car> {
+    let key = crew_key(p);
+    Run::load(g, &key)?.car(p, get(g, &format!("{key}/progress")))
+}
+
 pub(super) fn regional_units(g: &Game) -> impl Iterator<Item = Car> + '_ {
-    regional(&g.changes).filter_map(|(p, _)| {
-        let key = crew_key(p);
-        unit(p, get(g, &key), get(g, &format!("{key}/progress")))
-    })
+    regional(&g.changes).filter_map(|(p, _)| crew(g, p))
 }
 
 fn advance_units(g: &mut Game) {
     let calls: Vec<_> = regional(&g.changes).collect();
-    for (p, left) in calls {
+    for &(p, left) in &calls {
         let key = crew_key(p);
-        let Some(&bearing) = g.changes.get(&key) else {
+        if !g.changes.contains_key(&key) {
             continue;
-        };
+        }
+        if get(g, &key) == PENDING
+            && (LIFETIME - left).unsigned_abs().is_multiple_of(30)
+            && let Some(run) = route(g, p)
+        {
+            set(g, &key, run.handle);
+            set(g, &format!("{key}/post"), run.post + 1);
+            set(g, &format!("{key}/travel"), run.travel);
+        }
         let progress = format!("{key}/progress");
-        if left == 1 || get(g, &progress) == RELEASE + ARRIVAL {
+        let previous = get(g, &progress);
+        let run = Run::load(g, &key);
+        if left == 1 || run.is_some_and(|r| previous >= 2 * r.travel.abs() + TREATMENT) {
             g.changes.remove(&key);
             g.changes.remove(&progress);
+            g.changes.remove(&format!("{key}/post"));
+            g.changes.remove(&format!("{key}/travel"));
             continue;
         }
-        let previous = get(g, &progress);
-        if !(0..=RELEASE + ARRIVAL).contains(&previous) {
-            continue;
-        }
-        let next = previous + 1;
-        let Some(c) = unit(p, bearing, next) else {
+        let Some(run) = run else {
             continue;
         };
-        let near = |q: Pos| q.dist(c.pos) < 5.5 && (q.y - c.pos.y).abs() < 1.8;
-        if world::road_distance(c.pos.x, c.pos.z) > world::urban::streets::LANE_EDGE
-            || world::solid(c.pos)
-            || crate::transit::trench(c.pos.x, c.pos.z)
-            || g.cars.iter().any(|b| near(b.pos))
-            || g.players.iter().any(|u| near(u.pos))
-            || closures(g).any(near)
+        let next = previous + 1;
+        let Some(c) = run.car(p, next) else {
+            continue;
+        };
+        let occupied = |q: Pos| near(q, c.pos);
+        if !clear(c.pos)
+            || g.cars.iter().any(|b| occupied(b.pos))
+            || g.players.iter().any(|u| occupied(u.pos))
+            || closures(g).any(occupied)
             || traffic::vehicles(g)
                 .iter()
                 .flatten()
-                .any(|(b, _)| near(b.pos))
+                .any(|(b, _)| occupied(b.pos))
             || curb::dispatch::round_bodies(g)
                 .iter()
                 .flatten()
-                .any(|(b, _)| near(b.pos))
-            || regional(&g.changes).any(|(other, _)| {
-                if p == other || other.dist(c.pos) > 24. {
-                    return false;
-                }
-                let key = crew_key(other);
-                unit(other, get(g, &key), get(g, &format!("{key}/progress")))
-                    .is_some_and(|b| near(b.pos))
+                .any(|(b, _)| occupied(b.pos))
+            || calls.iter().any(|&(other, _)| {
+                p != other
+                    && other.dist(c.pos) < 150.
+                    && crew(g, other).is_some_and(|b| occupied(b.pos))
             })
         {
             continue;
         }
         set(g, &progress, next);
-        if next == RELEASE {
+        if next == run.travel.abs() + TREATMENT {
             let total = get(g, REGIONAL_DONE).saturating_add(1);
             set(g, REGIONAL_DONE, total);
         }
@@ -443,6 +622,98 @@ mod tests {
         assert_eq!(closures(&g).count(), 0);
         assert_eq!(regional_units(&g).count(), 0);
         assert_eq!(get(&g, REGIONAL_DONE), 2);
+    }
+
+    #[test]
+    fn quay_cut_changes_post_only_on_its_own_deck() {
+        let mut g = Game::default();
+        let upper = Pos::new(4680., 5.8, 100.);
+        let lower = ground(4680., 100.);
+        incident(&mut g.changes, 0, upper);
+        let direct = route(&g, upper).unwrap();
+        assert_eq!(direct.post, 200); // 100 m from the west end
+        incident(&mut g.changes, 0, lower);
+        assert_eq!(route(&g, upper).unwrap().post, direct.post);
+        let cut = Pos::new(4640., world::drive_height(4640., 100., 6.), 100.);
+        incident(&mut g.changes, 0, cut);
+        assert_eq!(closures(&g).count(), 3);
+        assert!(cordons(&g).next().is_none());
+        advance_calls(&mut g, 1);
+        let east = crew(&g, upper).unwrap();
+        assert!(east.pos.x > 4790. && east.yaw.sin() < -0.99);
+        assert!(crew(&g, lower).unwrap().pos.z < 60.);
+        advance_calls(&mut g, WARNING - 1);
+        assert_eq!(cordons(&g).count(), 3);
+        let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        advance_calls(&mut g, 226 - WARNING);
+        let stop = crew(&g, upper).unwrap().pos;
+        assert!((stop.x - 4687.).abs() < 0.1 && stop.y > 5.);
+        assert_eq!(get(&g, REGIONAL_DONE), 2);
+        advance_calls(&mut g, TREATMENT - 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 2);
+        advance_calls(&mut g, 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 3);
+        advance_calls(&mut g, LIFETIME - 226 - TREATMENT);
+        assert!(closures(&g).next().is_none());
+        assert!(!g.changes.keys().any(|key| key.starts_with(UNIT)));
+        assert_eq!(route(&g, upper).unwrap().post, direct.post);
+        assert_eq!(get(&g, REGIONAL_DONE), 3);
+    }
+
+    #[test]
+    fn basalt_pass_follows_the_bend_on_authority_ticks() {
+        let mut g = Game::default();
+        let (_, survey) = world::road_routes()
+            .find(|(name, _)| *name == "Basalt Pass")
+            .unwrap();
+        // Clear of the shared Quarry Lane stake at the road origin.
+        let site = ground(survey[7].x, survey[7].z);
+        incident(&mut g.changes, 0, site);
+        let call = closures(&g).next().unwrap();
+        let arrival = route(&g, call).unwrap().travel.abs();
+        assert!(arrival > 130);
+        let mut first = None;
+        let mut turn = 0_f32;
+        for tick in 1..=LIFETIME {
+            g.tick = tick as u64;
+            crate::city::tick(&mut g, &[]);
+            if tick <= arrival {
+                let c = regional_units(&g).next().unwrap();
+                let yaw = *first.get_or_insert(c.yaw);
+                turn = turn.max((c.yaw - yaw).sin().abs());
+                assert!(world::road_distance(c.pos.x, c.pos.z) < 2.4);
+                if tick == 1 {
+                    assert!(c.pos.dist(site) > 70.);
+                } else if tick == arrival {
+                    assert!((6.0..9.).contains(&c.pos.dist(site)));
+                }
+            }
+            assert_eq!(
+                get(&g, REGIONAL_DONE),
+                i32::from(tick >= arrival + TREATMENT)
+            );
+        }
+        assert!(turn > 0.01);
+        assert!(closures(&g).next().is_none());
+    }
+
+    #[test]
+    fn blocked_regional_run_times_out_without_assistance() {
+        let mut g = Game::default();
+        let site = Pos::new(4680., 5.8, 100.);
+        incident(&mut g.changes, 0, site);
+        advance_calls(&mut g, 10);
+        let held = crew(&g, site).unwrap();
+        assert!(held.pos.dist(site) > 70.);
+        g.cars.push(held.clone());
+        advance_calls(&mut g, LIFETIME - 11);
+        assert_eq!(crew(&g, site).unwrap().pos, held.pos);
+        assert_eq!(cordons(&g).count(), 1);
+        advance_calls(&mut g, 1);
+        assert!(closures(&g).next().is_none());
+        assert!(regional_units(&g).next().is_none());
+        assert!(!g.changes.keys().any(|key| key.starts_with(UNIT)));
+        assert_eq!(get(&g, REGIONAL_DONE), 0);
     }
 
     #[test]

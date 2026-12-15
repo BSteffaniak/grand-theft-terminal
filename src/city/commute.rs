@@ -70,12 +70,18 @@ impl Shift {
                 Location::Away
             }
         };
-        if now < start {
+        // The first wave boards at tick zero. Its approach belongs to the
+        // previous service day; never materialize a pair straight in the car.
+        let until_board = (start + DAY - now) % DAY;
+        if (1..29 * WALK_TICKS).contains(&until_board) {
             return walk(
                 &[(home + dx, 6.), (home + dx, 8.), (home + 27. + dx, 8.)],
-                start - now,
+                until_board,
                 true,
             );
+        }
+        if now < start {
+            return Location::Away;
         }
         if now >= end + LEG {
             return walk(&to_home, now - end - LEG, false);
@@ -266,6 +272,40 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_waves_walk_to_their_reserved_run_across_rollover() {
+        for s in roster() {
+            let at = DAY + s.board(false);
+            let mut last = None;
+            for tick in at - 29 * WALK_TICKS + 1..at {
+                let Location::Street(w) = s.location(tick) else {
+                    panic!("missing approach {}:{} at {tick}", s.home, s.slot);
+                };
+                let p = ground(w.x, w.z);
+                if let Some(previous) = last {
+                    assert!(p.dist(previous) < 0.05);
+                }
+                last = Some(p);
+            }
+            let mut g = crate::fresh(1);
+            g.tick = at;
+            g.players[0].pos = last.unwrap();
+            assert!(crate::transit::ride(
+                &mut g,
+                0,
+                Input {
+                    action: 'e',
+                    ..Default::default()
+                }
+            ));
+            let Location::Carriage(id) = s.location(at) else {
+                panic!("missed run")
+            };
+            assert_eq!(g.players[0].train, Some(id));
+            assert_eq!(passengers(at, id), 2);
+            assert!(matches!(s.location(at + LEG), Location::Street(_)));
+        }
+    }
     #[test]
     fn reservations_match_actual_boardings_both_ways() {
         for day in [0, DAY, 2 * DAY] {

@@ -63,9 +63,7 @@ impl Round {
         let m = env::minutes(start);
         let weekday = crate::places::day(start) % 7 < 5;
         let headway = match self {
-            Court if weekday && matches!(m, 420..=539 | 960..=1110) => 900,
-            Court if !weekday && (600..960).contains(&m) => 1800,
-            Court => 3600,
+            Court => traffic::parking_headway(start, 3600),
             Parcel if (300..539).contains(&m) && !weekday => 3600,
             Parcel if (300..539).contains(&m) => 1800,
             Recycle if m == 60 => 900,
@@ -121,6 +119,12 @@ impl Round {
         let available = |s: Site| {
             !blocked(g, s.bay)
                 && !blocked(g, self.body(s, 1).pos)
+                // A free stall behind a blocked turn or merge is not usable.
+                // Try the next closest court before committing the vehicle.
+                && (self != Court
+                    || [36, 72, 97, 122, FINISH - 48, FINISH - 24, FINISH]
+                        .into_iter()
+                        .all(|n| !blocked(g, self.body(s, n).pos)))
                 && !ROUNDS
                     .iter()
                     .any(|r| r.site(g).is_some_and(|a| a.bay.dist(s.bay) < 36.))
@@ -629,6 +633,19 @@ mod tests {
         assert!(!g.cars.is_empty(), "no connected court approach");
         Court.advance(&mut g);
         assert!(Court.site(&g).is_none());
+        assert_eq!(get(&g, Court.keys()[3]), 0);
+        g.cars.clear();
+        g.tick = 150;
+        let goal = STOPS[Court.destination(&g, 0).unwrap()];
+        g.cars.push(Car {
+            pos: Court.body(goal, FINISH).pos,
+            ..Default::default()
+        });
+        assert!(!blocked(&g, goal.bay));
+        let next = Court
+            .destination(&g, 0)
+            .expect("another court has a clear exit");
+        assert!(STOPS[next].bay.dist(goal.bay) > 0.);
         assert_eq!(get(&g, Court.keys()[3]), 0);
         g.cars.clear();
         g.tick = 300; // last retry, well before the next off-peak slot
