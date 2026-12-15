@@ -466,6 +466,73 @@ mod tests {
         }
     }
 
+    // Start each independent fixture at a real open train door. A terminal
+    // reverses in place, so the non-departure side is a boarding fixture.
+    #[test]
+    #[ignore = "all platform sides, continuous host inputs to street and back"]
+    fn station_walks_on_host() {
+        let mut sides = 0;
+        let mut inputs = 0;
+        let mut alighted = 0;
+        for line in LINES {
+            for (i, name) in line.stops().iter().enumerate() {
+                let x = line.start() + i as f32 * SPACING;
+                for dir in [-1., 1.] {
+                    let side = 6. * dir;
+                    let feet = line.world(x, line.ground(x, side), side);
+                    let mut g = crate::fresh(1);
+                    g.tick = LEG * 40;
+                    if let Some(r) = line
+                        .ids()
+                        .map(|id| Run::at(g.tick + 1, id))
+                        .find(|r| r.x == x && r.dir == dir)
+                    {
+                        g.players[0].train = Some(r.id);
+                        g.players[0].pos = r.pos();
+                        crate::advance(&mut g, &[interact()]);
+                        assert_eq!(g.players[0].train, None);
+                        assert_eq!(g.players[0].pos, feet);
+                        alighted += 1;
+                    } else {
+                        assert!(line.terminal(x));
+                        g.players[0].pos = feet;
+                    }
+                    let path = crate::world::platform_walk::street_exit(feet).unwrap();
+                    for &goal in path.iter().skip(1).chain(path.iter().rev().skip(1)) {
+                        for _ in 0..5 {
+                            let p = &g.players[0];
+                            if p.pos.dist(goal) < 0.002 {
+                                break;
+                            }
+                            let (s, c) = p.yaw.sin_cos();
+                            let (dx, dz) = (goal.x - p.pos.x, goal.z - p.pos.z);
+                            let k = 5_f32.min(1. / dx.hypot(dz));
+                            crate::advance(
+                                &mut g,
+                                &[Input {
+                                    forward: k * (s * dx + c * dz),
+                                    strafe: k * (c * dx - s * dz),
+                                    run: true,
+                                    ..Default::default()
+                                }],
+                            );
+                            inputs += 1;
+                        }
+                        let actual = g.players[0].pos;
+                        assert!(
+                            actual.dist(goal) < 0.002 && (actual.y - goal.y).abs() < 0.002,
+                            "{name} {dir} tick {} {actual:?} != {goal:?}",
+                            g.tick
+                        );
+                    }
+                    sides += 1;
+                    eprintln!("{sides} {name} {dir} returned; {inputs} movement inputs");
+                }
+            }
+        }
+        assert_eq!((sides, alighted), (72, 66));
+    }
+
     #[test]
     fn walk_and_transfer_on_arrival_only() {
         let mut g = platform(0., 6.);

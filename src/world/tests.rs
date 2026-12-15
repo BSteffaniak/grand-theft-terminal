@@ -611,7 +611,7 @@ fn k02_rail_platform_exit_replay_census() {
     assert_eq!(survey.count + missed.len(), 36 * 2);
     survey.report("rail exit replays", survey.count);
     assert_eq!(survey.joined, survey.count);
-    assert!(survey.joined >= 56);
+    assert_eq!(survey.joined, 72);
 }
 
 #[test]

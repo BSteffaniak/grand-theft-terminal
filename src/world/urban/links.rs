@@ -6,6 +6,15 @@ fn strip(x: f32, z: f32, a: f32, b: f32, c: f32, d: f32) -> bool {
 }
 
 pub(super) fn path(x: f32, z: f32) -> bool {
+    // North Line station paving replaces two slivers of the rear parking
+    // and garden margins; parcel interiors are excluded by the caller.
+    if strip(x, z, -460., -945., -460., -971.)
+        || strip(x, z, -474., 32., -474., 4.)
+        || strip(x, z, -474., -928., -474., -945.)
+        || strip(x, z, -474., -945., -460., -945.)
+    {
+        return true;
+    }
     if (-32.0..=95.).contains(&z) {
         // Boxcar's public receiving apron joins the central aisle outside
         // the moving scaffold. The live route also checks the current fence.
