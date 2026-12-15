@@ -3,6 +3,7 @@ use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
 mod common;
+mod garage;
 mod rounds;
 pub(crate) use rounds::ferry_call;
 
@@ -304,6 +305,9 @@ fn enter_exit(g: &mut Game, i: usize) {
     if reserved(g, i, n) {
         return g.players[i].say(t, "Private or occupied");
     }
+    if garage::held(g, i, n) {
+        return g.players[i].say(t, "Impounded • K to release");
+    }
     let c = &mut g.cars[n];
     let p = &mut g.players[i];
     let stolen = c.traffic && !p.owned.contains(&n);
@@ -331,6 +335,10 @@ fn garage(g: &mut Game, i: usize, buy: bool) {
     if p.heat > 0 {
         return g.players[i].say(t, "Lose heat first");
     }
+    if buy && garage::repair(g, i) {
+        return;
+    }
+    let p = &g.players[i];
     if buy {
         let target = p.car.or_else(|| nearest(g, i));
         if let Some(n) = target
@@ -375,13 +383,17 @@ fn garage(g: &mut Game, i: usize, buy: bool) {
         let Some((pos, yaw)) = delivery(g, i, Some(n)) else {
             return g.players[i].say(t, "No clear space for recall");
         };
+        let receipt = match garage::release(g, i, n) {
+            Ok(receipt) => receipt,
+            Err(reason) => return g.players[i].say(t, reason),
+        };
         place(&mut g.cars[n], pos, yaw);
         let p = &mut g.players[i];
         p.owned.rotate_left(1);
         p.say(
             t,
             format!(
-                "Ride #{} delivered • {:.0}m • K cycle",
+                "Ride #{} delivered{receipt} • {:.0}m • K cycle",
                 n + 1,
                 p.pos.dist(pos)
             ),
@@ -482,6 +494,7 @@ fn limit(job: &str) -> u64 {
     }
 }
 fn pay(g: &mut Game, i: usize, base: i32) {
+    garage::wear(g, i);
     let t = g.tick;
     let pos = g.players[i].pos;
     let mut crew = false;
@@ -506,6 +519,10 @@ fn gate(job: &str) -> bool {
     matches!(job, "Gate 1" | "Gate 2" | "Finish") || pilot_gate(job).is_some()
 }
 fn checkpoint(g: &mut Game, i: usize) {
+    if garage::needs_service(g, i) {
+        let hint = prompt(g, i);
+        return g.players[i].say(g.tick, hint);
+    }
     let t = g.tick;
     let p = &mut g.players[i];
     let Some(a) = p.goal else { return };
@@ -605,6 +622,8 @@ fn wanted(g: &mut Game, i: usize, stars: u32) {
     g.changes.insert(format!("jobs:{i}:clock"), 300);
 }
 fn recover(g: &mut Game, i: usize) {
+    crate::ferry::release(g, i);
+    let impounded = garage::arrest(g, i);
     let p = &mut g.players[i];
     let fine = (p.heat as i32 * 35).min(p.cash.max(0));
     p.cash -= fine;
@@ -627,7 +646,9 @@ fn recover(g: &mut Game, i: usize) {
     cancel(p);
     p.say(
         g.tick,
-        if busted {
+        if impounded {
+            format!("Busted • -${fine} • ride impounded • K release")
+        } else if busted {
             format!("Busted • -${fine} • K recall owned ride")
         } else if duel {
             "Round over • restored to 100 HP • J rematch".into()
@@ -839,6 +860,13 @@ pub fn prompt(g: &Game, i: usize) -> String {
     let Some(p) = g.players.get(i) else {
         return String::new();
     };
+    if (p.job.is_empty() || garage::needs_service(g, i))
+        && p.train.is_none()
+        && p.heat == 0
+        && let Some(hint) = garage::prompt(g, i)
+    {
+        return hint;
+    }
     if let Some(a) = p.goal {
         if common::active(&p.job) {
             return common::prompt(g, i, a);
@@ -898,7 +926,9 @@ pub fn prompt(g: &Game, i: usize) -> String {
         }
         .into();
     }
-    "J jobs/drive relief at Salt Exchange North • B car $350 • K garage • H flat $750".into()
+    crate::districts::prompt(g, i).unwrap_or_else(|| {
+        "J jobs/drive relief at Salt Exchange North • B car $350 • K garage • H flat $750".into()
+    })
 }
 
 fn pop(job: &str) -> bool {
@@ -1359,6 +1389,53 @@ mod tests {
         act(&mut g, 0, 'e');
         assert_eq!(g.players[0].car, Some(0));
         assert_eq!(g.players[0].heat, 0);
+    }
+
+    #[test]
+    fn paid_shift_requires_one_stopped_repair_before_next_pickup() {
+        let mut g = game();
+        g.players[0].cash = PRICE;
+        for key in ['b', 'e', 'j', 'j', 'f'] {
+            act(&mut g, 0, key);
+        }
+        assert_eq!(g.players[0].job, "Fare");
+        let end = g.players[0].goal.unwrap();
+        g.players[0].pos = end;
+        g.cars[0].pos = end;
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].cash, 270);
+        assert!(prompt(&g, 0).contains("B repair"));
+        for key in ['j', 'j', 'f'] {
+            act(&mut g, 0, key);
+        }
+        assert_eq!(g.players[0].job, "Taxi");
+        for key in ['b', 'b', 'f'] {
+            act(&mut g, 0, key);
+        }
+        assert_eq!(g.players[0].cash, 245);
+        assert_eq!(g.players[0].job, "Fare");
+    }
+
+    #[test]
+    fn busted_owner_cannot_bypass_impound_or_pay_for_failed_delivery() {
+        let mut g = game();
+        g.players[0].cash = PRICE + 100;
+        act(&mut g, 0, 'b');
+        act(&mut g, 0, 'e');
+        g.players[0].heat = 1;
+        g.players[0].hp = 0;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[0].pos, spawn());
+        act(&mut g, 0, 'k'); // no delivery space upstairs
+        assert_eq!(g.players[0].cash, 65);
+        g.players[0].pos = g.cars[0].pos;
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].car, None);
+        g.players[0].pos = street(320., 0.);
+        act(&mut g, 0, 'k');
+        act(&mut g, 0, 'e');
+        assert_eq!(g.players[0].cash, 15);
+        assert_eq!(g.players[0].car, Some(0));
     }
 
     #[test]

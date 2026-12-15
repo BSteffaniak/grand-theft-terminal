@@ -13,6 +13,7 @@ mod life;
 #[cfg(test)]
 mod tests;
 mod view;
+mod walks;
 use Kind::*;
 use life::{Program, Visit};
 
@@ -187,6 +188,7 @@ fn verge(kind: Kind, name: &'static str, x: f32, z: f32, paint: u32) -> Option<S
 pub fn advance(g: &mut Game) {
     life::dispatch(g);
     errands::advance(g);
+    walks::advance(g);
 }
 
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
@@ -194,7 +196,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     if player.car.is_some() || player.train.is_some() {
         return None;
     }
-    let site = *SITES.iter().find(|s| s.nearby(player.pos))?;
+    let Some(&site) = SITES.iter().find(|s| s.nearby(player.pos)) else {
+        return walks::hint(g, i);
+    };
     let program = Program::new(g, site);
     if world::inside(player.pos) {
         return (site.kind == Workshop)
@@ -215,10 +219,12 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     if let Some(task) = errands::hint(g, i, &program) {
         return Some(format!("{task} · {} · {cue}", site.name));
     }
-    Some(format!(
-        "{} · {} · {} outside{}",
-        site.name, cue, group, weather
-    ))
+    let mut text = format!("{} · {} · {} outside{}", site.name, cue, group, weather);
+    if let Some(walk) = walks::hint(g, i) {
+        text.push_str(" · ");
+        text.push_str(&walk);
+    }
+    Some(text)
 }
 
 // world::view draws the original station-row front leaf before the crowds.
@@ -254,6 +260,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     };
     let eye = player.pos;
     approaches::country(eye, out);
+    walks::draw(g, seat, out);
     for &site in SITES.iter() {
         let distance = site.distance(eye);
         if distance > 140. || (eye.y - site.door.y).abs() > 85. {
