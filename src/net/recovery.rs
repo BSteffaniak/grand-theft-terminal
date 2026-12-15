@@ -178,8 +178,20 @@ fn empty_host_live_reconnect() -> io::Result<()> {
         let addr = listener.local_addr()?.to_string();
         let dir = root.clone();
         let game = crate::fresh(0);
-        let host =
-            thread::spawn(move || host_loop(listener, &dir, game, "test".into(), 1, pause, None));
+        let host = thread::spawn(move || {
+            host_loop(
+                listener,
+                &dir,
+                game,
+                "test".into(),
+                1,
+                HostOptions {
+                    pause_when_empty: pause,
+                    ..Default::default()
+                },
+                None,
+            )
+        });
         let result = std::panic::catch_unwind(|| -> io::Result<()> {
             let join = || client::Remote::join(&addr, 1, "test".into(), cert.clone(), [42; 32]);
             thread::sleep(TICK * 6);
@@ -233,5 +245,110 @@ fn empty_host_live_reconnect() -> io::Result<()> {
         fs::remove_dir_all(root)?;
         result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
     }
+    Ok(())
+}
+
+#[test]
+fn live_roster_ban_and_session_consent() -> io::Result<()> {
+    let root = env::temp_dir().join(format!("gtt-roster-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    server_config(&root)?;
+    let pin = fs::read(root.join("server.der"))?;
+    let mut game = crate::fresh(0);
+    game.pvp = true;
+    let id = [17; 32];
+    assign(&mut game, &digest(&id), 2, 4).unwrap();
+    game.players[0].job = "Duel".into();
+    game.players[1].job = "Park sprint".into();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let dir = root.clone();
+    let host = thread::spawn(move || {
+        host_loop(
+            listener,
+            &dir,
+            game,
+            "test".into(),
+            4,
+            HostOptions {
+                pause_when_empty: true,
+                locked_roster: true,
+            },
+            None,
+        )
+    });
+    let result = std::panic::catch_unwind(|| -> io::Result<()> {
+        let join = |key| client::Remote::join(&addr, 2, "test".into(), pin.clone(), key);
+        assert!(join([18; 32]).is_err());
+        let (mut split, first, seats) = join(id)?;
+        assert_eq!(seats, [0, 1]);
+        assert!(first.pvp && first.players[0].job.is_empty());
+        assert_eq!(first.players.len(), 2);
+        let neutral = vec![Input::default(); 2];
+        let mut select = neutral.clone();
+        select[1].action = 'j';
+        split.step(select)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if split
+                .step(neutral.clone())?
+                .is_some_and(|g| g.players[1].job == "Duel")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "second seat never opted in");
+            thread::sleep(TICK);
+        }
+        // Superseding a still-live session must revoke consent too.
+        let (mut back, view, _) = join(id)?;
+        assert!(view.players[1].job.is_empty());
+        fs::write(root.join("DENY.next"), "1\n")?;
+        fs::rename(root.join("DENY.next"), root.join("DENY"))?;
+        let deadline = Instant::now() + TIMEOUT;
+        while back.step(neutral.clone()).is_ok() {
+            assert!(Instant::now() < deadline, "denied split stayed connected");
+            thread::sleep(TICK);
+        }
+        assert!(join(id).is_err());
+        fs::remove_file(root.join("DENY"))?;
+        let (_, view, ids) = join(id)?;
+        assert_eq!(ids, seats);
+        assert!(view.players.iter().all(|p| p.job.is_empty()));
+        Ok(())
+    });
+    fs::write(root.join("STOP"), [])?;
+    host.join().unwrap()?;
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn stale_public_base_repairs_same_tick_without_duplicate_input() -> io::Result<()> {
+    let mut game = crate::fresh(2);
+    let old = public_frame(&game)?;
+    game.tick += 1;
+    game.players[0].msg = "owner only".into();
+    game.players[1].msg = "other".into();
+    let frame = observation(&game, &[0], public_frame(&game)?)?;
+    assert!(delta::encode(Some(&old), &frame.public)?.len() < frame.public.len());
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut socket = TcpStream::connect(listener.local_addr()?)?;
+    let (mut server, _) = listener.accept()?;
+    configure(&socket)?;
+    configure(&server)?;
+    let worker = thread::spawn(move || reply(&mut server, &frame, Some(&old), 1));
+    let mut base = Some(vec![42]);
+    let (view, seats) = client::snapshot(&mut socket, &mut base)?;
+    assert_eq!(view.tick, game.tick);
+    assert_eq!(seats, [0]);
+    assert_eq!(view.players[0].msg, "owner only");
+    assert!(view.players[1].msg.is_empty());
+    assert_eq!(base.as_deref(), Some(public_frame(&game)?.as_slice()));
+    let input = Input {
+        look_yaw: 0.375,
+        ..Default::default()
+    };
+    send(&mut socket, &serde_json::to_vec(&[input])?, COMMAND)?;
+    assert_eq!(worker.join().unwrap()?[0].look_yaw, 0.375);
     Ok(())
 }

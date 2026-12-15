@@ -47,7 +47,7 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
             game,
             "test".into(),
             n,
-            false,
+            HostOptions::default(),
             Some(&mut log),
         )?;
         Ok::<_, io::Error>(log)

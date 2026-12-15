@@ -389,7 +389,10 @@ fn main() -> io::Result<()> {
                 arg(1).unwrap_or("127.0.0.1:4410"),
                 &dir,
                 game,
-                args.iter().any(|a| a == "--pause-when-empty"),
+                net::HostOptions {
+                    pause_when_empty: args.iter().any(|a| a == "--pause-when-empty"),
+                    locked_roster: args.iter().any(|a| a == "--locked-roster"),
+                },
             )
         }
         "verify-world" => {
@@ -421,7 +424,7 @@ fn main() -> io::Result<()> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server|host [HOST:PORT] [--world DIR] [--pvp] [--pause-when-empty]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server|host [HOST:PORT] [--world DIR] [--pvp] [--pause-when-empty] [--locked-roster]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
             );
             Ok(())
         }

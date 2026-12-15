@@ -19,7 +19,7 @@ use std::{
 };
 
 // Map coordinates, traffic routes and interior collision must match the host.
-const VERSION: u8 = 8;
+const VERSION: u8 = 9;
 const DEFAULT_CAP: usize = 16;
 const MAX_CAP: usize = 128;
 
@@ -56,18 +56,17 @@ fn token() -> io::Result<String> {
         .ok_or_else(|| io::Error::other("set GTT_TOKEN to a private random token (1–256 bytes)"))
 }
 
-fn digest(bytes: &[u8]) -> String {
+fn sha256(bytes: &[u8]) -> [u8; 32] {
     let sha256 = ring::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
         .unwrap()
         .common
         .hash_provider;
-    sha256
-        .hash(bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256.hash(bytes).as_ref().try_into().unwrap()
+}
+
+fn digest(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -220,6 +219,31 @@ impl Peer {
     }
 }
 
+mod delta;
+mod policy;
+
+// A validated command implicitly acknowledges the preceding pair of frames.
+// [] requests one repair of that exact observation, never a second simulation step.
+fn reply(
+    stream: &mut (impl Read + Write),
+    frame: &Observation,
+    base: Option<&[u8]>,
+    count: usize,
+) -> io::Result<Vec<Input>> {
+    let mut wire = delta::encode(base, &frame.public)?;
+    loop {
+        send(stream, &wire, SNAPSHOT + 1)?;
+        send(stream, &frame.private, SNAPSHOT - frame.public.len())?;
+        let inputs: Vec<Input> = receive(stream, COMMAND)?;
+        if inputs.is_empty() && wire[0] == delta::DELTA {
+            wire = delta::encode(None, &frame.public)?;
+            continue;
+        }
+        validate(&inputs, count)?;
+        return Ok(inputs);
+    }
+}
+
 fn worker(
     socket: &TcpStream,
     config: Arc<ServerConfig>,
@@ -250,33 +274,41 @@ fn worker(
             waiting: true,
         })
         .map_err(|_| closed())?;
+    let mut base: Option<Arc<Vec<u8>>> = None;
     loop {
         let frame = rx.recv_timeout(TIMEOUT).map_err(|_| closed())?;
-        send(&mut tls, &frame.public, SNAPSHOT)?;
-        send(&mut tls, &frame.private, SNAPSHOT - frame.public.len())?;
-        let input: Vec<Input> = receive(&mut tls, COMMAND)?;
-        validate(&input, count)?;
+        let input = reply(&mut tls, &frame, base.as_deref().map(Vec::as_slice), count)?;
+        base = Some(frame.public);
         tx.try_send((Instant::now(), input)).map_err(|_| closed())?;
     }
 }
 
 // Persist the verifier with the actors, so rollback/backup can't separate
 // identity from ownership. No secret or verifier goes into observations.
-fn assign(game: &mut Game, id: &str, count: usize, cap: usize) -> Option<Vec<usize>> {
-    let key = format!("{PREFIX}{id}");
-    // Low two bits store the original split count. Never let a reconnect
-    // expand into the adjacent player's slot.
-    if let Some(&packed) = game.changes.get(&key) {
+// Low two bits store the original split count. Admission and assignment
+// must agree on the exact range before any new actor is reserved.
+fn seat_start(game: &Game, key: &str, count: usize, locked: bool) -> Option<usize> {
+    if !(1..=2).contains(&count) {
+        return None;
+    }
+    if let Some(&packed) = game.changes.get(key) {
         let packed = usize::try_from(packed).ok()?;
         let start = packed / 4;
-        return (packed % 4 == count && start + count <= game.players.len())
-            .then(|| (start..start + count).collect());
+        return (packed % 4 == count && start + count <= game.players.len()).then_some(start);
     }
-    let start = game.players.len();
+    (!locked).then_some(game.players.len())
+}
+
+fn assign(game: &mut Game, id: &str, count: usize, cap: usize) -> Option<Vec<usize>> {
+    let key = format!("{PREFIX}{id}");
+    let start = seat_start(game, &key, count, false)?;
     if start + count > cap {
         return None;
     }
     let seats: Vec<_> = (start..start + count).collect();
+    if start < game.players.len() {
+        return Some(seats);
+    }
     game.players
         .extend(seats.iter().copied().map(crate::new_player));
     game.changes.insert(key, (start * 4 + count) as i32);
@@ -408,7 +440,13 @@ fn encode(view: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
     Ok(frame.0)
 }
 
-pub fn serve(addr: &str, dir: &Path, game: Game, pause_when_empty: bool) -> io::Result<()> {
+#[derive(Default)]
+pub struct HostOptions {
+    pub pause_when_empty: bool,
+    pub locked_roster: bool,
+}
+
+pub fn serve(addr: &str, dir: &Path, game: Game, options: HostOptions) -> io::Result<()> {
     let password = token()?;
     let listener = TcpListener::bind(addr)?;
     let setting = env::var_os("GTT_MAX_PLAYERS");
@@ -419,7 +457,7 @@ pub fn serve(addr: &str, dir: &Path, game: Game, pause_when_empty: bool) -> io::
         game,
         password,
         cap,
-        pause_when_empty,
+        options,
         #[cfg(test)]
         None,
     )
@@ -440,7 +478,15 @@ fn run(
     password: String,
     cap: usize,
 ) -> io::Result<()> {
-    host_loop(listener, dir, game, password, cap, false, None)
+    host_loop(
+        listener,
+        dir,
+        game,
+        password,
+        cap,
+        HostOptions::default(),
+        None,
+    )
 }
 
 fn host_loop(
@@ -449,7 +495,7 @@ fn host_loop(
     mut game: Game,
     password: String,
     cap: usize,
-    pause_when_empty: bool,
+    options: HostOptions,
     #[cfg(test)] mut samples: Option<&mut Vec<sustained::Sample>>,
 ) -> io::Result<()> {
     if game.players.len() > cap {
@@ -457,6 +503,11 @@ fn host_loop(
     }
     let stop = dir.join("STOP");
     let tls = Arc::new(server_config(dir)?);
+    policy::Policy::read(dir)?;
+    // A checkpoint carries jobs, never permission to resume a duel.
+    for player in &mut game.players {
+        policy::withdraw(player, game.tick);
+    }
     listener.set_nonblocking(true)?;
     eprintln!(
         "GTT listening on {} · {cap} seats · client pin: {}",
@@ -468,9 +519,18 @@ fn host_loop(
     let mut peers: Vec<Peer> = vec![];
     let mut next = Instant::now();
     let mut saved = next;
+    let mut policy_error = None;
     while !stop.try_exists()? {
         #[cfg(test)]
         let started = Instant::now();
+        let mut policy = match policy::Policy::read(dir) {
+            Ok(policy) => policy,
+            Err(e) => {
+                policy_error = Some(e);
+                break;
+            }
+        };
+        policy.locked |= options.locked_roster;
         workers.retain(|(_, w)| !w.is_finished());
         for _ in 0..4 {
             let socket = match listener.accept() {
@@ -493,7 +553,11 @@ fn host_loop(
         }
         let was_occupied = !peers.is_empty();
         let mut dirty = false;
+        peers.retain(|peer| !policy.blocked(&peer.seats));
         for mut peer in incoming.try_iter().take(cap) {
+            if !policy.allows(&game, &peer.id, peer.count) {
+                continue;
+            }
             let before = game.players.len();
             let Some(seats) = assign(&mut game, &peer.id, peer.count, cap) else {
                 continue;
@@ -501,12 +565,17 @@ fn host_loop(
             dirty |= game.players.len() != before;
             // Possession of the secret supersedes a stale connection.
             peers.retain(|old| old.id != peer.id);
+            for &seat in &seats {
+                policy::withdraw(&mut game.players[seat], game.tick);
+            }
+            eprintln!("GTT admitted seats {seats:?}");
             peer.seats = seats;
             peers.push(peer);
         }
         let mut inputs = vec![Input::default(); game.players.len()];
         peers.retain_mut(|peer| peer.sample(&mut inputs));
-        if pause_when_empty && peers.is_empty() {
+        policy::consent(&mut game, &peers, &inputs);
+        if options.pause_when_empty && peers.is_empty() {
             // Checkpoint the last live tick once, including any seat assigned
             // to a worker that disconnected before its first sample.
             if was_occupied || dirty {
@@ -582,6 +651,9 @@ fn host_loop(
         let _ = worker.join();
     }
     crate::save(dir, &game)?;
+    if let Some(e) = policy_error {
+        return Err(e);
+    }
     fs::remove_file(stop)
 }
 
@@ -647,8 +719,27 @@ mod client {
             traffic,
         })
     }
-    pub(super) fn read_frame(stream: &mut impl Read) -> io::Result<(Game, Vec<usize>)> {
-        let body = receive_bytes(stream, SNAPSHOT)?;
+    pub(super) fn snapshot(
+        stream: &mut (impl Read + Write),
+        base: &mut Option<Vec<u8>>,
+    ) -> io::Result<(Game, Vec<usize>)> {
+        let wire = receive_bytes(stream, SNAPSHOT + 1)?;
+        let body = match delta::decode(base.as_deref(), &wire)? {
+            Some(body) => body,
+            None => {
+                // Never combine a private suffix with the wrong public frame.
+                receive_bytes(stream, SNAPSHOT - wire.len())?;
+                send(stream, b"[]", COMMAND)?;
+                let full = receive_bytes(stream, SNAPSHOT + 1)?;
+                delta::decode(None, &full)?.ok_or_else(invalid)?
+            }
+        };
+        let frame = read_frame(stream, &body)?;
+        *base = Some(body);
+        Ok(frame)
+    }
+
+    fn read_frame(stream: &mut impl Read, body: &[u8]) -> io::Result<(Game, Vec<usize>)> {
         let (count, rest) = body.split_first_chunk::<4>().ok_or_else(invalid)?;
         let size = (u32::from_be_bytes(*count) as usize)
             .checked_mul(CAR_BYTES)
@@ -923,7 +1014,8 @@ mod client {
                 count,
             };
             send(&mut tls, &serde_json::to_vec(&hello)?, COMMAND)?;
-            let (game, seats) = read_frame(&mut tls)?;
+            let mut base = None;
+            let (game, seats) = snapshot(&mut tls, &mut base)?;
             if seats.len() != count
                 || seats.iter().any(|&i| i >= game.players.len())
                 || !seats.is_sorted_by(|a, b| a < b)
@@ -940,6 +1032,7 @@ mod client {
                     &mut tls,
                     &output,
                     assigned,
+                    base,
                     #[cfg(test)]
                     impaired,
                 );
@@ -1129,6 +1222,7 @@ mod client {
         tls: &mut StreamOwned<ClientConnection, impl Read + Write>,
         mailbox: &Mutex<Mailbox>,
         seats: Vec<usize>,
+        mut base: Option<Vec<u8>>,
         #[cfg(test)] impaired: bool,
     ) -> io::Result<()> {
         #[cfg(test)]
@@ -1140,7 +1234,7 @@ mod client {
                 thread::sleep(script.delay());
             }
             send(tls, &serde_json::to_vec(&batch)?, COMMAND)?;
-            let (frame, ids) = read_frame(tls)?;
+            let (frame, ids) = snapshot(tls, &mut base)?;
             if ids != seats {
                 return Err(invalid());
             }
@@ -1148,6 +1242,9 @@ mod client {
             if impaired {
                 thread::sleep(script.delay());
                 script.deliver(&mut *mailbox.lock().map_err(|_| closed())?, frame)?;
+                if script.round.is_multiple_of(4) {
+                    base = None;
+                }
                 continue;
             }
             if !mailbox.lock().map_err(|_| closed())?.acknowledge(frame) {
@@ -1177,9 +1274,13 @@ mod tests {
         );
         let frame = observation(&game, &[0], public_frame(&game)?)?;
         let mut wire = vec![];
-        send(&mut wire, &frame.public, SNAPSHOT)?;
+        send(
+            &mut wire,
+            &delta::encode(None, &frame.public)?,
+            SNAPSHOT + 1,
+        )?;
         send(&mut wire, &frame.private, SNAPSHOT)?;
-        let (view, _) = client::read_frame(&mut &wire[..])?;
+        let (view, _) = client::snapshot(&mut io::Cursor::new(&mut wire[..]), &mut None)?;
         for (a, b) in game.players.iter().zip(&view.players) {
             assert!(a.moving && a.gait.run > 0);
             assert_eq!((a.stride, a.moving, a.gait), (b.stride, b.moving, b.gait));
@@ -1210,17 +1311,21 @@ mod tests {
         ];
         let frame = observation(&game, &[0], public_frame(&game)?)?;
         let mut wire = vec![];
-        send(&mut wire, &frame.public, SNAPSHOT)?;
+        send(
+            &mut wire,
+            &delta::encode(None, &frame.public)?,
+            SNAPSHOT + 1,
+        )?;
         send(&mut wire, &frame.private, SNAPSHOT)?;
-        let (view, _) = client::read_frame(&mut &wire[..])?;
+        let (view, _) = client::snapshot(&mut io::Cursor::new(&mut wire[..]), &mut None)?;
         assert_eq!(
             serde_json::to_vec(&view.cars)?,
             serde_json::to_vec(&game.cars)?
         );
-        for (offset, bad) in [(4, u32::MAX), (8, f32::NAN.to_bits())] {
+        for (offset, bad) in [(5, u32::MAX), (9, f32::NAN.to_bits())] {
             let mut corrupt = wire.clone();
             corrupt[offset..offset + 4].copy_from_slice(&bad.to_be_bytes());
-            assert!(client::read_frame(&mut &corrupt[..]).is_err());
+            assert!(client::snapshot(&mut io::Cursor::new(&mut corrupt[..]), &mut None).is_err());
         }
         game.cars[1].suspension[3] = f32::INFINITY;
         assert!(public_frame(&game).is_err());
@@ -1337,9 +1442,13 @@ mod tests {
         for seat in [0, 1] {
             let frame = observation(&game, &[seat], public_frame(&game)?)?;
             let mut wire = Vec::new();
-            send(&mut wire, &frame.public, SNAPSHOT)?;
+            send(
+                &mut wire,
+                &delta::encode(None, &frame.public)?,
+                SNAPSHOT + 1,
+            )?;
             send(&mut wire, &frame.private, SNAPSHOT)?;
-            let (view, _) = client::read_frame(&mut &wire[..])?;
+            let (view, _) = client::snapshot(&mut io::Cursor::new(&mut wire[..]), &mut None)?;
             assert_eq!(view.players[0].pos, game.players[0].pos);
             assert_eq!(view.changes["service/bus/0/load"], 1);
             assert_eq!(view.changes.contains_key("places:0:jade"), seat == 0);
@@ -1362,7 +1471,11 @@ mod tests {
         game.changes.insert("city/first-rise/stock".into(), 8);
         let frame = observation(&game, &[1, 2], public_frame(&game)?)?;
         let mut wire = Vec::new();
-        send(&mut wire, &frame.public, SNAPSHOT)?;
+        send(
+            &mut wire,
+            &delta::encode(None, &frame.public)?,
+            SNAPSHOT + 1,
+        )?;
         send(&mut wire, &frame.private, SNAPSHOT)?;
         for hidden in [
             "secret-0!",
@@ -1375,7 +1488,7 @@ mod tests {
         ] {
             assert!(!String::from_utf8_lossy(&wire).contains(hidden));
         }
-        let (view, seats) = client::read_frame(&mut &wire[..])?;
+        let (view, seats) = client::snapshot(&mut io::Cursor::new(&mut wire[..]), &mut None)?;
         assert_eq!(seats, [1, 2]);
         assert_eq!(view.players[2].msg, "secret-2!");
         assert_eq!(view.players[10].pos, game.players[10].pos);
@@ -1633,9 +1746,14 @@ mod tests {
                     for seats in [&[0, 1][..], &[2][..]] {
                         let frame = observation(&game, seats, public.clone())?;
                         let mut wire = Vec::new();
-                        send(&mut wire, &frame.public, SNAPSHOT)?;
+                        send(
+                            &mut wire,
+                            &delta::encode(None, &frame.public)?,
+                            SNAPSHOT + 1,
+                        )?;
                         send(&mut wire, &frame.private, SNAPSHOT)?;
-                        let (view, ids) = client::read_frame(&mut &wire[..])?;
+                        let (view, ids) =
+                            client::snapshot(&mut io::Cursor::new(&mut wire[..]), &mut None)?;
                         assert_eq!(ids, seats);
                         let paid = tick < end;
                         assert_eq!(
