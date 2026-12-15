@@ -23,6 +23,70 @@ fn side_stairs_link_both_banks_to_each_deck() {
 }
 
 #[test]
+fn stair_landings_rejoin_the_step_free_route_on_both_banks() {
+    for s in layers::SPANS.into_iter().filter(|s| s.stairs() > 0) {
+        let outside = s.half_width + s.stairs() as f32 * 0.5 + 0.25;
+        for sign in [-1., 1.] {
+            let stair = sign * (s.opening + 1.5);
+            let end = sign * (s.end() + 1.);
+            let stripe = 1.25 - s.half_width;
+            let start = s.point(stair, 0., outside);
+            let mut p = start;
+            // Climb once, follow the stripe to the far bank, reverse,
+            // then reach the same stair foot around the retaining wall.
+            for (u, v, y) in [
+                (stair, stripe, s.top(stair)),
+                (-end, stripe, 0.),
+                (end, stripe, 0.),
+                (end, outside, 0.),
+                (stair, outside, 0.),
+            ] {
+                let goal = s.point(u, y, v);
+                let steps = (p.dist(goal) * 8.).round() as usize;
+                let dx = (goal.x - p.x) / steps as f32;
+                let dz = (goal.z - p.z) / steps as f32;
+                for _ in 0..steps {
+                    let prev = p;
+                    p = walk(p, dx, dz, 0);
+                    if v == stripe && u != stair {
+                        assert!((p.y - prev.y).abs() <= 0.125 / 12. + 0.0001);
+                    }
+                }
+                assert!(
+                    p.dist(goal) < 0.001 && (p.y - y).abs() < 0.001,
+                    "{start:?}: {p:?} vs {goal:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn freight_paths_clear_the_recessed_lamps() {
+    let s = layers::SPANS[0];
+    let mut blocks = Vec::new();
+    structures::emit(s.point(0., 0., 0.), &mut blocks);
+    for side in [-1., 1.] {
+        let mut p = s.point(side * 9., 0., -9. * side);
+        let mut lights = 0;
+        for tick in 1..=144 {
+            p = walk(p, 0., side * 0.125, tick);
+            assert_eq!(p.y, 0.);
+            for b in blocks
+                .iter()
+                .filter(|b| b.color == 0xffedbb && b.pos.dist(p) < 0.01)
+            {
+                let clear = ceiling(p).unwrap() + layers::BODY;
+                assert!((b.pos.y - b.size.y / 2. - clear).abs() < 0.01);
+                lights += 1;
+            }
+        }
+        assert_eq!(lights, 2);
+        assert_eq!(p.z, s.z + side * 9.);
+    }
+}
+
+#[test]
 fn crossings_preserve_the_approach_in_both_directions() {
     for span in layers::SPANS
         .into_iter()

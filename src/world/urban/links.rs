@@ -164,11 +164,88 @@ mod survey {
         assert_ne!(Grass.contact(1.), Asphalt.contact(1.));
     }
 
+    // A tangent cannot continue over an open cut, a crossing road, or
+    // a returning arm of its own loop. Require an independent geometric
+    // witness, not just the sampler's label. This does NOT grant passage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Interruption {
+        RailCut,
+        ReturningArm,
+        Parallel,
+        Transverse,
+    }
+
+    fn interruption(
+        name: &str,
+        tangent: (f32, f32),
+        x: f32,
+        z: f32,
+        edge: Use,
+    ) -> Option<Interruption> {
+        if edge == Use::RailCut {
+            return crate::transit::trench(x, z).then_some(Interruption::RailCut);
+        }
+        // Require the right physical band as well as a second arm.
+        let band = match edge {
+            Use::Road => 0. ..=6.001,
+            Use::Gutter => streets::LANE_EDGE - 0.001..=6.001,
+            Use::Curb => 5.999..=6.451,
+            _ => return None,
+        };
+        let mut best = 6.451;
+        let mut reason = None;
+        for (other, route) in road_routes() {
+            for seg in route.windows(2) {
+                let (p, q) = (seg[0], seg[1]);
+                if (p.x - x).abs() > 12. || (p.z - z).abs() > 12. {
+                    continue;
+                }
+                let (dx, dz) = (q.x - p.x, q.z - p.z);
+                let t = (((x - p.x) * dx + (z - p.z) * dz) / (dx * dx + dz * dz)).clamp(0., 1.);
+                let d = (x - p.x - t * dx).hypot(z - p.z - t * dz);
+                if d < best {
+                    best = d;
+                    let dot = ((tangent.0 * dx + tangent.1 * dz) / p.dist(q)).abs();
+                    reason = match (name == other, dot > 0.94) {
+                        (true, true) => None, // a gap on our own alignment
+                        (true, false) => Some(Interruption::ReturningArm),
+                        (false, true) => Some(Interruption::Parallel),
+                        (false, false) => Some(Interruption::Transverse),
+                    };
+                }
+            }
+        }
+        reason.filter(|_| band.contains(&best))
+    }
+
+    #[test]
+    fn interruption_needs_an_actual_cut_or_competing_arm() {
+        for fake in [Use::Road, Use::Curb, Use::RailCut, Use::Ditch] {
+            assert_eq!(
+                interruption("Meridian Street", (0., 1.), 7.7, 40., fake),
+                None
+            );
+        }
+        assert_eq!(
+            interruption("Meridian Street", (0., 1.), 0., 40., Use::Road),
+            None
+        );
+        assert_eq!(
+            interruption("Meridian Street", (0., 1.), 7.7, 80., Use::Road),
+            Some(Interruption::Transverse)
+        );
+        assert_eq!(
+            interruption("Ridge", (1., 0.), -360., 0., Use::RailCut),
+            Some(Interruption::RailCut)
+        );
+    }
+
     #[test]
     #[ignore = "regional bend and margin census; run serially with --nocapture"]
     fn bend_strips_and_margin_breaks() {
         let mut bends = 0;
         let mut lost = 0;
+        let mut issues = BTreeMap::new();
         let mut center_obstructions = 0;
         let mut median_samples = BTreeMap::new();
         let mut strips = BTreeMap::new();
@@ -223,9 +300,13 @@ mod survey {
                         edge,
                         Use::Sidewalk | Use::Shoulder | Use::Drop | Use::Crossing
                     ) {
-                        if lost < 6 {
-                            eprintln!("B04 {name} {b:?} side={side} edge={edge:?}");
-                        }
+                        let k = side * 7.7 / (1. + dot);
+                        let x = b.x + k * (u.1 + v.1);
+                        let z = b.z - k * (u.0 + v.0);
+                        let reason = interruption(name, u, x, z, edge).unwrap_or_else(|| {
+                            panic!("unexplained {name} ({x},{z}) side={side} edge={edge:?}")
+                        });
+                        *issues.entry((reason, edge)).or_insert(0usize) += 1;
                         lost += 1;
                     }
                 }
@@ -237,8 +318,15 @@ mod survey {
              margins={margins:?} transitions={breaks:?}"
         );
         eprintln!("B04 center uses={median_samples:?} bend strip samples={strips:?}");
+        eprintln!("B04 flags={issues:?}");
         assert_eq!(strips.values().sum::<usize>(), 6 * bends);
-        assert!(bends > 0 && lost < bends);
+        // Preserve the raw tally: a crossing displaced from the tangent
+        // is not a pass at this sample. Count legal replays separately.
+        assert_eq!((bends, center_obstructions), (91690, 0));
+        assert_eq!(issues.values().sum::<usize>(), lost);
+        assert_eq!(issues[&(Interruption::RailCut, Use::RailCut)], 88);
+        assert_eq!(issues[&(Interruption::ReturningArm, Use::Road)], 6);
+        assert!(lost <= 2796);
         assert!(margins[&Use::Ditch] > 0);
         assert!(breaks.keys().any(|&(from, _)| from == Use::Ditch));
     }

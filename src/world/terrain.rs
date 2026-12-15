@@ -22,6 +22,7 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<crate::model::Block>) {
     hillside::emit(eye, out);
 }
 mod network;
+pub(super) use network::junction_arms;
 pub use network::road_routes;
 
 /// Layered routes for the regional lane compiler, never parcel generators.
@@ -42,16 +43,39 @@ const DRIVE: &[Station] = &include!("../../data/terrain-lantern.in");
 const ROUTES: &[(&str, &[Station])] = &include!("../../data/terrain-routes.in");
 const PARKS: &[(f32, f32, f32, f32)] = &include!("../../data/terrain-parks.in");
 
+const DISTRICTS: [(f32, f32, f32, f32); 4] = [
+    (-415., 16., 376., 238.),
+    (-104., 30., 354., 204.),
+    (227., -101., 325., 222.),
+    (492., 36., 277., 209.),
+];
+
+fn district_radii(x: f32, z: f32) -> impl Iterator<Item = (f32, f32)> {
+    DISTRICTS
+        .into_iter()
+        .map(move |(cx, cz, w, h)| (((x - cx) / w).powi(2) + ((z - cz) / h).powi(2), w.min(h)))
+}
+
 /// Urban character only. Neither road contact nor parcel residency depends
 /// on this outline. The freight apron and old town extend beyond the core.
 pub fn downtown(x: f32, z: f32) -> bool {
-    let ellipse =
-        |cx: f32, cz: f32, w: f32, h: f32| ((x - cx) / w).powi(2) + ((z - cz) / h).powi(2) <= 1.;
-    ellipse(-415., 16., 376., 238.)
-        || ellipse(-104., 30., 354., 204.)
-        || ellipse(227., -101., 325., 222.)
-        || ellipse(492., 36., 277., 209.)
+    district_radii(x, z).any(|(r2, _)| r2 <= 1.)
 }
+
+/// Signed taper runs to the town and protected-land boundaries. Scale by
+/// the shorter radius so a metre of travel never gains more than a metre
+/// of run, including on diagonals and across overlapping districts.
+pub(super) fn street_limits(x: f32, z: f32) -> (f32, f32) {
+    let town = district_radii(x, z)
+        .map(|(r2, r)| (1. - r2.sqrt()) * r)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let park = PARKS
+        .iter()
+        .map(|&(w, s, e, n)| (w - x).max(x - e).max(s - z).max(z - n))
+        .fold(f32::INFINITY, f32::min);
+    (town, park)
+}
+
 pub(super) fn park(x: f32, z: f32) -> bool {
     PARKS
         .iter()

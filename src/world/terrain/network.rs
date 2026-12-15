@@ -183,6 +183,43 @@ impl Network {
 pub fn road_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
     network().routes()
 }
+/// Outgoing collector arms at shared survey stakes. A close pass of two
+/// interpolated roads (or a different layer) is not a junction.
+pub(in crate::world) fn junction_arms(suburban: bool) -> Vec<(&'static [Pos], usize, isize)> {
+    let mut degree = std::collections::BTreeMap::<_, usize>::new();
+    let key = |x: f32, z: f32| (x.to_bits(), z.to_bits());
+    let mut record = |x, z, i, len| {
+        *degree.entry(key(x, z)).or_default() += usize::from(i > 0) + usize::from(i + 1 < len);
+    };
+    for (_, stakes) in ROUTES {
+        for (i, &(x, z, _, _)) in stakes.iter().enumerate() {
+            record(x, z, i, stakes.len());
+        }
+    }
+    for (_, stakes) in COUNTRY.iter().chain(TOWN).chain(SUBURBS) {
+        for (i, &(x, z)) in stakes.iter().enumerate() {
+            record(x, z, i, stakes.len());
+        }
+    }
+    let mut arms = Vec::new();
+    for (_, route) in
+        road_routes().filter(|(name, _)| SUBURBS.iter().any(|s| s.0 == *name) == suburban)
+    {
+        for (i, &p) in route.iter().enumerate() {
+            if degree.get(&key(p.x, p.z)).copied().unwrap_or_default() >= 3
+                && !super::downtown(p.x, p.z)
+            {
+                for step in [-1, 1] {
+                    if i.checked_add_signed(step).is_some_and(|n| n < route.len()) {
+                        arms.push((route, i, step));
+                    }
+                }
+            }
+        }
+    }
+    arms
+}
+
 pub(super) fn nearest(x: f32, z: f32, limit: f32) -> f32 {
     network().nearest(x, z, limit)
 }

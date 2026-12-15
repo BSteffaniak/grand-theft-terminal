@@ -87,6 +87,14 @@ pub(super) fn emit(eye: Pos, sea: f32, out: &mut Vec<Block>) {
     if eye.x < 4200. || (eye.z - AXIS).abs() > 320. {
         return;
     }
+    let (head, _, width) = REACHES[0];
+    out.push(Block::new(
+        Pos::new(head + 4., super::stage(head, sea) + 0.01, AXIS),
+        0.28,
+        0.04,
+        2. * (width - 4.),
+        super::WARNING,
+    ));
     for &[(.., w), (x, _, next)] in REACHES.array_windows::<2>() {
         // Return paving around both re-entrant corners. Extend the warning
         // line round the same corner, four metres out on the wet shelf.
@@ -104,7 +112,7 @@ pub(super) fn emit(eye: Pos, sea: f32, out: &mut Vec<Block>) {
                 0.28,
                 0.04,
                 next - w,
-                0xe8bd60,
+                super::WARNING,
             ));
         }
     }

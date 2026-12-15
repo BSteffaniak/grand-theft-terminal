@@ -290,7 +290,7 @@ pub(in crate::world) fn newsstand(p: Pos) -> bool {
             return false;
         }
         let q = Pos::new(p.x - f.foot.x, 0., p.z - f.foot.z).unrotated(f.yaw, 0., 0.);
-        q.x.abs() < 0.88 && (0.73..1.65).contains(&q.z)
+        q.x.abs() < 0.88 && (f.size().2 / 2. + R..1.65).contains(&q.z)
     })
 }
 
@@ -311,6 +311,9 @@ fn newsstand_serves_only_the_street_face() {
     assert!(prompt(&g, 0).unwrap().contains("Newsstand"));
     assert!(interact(&mut g, 0));
     assert_eq!((g.players[0].cash, g.players[0].hp), (3, 88));
+    let inside = at(f.size().2 / 2. + R - 0.005);
+    assert!(f.hits(inside) && !newsstand(inside));
+    assert!(newsstand(at(f.size().2 / 2. + R + 0.005)));
     assert!(!newsstand(at(-1.1)));
     assert!(!newsstand(Pos {
         y: f.foot.y + 4.,
@@ -399,12 +402,17 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                 }
             }
             Washroom => {
-                add(0., h / 2., 0., w, h, d, 0x497e80);
-                add(-w / 2., 1.04, 0., 0.04, 2.08, 1.1, 0xdbe7de);
-                add(-0.54, 1., 0.39, 0.11, 0.07, 0.21, IRON);
+                // Recess the door so even its pull stays inside the surveyed face.
+                add(0.06, h / 2., 0., w - 0.12, h, d, 0x497e80);
+                for z in [-0.725, 0.725] {
+                    add(-0.42, h / 2., z, 0.12, h, 0.35, 0x497e80);
+                }
+                add(-0.42, 2.29, 0., 0.12, 0.42, 1.1, 0x497e80);
+                add(-0.37, 1.04, 0., 0.04, 2.08, 1.1, 0xdbe7de);
+                add(-0.43, 1., 0.39, 0.1, 0.07, 0.21, IRON);
                 for z in [-0.16, 0.16] {
-                    add(-0.52, 1.65, z, 0.05, 0.23, 0.15, IRON);
-                    add(-0.52, 1.85, z, 0.05, 0.11, 0.11, IRON);
+                    add(-0.41, 1.65, z, 0.05, 0.23, 0.15, IRON);
+                    add(-0.41, 1.85, z, 0.05, 0.11, 0.11, IRON);
                 }
             }
             TokenBooth => {
@@ -577,6 +585,25 @@ fn plaza_fair_walk_wash_buy_sit_throw_and_exit() {
     assert!(g.players[0].msg.contains("Miss"));
     assert_eq!(g.players[0].score, 1);
     go(&mut g, 29.);
+}
+
+#[test]
+fn washroom_door_clears_the_full_public_walk() {
+    let p = Pos::new(8.5, height(8.5, 32.), 32.);
+    let f = counter(p).unwrap();
+    let mut scene = Vec::new();
+    emit(p, &mut scene);
+    let face = f.foot.x - f.size().0 / 2.;
+    let mut parts = 0;
+    for b in scene.iter().filter(|b| b.pos.dist(f.foot) < 1.) {
+        assert!(b.pos.x - b.size.x / 2. >= face - 0.001, "{:?}", b.pos);
+        parts += 1;
+    }
+    assert!(parts >= 7);
+    let start = Pos::new(face - R - 0.01, p.y, 31.);
+    let end = walk(start, 0., 2., (720 - 350) * 450);
+    assert!(end.dist(Pos::new(start.x, p.y, 33.)) < 0.002);
+    assert!(walk(p, 1., 0., 0).x < face);
 }
 
 #[test]

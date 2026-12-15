@@ -92,6 +92,28 @@ impl Span {
                 0x348078,
             );
         }
+        // Follow the unbroken parapet for the step-free route. Contrast
+        // the stair mouths on the other side without adding a raised lip.
+        if detail && self.stairs() != 0 {
+            self.beam(
+                out,
+                (a, ya + 0.018),
+                (b, yb + 0.018),
+                1.25 - self.half_width,
+                (0.018, 0.18),
+                0x79dfcb,
+            );
+            if self.stair_exit(u, self.half_width, 0.) {
+                self.beam(
+                    out,
+                    (a, ya + 0.018),
+                    (b, yb + 0.018),
+                    self.half_width - 0.35,
+                    (0.018, 0.4),
+                    0xffce71,
+                );
+            }
+        }
         if detail && self.kind != Kind::Rail {
             self.beam(
                 out,
@@ -205,9 +227,25 @@ impl Span {
                 }
             }
             if self.kind == Kind::Freight {
+                // Recess the fittings in the slab. Suspended fixtures used
+                // to project 18 cm into the published clearance envelope.
+                let soffit = self.rise - self.thickness(0.);
                 for u in [-9., 9.] {
+                    out.push(Block::new(
+                        self.point(u, 0.012, 0.),
+                        2.4,
+                        0.024,
+                        18.,
+                        0xa49f8f,
+                    ));
                     for v in [-4., 4.] {
-                        out.push(Block::new(self.point(u, 4.9, v), 1.8, 0.16, 0.7, 0xffedbb));
+                        out.push(Block::new(
+                            self.point(u, soffit + 0.075, v),
+                            1.8,
+                            0.16,
+                            0.7,
+                            0xffedbb,
+                        ));
                     }
                 }
             }

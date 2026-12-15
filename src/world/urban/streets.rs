@@ -47,6 +47,10 @@ struct Survey {
 static ROADS: LazyLock<Survey> = LazyLock::new(|| {
     let mut roads = Survey::default();
     let mut graph = faces::Graph::default();
+    let apron = road_routes()
+        .filter(|(name, _)| matches!(*name, "Copper Quay" | "Railcut Road"))
+        .flat_map(|(_, route)| route.iter().flat_map(|p| bins(p.x, p.z, 64., 64.)))
+        .collect::<std::collections::BTreeSet<_>>();
     for (name, route) in road_routes() {
         let street = match name {
             "Silk Exchange" | "Tea House Lane" | "Chinatown Gate" | "East Market" => Street::Market,
@@ -71,15 +75,25 @@ static ROADS: LazyLock<Survey> = LazyLock::new(|| {
             {
                 graph.link(p, q);
             }
-            // Plain countryside has no alignment-specific features. Do not
-            // duplicate the region-wide terrain BVH for those segments.
-            if town || street != Street::Local || terrain::downtown(q.x, q.z) {
+            // Keep local competitors near town and the outlying freight
+            // apron; a paved road can meet gravel outside the city graph.
+            if street != Street::Local
+                || terrain::street_limits(q.x, q.z).0 > -80.
+                || apron.contains(&bin(p.x, p.z))
+            {
                 let (dx, dz) = (q.x - p.x, q.z - p.z);
+                // At most 32 m of class-distance difference influences
+                // a taper. Hills have no extra width to shed.
+                let reach = if street == Street::Hill {
+                    14.
+                } else {
+                    14. + 32.
+                };
                 for b in bins(
                     p.x + dx * 0.5,
                     p.z + dz * 0.5,
-                    14. + dx.abs() * 0.5,
-                    14. + dz.abs() * 0.5,
+                    reach + dx.abs() * 0.5,
+                    reach + dz.abs() * 0.5,
                 ) {
                     roads.index.entry(b).or_default().push(roads.chords.len());
                 }
@@ -136,15 +150,19 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
     use Street::*;
     use Use::*;
     let key = bin(x, z);
-    let town = terrain::downtown(x, z);
+    let (town_distance, park_distance) = terrain::street_limits(x, z);
+    let town = town_distance >= 0.;
     let mut street = if town { Local } else { Country };
     let mut best = (d + 0.002).powi(2);
     let mut station = 0.;
     let mut side = 0.;
+    let mut classes = [f32::INFINITY; 6];
     if let Some(ids) = ROADS.index.get(&key) {
         for &i in ids {
             let c = ROADS.chords[i];
             let (dist, chain, offset) = c.project(x, z);
+            let nearest = &mut classes[c.street as usize];
+            *nearest = nearest.min(dist);
             if dist < best {
                 best = dist;
                 station = chain;
@@ -157,7 +175,14 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             }
         }
     }
-    if terrain::park(x, z) {
+    // Freight aprons are paved even outside town. All other ordinary
+    // streets meet the same 8.5 m edge on both sides of the boundary.
+    let boundary = if street == Freight {
+        park_distance
+    } else {
+        town_distance.min(park_distance)
+    };
+    if park_distance < 0. {
         street = Country;
     }
     let urban = !matches!(street, Country | Hill);
@@ -193,7 +218,19 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         };
         // Taper the wider footways into the common junction landing. Keep
         // at least 2.05 m clear between the rolled edge and outer strip.
-        let width = 8.5 + (target - 8.5) * ((along - 11.) / 16.).clamp(0., 1.);
+        // Projection onto a curve can change faster than feet move. Use
+        // the radial run outside the landing at the 7.7 m walking line.
+        // Half the difference of alignment distances bounds the run to
+        // a class bisector. Both runs change at most 1 m per metre.
+        let landing = radial.sqrt() - 11_f32.hypot(7.7);
+        let approach = landing.min(boundary).max(0.);
+        let length = if street == Market { 16. } else { 14. };
+        let mut width = 8.5 + (target - 8.5) * (approach / length).min(1.);
+        if street != Local {
+            classes[street as usize] = f32::INFINITY;
+            let other = classes.into_iter().fold(f32::INFINITY, f32::min).sqrt();
+            width = width.min(8.5 + (other - d).max(0.) * (3. / 32.));
+        }
         let walk = g(
             Sidewalk,
             match street {
@@ -221,6 +258,17 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             (outer, edge),
         ]
     } else {
+        let apron = (classes[Freight as usize].sqrt() - d).max(0.) * 0.5;
+        let flare = if boundary < 0. {
+            let run = if park_distance < 0. {
+                -boundary
+            } else {
+                (-boundary).min(apron)
+            };
+            0.5 * (1. - run / 8.).max(0.)
+        } else {
+            0.
+        };
         let shoulder = g(Shoulder, Gravel);
         let edge = if street == Hill && side > 0. {
             g(Sidewalk, Stone)
@@ -233,8 +281,8 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             (6., lanes),
             (6.45, shoulder),
             (7., shoulder),
-            (8., shoulder),
-            (10., edge),
+            (8. + flare, shoulder),
+            (10. + flare, edge),
         ]
     };
     Section {
@@ -334,6 +382,39 @@ mod profiles {
     }
 
     #[test]
+    fn lantern_verge_keeps_its_width_across_the_town_limit() {
+        // Two adjacent positions from the bidirectional B03 survey.
+        let at = |x, z| section(x, z, road_distance(x, z));
+        let a = at(546.54156, 241.20651);
+        let b = at(545.85065, 240.70868);
+        assert_eq!((a.street, b.street), (Country, Local));
+        assert!(fits(a) && fits(b));
+        assert!(tapered(a, b, 0.85159) && tapered(b, a, 0.85159));
+    }
+
+    #[test]
+    fn meridian_tapers_into_switchback_common() {
+        // Meridian crosses the south edge of the common at z=200,
+        // thirty metres beyond the Silk Exchange junction.
+        for x in [-7.7, 7.7] {
+            let at = |z| survey(x, z, road_distance(x, z)).1.unwrap();
+            assert_eq!(at(200.).street, Avenue);
+            assert_eq!(at(200.).strips[3].0, 8.5);
+            assert_eq!(at(208.).strips[3].0, 8.);
+            for i in 0..96 {
+                let z = 184. + i as f32 * 0.25;
+                let (a, b) = (at(z), at(z + 0.25));
+                assert!(fits(a) && fits(b));
+                assert!(tapered(a, b, 0.25) && tapered(b, a, 0.25), "{x},{z}");
+                if z >= 200. {
+                    assert_eq!(b.street, Country);
+                    assert_eq!(b.at(6.2).unwrap().usage, Use::Shoulder);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn basalt_rejects_a_city_curb_across_the_ditch() {
         let (_, road) = road_routes().find(|r| r.0 == "Basalt Pass").unwrap();
         for side in [-1., 1.] {
@@ -428,6 +509,7 @@ mod profiles {
         let mut coverage = BTreeMap::new();
         let mut routes = 0;
         let mut total = Counts::default();
+
         for (name, road) in road_routes() {
             routes += 1;
             for side in [-1., 1.] {
@@ -549,8 +631,11 @@ mod profiles {
             total.lane_probes,
             total.max_lane_grade
         );
-        // This is a defect inventory, not acceptance. A change from a
-        // footway to a hard park boundary, for example, also gets flagged.
+        // At 5b3758b: 266 market-to-market jumps and 72 changes of
+        // owner. No curb, rail or sight-line exclusion from this rate test
+        // except the separately counted voids, which have no section.
+        assert_eq!((routes, total.samples, total.cuts), (112, 473504, 273));
+        assert_eq!((total.abrupt, total.steep, total.lane_grades), (0, 0, 0));
         assert_eq!(coverage.len(), 12);
         assert!(total.curb_probes > 0 && total.constrained > 0);
         assert!(total.changes > 0);
