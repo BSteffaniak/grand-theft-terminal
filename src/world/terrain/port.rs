@@ -87,9 +87,15 @@ pub(super) fn landing(x: f32, z: f32) -> Option<f32> {
 }
 
 pub(in crate::world) fn stranded(p: Pos) -> Option<Pos> {
-    // An idle pre-fence checkpoint must not leave a walker locked inside.
-    if p.y == 0. && (4700.4..=4766.6).contains(&p.x) && (135.4..=194.6).contains(&p.z) {
-        return Some(Pos::new(p.x, 0., 196.));
+    // Match walking clearance exactly: a legal approach to a control must
+    // not become a pre-fence checkpoint on the next idle tick.
+    if p.y == 0. && p.x >= 4700. && (135.0..195.).contains(&p.z) {
+        let inside = (4701.0..=4766.).contains(&p.x) && (136.0..=194.).contains(&p.z);
+        if inside || fixture(p.x, p.z, crate::world::R).is_some() {
+            // The pump house is outside customs. Exit on its control side.
+            let z = if p.x > 4770. { 161.8 } else { 196. };
+            return Some(Pos::new(p.x, 0., z));
+        }
     }
     if p.y > 0. || pier(p.x, p.z) {
         return None;
@@ -342,6 +348,7 @@ fn stage(x: f32, sea: f32) -> f32 {
     }
 }
 
+const WARNING: u32 = 0xe8bd60;
 const FOAM: u32 = 0xb0e4df;
 const GLINT: u32 = 0x68a7ab;
 const LAMP: u32 = 0xffda86;
@@ -401,6 +408,70 @@ fn surface_detail(eye: Pos, tick: u64, sea: f32, out: &mut Vec<Block>) {
             }
         }
     }
+}
+
+#[test]
+fn customs_controls_keep_legal_feet_and_free_buried_checkpoints() {
+    use crate::world::{contact, walk};
+    for (x, z) in [
+        (4756., 135.45),
+        (4766.55, 185.),
+        (4700.45, 165.),
+        (4756., 194.55),
+    ] {
+        let p = Pos::new(x, 0., z);
+        assert_eq!(contact(p, 0), Some(0.));
+        assert_eq!(walk(p, 0., 0., 0), p, "legal approach {p:?}");
+    }
+    for (x, z, exit) in [
+        (4756., 145., 196.),
+        (4766., 185., 196.),
+        (4784., 170., 161.8),
+    ] {
+        let q = walk(Pos::new(x, 0., z), 0., 0., 0);
+        assert_eq!(q, Pos::new(x, 0., exit));
+        assert_eq!(walk(q, 0., 0., 0), q);
+        assert!(walk(q, 1., 0., 0).x > x + 0.9);
+    }
+}
+
+#[test]
+fn warnings_follow_deep_returns_and_pier_cutouts() {
+    let mut scene = Vec::new();
+    for x in [4550., 4900.] {
+        emit(Pos::new(x, 2., AXIS), 0, &mut scene);
+    }
+    scene.retain(|b| b.color == WARNING);
+    let marked = |x: f32, z: f32| {
+        scene.iter().any(|b| {
+            (b.pos.x - x).abs() <= b.size.x * 0.5 + 0.001
+                && (b.pos.z - z).abs() <= b.size.z * 0.5 + 0.001
+        })
+    };
+    let open = |x, z| deep(x, z) && !pier(x, z);
+    let mut edges = 0;
+    for i in 4480..5000 {
+        for j in 190..290 {
+            let (x, z) = (i as f32 + 0.5, j as f32 + 0.5);
+            if !open(x, z) {
+                continue;
+            }
+            for (dx, dz) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+                if x + dx < 5000. && !open(x + dx, z + dz) {
+                    edges += 1;
+                    assert!(
+                        marked(x + dx * 0.5, z + dz * 0.5),
+                        "unmarked edge from {x},{z} toward {dx},{dz}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(edges, 1224);
+    assert!(
+        !marked(4706., 276.),
+        "false warning before the basin return"
+    );
 }
 
 #[cfg(test)]
@@ -586,12 +657,16 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
                         6.,
                         0xb6ab91,
                     ));
+                    // Each wider reach becomes deep four metres after its
+                    // mouth, where the transverse warning stripe meets it.
+                    let start = if x == a { x + 4. } else { x };
+                    let stop = if end == b && b < 5000. { end + 4. } else { end };
                     out.push(Block::new(
-                        Pos::new(mid, level + 0.01, edge - sign * 4.),
-                        end - x,
+                        Pos::new((start + stop) * 0.5, level + 0.01, edge - sign * 4.),
+                        stop - start,
                         0.04,
                         0.28,
-                        0xe8bd60,
+                        WARNING,
                     ));
                 }
             }
@@ -610,7 +685,22 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
             d,
             0xa37a53,
         ));
+        // Paint the exposed edges on the deck, above the waterline.
+        out.push(Block::new(
+            Pos::new(x, 0.01, bank - d + 0.1),
+            w,
+            0.02,
+            0.2,
+            WARNING,
+        ));
         for side in [-1., 1.] {
+            out.push(Block::new(
+                Pos::new(x + side * (w * 0.5 - 0.1), 0.01, bank - (d + 4.) * 0.5),
+                0.2,
+                0.02,
+                d - 4.,
+                WARNING,
+            ));
             for end in [d - 1., d * 0.5] {
                 out.push(Block::new(
                     Pos::new(x + side * (w * 0.5 - 0.25), -2., bank - end),

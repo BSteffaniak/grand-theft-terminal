@@ -16,6 +16,10 @@ pub(super) const RIDGE: Span = Span {
 };
 pub(super) const BORE: f32 = 390.;
 const CLEAR: f32 = 5.;
+// The guide rail runs the length of both walls. Recess the ribs and
+// lamps behind its face so the usable width matches contact at every bay.
+const WALL: f32 = 8.;
+const GUIDE: f32 = 0.06;
 const SOUTH: f32 = 374.;
 const STEPS: usize = 36;
 const TREAD: f32 = 0.5;
@@ -46,7 +50,7 @@ pub(super) fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
         return Some(Section {
             top: RIDGE.rise,
             soffit: CLEAR,
-            fill: (z - BORE).abs() >= 8. - pad,
+            fill: (z - BORE).abs() >= WALL - GUIDE - pad,
             rail: if edge { 1.5 } else { 0. },
             foot_only: false,
         });
@@ -70,6 +74,11 @@ fn midnight_portal_walk_keeps_the_bore_below_the_roof() {
             assert_eq!(p.y, 0.);
             if u < 48. {
                 assert_eq!(super::ceiling(p), Some(CLEAR - super::layers::BODY));
+                // A body probe just inside the visible guide must stop;
+                // the clear strip immediately alongside stays usable.
+                let face = BORE + dir * (WALL - GUIDE);
+                assert!(super::solid(Pos::new(p.x, 0.62, face - dir * 0.03)));
+                assert!(!super::solid(Pos::new(p.x, 0.62, face - dir * 0.1)));
                 assert!(
                     blocks
                         .iter()
@@ -130,12 +139,20 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         slab(0., 0.06, BORE + side * 5., length, 0.02, 0.15, 0xffc153);
         for i in -6..6 {
             let u = i as f32 * 8. + 4.;
-            let z = BORE + side * 7.98;
+            let z = BORE + side * (WALL - 0.02);
             slab(u, 3.7, z, 3., 0.32, 0.06, 0xffedbb);
             // Lit ribs and a continuous low guide distinguish the wall from
             // a second carriageway even when viewed straight down the bore.
-            slab(u, 2.35, z - side * 0.08, 0.45, 4.7, 0.15, 0xb6aa91);
-            slab(u, 0.62, z - side * 0.18, 8., 0.15, 0.12, 0xffb435);
+            slab(u, 2.35, z, 0.45, 4.7, 0.04, 0xb6aa91);
+            slab(
+                u,
+                0.62,
+                BORE + side * (WALL - GUIDE / 2.),
+                8.,
+                0.15,
+                GUIDE,
+                0xffb435,
+            );
             slab(u, 1., z, 2., 0.22, 0.06, 0x6ddbd0);
             slab(u, 0.035, BORE + side * 2.5, 3., 0.02, 4.7, 0x777468);
         }

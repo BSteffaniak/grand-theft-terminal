@@ -16,6 +16,49 @@ fn at(x: f32, z: f32) -> Game {
 }
 
 #[test]
+fn fair_fixed_lenses_match_scoring_at_each_phase() {
+    for phase in 0..4 {
+        let mut g = at(8.5, 37.);
+        g.tick = NOON + phase * 45;
+        g.players[0].cash = 1;
+        let press = |g: &mut Game| {
+            crate::city::street_ride(
+                g,
+                0,
+                Input {
+                    action: 'e',
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(press(&mut g));
+        let mut detail = Vec::new();
+        emit(g.players[0].pos, g.tick, &mut detail);
+        let lenses: Vec<_> = detail
+            .iter()
+            .filter(|b| b.size == Pos::new(0.23, 0.12, 0.23))
+            .collect();
+        assert_eq!(lenses.len(), 3);
+        for z in [55.25, 56., 56.75] {
+            let lens = lenses.iter().find(|b| b.pos.z == z).unwrap();
+            let mut attempt = g.clone();
+            let before = attempt.players[0].score;
+            attempt.players[0].pos = Pos::new(8.5, height(8.5, z), z);
+            assert!(press(&mut attempt));
+            assert_eq!(
+                attempt.players[0].score,
+                if lens.color == 0x43ff95 {
+                    before + 1
+                } else {
+                    before
+                }
+            );
+        }
+        assert_eq!(lenses.iter().filter(|b| b.color == 0x43ff95).count(), 1);
+    }
+}
+
+#[test]
 fn bench_has_one_seat_and_an_open_exit() {
     let mut g = at(8.5, 48.);
     let press = |g: &mut Game| {

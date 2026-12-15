@@ -534,6 +534,41 @@ mod destinations {
     }
 
     #[test]
+    fn suburban_forks_join_real_shoulders() {
+        let paths = &*footways::FORKS;
+        eprintln!(
+            "B04 suburban marked arms={}/{}",
+            paths.len(),
+            terrain::suburban_arms().len()
+        );
+        assert_eq!(paths.len(), 170);
+        let mut rejected = 0;
+        for &[(x, z), (u, v)] in paths {
+            let a = surface_point(x, z);
+            let b = surface_point(u, v);
+            assert_eq!(ground((x + u) * 0.5, (z + v) * 0.5).usage, Use::Crossing);
+            let mut path = line(a, b).unwrap_or_else(|| panic!("fork {a:?} -> {b:?}"));
+            // Moving the same traverse 4 m along the road must not
+            // authorise walking through the unpainted lane next to it.
+            let (dx, dz) = ((v - z) * 4. / 14., (x - u) * 4. / 14.);
+            let p = surface_point(x + dx, z + dz);
+            let q = surface_point(u + dx, v + dz);
+            if supported(p)
+                && supported(q)
+                && ground((x + u) * 0.5 + dx, (z + v) * 0.5 + dz).usage == Use::Road
+            {
+                assert!(line(p, q).is_none());
+                rejected += 1;
+            }
+            assert!(legal(&path));
+            path.reverse();
+            assert!(legal(&path));
+        }
+        eprintln!("B04 adjacent unmarked refusals={rejected}");
+        assert!(rejected > 50);
+    }
+
+    #[test]
     #[ignore = "full regional centre-line sweep"]
     fn surveyed_footways_are_walkable() {
         for (i, path) in footways::PATHS.iter().enumerate() {

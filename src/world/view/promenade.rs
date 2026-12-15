@@ -53,21 +53,20 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
     let open = urban::furniture::fair(tick);
     // Keep the housings in place after close; only the active lens changes.
     if near(9.5, 56., 32.) {
-        let z = 56.
-            + if open {
-                urban::furniture::lit_peg(tick)
-            } else {
-                0.
-            };
-        add(
-            9.5,
-            height(9.5, 56.) + 1.2,
-            z,
-            0.23,
-            0.12,
-            0.23,
-            if open { 0x43ff95 } else { IRON },
-        );
+        let y = height(9.5, 56.) + 1.2;
+        let target = urban::furniture::lit_peg(tick);
+        for offset in [-0.75, 0., 0.75] {
+            let live = open && offset == target;
+            add(
+                9.5,
+                y,
+                56. + offset,
+                0.23,
+                0.12,
+                0.23,
+                if live { 0x43ff95 } else { IRON },
+            );
+        }
     }
     if near(9.5, 37., 32.) {
         add(

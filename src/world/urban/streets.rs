@@ -136,7 +136,8 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
     use Street::*;
     use Use::*;
     let key = bin(x, z);
-    let town = terrain::downtown(x, z);
+    let (town_distance, park_distance) = terrain::street_limits(x, z);
+    let town = town_distance >= 0.;
     let mut street = if town { Local } else { Country };
     let mut best = (d + 0.002).powi(2);
     let mut station = 0.;
@@ -157,7 +158,14 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             }
         }
     }
-    if terrain::park(x, z) {
+    // Freight aprons are paved even outside town. All other ordinary
+    // streets meet the same 8.5 m edge on both sides of the boundary.
+    let boundary = if street == Freight {
+        park_distance
+    } else {
+        town_distance.min(park_distance)
+    };
+    if park_distance < 0. {
         street = Country;
     }
     let urban = !matches!(street, Country | Hill);
@@ -193,7 +201,8 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         };
         // Taper the wider footways into the common junction landing. Keep
         // at least 2.05 m clear between the rolled edge and outer strip.
-        let width = 8.5 + (target - 8.5) * ((along - 11.) / 16.).clamp(0., 1.);
+        let approach = (along - 11.).min(boundary);
+        let width = 8.5 + (target - 8.5) * (approach / 16.).clamp(0., 1.);
         let walk = g(
             Sidewalk,
             match street {
@@ -221,6 +230,11 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             (outer, edge),
         ]
     } else {
+        let flare = if boundary < 0. {
+            0.5 * (1. + boundary / 8.).max(0.)
+        } else {
+            0.
+        };
         let shoulder = g(Shoulder, Gravel);
         let edge = if street == Hill && side > 0. {
             g(Sidewalk, Stone)
@@ -233,8 +247,8 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             (6., lanes),
             (6.45, shoulder),
             (7., shoulder),
-            (8., shoulder),
-            (10., edge),
+            (8. + flare, shoulder),
+            (10. + flare, edge),
         ]
     };
     Section {
@@ -330,6 +344,39 @@ mod profiles {
             let mut pinched = landing;
             pinched.strips[3].0 = pinched.strips[1].0 + 1.79;
             assert!(!fits(pinched));
+        }
+    }
+
+    #[test]
+    fn lantern_verge_keeps_its_width_across_the_town_limit() {
+        // Two adjacent positions from the bidirectional B03 survey.
+        let at = |x, z| section(x, z, road_distance(x, z));
+        let a = at(546.54156, 241.20651);
+        let b = at(545.85065, 240.70868);
+        assert_eq!((a.street, b.street), (Country, Local));
+        assert!(fits(a) && fits(b));
+        assert!(tapered(a, b, 0.85159) && tapered(b, a, 0.85159));
+    }
+
+    #[test]
+    fn meridian_tapers_into_switchback_common() {
+        // Meridian crosses the south edge of the common at z=200,
+        // thirty metres beyond the Silk Exchange junction.
+        for x in [-7.7, 7.7] {
+            let at = |z| survey(x, z, road_distance(x, z)).1.unwrap();
+            assert_eq!(at(200.).street, Avenue);
+            assert_eq!(at(200.).strips[3].0, 8.5);
+            assert_eq!(at(208.).strips[3].0, 8.);
+            for i in 0..96 {
+                let z = 184. + i as f32 * 0.25;
+                let (a, b) = (at(z), at(z + 0.25));
+                assert!(fits(a) && fits(b));
+                assert!(tapered(a, b, 0.25) && tapered(b, a, 0.25), "{x},{z}");
+                if z >= 200. {
+                    assert_eq!(b.street, Country);
+                    assert_eq!(b.at(6.2).unwrap().usage, Use::Shoulder);
+                }
+            }
         }
     }
 
