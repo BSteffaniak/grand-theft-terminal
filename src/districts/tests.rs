@@ -197,6 +197,14 @@ fn regional_frontage_ledger() {
         }
     }
     assert!(walked > 0);
+    assert!(
+        breaks.is_empty(),
+        "unbuffered regional frontage: {breaks:?}"
+    );
+    assert_eq!(
+        report.values().map(|r| r[2]).sum::<usize>(),
+        turns::RUNS.len()
+    );
     // Include blocks without a single door or route. Empty hillside is not
     // a frontage defect; separate it from streets without a building centre.
     let mut inventory = std::collections::BTreeMap::new();

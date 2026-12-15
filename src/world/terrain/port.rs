@@ -4,6 +4,7 @@ use super::{Pos, smooth};
 use crate::model::Block;
 
 mod bank;
+pub(in crate::world) use bank::public_walk;
 pub(in crate::world) mod works;
 
 const LEVEL: f32 = -0.32;

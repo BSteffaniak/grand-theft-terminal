@@ -1,6 +1,57 @@
 //! Public access stays on the dry side of the industrial perimeter. The
 //! shelf is still continuous underneath the flood stairs and launch slips.
-use super::{AXIS, Block, Fixture, LEVEL, Pos, REACHES, smooth};
+use super::super::hillside::{FOOT, RIDGE};
+use super::{AXIS, Block, Fixture, LEVEL, PIERS, Pos, REACHES, smooth};
+
+// Both ferry fingers lead inland to the same stair, without crossing the
+// tunnel road. The lower crosswalk reuses the existing six-metre coping.
+const WEST: f32 = PIERS[0].0;
+const EAST: f32 = PIERS[1].0;
+const TURN: f32 = FOOT - 2.;
+const WALK: [(f32, f32, f32, f32); 4] = [
+    (WEST - 2., EAST + 2., BANK, BANK + 6.),
+    (WEST - 2., WEST + 2., BANK + 6., TURN - 2.),
+    (EAST - 2., EAST + 2., BANK + 6., TURN - 2.),
+    (RIDGE.x - 2., EAST + 2., TURN - 2., FOOT),
+];
+
+pub(in crate::world) fn public_walk(x: f32, z: f32) -> bool {
+    x >= RIDGE.x - 2.
+        && WALK
+            .iter()
+            .any(|&(a, b, c, d)| (a..=b).contains(&x) && (c..=d).contains(&z))
+}
+
+const GUIDE: u32 = 0xffe3a0;
+fn promenade(eye: Pos, out: &mut Vec<Block>) {
+    if eye.dist(Pos::new(4750., 0., 318.)) > 180. {
+        return;
+    }
+    for &(a, b, c, d) in &WALK[1..] {
+        out.push(Block::new(
+            Pos::new((a + b) * 0.5, 0., (c + d) * 0.5),
+            b - a,
+            0.04,
+            d - c,
+            0xb6ab91,
+        ));
+    }
+    // Flush luminous pavers: follow the long axis at each fork. Stop short
+    // of the warning paint at the ferry tips. No posts in the rescue path.
+    let mut mark = |x, z, w, d| out.push(Block::new(Pos::new(x, 0.034, z), w, 0.02, d, GUIDE));
+    for x in [WEST, EAST] {
+        for i in 0..=11 {
+            mark(x, 265. + i as f32 * 8., 0.36, 1.2);
+        }
+    }
+    for i in 0..9 {
+        mark(RIDGE.x + 2. + i as f32 * 8., TURN, 1.2, 0.36);
+    }
+    for i in 0..5 {
+        mark(WEST + 4. + i as f32 * 8., BANK + 2., 1.2, 0.36);
+    }
+    mark(super::COUNTER.x, BANK + 3., 0.36, 1.2);
+}
 
 impl Fixture {
     pub(super) const fn fence(x: f32, z: f32, w: f32, d: f32) -> Self {
@@ -87,6 +138,7 @@ pub(super) fn emit(eye: Pos, sea: f32, out: &mut Vec<Block>) {
     if eye.x < 4200. || (eye.z - AXIS).abs() > 320. {
         return;
     }
+    promenade(eye, out);
     let (head, _, width) = REACHES[0];
     out.push(Block::new(
         Pos::new(head + 4., super::stage(head, sea) + 0.01, AXIS),
@@ -151,6 +203,76 @@ pub(super) fn emit(eye: Pos, sea: f32, out: &mut Vec<Block>) {
             0xffcf67,
         ));
     }
+}
+
+#[test]
+fn midnight_lookout_loop_via_both_piers_and_kitchen() {
+    use crate::world::{blocks, prompt, walk};
+    let mut g = crate::fresh(1);
+    g.tick = (1440 - 350) * 450;
+    let route = [
+        (4708., 376.),
+        (4708., 354.),
+        (4736., 354.),
+        (4736., 263.),
+        (4736., 271.),
+        (4737., 271.),
+        (4736., 271.),
+        (4736., 282.),
+        (4768., 282.),
+        (4768., 283.),
+        (4768., 282.),
+        (4780., 282.),
+        (4780., 263.),
+        (4780., 354.),
+        (4708., 354.),
+        (4708., 376.),
+    ];
+    g.players[0].pos = Pos::new(4708., RIDGE.rise, 376.);
+    let mut scene = Vec::new();
+    blocks(&g, 0, &mut scene);
+    let lights: Vec<_> = scene
+        .iter()
+        .filter(|b| matches!(b.color, GUIDE | 0xffde91))
+        .collect();
+    for &(x, z) in route.iter().skip(1).chain(route.iter().rev().skip(1)) {
+        let start = g.players[0].pos;
+        let steps = (start.dist(Pos::new(x, 0., z)) * 8.) as usize;
+        let dx = (x - start.x) / steps as f32;
+        let dz = (z - start.z) / steps as f32;
+        for _ in 0..steps {
+            g.tick += 1;
+            assert!(crate::env::light(g.tick) < 0.1);
+            let p = g.players[0].pos;
+            let q = walk(p, dx, dz, g.tick);
+            assert_eq!((q.x, q.z), (p.x + dx, p.z + dz), "blocked at {p:?}");
+            assert!(
+                lights
+                    .iter()
+                    .any(|b| b.pos.dist(q) < 6. && (b.pos.y - q.y).abs() < 3.),
+                "dark gap {q:?}"
+            );
+            if q.z < FOOT {
+                assert_eq!(q.y, 0.);
+                if q.z >= BANK {
+                    assert!(public_walk(q.x, q.z), "off path {q:?}");
+                } else {
+                    assert!(super::pier(q.x, q.z));
+                }
+            }
+            g.players[0].pos = q;
+        }
+        if z == 376. {
+            assert_eq!(g.players[0].pos.y, RIDGE.rise);
+        } else if z == 263. {
+            assert!(crate::ferry::prompt(&g, 0).is_some());
+        } else if x == 4737. {
+            assert!(prompt(&g, 0).unwrap().contains("Cast"));
+        } else if z == 283. {
+            assert!(prompt(&g, 0).unwrap().contains("fish supper"));
+        }
+    }
+    assert!(!public_walk(4756., 320.));
 }
 
 #[test]

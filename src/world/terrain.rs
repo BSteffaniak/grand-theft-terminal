@@ -6,7 +6,7 @@ mod layers;
 mod port;
 mod structures;
 pub(super) use layers::{ceiling, support as outdoor_support};
-pub(super) use port::{rescue, stranded, works};
+pub(super) use port::{public_walk, rescue, stranded, works};
 pub(super) fn reserved(x: f32, z: f32) -> bool {
     garage::apron(x, z) || port::reserved(x, z)
 }

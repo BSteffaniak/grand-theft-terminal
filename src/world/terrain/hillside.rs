@@ -23,7 +23,7 @@ const GUIDE: f32 = 0.06;
 const SOUTH: f32 = 374.;
 const STEPS: usize = 36;
 const TREAD: f32 = 0.5;
-const FOOT: f32 = SOUTH - TREAD * STEPS as f32;
+pub(super) const FOOT: f32 = SOUTH - TREAD * STEPS as f32;
 const WIDTH: f32 = 2.;
 
 fn step(n: usize) -> f32 {
@@ -132,6 +132,9 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         slab(0., h / 2., z, 4., h, TREAD, 0xb4a188);
         for side in [-1., 1.] {
             slab(side * 1.95, h + 0.75, z, 0.1, 1.5, TREAD, 0x39454a);
+            if i % 12 == 6 {
+                slab(side * 1.95, h + 1.52, z, 0.12, 0.04, 0.28, 0xffde91);
+            }
         }
     }
     for side in [-1., 1.] {

@@ -355,8 +355,16 @@ static LAND: LazyLock<Parcels> = LazyLock::new(|| {
         for j in -50..50 {
             for &h in settlement::lots(i, j) {
                 let p = Plot::new(h);
-                let extension = (p.run - 18.).max(0.) * 0.5;
-                let (w, d) = (h.w() * 0.5 + 18., h.d() * 0.5 + 18. + extension);
+                let margin = if p.district == "Docklands"
+                    || terrain::downtown(h.c.x, h.c.z)
+                    || h.landmark().is_some()
+                {
+                    23.
+                } else {
+                    18.
+                };
+                let extension = (p.run - margin).max(0.) * 0.5;
+                let (w, d) = (h.w() * 0.5 + margin, h.d() * 0.5 + margin + extension);
                 let (s, c) = (p.sin.abs(), p.cos.abs());
                 for key in bins(
                     h.c.x - p.sin * extension,
@@ -384,10 +392,11 @@ pub(crate) fn door_inventory() -> impl Iterator<Item = (u32, Pos)> {
 pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
     let g = parcel(x, z, d);
     if g.owner.is_none()
-        && matches!(
-            g.usage,
-            Use::Field | Use::Park | Use::Campus | Use::Service | Use::Vacant | Use::Works
-        )
+        && (matches!(g.usage, Use::Garden) && g.material == Finish::Soil
+            || matches!(
+                g.usage,
+                Use::Field | Use::Park | Use::Campus | Use::Service | Use::Vacant | Use::Works
+            ))
         && footways::contains(x, z)
     {
         Ground::new(Use::Passage, Finish::Gravel)
@@ -420,6 +429,9 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
     // Read the terrain owner's reservation and graded bed, not another copy
     // of the channel widths. The water plane and piers are separate layers.
     if x > 4400. && terrain::reserved(x, z) {
+        if terrain::public_walk(x, z) {
+            return Ground::new(Passage, Walk);
+        }
         if height(x, z) < 0. {
             return Ground::new(ChannelBed, Soil);
         }
@@ -464,6 +476,34 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
             _ if streets::enclosed(x, z) => Ground::new(BackCourt, Yard),
             _ => Ground::new(Vacant, Gravel),
         };
+    }
+    // Catch runoff on unclaimed land only. Never displace a public
+    // footway or a neighbouring plot when a yard reaches the fields.
+    if let Some(ids) = LAND.index.get(&bin(x, z)) {
+        for &id in ids {
+            let plot = &LAND.plots[id];
+            let h = plot.house;
+            let works = plot.district == "Docklands" || h.landmark() == Some(Landmark::Works);
+            if !works && !terrain::downtown(h.c.x, h.c.z) && h.landmark().is_none() {
+                continue;
+            }
+            let (u, v) = h.metric(Pos::new(x, 0., z));
+            let side = (u.abs() - h.w() * 0.5).max(0.);
+            let front = -v - h.d() * 0.5;
+            if front >= -5. && side * side + front * front <= 23. * 23. {
+                if works {
+                    return Ground::new(Service, Gravel);
+                }
+                if side <= 6. {
+                    return Ground::new(Garden, Soil);
+                }
+            }
+        }
+    }
+    // Outside the last street block use the signed district taper, not
+    // a new ring of city paving. Keep this strip behind the rural ditch.
+    if d < 33. && terrain::street_limits(x, z).0 >= -5. {
+        return Ground::new(Garden, Soil);
     }
     Ground::new(Field, Grass)
 }
