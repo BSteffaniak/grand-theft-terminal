@@ -46,14 +46,24 @@ fn outdoor(q: Pos, feet: f32, tick: u64) -> Option<f32> {
 }
 
 pub(crate) fn motion(p: &mut Player, dx: f32, dz: f32, pressed: bool, tick: u64) {
+    motion_live(p, dx, dz, pressed, tick, &Changes::new());
+}
+pub(crate) fn motion_live(
+    p: &mut Player,
+    dx: f32,
+    dz: f32,
+    pressed: bool,
+    tick: u64,
+    changes: &Changes,
+) {
     let launch = pressed && !p.jump_held;
     p.jump_held = pressed;
     if !p.gait.airborne && !p.perched {
         if !launch {
-            p.pos = walk(p.pos, dx, dz, tick);
+            p.pos = walk_live(p.pos, dx, dz, tick, changes);
             return;
         }
-        let base = walk(p.pos, 0., 0., tick);
+        let base = walk_live(p.pos, 0., 0., tick, changes);
         p.pos = base;
         p.jump_floor = inside(base).then_some(base.y);
         if let Some(h) = nearby(base)
@@ -78,7 +88,9 @@ pub(crate) fn motion(p: &mut Player, dx: f32, dz: f32, pressed: bool, tick: u64)
         }
     }
     let floor = |q: Pos| match p.jump_floor {
-        Some(y) => contact(Pos::new(q.x, y, q.z), tick).filter(|v| (*v - y).abs() < 0.3),
+        Some(y) => {
+            contact_live(Pos::new(q.x, y, q.z), tick, changes).filter(|v| (*v - y).abs() < 0.3)
+        }
         None => outdoor(q, p.pos.y, tick),
     };
     let mut q = p.pos;
@@ -133,7 +145,7 @@ pub(crate) fn motion(p: &mut Player, dx: f32, dz: f32, pressed: bool, tick: u64)
         p.gait.airborne = false;
         p.vertical_speed = 0.;
         p.jump_floor = None;
-        p.perched = !contact(q, tick).is_some_and(|y| (y - q.y).abs() < 0.02);
+        p.perched = !contact_live(q, tick, changes).is_some_and(|y| (y - q.y).abs() < 0.02);
     } else {
         p.gait.airborne = true;
         p.perched = false;

@@ -220,7 +220,7 @@ impl Building<'_> {
         }
     }
 
-    fn cores(&mut self, tick: u64, level: i32) {
+    fn cores(&mut self, g: &Game, level: i32) {
         let h = self.h;
         let y = h.y(0);
         let top = h.y(h.floors);
@@ -235,7 +235,7 @@ impl Building<'_> {
             );
         }
         if let Some(r @ Rect(x, z, _, d)) = self.plan.lift {
-            let (car, docked) = h.cabin(tick);
+            let (car, docked) = lifts::cabin(h, g.tick, &g.changes);
             let near = distance(r, self.eye) < 14.;
             self.enclosure(r, 2., style.wall);
             self.add(r, car - 0.14, 0.14, style.floor);
@@ -721,7 +721,7 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
         }
     }
     building.slab(h.floors, level);
-    building.cores(g.tick, level);
+    building.cores(g, level);
 }
 
 #[cfg(test)]
@@ -741,7 +741,7 @@ mod tests {
             eye: (200., 200.),
             out: &mut blocks,
         };
-        b.cores(0, 0);
+        b.cores(&Game::default(), 0);
         // One ramp, header and (at most) one door per remote storey.
         assert!(b.out.len() <= 10 + 3 * h.floors as usize);
         let geometry = |items: &[Block]| {
@@ -789,7 +789,7 @@ mod tests {
             eye: (x, z),
             out: &mut blocks,
         };
-        building.cores(0, 0);
+        building.cores(&Game::default(), 0);
         building.slab(1, 0);
         building.slab(h.floors, 0);
         let occupied = |u: f32, y: f32, v: f32| {
@@ -808,6 +808,39 @@ mod tests {
         assert!(occupied(x, h.y(1) + 1.6, front));
         assert!(!occupied(x, h.y(1) - 0.05, z));
         assert!(occupied(x, h.y(h.floors) - 0.05, z));
+    }
+
+    #[test]
+    fn dispatched_tower_lift_renders_at_the_requested_landing() {
+        let h = *sites()
+            .iter()
+            .find(|h| h.landmark() == Some(Landmark::Crown))
+            .unwrap();
+        let Rect(x, z, _, d) = h.layout().lift.unwrap();
+        let mut g = Game::default();
+        let f = 3;
+        lifts::request(h, g.tick, &mut g.changes, f);
+        // Choose a stop that the uncalled shuttle would not be serving.
+        g.tick = (0..4 * LEG)
+            .find(|&t| {
+                let (y, open) = lifts::cabin(h, t, &g.changes);
+                let (other, _) = lifts::cabin(h, t, &Default::default());
+                open && (y - h.y(f)).abs() < 0.01 && (other - y).abs() > 0.5
+            })
+            .expect("direct trip to F4");
+        let mut blocks = Vec::new();
+        emit(&g, h, h.point(x, h.y(f), z), &mut blocks);
+        let occupied = |y: f32, v: f32| {
+            blocks.iter().any(|b| {
+                let (a, c) = h.metric(b.pos);
+                (a - x).abs() < b.size.x / 2.
+                    && (c - v).abs() < b.size.z / 2.
+                    && (b.pos.y - y).abs() < b.size.y / 2.
+            })
+        };
+        assert!(occupied(h.y(f) - 0.05, z));
+        assert!(!occupied(h.y(f) + 1.6, z - d / 2.));
+        assert!(occupied(h.y(0) + 1.6, z - d / 2.));
     }
 
     #[test]

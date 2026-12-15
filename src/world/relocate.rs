@@ -3,22 +3,26 @@
 use super::*;
 
 pub(crate) fn relocate(p: Pos, tick: u64) -> Pos {
+    relocate_live(p, tick, &Changes::new())
+}
+pub(crate) fn relocate_live(p: Pos, tick: u64, changes: &Changes) -> Pos {
     let in_bounds = |p: Pos| p.x.abs() <= 5000. && p.z.abs() <= 4000.;
     if !in_bounds(p) || !p.y.is_finite() || p.y.abs() > 10000. {
         return spawn();
     }
     // Use the same foot radius, stair slope, deck layer and cabin phase as walk.
     // Merely checking inside/roof would leave people in fixtures or over voids.
-    let supported =
-        |q: Pos| in_bounds(q) && contact(q, tick).is_some_and(|y| (y - q.y).abs() < 0.001);
+    let supported = |q: Pos| {
+        in_bounds(q) && contact_live(q, tick, changes).is_some_and(|y| (y - q.y).abs() < 0.001)
+    };
     if supported(p) {
         return p;
     }
     // A tick can be saved just after advancing the clock. Keep a passenger
     // whose feet still match the preceding cabin pose on that same cabin.
     if tick > 0
-        && contact(p, tick - 1).is_some_and(|y| (y - p.y).abs() < 0.001)
-        && let Some(y) = contact(p, tick)
+        && contact_live(p, tick - 1, changes).is_some_and(|y| (y - p.y).abs() < 0.001)
+        && let Some(y) = contact_live(p, tick, changes)
     {
         return Pos { y, ..p };
     }

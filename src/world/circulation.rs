@@ -25,13 +25,19 @@ impl House {
         let (x, z) = self.metric(p);
         Some((x, z, self.layout().lift?))
     }
-    pub(super) fn carry(self, mut p: Pos, tick: u64) -> Pos {
+    pub(super) fn carry(self, mut p: Pos, tick: u64, changes: &Changes) -> Pos {
         let Some((x, z, r)) = self.vertical(p) else {
             return p;
         };
-        let (y, docked) = self.cabin(tick);
+        if !r.encloses(x, z, -0.5) {
+            return p;
+        }
+        let (y, docked) = lifts::cabin(self, tick, changes);
         let edge = r.1 - r.3 / 2.;
-        if !docked && (z - edge).abs() < 0.41 && (x - r.0).abs() < r.2 / 2. - 0.39 {
+        if (!docked || (y - p.y).abs() > 0.15)
+            && (z - edge).abs() < R + 0.1
+            && (x - r.0).abs() < r.2 / 2. - 0.39
+        {
             let safe = if z < edge { edge - 0.5 } else { edge + 0.5 };
             p = if self.modern() {
                 self.point(x, p.y, safe)
@@ -46,7 +52,7 @@ impl House {
     }
 }
 
-pub(super) fn floor_contact(h: House, p: Pos, t: u64) -> Option<f32> {
+pub(super) fn floor_contact(h: House, p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     let l = h.layout();
     let (x, z) = h.metric(p);
     let f = h.floor(p.y);
@@ -105,7 +111,7 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64) -> Option<f32> {
     if let Some(r) = l.lift
         && r.encloses(x, z, -clearance)
     {
-        let (car, open) = h.cabin(t);
+        let (car, open) = lifts::cabin(h, t, changes);
         if !r.encloses(x, z, clearance)
             && (!open || (car - y).abs() > 0.1 || (x - r.0).abs() > 1. - R || z > r.1)
         {
@@ -129,7 +135,11 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64) -> Option<f32> {
     clear.then_some(y)
 }
 
+#[cfg(test)]
 pub(super) fn action_at(h: House, p: Pos, t: u64) -> Option<Action> {
+    live_action(h, p, t, &Changes::new())
+}
+pub(super) fn live_action(h: House, p: Pos, t: u64, changes: &Changes) -> Option<Action> {
     let (x, z) = h.metric(p);
     let f = h.floor(p.y);
     let layout = h.layout();
@@ -137,14 +147,14 @@ pub(super) fn action_at(h: House, p: Pos, t: u64) -> Option<Action> {
         let edge = r.1 - r.3 * 0.5;
         let aboard = r.encloses(x, z, 0.);
         if aboard || (x - r.0).abs() < 1.15 && (edge - 1.8..=edge).contains(&z) {
-            let (y, open) = h.cabin(t);
+            let (y, open) = lifts::cabin(h, t, changes);
             return Some(if open && (y - p.y).abs() < 0.15 {
                 Action::Lift(
                     h.point(r.0, y, if aboard { edge - 0.95 } else { r.1 }),
                     aboard,
                 )
             } else {
-                Action::Wait
+                Action::Wait(aboard)
             });
         }
     }

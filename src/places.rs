@@ -213,6 +213,9 @@ fn dividend(g: &Game, i: usize, n: usize) -> i32 {
 }
 
 pub fn select(g: &mut Game, i: usize) {
+    if crate::world::select_floor(g, i) {
+        return;
+    }
     let key = format!("places:{i}:pin");
     let n = pin(g, i).map_or(0, |n| n + 1);
     if let Some(place) = TOUR.get(n) {
@@ -302,6 +305,7 @@ pub fn buy_breakfast(g: &mut Game, i: usize) -> bool {
 }
 
 pub fn visit(g: &mut Game, i: usize) {
+    crate::world::clear_panel(g, i);
     let p = &g.players[i];
     let here = if p.car.is_none() && p.train.is_none() {
         TOUR.iter().enumerate().find(|(_, a)| a.near(p.pos))

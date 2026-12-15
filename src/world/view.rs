@@ -517,7 +517,7 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
         "Home apartment" | "Alley flats" | "Garden terrace" | "Gallery tenement"
     );
     let top = h.y(h.floors);
-    let (lift, docked) = h.cabin(g.tick);
+    let (lift, docked) = lifts::cabin(h, g.tick, &g.changes);
     // A lined cabin instead of a bare platform in the original station buildings.
     for side in [-1., 1.] {
         add(

@@ -348,6 +348,20 @@ impl AtlasFloor {
         goal: Option<Pos>,
         visiting: bool,
     ) -> Option<(&'static str, Option<Pos>)> {
+        let g = Game {
+            tick,
+            ..Game::default()
+        };
+        self.navigate_live(p, &g, stairs, goal, visiting)
+    }
+    pub fn navigate_live(
+        self,
+        p: Pos,
+        g: &Game,
+        stairs: bool,
+        goal: Option<Pos>,
+        visiting: bool,
+    ) -> Option<(&'static str, Option<Pos>)> {
         let h = self.h;
         let l = h.layout();
         let (x, z) = h.metric(p);
@@ -375,7 +389,7 @@ impl AtlasFloor {
             && let Some(r) = l.lift
         {
             let edge = r.1 - r.3 / 2.;
-            let (y, open) = h.cabin(tick);
+            let (y, open) = lifts::cabin(h, g.tick, &g.changes);
             let docked = open && (y - p.y).abs() < 0.15;
             if r.encloses(x, z, 0.) {
                 return Some((

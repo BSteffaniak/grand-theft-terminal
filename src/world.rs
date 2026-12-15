@@ -2,8 +2,12 @@
 //! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
 mod jump;
+mod lifts;
+pub(crate) use lifts::{clear_panel, select_floor};
+type Changes = std::collections::BTreeMap<String, i32>;
+
 mod plan;
-pub(crate) use jump::motion;
+pub(crate) use jump::{motion, motion_live};
 mod style;
 #[cfg(feature = "client")]
 pub use style::quarter;
@@ -30,7 +34,7 @@ mod modern;
 mod monuments;
 mod relocate;
 mod residents;
-pub(crate) use relocate::relocate;
+pub(crate) use relocate::{relocate, relocate_live};
 #[cfg(feature = "client")]
 mod atlas;
 #[cfg(feature = "client")]
@@ -320,8 +324,11 @@ fn riding(x: f32, z: f32) -> bool {
     (x - 9.).abs() < 2. && (-3.0..1.).contains(&z)
 }
 fn support(h: House, p: Pos, t: u64) -> Option<f32> {
+    support_live(h, p, t, &Changes::new())
+}
+fn support_live(h: House, p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     if h.modern() {
-        return circulation::floor_contact(h, p, t);
+        return circulation::floor_contact(h, p, t, changes);
     }
     let (x, z) = h.local(p);
     let f = h.floor(p.y);
@@ -351,8 +358,8 @@ fn support(h: House, p: Pos, t: u64) -> Option<f32> {
     if h.service(f) && SERVICE_DOOR.hits(x, z) {
         return None;
     }
-    let (lift, docked) = h.cabin(t);
     if Rect(9., -1., 4., 4.).hits(x, z) {
+        let (lift, docked) = lifts::cabin(h, t, changes);
         if (x - 9.).abs() > 1.6 || z > 0.6 {
             return None;
         }
@@ -410,16 +417,22 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
 }
 use terrain::deck;
 fn contact(p: Pos, t: u64) -> Option<f32> {
+    contact_live(p, t, &Changes::new())
+}
+fn contact_live(p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     let ground = terrain::outdoor_support(p, false)?;
     if let Some(h) = nearby(p) {
-        return support(h, p, t);
+        return support_live(h, p, t, changes);
     }
     let mut hit = urban::furniture::top(p).is_some();
     street(cell(p.x), cell(p.z), |r, _, _| hit |= r.hits(p.x, p.z));
     (!hit).then_some(ground)
 }
 
-pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
+pub fn walk(p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
+    walk_live(p, dx, dz, tick, &Changes::new())
+}
+fn walk_live(mut p: Pos, dx: f32, dz: f32, tick: u64, changes: &Changes) -> Pos {
     // A saved ground position can predate the excavation. Airborne
     // recovery waits for actual immersion; idle walkers have no fall tick.
     if let Some(safe) = terrain::stranded(p) {
@@ -427,9 +440,9 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
     }
     // Update the support before lateral motion, even on idle ticks.
     if let Some(h) = nearby(p) {
-        p = h.carry(p, tick);
+        p = h.carry(p, tick, changes);
     }
-    if let Some(y) = contact(p, tick) {
+    if let Some(y) = contact_live(p, tick, changes) {
         p.y = y;
     }
     let n = ((dx.abs().max(dz.abs()) / 0.18).ceil() as usize).clamp(1, 65536);
@@ -443,7 +456,7 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
                 p.y,
                 (p.z + b).clamp(-4000., 4000.),
             );
-            if let Some(y) = contact(q, tick)
+            if let Some(y) = contact_live(q, tick, changes)
                 && (y - p.y).abs() < 0.3
             {
                 q.y = y;
@@ -457,7 +470,7 @@ pub fn walk(mut p: Pos, dx: f32, dz: f32, tick: u64) -> Pos {
 enum Action {
     Directory(&'static str),
     Lift(Pos, bool),
-    Wait,
+    Wait(bool),
     Unlock(String),
     Cross(Pos),
     Lock(String),
@@ -476,7 +489,7 @@ fn action(g: &Game, i: usize) -> Option<Action> {
         return None;
     }
     if h.modern() {
-        return circulation::action_at(h, p, g.tick);
+        return circulation::live_action(h, p, g.tick, &g.changes);
     }
     let f = h.floor(p.y);
     if f == 0 && x.abs() < 1.25 && (-7.5..-4.).contains(&z) {
@@ -514,13 +527,13 @@ fn action(g: &Game, i: usize) -> Option<Action> {
             return Some(Action::Lock(h.lock(f)));
         }
     }
-    let (y, open) = h.cabin(g.tick);
     let aboard = riding(x, z);
     if aboard || ((x - 9.).abs() < 1.5 && (-5.0..-3.).contains(&z)) {
+        let (y, open) = lifts::cabin(h, g.tick, &g.changes);
         return Some(if open && (p.y - y).abs() < 0.15 {
             Action::Lift(h.at(x, p.y, if aboard { -4. } else { -1. }), aboard)
         } else {
-            Action::Wait
+            Action::Wait(aboard)
         });
     }
     (inside(p) && (-4.0..5.).contains(&x) && z.abs() > 2.)
@@ -542,11 +555,17 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         Action::Light(_) if h.modern() => format!("E Lights • F{level} • {}", h.purpose(level - 1)),
         Action::Counter(..) => unreachable!(),
         Action::Forecast => "E Read the local weather report".into(),
-        Action::Lift(_, true) => format!("E Exit lift • F{level}"),
+        Action::Lift(_, true) => lifts::panel(g, i, h, true),
         Action::Lift(..) => format!("E Board lift • F{level}"),
-        Action::Wait => {
-            let (y, _) = h.cabin(g.tick);
-            format!("Lift F{} of {} • wait for doors", h.floor(y) + 1, h.floors)
+        Action::Wait(true) => lifts::panel(g, i, h, false),
+        Action::Wait(false) => {
+            let (y, _) = lifts::cabin(h, g.tick, &g.changes);
+            let call = if lifts::pending(h, g.tick, &g.changes, level - 1) {
+                "Called"
+            } else {
+                "E Call"
+            };
+            format!("{call} F{level} • Lift F{} of {}", h.floor(y) + 1, h.floors)
         }
         Action::Unlock(_) => "E Unlock utility room".into(),
         Action::Cross(_) => "E Pass through utility door".into(),
@@ -559,6 +578,11 @@ pub fn interact(g: &mut Game, i: usize) -> bool {
         return true;
     }
     let Some(a) = action(g, i) else { return false };
+    if matches!(a, Action::Wait(_) | Action::Lift(_, true))
+        && lifts::submit(g, i, matches!(a, Action::Wait(false)))
+    {
+        return true;
+    }
     let p = &mut g.players[i];
     let msg = match a {
         Action::Directory(name) => {
@@ -608,10 +632,10 @@ pub fn interact(g: &mut Game, i: usize) -> bool {
             if exit {
                 "Lift landing"
             } else {
-                "Lift • E at a stop to leave"
+                "Lift • L floor • E at stop to exit"
             }
         }
-        Action::Wait => "Wait for the lift doors",
+        Action::Wait(_) => "Wait for the lift doors",
         Action::Unlock(key) => {
             g.changes.insert(key, 1);
             "Unlocked • E to enter"
