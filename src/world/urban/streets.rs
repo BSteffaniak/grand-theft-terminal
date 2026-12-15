@@ -47,6 +47,10 @@ struct Survey {
 static ROADS: LazyLock<Survey> = LazyLock::new(|| {
     let mut roads = Survey::default();
     let mut graph = faces::Graph::default();
+    let apron = road_routes()
+        .filter(|(name, _)| matches!(*name, "Copper Quay" | "Railcut Road"))
+        .flat_map(|(_, route)| route.iter().flat_map(|p| bins(p.x, p.z, 64., 64.)))
+        .collect::<std::collections::BTreeSet<_>>();
     for (name, route) in road_routes() {
         let street = match name {
             "Silk Exchange" | "Tea House Lane" | "Chinatown Gate" | "East Market" => Street::Market,
@@ -71,15 +75,25 @@ static ROADS: LazyLock<Survey> = LazyLock::new(|| {
             {
                 graph.link(p, q);
             }
-            // Plain countryside has no alignment-specific features. Do not
-            // duplicate the region-wide terrain BVH for those segments.
-            if town || street != Street::Local || terrain::downtown(q.x, q.z) {
+            // Keep local competitors near town and the outlying freight
+            // apron; a paved road can meet gravel outside the city graph.
+            if street != Street::Local
+                || terrain::street_limits(q.x, q.z).0 > -80.
+                || apron.contains(&bin(p.x, p.z))
+            {
                 let (dx, dz) = (q.x - p.x, q.z - p.z);
+                // At most 32 m of class-distance difference influences
+                // a taper. Hills have no extra width to shed.
+                let reach = if street == Street::Hill {
+                    14.
+                } else {
+                    14. + 32.
+                };
                 for b in bins(
                     p.x + dx * 0.5,
                     p.z + dz * 0.5,
-                    14. + dx.abs() * 0.5,
-                    14. + dz.abs() * 0.5,
+                    reach + dx.abs() * 0.5,
+                    reach + dz.abs() * 0.5,
                 ) {
                     roads.index.entry(b).or_default().push(roads.chords.len());
                 }
@@ -142,10 +156,13 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
     let mut best = (d + 0.002).powi(2);
     let mut station = 0.;
     let mut side = 0.;
+    let mut classes = [f32::INFINITY; 6];
     if let Some(ids) = ROADS.index.get(&key) {
         for &i in ids {
             let c = ROADS.chords[i];
             let (dist, chain, offset) = c.project(x, z);
+            let nearest = &mut classes[c.street as usize];
+            *nearest = nearest.min(dist);
             if dist < best {
                 best = dist;
                 station = chain;
@@ -201,8 +218,19 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         };
         // Taper the wider footways into the common junction landing. Keep
         // at least 2.05 m clear between the rolled edge and outer strip.
-        let approach = (along - 11.).min(boundary);
-        let width = 8.5 + (target - 8.5) * (approach / 16.).clamp(0., 1.);
+        // Projection onto a curve can change faster than feet move. Use
+        // the radial run outside the landing at the 7.7 m walking line.
+        // Half the difference of alignment distances bounds the run to
+        // a class bisector. Both runs change at most 1 m per metre.
+        let landing = radial.sqrt() - 11_f32.hypot(7.7);
+        let approach = landing.min(boundary).max(0.);
+        let length = if street == Market { 16. } else { 14. };
+        let mut width = 8.5 + (target - 8.5) * (approach / length).min(1.);
+        if street != Local {
+            classes[street as usize] = f32::INFINITY;
+            let other = classes.into_iter().fold(f32::INFINITY, f32::min).sqrt();
+            width = width.min(8.5 + (other - d).max(0.) * (3. / 32.));
+        }
         let walk = g(
             Sidewalk,
             match street {
@@ -230,8 +258,14 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
             (outer, edge),
         ]
     } else {
+        let apron = (classes[Freight as usize].sqrt() - d).max(0.) * 0.5;
         let flare = if boundary < 0. {
-            0.5 * (1. + boundary / 8.).max(0.)
+            let run = if park_distance < 0. {
+                -boundary
+            } else {
+                (-boundary).min(apron)
+            };
+            0.5 * (1. - run / 8.).max(0.)
         } else {
             0.
         };
@@ -475,6 +509,7 @@ mod profiles {
         let mut coverage = BTreeMap::new();
         let mut routes = 0;
         let mut total = Counts::default();
+
         for (name, road) in road_routes() {
             routes += 1;
             for side in [-1., 1.] {
@@ -596,8 +631,11 @@ mod profiles {
             total.lane_probes,
             total.max_lane_grade
         );
-        // This is a defect inventory, not acceptance. A change from a
-        // footway to a hard park boundary, for example, also gets flagged.
+        // At 5b3758b: 266 market-to-market jumps and 72 changes of
+        // owner. No curb, rail or sight-line exclusion from this rate test
+        // except the separately counted voids, which have no section.
+        assert_eq!((routes, total.samples, total.cuts), (112, 473504, 273));
+        assert_eq!((total.abrupt, total.steep, total.lane_grades), (0, 0, 0));
         assert_eq!(coverage.len(), 12);
         assert!(total.curb_probes > 0 && total.constrained > 0);
         assert!(total.changes > 0);

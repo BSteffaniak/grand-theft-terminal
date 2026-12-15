@@ -22,8 +22,8 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<crate::model::Block>) {
     hillside::emit(eye, out);
 }
 mod network;
+pub(super) use network::junction_arms;
 pub use network::road_routes;
-pub(super) use network::suburban_arms;
 
 /// Layered routes for the regional lane compiler, never parcel generators.
 pub fn port_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {

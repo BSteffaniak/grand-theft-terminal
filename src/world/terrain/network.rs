@@ -185,7 +185,7 @@ pub fn road_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
 }
 /// Outgoing collector arms at shared survey stakes. A close pass of two
 /// interpolated roads (or a different layer) is not a junction.
-pub(in crate::world) fn suburban_arms() -> Vec<(&'static [Pos], usize, isize)> {
+pub(in crate::world) fn junction_arms(suburban: bool) -> Vec<(&'static [Pos], usize, isize)> {
     let mut degree = std::collections::BTreeMap::<_, usize>::new();
     let key = |x: f32, z: f32| (x.to_bits(), z.to_bits());
     let mut record = |x, z, i, len| {
@@ -202,7 +202,9 @@ pub(in crate::world) fn suburban_arms() -> Vec<(&'static [Pos], usize, isize)> {
         }
     }
     let mut arms = Vec::new();
-    for (_, route) in road_routes().filter(|(name, _)| SUBURBS.iter().any(|s| s.0 == *name)) {
+    for (_, route) in
+        road_routes().filter(|(name, _)| SUBURBS.iter().any(|s| s.0 == *name) == suburban)
+    {
         for (i, &p) in route.iter().enumerate() {
             if degree.get(&key(p.x, p.z)).copied().unwrap_or_default() >= 3
                 && !super::downtown(p.x, p.z)

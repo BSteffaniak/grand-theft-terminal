@@ -18,8 +18,11 @@ struct Run {
 // The city has dropped junction tables. Outside it, stop a little way
 // back from the fork, where both gravel shoulders have regained their
 // width. Never join two asphalt endpoints or paint across a rail cut.
-pub(super) static FORKS: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
-    terrain::suburban_arms()
+pub(super) static FORKS: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| crossings(true));
+pub(super) static OUTER: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| crossings(false));
+
+fn crossings(suburban: bool) -> Vec<[Point; 2]> {
+    terrain::junction_arms(suburban)
         .into_iter()
         .filter_map(|(route, mut i, step)| {
             let node = route[i];
@@ -49,7 +52,7 @@ pub(super) static FORKS: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
             }
         })
         .collect()
-});
+}
 
 static INDEX: LazyLock<BTreeMap<Bin, Vec<Run>>> = LazyLock::new(|| {
     let mut index = BTreeMap::<Bin, Vec<Run>>::new();
@@ -57,6 +60,7 @@ static INDEX: LazyLock<BTreeMap<Bin, Vec<Run>>> = LazyLock::new(|| {
     // crossing joins the shoulders, not a new culvert into the ditch.
     let crossings = FORKS
         .iter()
+        .chain(OUTER.iter())
         .map(|&[(x, z), (u, v)]| {
             let dx = (u - x) * (1.2 / 14.);
             let dz = (v - z) * (1.2 / 14.);

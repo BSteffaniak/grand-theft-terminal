@@ -539,11 +539,17 @@ mod destinations {
         eprintln!(
             "B04 suburban marked arms={}/{}",
             paths.len(),
-            terrain::suburban_arms().len()
+            terrain::junction_arms(true).len()
         );
         assert_eq!(paths.len(), 170);
         let mut rejected = 0;
-        for &[(x, z), (u, v)] in paths {
+        eprintln!(
+            "B04 outer marked arms={}/{}",
+            footways::OUTER.len(),
+            terrain::junction_arms(false).len()
+        );
+        assert_eq!(footways::OUTER.len(), 216);
+        for &[(x, z), (u, v)] in paths.iter().chain(footways::OUTER.iter()) {
             let a = surface_point(x, z);
             let b = surface_point(u, v);
             assert_eq!(ground((x + u) * 0.5, (z + v) * 0.5).usage, Use::Crossing);
@@ -565,7 +571,15 @@ mod destinations {
             assert!(legal(&path));
         }
         eprintln!("B04 adjacent unmarked refusals={rejected}");
-        assert!(rejected > 50);
+        assert!(rejected >= 170);
+    }
+
+    #[test]
+    fn east_market_taper_does_not_sever_the_back_court_landing() {
+        let a = surface_point(470.5, 54.);
+        let b = surface_point(467.5, 54.);
+        assert!(line(a, b).is_some() && line(b, a).is_some());
+        assert!(line(a, Pos { y: b.y + 4., ..b }).is_none());
     }
 
     #[test]

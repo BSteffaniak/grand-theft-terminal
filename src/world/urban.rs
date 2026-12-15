@@ -482,8 +482,14 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     let mut section = streets::section(x, z, d);
     // Carry the same widened landing across the drainage strip on a
     // culvert. Do not change the carriageway, curb, or cycle reservation.
-    let (_, margin) = &mut section.strips[4];
+    let (outer, margin) = &mut section.strips[4];
     let landing = links::path(x, z) || footways::contains(x, z);
+    // A marked link may leave a wide walk on the inside of a taper
+    // (East Market, footway 29). Keep its surveyed landing paved up to
+    // the old outer limit, not a strip of back court across the path.
+    if landing && margin.usage == Use::Sidewalk && margin.material == Finish::Brick {
+        *outer = streets::REACH;
+    }
     if margin.usage == Use::Cycle && landing {
         *margin = Ground::new(Use::Crossing, Finish::Tactile);
     }
