@@ -404,3 +404,96 @@ fn scale_and_repetition() {
         "Ordinary ground floors: {matches}/{pairs} exact structural mask matches among adjacent street pairs within 80 m"
     );
 }
+
+#[test]
+fn dispatch_overlook_to_loading_aisle_and_back() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Works))
+        .unwrap();
+    let at = |x, dy, z| h.point(x, h.c.y + dy, z);
+    let mut t = 0;
+    let route = [
+        at(0., 0., -35.),
+        at(0., 0., -19.),
+        at(-61.5, 0., -19.),
+        at(-61.5, 3.88, -32.),
+        at(-38., 3.88, -32.),
+        at(-38., 3.88, -27.),
+    ];
+    let mut p = route[0];
+    for &q in &route[1..] {
+        p = go(p, q, &mut t);
+    }
+    check_column(&scene(p, t), p, 0.02);
+    assert_eq!(relocate(p, t), p);
+    let beyond = at(-38., 3.88, -22.);
+    let stop = walk(p, beyond.x - p.x, beyond.z - p.z, t);
+    assert!(h.metric(stop).1 < -26.3 && (stop.y - p.y).abs() < 0.01);
+    assert_eq!(contact(at(-38., 3.88, -25.), t), None);
+    assert_eq!(contact(at(-38., 0., -27.), t), Some(h.c.y));
+    for &q in route.iter().rev().skip(1) {
+        p = go(p, q, &mut t);
+    }
+}
+
+#[test]
+fn garden_belt_from_front_door_to_bed_and_kitchen() {
+    let h = addresses()
+        .find(|h| {
+            h.modern()
+                && h.floors == 1
+                && neighborhood(h.c) == "Garden Belt"
+                && h.purpose(0) == "Farmhouse"
+                && (h.seed >> 7) & 1 == 0
+                && h.w() > 18.
+                && h.d() > 14.
+        })
+        .unwrap();
+    let front = -h.d() / 2. + 3.36;
+    let edge = h.w() / 2. - 0.34;
+    let entry = h.layout().entry;
+    let at = |x, z| h.point(x, h.c.y, front + z);
+    let mut t = 0;
+    let mut p = at(entry, -3.36);
+    let hall = edge - 4.15;
+    let path = [at(entry, 3.18), at(edge - 1.34, 3.18), at(edge - 1.34, 5.6)];
+    for &q in &path {
+        p = go(p, q, &mut t);
+    }
+    assert!(contact(at(hall, 5.6), t).is_none());
+    for &q in path.iter().rev().skip(1) {
+        p = go(p, q, &mut t);
+    }
+    p = go(p, at(entry, h.d() - 5.2), &mut t);
+    go(p, at(entry + 2.45, h.d() - 5.2), &mut t);
+}
+
+#[test]
+fn archive_balustrade_overlooks_the_assembly_room() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Guild))
+        .unwrap();
+    let mut t = 0;
+    let at = |x, z| h.point(x, h.y(1), z);
+    let p = go(at(0., -20.), at(-9., -20.), &mut t);
+    let p = go(p, at(-9., -18.), &mut t);
+    let gap = at(-9., -13.4);
+    assert_eq!(contact(gap, t), None);
+    assert!(h.metric(walk(p, gap.x - p.x, gap.z - p.z, t)).1 < -17.7);
+    let mut blocks = Vec::new();
+    modern::emit(&visitor(p, t), h, p, &mut blocks);
+    check_column(&blocks, p, 0.01);
+    let crosses = |y: f32| {
+        blocks.iter().any(|b| {
+            let (x, z) = h.metric(b.pos);
+            (x + 9.).abs() < b.size.x / 2.
+                && (z + 13.4).abs() < b.size.z / 2.
+                && (b.pos.y - y).abs() < b.size.y / 2.
+        })
+    };
+    assert!(!crosses(h.y(1) - 0.05));
+    assert!(crosses(h.y(2) - 0.05));
+    assert!(crosses(h.y(0) - 0.05));
+}

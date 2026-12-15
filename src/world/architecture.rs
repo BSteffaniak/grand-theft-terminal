@@ -1010,9 +1010,27 @@ impl Shell<'_> {
         }
     }
 
-    fn frontage(&mut self, s: Style, proxy: bool, reserved: bool) {
-        if proxy {
-            self.mass(Shape::Box, [0., 0., -9.06], [3., 2.7, 0.14], STEEL);
+    // Keep the porch in the reverse view through the open door. The shop
+    // displays stay street-side, but the hood shouldn't vanish at the sill.
+    fn porch(&mut self, s: Style, bakery: bool) {
+        if bakery {
+            // Carry the oven return over to the door, not across the
+            // reserved east frontage. Open rafters under a rising lean-to.
+            self.mass(Shape::Box, [-1., 2.78, -10.42], [6.4, 0.14, 2.84], s.trim);
+            self.slope(
+                [-4.2, 3.43 - self.height],
+                [2.2, 2.96 - self.height],
+                -10.42,
+                2.84,
+                0.16,
+                s.wing,
+            );
+            if self.close {
+                for x in [-3.94, -2.88, -1.82, 1.82] {
+                    self.mass(Shape::Box, [x, 2.7, -10.48], [0.15, 0.12, 2.96], BRASS);
+                }
+            }
+            return;
         }
         let (hood, w, depth) = match s.form {
             Workshop => (Shape::Box, 10., 2.2),
@@ -1027,6 +1045,12 @@ impl Shell<'_> {
             [w, 0.55, depth],
             s.trim,
         );
+    }
+
+    fn frontage(&mut self, s: Style, proxy: bool, reserved: bool) {
+        if proxy {
+            self.mass(Shape::Box, [0., 0., -9.06], [3., 2.7, 0.14], STEEL);
+        }
         for k in [-1., 1.] {
             if reserved && k > 0. {
                 continue;
@@ -1513,6 +1537,9 @@ pub(super) fn exterior(
     if !attraction(h) && hero_at(h).is_none() {
         shell.street_order(h, s, eye.1 < -8.);
     }
+    if d <= 95. && (rooms || eye.1 < -8.) {
+        shell.porch(s, hero_at(h).is_some_and(|e| e.id == Design::FirstRise));
+    }
     if eye.1 < -8. && d <= 95. {
         shell.frontage(s, !rooms, attraction(h));
     }
@@ -1605,6 +1632,10 @@ mod tests {
             (_, Some(_)) => (8., 8.),
             _ => (1.5, 3.),
         };
+        let opening_head = h.modern().then(|| match h.layout().family {
+            Family::Home | Family::Flats | Family::Hotel => 2.3,
+            _ => 2.55,
+        });
         for b in &blocks {
             assert!(
                 b.size.x > 0. && b.size.y > 0. && b.size.z > 0.,
@@ -1625,6 +1656,18 @@ mod tests {
                 "out of bounds {h:?} {b:?}: {x}±{rx}, {z}±{rz}"
             );
             let y = b.pos.y - h.y(0);
+            // Sweep the entire approach out to the apron, not just a
+            // shoulder-width sample at the wall. Include angled braces and
+            // check the actual lintel height even on offset hotel doors.
+            if let Some(head) = opening_head {
+                assert!(
+                    y + ry <= 0.03
+                        || y - ry >= head - 0.002
+                        || (x - entry).abs() - rx >= 1.198
+                        || z - rz >= front + 0.25,
+                    "intrusion into open approach {h:?} {b:?}"
+                );
+            }
             // Historic finish floors stand 2 cm above the datum.
             assert!(
                 y + ry <= 0.03
@@ -1636,6 +1679,35 @@ mod tests {
         }
         blocks.drain(..start);
         blocks
+    }
+
+    #[test]
+    fn first_rise_porch_stays_open_in_both_directions() {
+        let h = parcel(HEROES.iter().find(|e| e.id == Design::FirstRise).unwrap());
+        for distance in [1.5, -1.5] {
+            let eye = approach(h, distance);
+            let mut blocks = Vec::new();
+            super::building(&visitor(eye), h, eye, h.c.dist(eye), &mut blocks);
+            let mut covered = false;
+            for b in blocks {
+                let v = corners(h, &b);
+                if v.iter().all(|p| p.z > -8.85)
+                    || v.iter().all(|p| p.x >= 1.49)
+                    || v.iter().all(|p| p.x <= -1.49)
+                {
+                    continue;
+                }
+                let grade = h.y(0) - h.y(h.floors);
+                assert!(
+                    v.iter().all(|p| p.y <= grade + 0.03) || v.iter().all(|p| p.y >= grade + 2.69),
+                    "bakery threshold obstructed: {b:?}"
+                );
+                covered |= v.iter().any(|p| p.z < -11.5 && p.y < grade + 3.)
+                    && v.iter().any(|p| p.x < -1.5)
+                    && v.iter().any(|p| p.x > 1.5);
+            }
+            assert!(covered, "no shelter at {distance} m");
+        }
     }
 
     #[test]

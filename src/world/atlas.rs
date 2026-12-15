@@ -140,6 +140,12 @@ impl AtlasFloor {
             }
         }
         if !self.roof {
+            if let Some(r) = h.overlook(f) {
+                emit(r, Void);
+            }
+            if h.landmark() == Some(Landmark::Works) {
+                emit(dispatch::FLIGHT, Stair);
+            }
             fitout::visit(h, f, |item| {
                 if item.solid && item.base < 1.85 && item.base + item.height > 0.06 {
                     emit(
@@ -434,7 +440,10 @@ mod tests {
                 assert!(plan.same_level(p));
                 let mut features = Vec::new();
                 plan.survey(|_, _, _, _, kind| features.push(kind));
-                assert_eq!(features.contains(&Feature::Stair), l.stair.is_some());
+                assert_eq!(
+                    features.contains(&Feature::Stair),
+                    l.stair.is_some() || (!plan.roof && h.landmark() == Some(Landmark::Works))
+                );
                 assert_eq!(
                     features.contains(&Feature::Lift),
                     l.lift.is_some() && !plan.roof

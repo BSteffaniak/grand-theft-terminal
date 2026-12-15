@@ -4,6 +4,10 @@
 use super::*;
 use crate::model::Shape;
 
+mod rooms;
+#[cfg(test)]
+mod walks;
+
 #[derive(Clone, Copy)]
 pub(super) struct Fixture {
     pub rect: Rect,
@@ -120,9 +124,17 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
             continue;
         }
         match family {
+            Family::Home
+                if h.floors == 1
+                    && d >= 9.2
+                    && (purpose == "Farmhouse" || variant != 0)
+                    && ((sign > 0. && w >= 8.4) || (sign < 0. && w >= 4.65)) =>
+            {
+                wing.garden_house(variant & 1 != 0);
+            }
             Family::Home => wing.house((d * 0.57 + 0.23 * variant as f32).min(d - 4.83)),
             Family::Flats => wing.suites(false),
-            Family::Hotel if f == 0 && sign > 0. => wing.shop(true, false, true),
+            Family::Hotel if f == 0 && sign > 0. => wing.shop(true, false, true, false),
             Family::Hotel => wing.suites(true),
             Family::Hall if matches!(purpose, "Printing museum" | "Alpine museum") => {
                 wing.gallery(false)
@@ -145,10 +157,12 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                 ),
                 purpose == "Bookshop",
                 variant >= 2,
+                variant & 1 != 0 || matches!(purpose, "Bookshop" | "Private dining"),
             ),
             Family::Office => wing.office(
                 sign < 0. && (variant != 0 || purpose == "Private offices"),
                 f == 0,
+                variant >= 2,
             ),
             Family::Campus => wing.school(
                 matches!(
@@ -317,7 +331,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
     }
 
-    fn shop(&mut self, food: bool, books: bool, deep: bool) {
+    fn shop(&mut self, food: bool, books: bool, deep: bool, divided: bool) {
         let (w, d) = (self.w, self.d);
         // Wrap stock or food preparation round one side of the sales floor;
         // leave the other side open to the rear windows.
@@ -325,7 +339,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
         if self.sign > 0. {
             end = d - if deep { 4.85 } else { 3.45 };
             self.counter(1.19, 0.42);
-            self.partition(false, end, (0., w), w - 1.39, 1.8);
+            let door = if divided && end >= 5.8 {
+                self.sales_rooms(food, end);
+                1.47
+            } else {
+                w - 1.39
+            };
+            self.partition(false, end, (0., w), door, 1.8);
             self.wall(Rect(0., (end + d) * 0.5, 0.14, d - end));
             self.wall(Rect(w, (end + d) * 0.5, 0.14, d - end));
             if food {
@@ -339,6 +359,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
                     self.wall(Rect(3.16, end + 1.31, 0.14, 2.62));
                 }
             }
+        }
+        if self.sign < 0. && food && w >= 3.9 && d >= 9. {
+            self.dining_rooms(divided);
         }
         let mut x = if self.sign > 0. { 4.25 } else { 1.24 };
         while x + 0.74 < w {
@@ -444,7 +467,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
     }
 
-    fn office(&mut self, private: bool, reception: bool) {
+    fn office(&mut self, private: bool, reception: bool, paired: bool) {
         let (w, d) = (self.w, self.d);
         let mut start = 0.;
         if reception {
@@ -463,8 +486,19 @@ impl<F: FnMut(Fixture)> Wing<F> {
             self.wall(Rect(w, (d + start) * 0.5, 0.14, d - start));
             for i in 0..n {
                 let z = start + i as f32 * bay;
-                self.partition(true, 0., (z, z + bay), z + 1.3, 1.64);
-                self.wall(Rect(w * 0.5, z + bay, w, 0.14));
+                // Back offices reached only through a client-facing office.
+                // Keep the link on the clear side of the desks and chairs.
+                let suites = paired && w >= 5.9;
+                if suites && i % 2 == 1 {
+                    self.wall(Rect(0., z + bay * 0.5, 0.14, bay));
+                } else {
+                    self.partition(true, 0., (z, z + bay), z + 1.3, 1.64);
+                }
+                if suites && i % 2 == 0 && i + 1 < n {
+                    self.partition(false, z + bay, (0., w), 1.14, 1.64);
+                } else {
+                    self.wall(Rect(w * 0.5, z + bay, w, 0.14));
+                }
                 self.desk(w * 0.52, z + bay - 1.03);
                 if w > 5. {
                     self.shelf(w - 0.49, z + 1.34, true);

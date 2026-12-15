@@ -60,6 +60,9 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64) -> Option<f32> {
     if !plate.encloses(x, z, clearance) {
         return (f == 0 && z < 0. && (x - l.entry).abs() < 1.2 - R).then_some(h.c.y);
     }
+    if !roof && h.overlook(f).is_some_and(|r| r.encloses(x, z, -clearance)) {
+        return None;
+    }
     if let Some(r) = l.court
         && r.encloses(x, z, -clearance)
     {
@@ -102,6 +105,12 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64) -> Option<f32> {
             return None;
         }
         return Some(car);
+    }
+    if h.landmark() == Some(Landmark::Works) {
+        let rise = dispatch::support(x, z, p.y - y)?;
+        if rise > 0. {
+            return Some(y + rise);
+        }
     }
     let mut clear = true;
     fitout::visit(h, f, |part| {

@@ -1,6 +1,7 @@
 //! Shared architectural section. Horizontal dimensions are physical metres;
 //! cores stay vertically aligned even when the occupied plate steps back.
 use super::*;
+pub(super) mod dispatch;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Landmark {
     Crown,
@@ -98,6 +99,11 @@ impl House {
                 _ => Flats,
             },
         }
+    }
+    // Over the west seating bank the archive floor stops short. The court
+    // beyond is open to the sky; this opening is entirely indoors.
+    pub(super) fn overlook(self, f: i32) -> Option<Rect> {
+        (f == 1 && self.landmark() == Some(Landmark::Guild)).then_some(Rect(-9., -13.4, 12., 8.))
     }
     pub(super) fn plate(self, f: i32) -> Rect {
         let (w, d) = match (self.landmark(), f) {
