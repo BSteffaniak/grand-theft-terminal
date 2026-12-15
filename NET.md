@@ -100,6 +100,16 @@ Apple M4, macOS arm64, release headless tests on a shared machine. Cells are **H
 
 Keep the default 16-seat cap unless retested. 32 was the largest passing all four; platform alone passed 100. At 100 dispersed impaired, simulation alone reached 118.99 ms p99 with 998 late completions; do not infer causality from link labels. Even the passing 32 platform impaired run saw a 179.76 ms save. The test prints maximum start lateness, deadline misses, slowest save, simulation p99, minimum observed frames and average encrypted socket bytes per player (up/down). Four impaired platform clients each saw at least 165 frames and averaged 50,084/3,653,302 bytes versus ≥1,797 and 273,486/19,944,804 clean. `/usr/bin/time -l` on the four-seat test binary reported 38,371,328 B peak RSS for host, clients and harness combined. No chunk/path-query or physics substep counters are exposed here; this does not measure rendering, streaming stalls or a WAN.
 
+### Dispersed driving follow-up
+
+The matrix above predates this optimization. In a two-second macOS `sample` of the 100-seat simulation, 1,077 of 1,466 samples hit `world::solid` under the vehicle step, mostly street geometry and road searches. With ≥12 drivers and multiple cores, up to six scoped workers now compute tyre and wall substeps. The authority still resolves service and fleet contacts in order, discarding affected predictions and continuing serially from the impact. Traffic decisions remain serial. Dense collisions can waste work.
+
+```sh
+cargo test --release --locked --offline --no-default-features net::sustained::dispersed_ -- --ignored --nocapture --test-threads=1
+```
+
+On a shared Apple M4, 300 fixed-input ticks with 100 dispersed seats (no sockets or saves) took **5.419 → 1.210 s** summed simulation time, p95 **18.97 → 4.47 ms**, p99 **21.31 → 6.17 ms**, with identical final hash `9c3e3e24cddd8389` (baseline `d5789e6` plus timing harness). One post-change 60-second impaired TLS run at 100 dispersed seats passed: **29.998 Hz**, work p95/p99 **6.42/9.24 ms**, simulation p99 **7.11 ms**, one missed deadline, slowest of 12 saves **15.52 ms**, minimum 150 frames/client. This is not a paired TLS comparison or a rerun of the full matrix; retain the default cap.
+
 ### Measured loopback traffic
 
 One macOS arm64 release run, 100 one-seat TLS clients joining in groups of eight and turning in place. Each client observed 48–50 full-population frames in 5.025 seconds after admission.

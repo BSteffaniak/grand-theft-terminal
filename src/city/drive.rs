@@ -823,7 +823,134 @@ fn substeps(c: &Car) -> usize {
     (c.speed.hypot(c.lateral) * DT / 0.24).ceil().clamp(4., 10.) as usize
 }
 
+#[derive(Clone, Copy)]
+struct RoadStep<'a> {
+    s: Spec,
+    tick: u64,
+    dt: f32,
+    full: bool,
+    stopping: bool,
+    trains: &'a [Pos],
+}
+impl RoadStep<'_> {
+    fn substep(self, car: &mut Car, input: &mut Input) {
+        let Self {
+            s,
+            tick,
+            dt,
+            full,
+            stopping,
+            trains,
+        } = self;
+        let old = car.clone();
+        let sample = |p| patch(p, tick);
+        let w = if full {
+            rolling_supports(car, s, sample, |p| world::drive_height(p.x, p.z, p.y))
+        } else {
+            supports(car, s, sample)
+        };
+        integrate(car, s, *input, w, dt);
+        if stopping && car.speed == 0. {
+            input.forward = 0.;
+            input.handbrake = true;
+        }
+        // Distant traffic skips the expensive perimeter solver. Don't let
+        // its centre cut through a pier or a building on a bend. Slide
+        // along the clear axis, keeping suspension on its prior layer.
+        if !full {
+            let occupied = |p: Pos| world::solid(Pos::new(p.x, p.y + 0.6, p.z));
+            if occupied(car.pos) && !occupied(old.pos) {
+                let along_x = Pos {
+                    x: car.pos.x,
+                    ..old.pos
+                };
+                let along_z = Pos {
+                    z: car.pos.z,
+                    ..old.pos
+                };
+                car.pos = if !occupied(along_x) {
+                    along_x
+                } else if !occupied(along_z) {
+                    along_z
+                } else {
+                    car.speed = 0.;
+                    car.lateral = 0.;
+                    old.pos
+                };
+            }
+        }
+        if full || car.pos.x.abs() > 4956. || car.pos.z.abs() > 3916. {
+            wall(car, &old, s, trains);
+        }
+    }
+}
+
+// Only player controls are independent of earlier fleet updates. Compute their
+// tyre and wall queries concurrently, but consume every intermediate state in
+// fleet order. Any contact invalidates the remaining path of both participants.
+type Path = Vec<(Car, Input)>;
+fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>> {
+    let mut jobs: Vec<_> = g
+        .players
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let id = p.car?;
+            g.cars.get(id)?;
+            Some((id, inputs.get(i).copied().unwrap_or_default(), Vec::new()))
+        })
+        .collect();
+    if jobs.len() < 12 {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6);
+    if workers == 1 {
+        return Vec::new();
+    }
+    let chunk = jobs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for batch in jobs.chunks_mut(chunk) {
+            // Thread pressure is not a simulation error; an unstarted batch
+            // simply takes the ordinary serial path.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for (id, input, path) in batch {
+                    let mut car = g.cars[*id].clone();
+                    car.traffic = false;
+                    let steps = substeps(&car);
+                    let road = RoadStep {
+                        s: spec(*id),
+                        tick: g.tick,
+                        dt: DT / steps as f32,
+                        full: true,
+                        stopping: input.forward * car.speed < 0.,
+                        trains,
+                    };
+                    path.reserve(steps);
+                    for _ in 0..steps {
+                        road.substep(&mut car, input);
+                        path.push((car.clone(), *input));
+                    }
+                }
+            });
+        }
+    });
+    let mut paths = vec![None; g.cars.len()];
+    for (id, _, path) in jobs {
+        if !path.is_empty() {
+            paths[id].get_or_insert(path);
+        }
+    }
+    paths
+}
+
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
+    let paths = driver_paths(g, inputs, trains);
+    resolve(g, inputs, trains, paths);
+}
+
+fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option<Path>>) {
     let service = life::vehicles(g);
     let district = life::curb::dispatch::vehicles(g);
     for id in 0..g.cars.len() {
@@ -859,46 +986,20 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
         if driver.is_some() {
             car.traffic = false;
         }
-        for _ in 0..steps {
-            let old = car.clone();
-            let sample = |p| patch(p, g.tick);
-            let w = if near || parked {
-                rolling_supports(&car, s, sample, |p| world::drive_height(p.x, p.z, p.y))
+        let road = RoadStep {
+            s,
+            tick: g.tick,
+            dt,
+            full: near || parked,
+            stopping,
+            trains,
+        };
+        let mut predicted = paths.get_mut(id).and_then(Option::take);
+        for k in 0..steps {
+            if let Some(path) = predicted.as_ref() {
+                (car, input) = path[k].clone();
             } else {
-                supports(&car, s, sample)
-            };
-            integrate(&mut car, s, input, w, dt);
-            if stopping && car.speed == 0. {
-                input.forward = 0.;
-                input.handbrake = true;
-            }
-            // Distant traffic skips the expensive perimeter solver. Don't let
-            // its centre cut through a pier or a building on a bend. Slide
-            // along the clear axis, keeping suspension on its prior layer.
-            if !near && !parked {
-                let occupied = |p: Pos| world::solid(Pos::new(p.x, p.y + 0.6, p.z));
-                if occupied(car.pos) && !occupied(old.pos) {
-                    let along_x = Pos {
-                        x: car.pos.x,
-                        ..old.pos
-                    };
-                    let along_z = Pos {
-                        z: car.pos.z,
-                        ..old.pos
-                    };
-                    car.pos = if !occupied(along_x) {
-                        along_x
-                    } else if !occupied(along_z) {
-                        along_z
-                    } else {
-                        car.speed = 0.;
-                        car.lateral = 0.;
-                        old.pos
-                    };
-                }
-            }
-            if near || parked || car.pos.x.abs() > 4956. || car.pos.z.abs() > 3916. {
-                wall(&mut car, &old, s, trains);
+                road.substep(&mut car, &mut input);
             }
             // Guided services hold their reservation. Resolve wheel traffic
             // against their actual oriented bodies, including across a reload.
@@ -910,6 +1011,7 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
             {
                 for (body, class) in service.iter().chain(&district).flatten() {
                     if let Some(h) = contact(&car, s, body, spec(*class)) {
+                        predicted = None;
                         let closing = velocity(&car, h, 0.);
                         if closing < -7. {
                             life::incident(&mut g.changes, g.tick, car.pos);
@@ -929,6 +1031,10 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
                 if let Some(h) = contact(&car, s, b, spec(j)) {
                     if velocity(&car, h, 0.) - velocity(b, h, 0.) < -7. {
                         life::incident(&mut g.changes, g.tick, car.pos);
+                    }
+                    predicted = None;
+                    if let Some(path) = paths.get_mut(j) {
+                        *path = None;
                     }
                     collide(&mut car, s, b, spec(j), h);
                 }

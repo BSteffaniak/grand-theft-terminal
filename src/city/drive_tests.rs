@@ -810,3 +810,24 @@ fn commuter_uses_shared_character_at_carriage_feet() {
         );
     }
 }
+
+#[test]
+fn driver_paths_preserve_ordered_impacts() {
+    let mut game = crate::fresh(16);
+    for (i, p) in game.players.iter_mut().enumerate() {
+        p.car = Some(i);
+        p.pos = game.cars[i].pos;
+    }
+    // Force an early substep contact between two predicted cars, changing
+    // both the current trajectory and a later driver's initial conditions.
+    game.cars[1] = game.cars[0].clone();
+    game.cars[1].pos.x += 1.;
+    game.cars[0].speed = 22.;
+    let mut serial = game.clone();
+    let inputs = vec![gas(-1.); 16];
+    for _ in 0..5 {
+        resolve(&mut serial, &inputs, &[], vec![]);
+        step(&mut game, &inputs, &[]);
+        assert_eq!(crate::hash(&game), crate::hash(&serial));
+    }
+}

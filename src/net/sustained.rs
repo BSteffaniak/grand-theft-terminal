@@ -143,3 +143,37 @@ fn sustained_tls() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "release simulation timing, no sockets or checkpoints"]
+fn dispersed_simulation() {
+    let mut game = population::population(100, true);
+    let mut inputs = vec![
+        Input {
+            turn: 0.5,
+            ..Default::default()
+        };
+        100
+    ];
+    inputs[1].forward = 1.;
+    let mut samples = Vec::new();
+    for _ in 0..300 {
+        let start = Instant::now();
+        crate::advance(&mut game, &inputs);
+        samples.push(start.elapsed());
+    }
+    eprintln!(
+        "100 dispersed: total {:?}, p95 {:?}, p99 {:?}, hash {:016x}",
+        samples.iter().sum::<Duration>(),
+        percentile(samples.clone(), 95),
+        percentile(samples, 99),
+        crate::hash(&game)
+    );
+}
+
+#[test]
+#[ignore = "one minute dispersed capacity gate with 100 impaired TLS clients"]
+fn dispersed_tls_100() -> io::Result<()> {
+    assert!(measure(100, true, true, 60)?);
+    Ok(())
+}
