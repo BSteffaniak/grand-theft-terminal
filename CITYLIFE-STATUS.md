@@ -1,3 +1,13 @@
+# Citylife regional routing — `5d07e55a6b1b617294b8202bb40aa3fb1d22c9d8`
+
+**Release open.** Default locked offline release, local logs under `target/`. No reviewer verdict.
+
+- B08: 273 surveyed footways, with actual paving, culverts and marked crossings. All 1,601 entrances selectable. 1,601/1,601 distinct doors with a second reachable door (335 previously unresolved); 996 pairs, 118,282.8 m one way, 520 m exit search radius, both directions replayed. Not all-pairs connectivity. `basalt2.log` after moving a crossing off the rural control; final census passed again in `routes-final.log`.
+- K02: 21 station feeders. 56/72 alighting sides joined a public verge and continued 3 m, 828.0 m one way, 1.8 m tested width, 2.894% max accepted grade, 464 wheel turns. 16 unresolved (10 Ridge, four North and two Coast); fixed straight probes separately 5/144. Static tick 0, not a traffic guarantee. `finalchecks.log` lists misses.
+- Through replay: First Rise → bakery shift → Ridge train → Boxcar Row delivery, reload and no second payment → return train → home. `through.log` initial replay 26,316 inputs, tick 73,116, hash `be7525ce843b30f4`; final deterministic test passed. Not a census of outer errands.
+- K06: split views share identical ground tiles; cold reuse regression passed. Contended 120×40 PTY with service-day replay active (`routes-tty.tsv`): solid single/split draw p95 84.85/92.56 ms, p99 167.97/153.89 ms. Hitches remain; no speedup or physical presentation claim.
+- `routes-final.log`: 531 passed including ignored except `actual_service_day`, still running in the earlier full invocation at audit time (`routes-full.log`, before Basalt fix and station integration). Strict all-target Clippy default, no-default and all features, rustfmt, whitespace and release `verify-world` passed. Not a complete same-revision matrix.
+
 # Citylife gameplay integration — `51139c42dce5efc51e11a1880528c65bff68cd1a`
 
 **Release open.** Focused locked offline release evidence, fresh fixtures unless noted. This supersedes only the corresponding measurements below. No reviewer TSV or human verdict.
