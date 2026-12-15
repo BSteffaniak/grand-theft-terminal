@@ -41,7 +41,15 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     let dir = root.clone();
     let host = thread::spawn(move || {
         let mut log = Vec::new();
-        host_loop(listener, &dir, game, "test".into(), n, Some(&mut log))?;
+        host_loop(
+            listener,
+            &dir,
+            game,
+            "test".into(),
+            n,
+            false,
+            Some(&mut log),
+        )?;
         Ok::<_, io::Error>(log)
     });
     let result = std::panic::catch_unwind(|| -> io::Result<_> {

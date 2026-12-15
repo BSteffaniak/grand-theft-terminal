@@ -385,7 +385,12 @@ fn main() -> io::Result<()> {
         "server" | "host" => {
             let mut game = store::load(&dir)?.unwrap_or_else(|| fresh(0));
             game.pvp = args.iter().any(|a| a == "--pvp");
-            net::serve(arg(1).unwrap_or("127.0.0.1:4410"), &dir, game)
+            net::serve(
+                arg(1).unwrap_or("127.0.0.1:4410"),
+                &dir,
+                game,
+                args.iter().any(|a| a == "--pause-when-empty"),
+            )
         }
         "verify-world" => {
             world::validate().map_err(io::Error::other)?;
@@ -416,7 +421,7 @@ fn main() -> io::Result<()> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server [HOST:PORT] [--world DIR] [--pvp]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server|host [HOST:PORT] [--world DIR] [--pvp] [--pause-when-empty]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
             );
             Ok(())
         }

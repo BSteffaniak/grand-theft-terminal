@@ -39,7 +39,9 @@ touch .gtt/server/STOP
 
 The host checks between ticks, closes admission and sockets, joins workers, checkpoints the last completed tick, then removes the request. Wait for successful process exit before backup or restart. A stale request also stops the next launch. Check errors before removing a leftover request; failed final saves leave it in place. In-flight commands need not have been applied. Killing the process or sending Ctrl-C bypasses this path.
 
-The simulation targets 30 Hz even when empty. New seats and any tick that changes a cash balance require a successful checkpoint **before** publishing that tick; a save error stops hosting. Otherwise the host saves about every five seconds. An abrupt stop can roll back intervening non-cash changes. Synchronous saves and encoding can stall simulation.
+By default the host targets 30 Hz even when empty. Add `--pause-when-empty` to `server` or `host` on each launch to freeze simulation whenever no admitted connection remains, including before the first join. Saved seats and pending handshakes do not count. A silent connection can still count until its worker detects the disconnect or times out. The host checkpoints once on becoming empty, keeps checking admission and `STOP`, and resumes on the next tick without catching up idle time. `net::recovery::empty_host_live_reconnect` checks both policies over pinned TLS with a returning owner at full capacity.
+
+New seats and any tick that changes a cash balance require a successful checkpoint **before** publishing that tick; a save error stops hosting. Otherwise the running host saves about every five seconds. An abrupt stop can roll back intervening non-cash changes. Synchronous saves and encoding can stall simulation.
 
 ## Upgrading a world to checkpoint v6
 

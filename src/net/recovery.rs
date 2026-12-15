@@ -166,3 +166,72 @@ fn impaired_ridge_late_join_reconnect_and_restart() -> io::Result<()> {
     }
     fs::remove_dir_all(root)
 }
+
+#[test]
+fn empty_host_live_reconnect() -> io::Result<()> {
+    for pause in [true, false] {
+        let root = env::temp_dir().join(format!("gtt-empty-{}-{pause}", std::process::id()));
+        fs::create_dir(&root)?;
+        server_config(&root)?;
+        let cert = fs::read(root.join("server.der"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let dir = root.clone();
+        let game = crate::fresh(0);
+        let host =
+            thread::spawn(move || host_loop(listener, &dir, game, "test".into(), 1, pause, None));
+        let result = std::panic::catch_unwind(|| -> io::Result<()> {
+            let join = || client::Remote::join(&addr, 1, "test".into(), cert.clone(), [42; 32]);
+            thread::sleep(TICK * 6);
+            let (mut remote, first, seats) = join()?;
+            assert_eq!(seats, [0]);
+            if pause {
+                assert_eq!(first.tick, 1);
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            let last = loop {
+                if let Some(view) = remote.step(vec![Input::default()])?
+                    && view.tick > first.tick
+                {
+                    break view.tick;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(TICK);
+            };
+            drop(remote);
+            // Admission saved the first tick. Wait for the distinct checkpoint
+            // taken after the worker has actually observed the disconnect.
+            let mut frozen = last;
+            if pause {
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    frozen = crate::store::load(&root)?.unwrap().tick;
+                    if frozen >= last {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(TICK);
+                }
+            }
+            thread::sleep(TICK * 12);
+            let (again, resumed, mapping) = join()?;
+            assert_eq!(mapping, seats);
+            assert_eq!(resumed.players[0].cash, first.players[0].cash);
+            if pause {
+                assert_eq!(resumed.tick, frozen + 1);
+            } else {
+                assert!(resumed.tick > last + 1);
+            }
+            drop(again);
+            thread::sleep(TICK * 4);
+            Ok(())
+        });
+        fs::write(root.join("STOP"), [])?;
+        host.join().unwrap()?;
+        assert!(!root.join("STOP").exists());
+        assert_eq!(crate::store::load(&root)?.unwrap().players.len(), 1);
+        fs::remove_dir_all(root)?;
+        result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    }
+    Ok(())
+}

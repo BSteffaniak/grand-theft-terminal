@@ -408,12 +408,21 @@ fn encode(view: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
     Ok(frame.0)
 }
 
-pub fn serve(addr: &str, dir: &Path, game: Game) -> io::Result<()> {
+pub fn serve(addr: &str, dir: &Path, game: Game, pause_when_empty: bool) -> io::Result<()> {
     let password = token()?;
     let listener = TcpListener::bind(addr)?;
     let setting = env::var_os("GTT_MAX_PLAYERS");
     let cap = player_cap(setting.as_ref().map(|s| s.to_str().unwrap_or("")))?;
-    run(listener, dir, game, password, cap)
+    host_loop(
+        listener,
+        dir,
+        game,
+        password,
+        cap,
+        pause_when_empty,
+        #[cfg(test)]
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -423,6 +432,7 @@ mod recovery;
 #[cfg(test)]
 mod sustained;
 
+#[cfg(test)]
 fn run(
     listener: TcpListener,
     dir: &Path,
@@ -430,15 +440,7 @@ fn run(
     password: String,
     cap: usize,
 ) -> io::Result<()> {
-    host_loop(
-        listener,
-        dir,
-        game,
-        password,
-        cap,
-        #[cfg(test)]
-        None,
-    )
+    host_loop(listener, dir, game, password, cap, false, None)
 }
 
 fn host_loop(
@@ -447,6 +449,7 @@ fn host_loop(
     mut game: Game,
     password: String,
     cap: usize,
+    pause_when_empty: bool,
     #[cfg(test)] mut samples: Option<&mut Vec<sustained::Sample>>,
 ) -> io::Result<()> {
     if game.players.len() > cap {
@@ -488,6 +491,7 @@ fn host_loop(
             })?;
             workers.push((control, handle));
         }
+        let was_occupied = !peers.is_empty();
         let mut dirty = false;
         for mut peer in incoming.try_iter().take(cap) {
             let before = game.players.len();
@@ -502,6 +506,18 @@ fn host_loop(
         }
         let mut inputs = vec![Input::default(); game.players.len()];
         peers.retain_mut(|peer| peer.sample(&mut inputs));
+        if pause_when_empty && peers.is_empty() {
+            // Checkpoint the last live tick once, including any seat assigned
+            // to a worker that disconnected before its first sample.
+            if was_occupied || dirty {
+                crate::save(dir, &game)?;
+                saved = Instant::now();
+            }
+            // Keep polling admission and STOP without accumulating tick debt.
+            thread::sleep(TICK);
+            next = Instant::now();
+            continue;
+        }
         let balances: Vec<_> = game.players.iter().map(|p| p.cash).collect();
         #[cfg(test)]
         let sim = Instant::now();
