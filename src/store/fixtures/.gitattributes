@@ -1,0 +1,2 @@
+# Checkpoint checksums cover exact bytes, including line endings.
+*.gtt binary
