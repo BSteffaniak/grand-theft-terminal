@@ -1,4 +1,5 @@
 use super::*;
+mod procession;
 
 const MINUTE: u64 = 450;
 const COMMUTE: u32 = 1808; // 90.4 m at 20 ticks/metre
@@ -6,7 +7,7 @@ const LUNCH: u32 = 184; // 9.2 m from vestibule to kiosk
 pub(super) const REPAIRER: u32 = 315_001;
 const PROJECT: &str = "service/district/workshop";
 const COLLECTION: &str = "service/district/collection";
-const DELIVERY: &str = "service/district/tea";
+pub(super) const DELIVERY: &str = "service/district/tea";
 use crate::places::{self, STOCK};
 #[derive(Clone, Copy)]
 pub(super) struct Calendar {
@@ -68,14 +69,15 @@ pub(super) fn dispatch(g: &mut Game) {
     // crew retries for ten city minutes; an upstairs car cannot block it.
     let kind = if key == DELIVERY { Lantern } else { Guild };
     let site = SITES.iter().find(|s| s.kind == kind).unwrap();
+    if bay_clear(g, *site) {
+        g.changes.insert(key.into(), c.day + 1);
+    }
+}
+pub(super) fn bay_clear(g: &Game, site: Site) -> bool {
     let bay = site.point(8.35, 4.);
-    if g.cars
+    !g.cars
         .iter()
         .any(|car| car.pos.dist(bay) < 3. && (car.pos.y - bay.y).abs() < 2.)
-    {
-        return;
-    }
-    g.changes.insert(key.into(), c.day + 1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,7 @@ pub(super) enum Activity {
     Clean,
     Build,
     Train,
+    Practice, // append to preserve errand receipt keys
 }
 use Activity::*;
 #[derive(Clone, Copy)]
@@ -133,6 +136,7 @@ fn schedule(kind: Kind, c: Calendar, stage: i32, stock: i32) -> Window {
         (Exchange, 1020..=1039) if weekday => (Shift, 1020, 1040, 10),
         (Exchange, 1220..=1239) if weekday => (Clean, 1220, 1240, 2),
         (Campus, 480..=1019) if weekday && m % 60 < 8 => (Class, hour, hour + 8, 9),
+        (Campus, 1128..=1139) if weekday => (Practice, 1128, 1140, 3),
         (Campus, 1140..=1289) => (Study, 1140, 1290, 3),
         (Works, 350..=369 | 830..=849 | 1310..=1329) => {
             (Shift, m / 480 * 480 + 350, m / 480 * 480 + 370, 8)
@@ -262,6 +266,7 @@ impl Program {
             (Workshop, _) => ["fenced plot", "scaffold", "fit-out"][self.stage as usize],
             (Italy, Dinner) => "family bakery · courtyard supper",
             (Marble, Lunch) => "shaded terrace · cafe lunch",
+            (Campus, Practice) => "team practice · library opens 19:00",
             (Campus, Study) => "library · reading room open",
             (Divide, Load) => "mountain lodge · luggage drop",
             (Garden, Load) => "garden market · produce delivery",
@@ -293,9 +298,19 @@ impl Program {
         let (start, end) = self.batch();
         let elapsed = self.time.now - start;
         let enter = (elapsed / 22 + 1).min(self.window.capacity);
+        let left = (self.time.now + self.window.capacity * 22).saturating_sub(end) / 22;
+        if self.exodus() {
+            // First through the lobby is first out at the side bay.
+            return left..enter;
+        }
+        if self.activity() == Practice {
+            return 0..enter;
+        }
+        if self.first_readers(start) {
+            return 0..self.window.capacity.min((end - self.time.now).div_ceil(22));
+        }
         // Spacing is reserved both ways: early arrivals take the far seats,
         // and the closest seats yield the centre aisle first on departure.
-        let left = (self.time.now + self.window.capacity * 22).saturating_sub(end) / 22;
         0..enter.min(self.window.capacity.saturating_sub(left))
     }
     pub fn count(&self) -> usize {
@@ -315,7 +330,7 @@ impl Program {
     fn guest(&self, slot: u32) -> Visit {
         let a = self.activity();
         let (start, end) = self.batch();
-        let elapsed = self.time.now - start - slot * 22;
+        let elapsed = (self.time.now - start).saturating_sub(slot * 22);
         let remaining = end.saturating_sub(self.time.now + slot * 22);
         let i = slot as f32;
         let side = if slot.is_multiple_of(2) { 1. } else { -1. };
@@ -336,6 +351,15 @@ impl Program {
         let edge = self.tick / 90 * 90;
         let old = rain(edge.saturating_sub(90));
         let wet = old + (rain(edge) - old) * (self.tick % 90) as f32 / 90.;
+        let cohort = if a == Practice || self.first_readers(start) {
+            960
+        } else {
+            start / 450
+        };
+        let id = 400_000 + self.site.kind as u32 * 15_000 + cohort * 10 + slot;
+        if let Some(v) = self.procession(slot, id, elapsed, remaining, wet) {
+            return v;
+        }
         let busker = a == Fair && slot == 1;
         // The same reserved lane serves a quick browse before a purchase,
         // the cleaners' repeated passes and a longer study/meal stop. Keep
@@ -398,12 +422,12 @@ impl Program {
             if busker {
                 yaw = self.site.yaw + FRAC_PI_2;
             }
-            if matches!(a, Bell | Shift | Class | Pickup) {
+            if matches!(a, Shift | Class | Pickup) {
                 // Outbound and inbound lines trade sides on separate paths.
                 // Meet back at the reserved spot before filing through the door.
-                let period = if a == Bell { 420 } else { 600 };
+                let period = 600;
                 let t = (dwell % period) as f32 * TAU / period as f32;
-                let reach = if a == Bell { 7. } else { 3.5 };
+                let reach = 3.5;
                 let dx = -side * reach * (1. - t.cos()) * 0.5;
                 let lane = side * 0.72 * t.sin();
                 let dry = 1. - wet;
@@ -424,9 +448,6 @@ impl Program {
             }
         }
         moving |= a != Study && wet > 0. && wet < 1.;
-        // A batch has a distinct address within the day; do not alias the
-        // next hour's visitors to the same seat IDs. Stay below avatar IDs.
-        let id = 400_000 + self.site.kind as u32 * 15_000 + (start / 450) * 10 + slot;
         Visit {
             id,
             p: pos,
@@ -548,6 +569,9 @@ fn path(points: &[(f32, f32)], mut meters: f32, back: bool) -> (f32, f32, f32, b
     let &(x, d) = points.last().unwrap();
     (x, d, 0., false)
 }
+
+#[cfg(test)]
+mod transitions;
 
 #[cfg(test)]
 mod resident_ledger {

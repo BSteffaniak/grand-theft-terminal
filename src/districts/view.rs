@@ -3,6 +3,10 @@
 use super::*;
 use life::Activity::*;
 
+#[cfg(test)]
+mod contrast;
+mod frontage;
+
 pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>) {
     let r = eye.dist(v.p);
     if r > 62. || (eye.y - v.p.y).abs() > 40. {
@@ -114,6 +118,25 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
             0.,
         ));
     }
+    if r < 32. && matches!(program.activity(), Class | Pickup) {
+        // The bags leave with their owners, including during a rain diversion.
+        out.push(
+            Block::part(
+                v.p,
+                Pos::new(0., 1.12, -0.24),
+                Pos::new(0.39, 0.49, 0.23),
+                if v.id.is_multiple_of(2) {
+                    BRASS
+                } else {
+                    program.site.paint
+                },
+                v.yaw,
+                0.,
+                0.,
+            )
+            .shaped(Shape::Satchel),
+        );
+    }
     if r < 32. && program.activity() == Shift {
         let dock = program.site.kind == Works;
         out.push(Block::part(
@@ -207,6 +230,10 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
     if close {
         approaches::apron(site, out);
     }
+    frontage::draw(p, lamp, close, out);
+    if !close {
+        return;
+    }
     let mut put = |x, y, d, w, h, b, color| {
         out.push(Block::part(
             site.point(x, d),
@@ -220,138 +247,6 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
     };
     for side in [-1., 1.] {
         let x = 4.85 * side;
-        let hood = match site.kind {
-            Exchange => 0x80b2bd,
-            Guild => 0x846053,
-            Works | Workshop => DARK,
-            _ => paint,
-        };
-        // The canopy is visible before the tables or the crowd. Span only
-        // above head height; even the covered lane has a clear central exit.
-        match site.kind {
-            Lantern => {
-                put(side * 3.85, 3.17, 1.65, 7.7, 0.21, 3.15, 0x383d42);
-                for j in 0..4 {
-                    put(
-                        side * (0.95 + j as f32 * 1.9),
-                        3.,
-                        1.65,
-                        0.13,
-                        0.25,
-                        3.23,
-                        paint,
-                    );
-                }
-                put(side * 3.85, 2.92, 3.17, 7.7, 0.14, 0.1, WOOD);
-            }
-            Guild => {
-                // Stepped stone voussoirs, pale repairs on the east bay.
-                let stone = if side < 0. { 0x846053 } else { 0xbaa58b };
-                put(x, 3.36, 1.36, 5.65, 0.24, 2.45, stone);
-                for j in -3_i32..=3 {
-                    let h = 0.17 + 0.075 * (j * j) as f32;
-                    put(
-                        x + j as f32 * 0.79,
-                        3.24 - h * 0.5,
-                        2.47,
-                        0.78,
-                        h,
-                        0.34,
-                        stone,
-                    );
-                }
-            }
-            Marble => {
-                put(x, 3.04, 2.96, 5.91, 0.19, 5.8, LINEN);
-                for j in 0..5 {
-                    put(x - 2.4 + j as f32 * 1.2, 2.88, 2.96, 0.13, 0.14, 5.8, paint);
-                }
-            }
-            Italy => {
-                for j in 0..7 {
-                    let u = x - 2.4 + j as f32 * 0.8;
-                    let stripe = if j % 2 == 0 { paint } else { LINEN };
-                    put(u, 2.96, 1.43, 0.8, 0.11, 2.5, stripe);
-                    put(u, 2.74, 2.63, 0.79, 0.4, 0.11, stripe);
-                }
-            }
-            Exchange => {
-                put(side * 3.85, 3.3, 1.89, 7.7, 0.08, 3.58, hood);
-                for j in 0..4 {
-                    put(
-                        side * (0.98 + j as f32 * 1.9),
-                        3.17,
-                        1.89,
-                        0.07,
-                        0.18,
-                        3.65,
-                        DARK,
-                    );
-                }
-                if a == Clean {
-                    let bay = (p.tick / 450) % 4;
-                    put(x, 4.7 + bay as f32 * 3.6, 0.09, 4.8, 1.61, 0.08, 0xffe2a6);
-                }
-            }
-            Works => {
-                put(x, 3.12, 1.58, 5.65, 0.33, 2.9, DARK);
-                for j in 0..9 {
-                    put(
-                        x - 2.5 + j as f32 * 0.625,
-                        2.91,
-                        2.99,
-                        0.62,
-                        0.33,
-                        0.11,
-                        if j % 2 == 0 { paint } else { DARK },
-                    );
-                }
-            }
-            Campus | Garden => {
-                for j in 0..6 {
-                    put(
-                        x,
-                        2.96,
-                        0.38 + j as f32 * 0.44,
-                        5.65,
-                        0.16,
-                        0.37,
-                        if j % 2 == 0 { WOOD } else { LEAF },
-                    );
-                }
-            }
-            Divide => {
-                for j in 0..4 {
-                    put(
-                        x,
-                        3.33 - j as f32 * 0.14,
-                        0.47 + j as f32 * 0.68,
-                        5.85,
-                        0.18,
-                        0.73,
-                        WOOD,
-                    );
-                }
-            }
-            _ => {
-                put(x, 2.94, 1.45, 5.65, 0.14, 2.44, hood);
-                put(x, 2.8, 2.61, 5.65, 0.2, 0.12, LINEN);
-            }
-        }
-        let roof = match site.kind {
-            Guild | Exchange => 3.26,
-            Divide => 3.25,
-            Lantern => 3.08,
-            Works | Marble => 2.95,
-            _ => 2.9,
-        };
-        for post in [2.18, 7.5] {
-            put(post * side, roof / 2., 0.48, 0.13, roof, 0.14, hood);
-        }
-        put(x, roof - 0.11, 1.86, 1.1, 0.22, 0.29, lamp);
-        if !close {
-            continue;
-        }
         match site.kind {
             Rise if side < 0. => {
                 // Newsprint racks facing the plaza, off the bakery queue.
@@ -370,7 +265,7 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
             }
             Rise | Lantern | Arcade => {
                 put(x, 0.49, 0.82, 4.2, 0.98, 0.94, WOOD);
-                if a == Closed || a == Sweep {
+                if matches!(a, Closed | Sweep | Train) {
                     put(x, 1.82, 1.22, 4.25, 1.67, 0.08, TILE);
                 } else {
                     for i in 0..p.stock.min(12) {
@@ -411,43 +306,14 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                             );
                         }
                     }
-                    for j in 0..4 {
-                        let u = x - 1.8 + j as f32 * 1.2;
-                        put(u, 2.76, 2.55, 0.04, 0.28, 0.04, DARK);
-                        put(
-                            x - 1.8 + j as f32 * 1.2,
-                            2.38,
-                            2.55,
-                            0.37,
-                            0.56,
-                            0.37,
-                            if a == Dinner { GLOW } else { paint },
-                        );
-                    }
-                    for j in 0..3 {
-                        put(
-                            side * 7.4,
-                            3.22 + j as f32 * 0.69,
-                            1.,
-                            0.68,
-                            0.6,
-                            0.36,
-                            if j == 1 { BRASS } else { paint },
-                        );
-                    }
                 }
             }
             Guild => {
-                put(x, 3.67, 0.95, 0.29, 1.43, 0.29, DARK);
-                put(x, 4.31, 1., 1.92, 0.25, 0.44, WOOD);
-                let arc = if a == Bell {
-                    ((p.tick % 60) as f32 * TAU / 60.).sin() * 0.31
-                } else {
-                    0.
-                };
-                put(x + arc, 3.73, 1.44, 0.74, 0.76, 0.71, BRASS);
                 if matches!(a, Fair | Load | Sweep) {
                     put(x, 0.84, 0.89, 3.43, 0.14, 0.82, WOOD);
+                    for dx in [-1.4, 1.4] {
+                        put(x + dx, 0.39, 0.89, 0.12, 0.78, 0.7, WOOD);
+                    }
                     for j in 0..3 {
                         put(
                             side * (7.9 + j as f32 * 0.45),
@@ -495,8 +361,9 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                         put(u, 0.36, 5.38, 0.2, 0.72, 0.3, WOOD);
                     }
                 } else {
+                    // Folded seats stacked on the ground, not loose slats in midair.
                     for j in 0..5 {
-                        put(x, 0.46 + 0.19 * j as f32, 1., 0.6, 0.1, 0.65, WOOD);
+                        put(x, 0.095 + 0.19 * j as f32, 1., 0.6, 0.19, 0.65, WOOD);
                     }
                 }
                 if italy {
@@ -558,7 +425,7 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                         put(x + u, 1.29, 0.91, 0.51, 0.1, 0.47, GLOW);
                         put(x + u, 0.83, 1.04, 0.49, 0.06, 0.29, LINEN);
                     }
-                } else if a == Games {
+                } else if matches!(a, Games | Practice) {
                     for u in [-0.95, 0.95] {
                         put(side * 8., 0.81, 4.53 + u, 0.12, 1.62, 0.12, LINEN);
                     }
@@ -566,7 +433,7 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                     if side > 0. && !p.raining() {
                         put(11. * lift - 5.5, 0.2, 5.48, 0.33, 0.33, 0.33, BRASS);
                     }
-                } else {
+                } else if site.kind != Campus {
                     for j in 0..5 {
                         put(
                             x - 1.75 + j as f32 * 0.85,
@@ -639,20 +506,6 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                 for u in [-1.39, 1.39] {
                     put(mast + u, 0.52, 4., 0.19, 1.04, 0.21, DARK);
                 }
-                put(mast, 5.65, 2., 0.65, 11.3, 0.74, paint);
-                put(mast + side * 2.3, 11., 2., 7.73, 0.55, 0.61, paint);
-                put(mast, 9., 2.5, 1.36, 0.58, 0.4, lamp);
-                let hook = 2.1 + 6. * lift;
-                put(
-                    mast + side * 4.,
-                    (hook + 11.) / 2.,
-                    2.,
-                    0.09,
-                    11. - hook,
-                    0.1,
-                    DARK,
-                );
-                put(mast + side * 4., hook, 2., 2.2, 1.3, 1.4, 0xa94d35);
                 put(mast, 1., 4., 3., 0.18, 0.23, BRASS);
             }
             Workshop => {
@@ -671,13 +524,26 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                 }
             }
             Divide => {
-                for j in 0..if a == Load {
-                    3
-                } else if a == Trade {
-                    1
-                } else {
-                    0
-                } {
+                // Afternoon stone sorting replaces the morning luggage stack.
+                if a == Trade {
+                    put(x, 0.26, 0.8, 2.23, 0.52, 0.79, WOOD);
+                    for j in -2..=2 {
+                        let h = 0.19 + 0.07 * (j + 2) as f32;
+                        put(
+                            x + j as f32 * 0.41,
+                            0.52 + h * 0.5,
+                            0.8,
+                            0.31,
+                            h,
+                            0.53,
+                            if j % 2 == 0 { TILE } else { DARK },
+                        );
+                    }
+                }
+                if a != Load {
+                    continue;
+                }
+                for j in 0..3 {
                     put(
                         x,
                         0.26 + j as f32 * 0.52,
@@ -691,9 +557,7 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
             }
         }
     }
-    if close {
-        drains(p, out);
-    }
+    drains(p, out);
 }
 
 fn drains(p: &Program, out: &mut Vec<Block>) {
