@@ -192,11 +192,32 @@ struct Peer {
     id: String,
     count: usize,
     seats: Vec<usize>,
-    commands: Receiver<Vec<Input>>,
+    commands: Receiver<(Instant, Vec<Input>)>,
     replies: SyncSender<Observation>,
     held: Vec<Input>,
     last: Instant,
     waiting: bool,
+}
+
+impl Peer {
+    fn sample(&mut self, inputs: &mut [Input]) -> bool {
+        match self.commands.try_recv() {
+            Ok((received, cmd)) => {
+                // A slow host tick must not renew controls queued before the stall.
+                self.last = received;
+                self.held = cmd;
+                self.waiting = true;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => (),
+        }
+        if self.last.elapsed() < STALE {
+            for (&seat, cmd) in self.seats.iter().zip(&mut self.held) {
+                inputs[seat] = sample_held(cmd);
+            }
+        }
+        true
+    }
 }
 
 fn worker(
@@ -235,7 +256,7 @@ fn worker(
         send(&mut tls, &frame.private, SNAPSHOT - frame.public.len())?;
         let input: Vec<Input> = receive(&mut tls, COMMAND)?;
         validate(&input, count)?;
-        tx.try_send(input).map_err(|_| closed())?;
+        tx.try_send((Instant::now(), input)).map_err(|_| closed())?;
     }
 }
 
@@ -452,23 +473,7 @@ fn run(
             peers.push(peer);
         }
         let mut inputs = vec![Input::default(); game.players.len()];
-        peers.retain_mut(|peer| {
-            match peer.commands.try_recv() {
-                Ok(cmd) => {
-                    peer.last = Instant::now();
-                    peer.held = cmd;
-                    peer.waiting = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return false,
-                Err(mpsc::TryRecvError::Empty) => (),
-            }
-            if peer.last.elapsed() < STALE {
-                for (&seat, cmd) in peer.seats.iter().zip(&mut peer.held) {
-                    inputs[seat] = sample_held(cmd);
-                }
-            }
-            true
-        });
+        peers.retain_mut(|peer| peer.sample(&mut inputs));
         let balances: Vec<_> = game.players.iter().map(|p| p.cash).collect();
         crate::advance(&mut game, &inputs);
         dirty |= game.players.iter().map(|p| p.cash).ne(balances);
@@ -1029,6 +1034,34 @@ mod tests {
     }
 
     #[test]
+    fn queued_controls_expire_before_host_sampling() {
+        let (tx, commands) = mpsc::sync_channel(1);
+        let (replies, _rx) = mpsc::sync_channel(1);
+        let mut peer = Peer {
+            id: "split".into(),
+            count: 2,
+            seats: vec![0, 1],
+            commands,
+            replies,
+            held: vec![Input::default(); 2],
+            last: Instant::now(),
+            waiting: false,
+        };
+        let cmd = Input {
+            forward: 1.,
+            action: 'f',
+            ..Default::default()
+        };
+        tx.send((Instant::now() - STALE, vec![cmd; 2])).unwrap();
+        let mut inputs = [Input::default(); 2];
+        assert!(peer.sample(&mut inputs));
+        assert!(peer.waiting, "expired commands still need a reply");
+        for input in inputs {
+            assert_eq!((input.forward, input.action), (0., '\0'));
+        }
+    }
+
+    #[test]
     fn protocol_bounds_and_seat_ownership() -> io::Result<()> {
         let mut hello = Hello {
             version: VERSION - 1,
@@ -1094,6 +1127,7 @@ mod tests {
             assert_eq!(assign(&mut game, &i.to_string(), 1, MAX_CAP), Some(vec![i]));
         }
         assert!(assign(&mut game, "full", 1, MAX_CAP).is_none());
+        assert!(assign(&mut game, "0", 2, MAX_CAP).is_none());
         assert_eq!(assign(&mut game, "0", 1, MAX_CAP), Some(vec![0]));
         game.players[0].msg = "x".repeat(SNAPSHOT);
         assert!(observation(&game, &[0], public_frame(&game)?).is_err());
@@ -1495,6 +1529,7 @@ mod tests {
         let result = (|| -> io::Result<_> {
             let join = |id| Remote::join(&addr, 2, "test".into(), cert.clone(), id);
             let mut crowd = Vec::new();
+            let mut occupied = vec![false; extra];
             // Bound each join wave so loading the crowd does not consume
             // the entire stop window or trigger the unrelated roof shift.
             for first in (0..extra).step_by(8) {
@@ -1507,18 +1542,47 @@ mod tests {
                     }));
                 }
                 for join in joins {
-                    let (mut client, view, seats) = join.join().unwrap()?;
+                    let (client, view, seats) = join.join().unwrap()?;
+                    assert_eq!(seats.len(), 1);
+                    let seat = seats[0];
+                    assert!((4..4 + extra).contains(&seat));
+                    assert!(!std::mem::replace(&mut occupied[seat - 4], true));
                     assert!(!view.changes.contains_key("places:0:jade"));
-                    client.step(vec![Input {
-                        turn: 0.25,
-                        forward: if seats[0] % 2 == 0 { 1. } else { 0. },
-                        ..Default::default()
-                    }])?;
-                    crowd.push(client);
+                    crowd.push((client, seat));
                 }
             }
-            let (split, before, _) = join(secret)?;
-            let (mut workers, _, _) = join(other)?;
+            let (mut split, before, original) = join(secret)?;
+            let (mut workers, _, household) = join(other)?;
+            assert_eq!(original, [0, 1]);
+            assert_eq!(household, [2, 3]);
+            // The socket threads keep exchanging neutral frames even when
+            // held controls expire. Require actual turns, not just byte counts.
+            let mut active = vec![false; extra];
+            let mut drive = |baseline: Option<&Game>| -> io::Result<bool> {
+                for (client, seat) in &mut crowd {
+                    let seat = *seat;
+                    let frame = client.step(vec![Input {
+                        turn: 0.25,
+                        forward: if seat % 2 == 0 { 1. } else { 0. },
+                        ..Default::default()
+                    }])?;
+                    if let (Some(base), Some(view)) = (baseline, frame)
+                        && view.tick > base.tick
+                    {
+                        assert!(!view.changes.contains_key("places:0:jade"));
+                        assert!(!view.changes.contains_key(QUEUE));
+                        assert!(!view.changes.keys().any(|k| k.starts_with(PREFIX)));
+                        let courier = &view.players[3];
+                        assert_eq!((courier.cash, courier.score), (0, 0));
+                        assert!(courier.msg.is_empty());
+                        assert_eq!(view.changes[crate::places::STALL], 0);
+                        assert_eq!(view.changes[SITE], 48);
+                        assert_eq!(view.changes[INCIDENT], 630 - (view.tick - started) as i32);
+                        active[seat - 4] |= view.players[seat].yaw != base.players[seat].yaw;
+                    }
+                }
+                Ok(active.iter().all(|&turned| turned))
+            };
             let deadline = Instant::now() + Duration::from_secs(4);
             // One press per seat. Repeated F while polling can replace the
             // payout notification with the next job prompt before delivery.
@@ -1533,6 +1597,7 @@ mod tests {
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("queue and payment not observed"));
                 }
+                drive(None)?;
                 if let Some(view) = workers.step(vec![Input::default(); 2])?
                     && view.changes.contains_key(QUEUE)
                     && view.players[3].score == 1
@@ -1541,13 +1606,28 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(20));
             };
-            drop(split);
+            // Replace live connections, not already closed sockets.
             let (_replacement, after, seats) = join(secret)?;
-            drop(workers);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !drive(Some(&after))? {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("missing background turn during reconnect"));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
             let (_workers, rejoined, ids) = join(other)?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            for old in [&mut split, &mut workers] {
+                while old.step(vec![Input::default(); 2]).is_ok() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other("superseded split still connected"));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let (up, down) = crowd
                 .iter()
-                .map(|r| r.bytes.totals())
+                .map(|(r, _)| r.bytes.totals())
                 .fold((0, 0), |(a, b), (u, d)| (a + u, b + d));
             eprintln!(
                 "moving reconnect: {extra} additional clients, TLS upload={up}, download={down}"
@@ -1581,6 +1661,13 @@ mod tests {
             assert_eq!(view.changes["service/ferry/1"], tickets[1]);
         }
         assert_eq!(after.players.len(), 4 + extra);
+        assert_eq!(saved.players.len(), 4 + extra);
+        for (id, start) in [(secret, 0), (other, 2)] {
+            assert_eq!(
+                saved.changes[&format!("{PREFIX}{}", digest(&id))],
+                start * 4 + 2
+            );
+        }
         assert_eq!(after.changes["places:0:jade"], tickets[0]);
         for seat in seats {
             assert_ne!(after.players[seat].pos, before.players[seat].pos);

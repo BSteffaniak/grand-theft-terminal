@@ -12,6 +12,8 @@ use std::{
     path::Path,
 };
 
+mod riders;
+
 const DB: &str = "world.sqlite3";
 // Bump for incompatible Game or world ID changes. Never use database-wide user_version.
 const LEGACY: &[u8; 4] = b"GTT\x01";
@@ -95,6 +97,7 @@ fn checksum(bytes: &[u8]) -> [u8; 8] {
 
 fn encode(game: &Game) -> io::Result<Vec<u8>> {
     validate(game)?;
+    riders::validate(game)?;
     let mut bytes = MAGIC.to_vec();
     serde_json::to_writer(&mut bytes, game)?;
     let sum = checksum(&bytes);
@@ -296,8 +299,9 @@ fn decode(bytes: &[u8]) -> io::Result<Game> {
             validate(&game)?;
         }
         migrate_map(&mut game, old_map)?;
-        validate(&game)?;
     }
+    riders::restore(&mut game)?;
+    validate(&game)?;
     Ok(game)
 }
 
@@ -484,6 +488,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    // Frozen output from the named revisions' own Game definitions and encode
+    // functions, using controlled data, not anyone's real save. See NET.md.
+    #[test]
+    fn historical_writers_through_sqlite_and_backup() -> io::Result<()> {
+        let fixtures: [(&[u8; 4], &[u8]); 7] = [
+            (LEGACY, include_bytes!("store/fixtures/6876484.gtt")),
+            (V2, include_bytes!("store/fixtures/0d9355f.gtt")),
+            (V3, include_bytes!("store/fixtures/ac72c2c.gtt")),
+            (V4, include_bytes!("store/fixtures/3ab7bbe.gtt")),
+            (V5, include_bytes!("store/fixtures/943974a.gtt")),
+            (V5, include_bytes!("store/fixtures/5cae2a6.gtt")),
+            (MAGIC, include_bytes!("store/fixtures/031adbd.gtt")),
+        ];
+        for (magic, bytes) in fixtures {
+            let Temp(ref dir) = Temp::new();
+            assert!(bytes.starts_with(magic));
+            commit(dir, bytes)?;
+            let g = load(dir)?.unwrap();
+            let file = dir.join("historical.gtt");
+            backup(dir, &file)?;
+            assert_eq!(fs::read(&file)?, bytes);
+            assert_eq!(g.tick, 330);
+            assert_eq!(g.changes[&format!("net:v1:{}", "0".repeat(64))], 2);
+            assert_eq!(g.players[0].owned, [0]);
+            assert_eq!(g.cars[0].color, 42);
+            for p in &g.players {
+                assert_eq!(p.home, Some(world::spawn()));
+                assert_eq!((p.cash, p.score), (970, 2));
+            }
+            if magic[3] < 5 {
+                assert_eq!(g.players[1].car, Some(0));
+                assert_eq!(g.players[1].pos, g.cars[0].pos);
+            } else if bytes == include_bytes!("store/fixtures/943974a.gtt") {
+                assert_eq!(g.changes["service/bus/0/load"], 2);
+            } else {
+                assert_eq!(g.changes["places:0:jade"], 0);
+                assert_eq!(g.changes["service/ferry/1"], 0);
+                assert_eq!(g.changes["service/district/workshop"], 5);
+                assert_eq!(g.changes[crate::places::STALL], 0);
+            }
+            save(dir, &g)?;
+            let current = encode(&g)?;
+            assert_eq!(read_checkpoint(dir)?.unwrap(), current);
+            if magic != MAGIC {
+                let original: Vec<u8> = Connection::open(dir.join(DB))
+                    .unwrap()
+                    .query_row(
+                        "SELECT data FROM gtt_before_migration WHERE version=?1",
+                        [magic[3]],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(original, bytes);
+            }
+            save(dir, &Game::default())?;
+            restore(dir, &file)?;
+            assert_eq!(encode(&load(dir)?.unwrap())?, current);
+        }
+        Ok(())
     }
 
     fn sold() -> Game {
