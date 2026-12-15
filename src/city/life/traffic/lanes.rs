@@ -144,6 +144,9 @@ struct Junction {
 type OutboundSample = (Pos, usize, usize);
 #[derive(Default)]
 struct Graph {
+    // Fleet roads are rail-safe fragments. Service posts use the original
+    // survey and its unbroken metre scale, not fragment-local distances.
+    fragments: Vec<(usize, usize, usize)>,
     outbound: HashMap<(i32, i32), Vec<OutboundSample>>,
     nodes: Vec<Junction>,
     nearby: HashMap<(i32, i32), Vec<usize>>,
@@ -167,15 +170,20 @@ impl Graph {
         let mut roads = Vec::new();
         // Same cuts and minimum length as drive::lanes. Ordinary survey Y
         // is zero: drape on the bare street, never on an overhead span.
-        for road in survey {
+        for (survey_id, road) in survey.enumerate() {
+            let mut start = 0;
             for points in road.split(rail_buffer) {
                 let mut metres = vec![0.];
                 for w in points.windows(2) {
                     metres.push(metres.last().unwrap() + w[0].dist(w[1]));
                 }
                 if *metres.last().unwrap() >= 110. {
+                    graph
+                        .fragments
+                        .push((survey_id, start, start + points.len() - 1));
                     roads.push(Street { points, metres });
                 }
+                start += points.len() + 1;
             }
         }
         // Chords are <=5 m. Index their bounding cells, not all road pairs.
@@ -300,6 +308,25 @@ impl Graph {
         }
         graph
     }
+}
+
+// The pocket entrance is a fixed cross-street staging point. Return the
+// receiving survey and its fragment bounds so departures cannot cross rail cuts.
+type ServiceTurn = (usize, usize, usize, f32, f32, &'static [Pos]);
+pub(in crate::city::life) fn service_turns() -> impl Iterator<Item = ServiceTurn> {
+    let map = graph();
+    map.nodes.iter().flat_map(move |j| {
+        j.arms.iter().flat_map(move |a| {
+            a.exits
+                .iter()
+                .filter(|m| m.class != Turn::Through)
+                .map(move |m| {
+                    let exit = &j.arms[m.to];
+                    let (road, first, last) = map.fragments[exit.road];
+                    (road, first, last, exit.at, exit.sign, m.path.as_slice())
+                })
+        })
+    })
 }
 
 impl Junction {

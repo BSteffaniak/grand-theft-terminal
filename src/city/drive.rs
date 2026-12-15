@@ -53,6 +53,17 @@ impl Spec {
             if i < 2 { self.axle } else { -self.axle },
         )
     }
+    // Ackermann rack: both front wheels aim around one rear-axle centre.
+    // Return sin/cos directly for the tyre solver, including straight ahead.
+    fn steering(self, i: usize, steer: f32) -> (f32, f32) {
+        if i >= 2 || steer == 0. {
+            return (0., 1.);
+        }
+        let (sn, cs) = steer.sin_cos();
+        let forward = cs - self.arm(i).0 * sn / (2. * self.axle);
+        let scale = (forward * forward + sn * sn).sqrt().recip();
+        (sn * scale, forward * scale)
+    }
     fn inertia(self) -> f32 {
         self.mass * (self.length * self.length + 0.95 * 0.95) / 3.
     }
@@ -181,7 +192,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         side += normal * x;
         let rear = i >= 2;
         let skid = rear && input.handbrake;
-        let (a, b) = if rear { (0., 1.) } else { c.steer.sin_cos() };
+        let (a, b) = s.steering(i, c.steer);
         let vx = c.lateral + c.yaw_rate * z;
         let vz = c.speed - c.yaw_rate * x;
         let along = vz * b + vx * a;
@@ -197,7 +208,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         } else {
             0.
         };
-        let drag = (q.drag
+        let drag = (q.drag * normal * (4. / G)
             + if gas == 0. {
                 (0.36 * along.abs()).min(1.35) + 0.052 * along.abs()
             } else {
@@ -229,7 +240,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         fx += right;
         fz += forward;
         torque += right * z - forward * x;
-        if !skid {
+        if !skid && normal > 0. {
             spin += along
                 + if demand != 0. {
                     (longitudinal - thrust) * 1.4
@@ -256,15 +267,18 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     if braking && v * c.speed <= 0. {
         v = 0.;
     }
-    if input.handbrake && v.hypot(u) < 0.15 && supported > 0.5 {
+    // Static hold must have enough loaded rubber to oppose downhill gravity.
+    // A velocity dead zone alone pins cars even on grades with no grip.
+    let slope_force = G * supported * grade.sin().hypot(bank.sin());
+    if input.handbrake && v.hypot(u) < 0.15 && supported > 0.5 && grip >= slope_force {
         v = 0.;
         u = 0.;
         c.yaw_rate = 0.;
     }
-    if (gas == 0. || braking) && supported > 0.5 && v.abs() < 0.012 {
+    if braking && supported > 0.5 && v.abs() < 0.012 && grip >= slope_force {
         v = 0.;
     }
-    if u.abs() < 0.003 && supported > 0.5 {
+    if u.abs() < 0.003 && supported > 0.5 && grip >= slope_force {
         u = 0.;
     }
     let damping = if input.handbrake {
@@ -662,10 +676,13 @@ fn collide(a: &mut Car, sa: Spec, b: &mut Car, sb: Spec, h: Hit) {
         nz: -h.nx,
         ..h
     };
-    let drag =
-        ((velocity(b, tangent, 0.) - velocity(a, tangent, 0.)) / inv).clamp(-0.26 * j, 0.26 * j);
-    impulse(a, sa, tangent, 0., drag);
-    impulse(b, sb, tangent, 0., -drag);
+    // The same midpoint supplies the friction arm, not the centre of mass.
+    let lever = 0.5 * ((b.pos.z - a.pos.z) * tangent.nx - (b.pos.x - a.pos.x) * tangent.nz);
+    let slip = velocity(b, tangent, -lever) - velocity(a, tangent, lever);
+    let drag = (slip / (inv + lever * lever * (1. / sa.inertia() + 1. / sb.inertia())))
+        .clamp(-0.26 * j, 0.26 * j);
+    impulse(a, sa, tangent, lever, drag);
+    impulse(b, sb, tangent, -lever, -drag);
     let correction = (h.depth + 0.001).min(0.45) / inv;
     a.pos.x += h.nx * correction / sa.mass;
     a.pos.z += h.nz * correction / sa.mass;
@@ -727,13 +744,9 @@ fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos]) {
             nz: -nx,
             ..h
         };
-        impulse(
-            c,
-            s,
-            tangent,
-            0.,
-            (-velocity(c, tangent, 0.) * s.mass).clamp(-0.22 * j, 0.22 * j),
-        );
+        let lever = (p.z - c.pos.z) * tangent.nx - (p.x - c.pos.x) * tangent.nz;
+        let drag = -velocity(c, tangent, lever) / (1. / s.mass + lever * lever / s.inertia());
+        impulse(c, s, tangent, lever, drag.clamp(-0.22 * j, 0.22 * j));
         let depth = (-(dx * nx + dz * nz)).max(0.) + 0.001;
         c.pos.x += nx * depth;
         c.pos.z += nz * depth;
@@ -774,6 +787,10 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
         let mut car = c.clone();
+        // Keep a full authority sample at zero between braking and reverse.
+        // Otherwise the sign can change inside one tick, depending on substeps.
+        let stopping = input.forward * c.speed < 0.;
+        let mut input = input;
         if driver.is_some() {
             car.traffic = false;
         }
@@ -781,6 +798,10 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
             let old = car.clone();
             let w = supports(&car, s, |p| patch(p, g.tick));
             integrate(&mut car, s, input, w, dt);
+            if stopping && car.speed == 0. {
+                input.forward = 0.;
+                input.handbrake = true;
+            }
             // Distant traffic skips the expensive perimeter solver. Don't let
             // its centre cut through a pier or a building on a bend. Slide
             // along the clear axis, keeping suspension on its prior layer.
@@ -997,7 +1018,8 @@ pub(super) fn vehicle(out: &mut Vec<Block>, c: &Car, id: usize, near: bool) {
             c.roll,
         );
         // Compose the steered axle with the body, not a second world yaw.
-        let steer = if i < 2 { c.steer } else { 0. };
+        let (sn, cs) = s.steering(i, c.steer);
+        let steer = sn.atan2(cs);
         let rotate = |p: Pos| p.rotated(steer, 0., 0.).rotated(c.yaw, c.pitch, c.roll);
         let forward = rotate(Pos::new(0., 0., 1.));
         let axle = rotate(Pos::new(1., 0., 0.));

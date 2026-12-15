@@ -90,6 +90,9 @@ impl Alarms {
 #[derive(Default, Debug, PartialEq)]
 struct Ledger {
     road_ticks: u64,
+    // Completion ticks, not offers or retries. Comparing the ledgers catches
+    // observer-dependent timing even when both days end at the same totals.
+    parking_exits: [Vec<u64>; 3],
     spawned: usize,
     boarded: usize,
     alighted: usize,
@@ -331,6 +334,17 @@ fn replay(near: bool) -> Ledger {
             }
         }
         crate::city::tick(&mut g, &[]);
+        for (exits, key) in log.parking_exits.iter_mut().zip([
+            "service/street/completed",
+            "service/street/court-done",
+            "service/copper/done",
+        ]) {
+            let total = g.changes.get(key).copied().unwrap_or_default();
+            if total != exits.len() as i32 {
+                assert_eq!(total, exits.len() as i32 + 1, "{key} at {t}");
+                exits.push(t);
+            }
+        }
         if log.incidents > 0 && !g.changes.contains_key(INCIDENT) && !g.changes.contains_key(SITE) {
             log.cleared.get_or_insert(t);
         }
@@ -353,6 +367,12 @@ fn replay(near: bool) -> Ledger {
         "near={near} fleet={fleet} road_ticks={} moving_ticks={moving_ticks}",
         log.road_ticks
     );
+    let exits = log
+        .parking_exits
+        .each_ref()
+        .map(|ticks| ticks.partition_point(|&t| t < DAY));
+    eprintln!("near={near} first service day exits [Meridian, courts, Copper]={exits:?}");
+    assert!(exits.into_iter().all(|n| n > 0));
     assert_eq!(alarms.samples, log.road_ticks * fleet as u64);
     eprintln!(
         "near={near} car_ticks={} close_pairs={} solid_centres={} layer_jumps={} relocations={} queue_ticks={} cleared={:?} resumed={:?}",

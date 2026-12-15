@@ -67,62 +67,189 @@ impl Line {
 
 // Cumulative 3D distance, in 2 m survey intervals. The fixed table avoids
 // accumulating integration drift across saves, missed ticks and distant runs.
-struct Arc([f64; 241]);
+struct Arc {
+    distance: [f64; 241],
+    slope: [f64; 240], // signed rise per metre of 3D track
+    // Indexed by reverse travel, then signal hold. No integration state in saves.
+    profiles: [[OnceLock<Vec<f64>>; 2]; 2],
+}
 impl Arc {
     fn survey(line: Line, start: f32) -> Self {
         let mut length = [0.; 241];
+        let mut slope = [0.; 240];
         let mut last = line.point(start, 1.);
         for i in 1..length.len() {
             let next = line.point(start + i as f32 * 2., 1.);
-            length[i] = length[i - 1] + distance(last, next) as f64;
+            let ds = distance(last, next) as f64;
+            slope[i - 1] = f64::from(next.y - last.y) / ds;
+            length[i] = length[i - 1] + ds;
             last = next;
         }
-        Self(length)
+        Self {
+            distance: length,
+            slope,
+            profiles: Default::default(),
+        }
     }
-    fn along(&self, fraction: f64) -> f32 {
-        let s = self.0[240] * fraction.clamp(0., 1.);
-        let i = self
-            .0
+    fn segment(&self, s: f64) -> usize {
+        self.distance
             .partition_point(|v| *v <= s)
             .saturating_sub(1)
-            .min(239);
-        2. * (i as f64 + (s - self.0[i]) / (self.0[i + 1] - self.0[i])) as f32
+            .min(239)
+    }
+    fn along(&self, s: f64) -> f32 {
+        let i = self.segment(s);
+        2. * (i as f64 + (s - self.distance[i]) / (self.distance[i + 1] - self.distance[i])) as f32
+    }
+
+    // Plan a jerk-limited service run, then integrate the effort available at
+    // the wheels. Distances are measured from the low-chainage end both ways.
+    fn simulate(
+        &self,
+        reverse: bool,
+        ticks: u64,
+        limit: f64,
+        mut sample: impl FnMut(f64, f64, f64),
+    ) -> Option<Vec<f64>> {
+        let length = self.distance[240];
+        let dt = 1. / HZ as f64;
+        let total = ticks as f64 * dt;
+        // 18 s acceleration and mirrored stopping curve each cost 9 s
+        // of cruise. Each acceleration trapezoid has 15 s effective area.
+        let cruise = (length / (total - 18.)).min(65. / 3.6);
+        let peak = (cruise / 15.).min(1.2);
+        let ramp = |t: f64| peak * (t.min(18. - t) / 3.).clamp(0., 1.);
+        let sign = if reverse { -1. } else { 1. };
+        let mut s = if reverse { length } else { 0. };
+        let mut speed = 0.;
+        let mut accel = 0.;
+        let mut path = Vec::with_capacity(ticks as usize + 1);
+        path.push(s);
+        for tick in 1..=ticks {
+            let t = tick as f64 * dt;
+            let target = ramp(t) - ramp(total - t);
+            // Specific force (N/kg): rolling resistance, air drag and signed
+            // gravity. Cruise can require service braking on a descent.
+            let grade = sign * self.slope[self.segment(s)];
+            let load = 0.015 + 0.0002 * speed * speed + 9.81 * grade;
+            let effort = (target + load).clamp(-limit, limit);
+            let next = effort - load;
+            // Integrate linear acceleration exactly over this tick.
+            s += sign * dt * (speed + dt * (2. * accel + next) / 6.);
+            speed += dt * (accel + next) / 2.;
+            accel = next;
+            sample(speed, accel, effort);
+            path.push(s);
+        }
+        let stop = if reverse { 0. } else { length };
+        ((s - stop).abs() < 0.001 && speed.abs() < 0.001).then_some(path)
     }
 }
 
-// Closed-form integral of a jerk-limited acceleration trapezoid (3 s
-// ramps, 12 s constant acceleration), cruise and mirrored service brake.
-// Normalise by peak speed, so distance at the end is exactly T - 18.
-pub(super) fn progress(t: f64, total: f64) -> f64 {
-    let u = t.min(total - t).max(0.);
-    let distance = if u >= 18. {
-        u - 9.
-    } else {
+const EFFORT: f64 = 1.65; // N/kg, traction or service braking
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independent legacy oracle: old snapshots retain world feet, not local seats.
+    fn saved_fraction(t: f64, total: f64) -> f64 {
+        let u = t.min(total - t);
         let cube = |v: f64| v.max(0.).powi(3);
-        (cube(u) - cube(u - 3.) - cube(u - 15.)) / (6. * 3. * 15.)
-    };
-    if t < total / 2. {
-        distance / (total - 18.)
-    } else {
-        1. - distance / (total - 18.)
+        let d = if u >= 18. {
+            u - 9.
+        } else {
+            (cube(u) - cube(u - 3.) - cube(u - 15.)) / 270.
+        } / (total - 18.);
+        if t < total / 2. { d } else { 1. - d }
+    }
+
+    #[test]
+    fn service_limits_and_saved_chainage() {
+        let mut runs = 0;
+        let mut speed = 0f64;
+        let mut accel = 0f64;
+        let mut jerk = 0f64;
+        let mut traction = 0f64;
+        let mut braking = 0f64;
+        let mut error = 0f64;
+        for line in LINES {
+            for arc in line.arcs() {
+                for reverse in [false, true] {
+                    for ticks in [LEG - DWELL, LEG - DWELL - 3 * HZ] {
+                        let mut last = 0.;
+                        let path = arc
+                            .simulate(reverse, ticks, EFFORT, |v, a, force| {
+                                assert!(v >= -1e-8);
+                                speed = speed.max(v);
+                                accel = accel.max(a.abs());
+                                jerk = jerk.max((a - last).abs() * HZ as f64);
+                                last = a;
+                                traction = traction.max(force);
+                                braking = braking.max(-force);
+                            })
+                            .unwrap();
+                        runs += 1;
+                        for (tick, s) in path.into_iter().enumerate() {
+                            let f =
+                                saved_fraction(tick as f64 / HZ as f64, ticks as f64 / HZ as f64);
+                            let expected = arc.distance[240] * if reverse { 1. - f } else { f };
+                            error = error.max((s - expected).abs());
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "{runs} runs: peak {speed:.3} m/s, {accel:.3} m/s², {jerk:.3} m/s³, traction/brake {traction:.3}/{braking:.3} N/kg, saved chainage error {error:.3e} m"
+        );
+        assert!(speed <= 65. / 3.6 && accel < 1.2 && jerk < 0.4);
+        assert!(traction < EFFORT && braking < EFFORT && error < 1e-6);
+    }
+
+    #[test]
+    fn signed_grade_changes_effort_and_limits_recovery() {
+        // Constant rise per arc metre isolates the sign from vertical curvature.
+        let mut arc = Arc::survey(Line::Ridge, 0.);
+        arc.slope.fill(0.02);
+        let ticks = LEG - DWELL;
+        let [up, down] = [false, true].map(|reverse| {
+            let mut cruise = 0.;
+            arc.simulate(reverse, ticks, EFFORT, |v, a, force| {
+                if v > 10. && a.abs() < 1e-9 {
+                    cruise = force;
+                }
+            })
+            .unwrap();
+            cruise
+        });
+        // A reduced motor can make the normal slot but cannot recover a hold.
+        let limit = 1.23;
+        assert!(arc.simulate(false, ticks, limit, |_, _, _| {}).is_some());
+        let late = arc.simulate(false, ticks - 3 * HZ, limit, |_, _, _| {});
+        println!(
+            "cruise uphill {up:.4}, downhill {down:.4} N/kg; recovery rejected at {limit} N/kg: {}",
+            late.is_none()
+        );
+        assert!(up > 0. && down < 0. && (up - down - 2. * 9.81 * 0.02).abs() < 1e-8);
+        assert!(late.is_none());
     }
 }
+
 impl Run {
     pub(super) fn along(self) -> f32 {
         if self.elapsed <= self.departure() {
             return self.x;
         }
-        let f = progress(
-            (self.elapsed - self.departure()) as f64 / HZ as f64,
-            (LEG - self.departure()) as f64 / HZ as f64,
-        );
-        let start = if self.dir > 0. {
-            self.x
-        } else {
-            self.x - SPACING
-        };
+        let reverse = self.dir < 0.;
+        let start = if reverse { self.x - SPACING } else { self.x };
         let arc = &self.line.arcs()[self.line.index(start)];
-        start + arc.along(if self.dir > 0. { f } else { 1. - f })
+        let profile =
+            arc.profiles[reverse as usize][usize::from(self.hold != 0)].get_or_init(|| {
+                arc.simulate(reverse, LEG - self.departure(), EFFORT, |_, _, _| {})
+                    .expect("infeasible rail timetable")
+            });
+        start + arc.along(profile[(self.elapsed - self.departure()) as usize])
     }
     // Solve for a fixed physical chord rather than assuming horizontal pivot
     // spacing. Positive local Z always faces increasing chainage, even in reverse.
