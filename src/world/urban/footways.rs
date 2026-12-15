@@ -31,7 +31,9 @@ fn crossings(suburban: bool) -> Vec<[Point; 2]> {
             let setback = if (node.x, node.z) == (-1185., 1515.) {
                 45.
             } else {
-                9.
+                // Start just beyond the 7.7 m pedestrian line. The landing
+                // checks below still reject paint that ends in a travel lane.
+                8.
             };
             loop {
                 let a = route[i];
