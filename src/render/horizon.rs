@@ -5,6 +5,8 @@ use super::{
     smooth, world,
 };
 
+use std::{cell::OnceCell, rc::Rc};
+
 pub(super) const FAR: f64 = 8500.;
 
 /// Broad changes in vegetation and exposed stone, not per-triangle speckle.
@@ -35,53 +37,89 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     )
 }
 
+// Surveys are immutable once filled. Two split seats may be on opposite
+// sides of a boundary, so share both live and partly prepared surveys.
+#[derive(Default)]
+struct Survey {
+    center: (i32, i32),
+    sides: [OnceCell<Mesh>; 4],
+}
+impl Survey {
+    fn side(&self, side: usize) -> &Mesh {
+        self.sides[side].get_or_init(|| {
+            #[cfg(test)]
+            let start = std::time::Instant::now();
+            let mesh = side_mesh(self.center.0, self.center.1, side);
+            #[cfg(test)]
+            SURVEY_TIME.set(SURVEY_TIME.get() + start.elapsed());
+            mesh
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SURVEY_TIME: std::cell::Cell<std::time::Duration> = const {std::cell::Cell::new(std::time::Duration::ZERO)};
+}
+
 #[derive(Default)]
 pub(super) struct Horizon {
-    center: Option<(i32, i32)>,
-    sides: [Mesh; 4],
-    next: Option<((i32, i32), Vec<Mesh>)>,
+    current: Option<Rc<Survey>>,
+    next: Option<Rc<Survey>>,
 }
 
 impl Horizon {
-    // Spread the survey over approach frames. A missed prediction only
-    // discards work: the visible mesh must always match the current tile.
-    pub(super) fn prepare(&mut self, center: (i32, i32)) -> bool {
-        if self.center == Some(center) {
-            return false;
+    fn lookup(&self, center: (i32, i32)) -> Option<Rc<Survey>> {
+        self.current
+            .iter()
+            .chain(&self.next)
+            .find(|s| s.center == center)
+            .cloned()
+    }
+
+    pub(super) fn select<'a>(
+        &mut self,
+        center: (i32, i32),
+        others: impl Iterator<Item = &'a Self>,
+        ahead: bool,
+    ) {
+        let mut others = others;
+        let survey = self
+            .lookup(center)
+            .or_else(|| others.find_map(|h| h.lookup(center)))
+            .unwrap_or_else(|| {
+                Rc::new(Survey {
+                    center,
+                    ..Survey::default()
+                })
+            });
+        if ahead {
+            self.next = Some(survey);
+        } else if self.current.as_ref().is_none_or(|s| s.center != center) {
+            self.next = self.current.replace(survey);
         }
-        if self.next.as_ref().is_none_or(|(key, _)| *key != center) {
-            self.next = Some((center, Vec::with_capacity(4)));
+    }
+
+    // Only one miss per approach draw. Even a cold pan must use exact geometry.
+    pub(super) fn prepare(&self) -> bool {
+        let Some(next) = &self.next else { return false };
+        if let Some(i) = next.sides.iter().position(|side| side.get().is_none()) {
+            next.side(i);
+            return true;
         }
-        let (_, sides) = self.next.as_mut().unwrap();
-        if sides.len() == 4 {
-            return false;
-        }
-        sides.push(side_mesh(center.0, center.1, sides.len()));
-        true
+        false
     }
 
     pub(super) fn draw(
-        &mut self,
-        center: (i32, i32),
+        &self,
         raster: &mut Rasterizer,
         frame: &mut FrameBuffer,
         view: &View,
         env: &Environment,
     ) {
-        if self.center != Some(center) {
-            let (x, z) = center;
-            let mut ready = self
-                .next
-                .take()
-                .filter(|(key, _)| *key == center)
-                .map(|(_, s)| s)
-                .unwrap_or_default()
-                .into_iter();
-            self.sides =
-                std::array::from_fn(|side| ready.next().unwrap_or_else(|| side_mesh(x, z, side)));
-            self.center = Some(center);
-        }
-        for mesh in &self.sides {
+        let survey = self.current.as_ref().unwrap();
+        for side in 0..4 {
+            let mesh = survey.side(side);
             if let Some((a, b)) = mesh.bounds()
                 && view.box_visible(a, b)
             {
@@ -92,6 +130,10 @@ impl Horizon {
 }
 
 fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
+    mesh_with_strip(tx, tz, side, 72)
+}
+
+fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
     let mut mesh = Mesh::new();
     let cx = (tx * 40 + 20) as f32;
     let cz = (tz * 40 + 20) as f32;
@@ -101,7 +143,7 @@ fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
     let mut radius = 180;
     loop {
         // Each edge runs clockwise in X/Z; its endpoints are the exact corners
-        // used by the two adjacent sides. Only the first ring is nonuniform.
+        // used by the two adjacent sides.
         let mut sample = |u: f32, surveyed: Option<f32>| {
             let r = radius as f32;
             let (x, z) = match side {
@@ -147,18 +189,26 @@ fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
             // entire carriageway between rings, even on a straight retreat.
             // Replace (don't overlay) coarse samples inside the strip; retain
             // both corners and let the same zipper join the two resolutions.
-            let step = radius as f32 / half as f32;
-            let inner_steps = if radius <= 1120 {
-                (32. / step) as i32
-            } else {
-                0
+            // Once angular spacing exceeds 8 m, carry the neighbouring
+            // tile on either side too. Leave the finer inner rings alone.
+            let width = match radius {
+                ..=300 => 32,
+                301..=1120 => strip,
+                _ => 0,
             };
+            let inner_steps = width * half / radius;
             for i in -half..-inner_steps {
                 sample(radius as f32 * i as f32 / half as f32, None);
             }
-            if radius <= 1120 {
+            if width > 0 {
+                for u in (-width..-32).step_by(8) {
+                    sample(u as f32, None);
+                }
                 for i in -8..=8 {
                     sample(4. * i as f32, None);
+                }
+                for u in (40..=width).step_by(8) {
+                    sample(u as f32, None);
                 }
             } else {
                 sample(0., None);
@@ -249,6 +299,49 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn offset_meridian_pavement_handoffs() {
+        // Retreat south one tile west of the original sightline. Both
+        // lanes lie outside the old ±32 m strip. Keep the verge unpaved.
+        let probes = [-2.2, 2.2, 10.2];
+        let near = super::super::ground(0, 1);
+        assert_eq!(
+            asphalt_at(&super::super::ground(-1, 1), -2.2, 40.7),
+            Some(true)
+        );
+        assert_eq!(asphalt_at(&near, 2.2, 40.7), Some(true));
+        assert_eq!(asphalt_at(&near, 10.2, 40.7), Some(false));
+        let sweep = |build: fn(i32, i32, usize) -> Mesh| {
+            let mut previous = [true; 2];
+            let (mut losses, mut returns, mut holes, mut spill) = (0, 0, 0, 0);
+            let mut triangles = 0;
+            // The first four of 25 tile changes still draw detailed ground.
+            for shift in 5..=25 {
+                let mesh = build(-2, 1 - shift, 0);
+                triangles = triangles.max(mesh.triangles().len());
+                let hits = probes.map(|x| asphalt_at(&mesh, x, 40.7));
+                holes += hits.iter().filter(|hit| hit.is_none()).count();
+                spill += usize::from(hits[2] == Some(true));
+                for (was, hit) in previous.iter_mut().zip(hits) {
+                    let paved = hit == Some(true);
+                    losses += usize::from(*was && !paved);
+                    returns += usize::from(!*was && paved);
+                    *was = paved;
+                }
+            }
+            ((losses, returns, holes, spill), triangles)
+        };
+        let before = sweep(|x, z, side| mesh_with_strip(x, z, side, 32));
+        let after = sweep(side_mesh);
+        println!(
+            "Meridian cx=-60, 21 horizon handoffs, 2 lanes + verge: \
+             ((losses, returns, holes, spill), triangles) {before:?} -> {after:?}"
+        );
+        assert!(before.0.0 > 0, "old strip must reproduce pavement loss");
+        assert_eq!(after.0, (0, 0, 0, 0));
+        assert!(after.1 * 100 <= before.1 * 105);
     }
 
     #[test]
@@ -360,7 +453,8 @@ mod tests {
             for j in 0..8 {
                 raster.begin(&mut frame, &view, &env);
                 let start = Instant::now();
-                horizon.draw((i, 2), &mut raster, &mut frame, &view, &env);
+                horizon.select((i, 2), std::iter::empty(), false);
+                horizon.draw(&mut raster, &mut frame, &view, &env);
                 let elapsed = start.elapsed().as_micros();
                 std::hint::black_box(&frame);
                 if j == 0 {

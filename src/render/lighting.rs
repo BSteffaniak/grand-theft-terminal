@@ -45,6 +45,7 @@ pub(super) fn luminous(color: u32) -> bool {
 #[cfg(test)]
 thread_local! {
     static ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRE_LIFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn wet_night(sun: f32) -> f64 {
@@ -58,6 +59,22 @@ fn wet_night(sun: f32) -> f64 {
 // Lift unlit surfaces without changing the sky, indoor exposure or day curve.
 pub(super) fn rain_ambient(sun: f32) -> f64 {
     0.23 + 0.38 * f64::from(sun) + 0.085 * wet_night(sun)
+}
+
+// Rainy outdoor geometry only, before haze. Keep black anchored and taper
+// by the brightest channel so saturated lights and paint stay untouched.
+pub(super) fn wet_shadows(color: u32, sun: f32) -> u32 {
+    #[cfg(test)]
+    if PRE_LIFT.get() {
+        return color;
+    }
+    let peak = (color >> 16).max((color >> 8) & 255).max(color & 255);
+    if peak >= 96 || sun >= 0.5 {
+        return color;
+    }
+    let lift = (peak as f32 * 0.5).min(12.) * smooth((96 - peak) as f32 / 64.);
+    // Equal offsets preserve channel differences; peak + 12 cannot overflow.
+    color + 0x010101 * (f64::from(lift) * wet_night(sun)).round() as u32
 }
 
 // Dense platform and arcade lamps add up before the raster clamps channels.
@@ -338,6 +355,40 @@ mod tests {
             ansi.push_str("\x1b[0m\n");
         }
         (ansi, stats)
+    }
+
+    #[test]
+    fn wet_shadows_keep_black_highlights_and_daylight() {
+        for color in [0, 0x600000, 0x006000, 0x000060, 0xffedbb, 0xffffff] {
+            assert_eq!(wet_shadows(color, 0.), color);
+        }
+        assert_eq!(wet_shadows(0x101820, 0.), 0x1c242c);
+        assert_eq!(wet_shadows(0x101820, 0.25), 0x161e26);
+        assert_eq!(wet_shadows(0x101820, 0.5), 0x101820);
+    }
+
+    #[test]
+    fn wet_approach_against_metered_pre_lift() {
+        let mut g = crate::fresh(2);
+        g.tick = 1_801_000;
+        // The already-metered Meridian junction has no dim lower cells;
+        // the adjacent Jade street approach still loses the curb in shadow.
+        let yaw = -1.9_f32;
+        for (i, p) in g.players.iter_mut().enumerate() {
+            let offset = i as f32 * 0.85;
+            p.pos = Pos::new(25. + offset * yaw.cos(), 0., 87.6 - offset * yaw.sin());
+            p.yaw = yaw + i as f32 * std::f32::consts::PI;
+        }
+        // Keep the current ambient and pool metering for both passes.
+        let [before, after] = [true, false].map(|control| {
+            PASSES.with_borrow_mut(Vec::clear);
+            PRE_LIFT.set(control);
+            inspect(&split(&g, 0., false), false).1
+        });
+        println!("Jade solid pre-lift/new dim, hot, edges, ink, strong: {before:?} {after:?}");
+        assert!(after[0] < before[0]);
+        assert_eq!(after[1], before[1]);
+        assert!(after[2] * 10 >= before[2] * 9);
     }
 
     #[test]

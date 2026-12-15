@@ -2,7 +2,13 @@
 //! between revisions. Give reviewers only the images and numbered ANSI frames.
 use super::*;
 use crate::{env, transit};
-use std::{f32::consts::PI, fmt::Write, fs};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    f32::consts::PI,
+    fmt::Write,
+    fs,
+};
 
 mod costs;
 
@@ -109,8 +115,9 @@ fn paint_views(
             glyph,
             true,
             Look {
+                yaw: 0.,
                 pitch,
-                ..Look::default()
+                zoom: 1.,
             },
         );
     }
@@ -201,32 +208,60 @@ fn local_tick(case: &str, tick: u64, shot: Shot) -> u64 {
     t
 }
 
-// A01: keep the original twelve panels (and their numbering) intact. The
-// pier is above the dredged bed; the ridge is above the lower portal road.
-fn register(tick: u64) -> [Shot; 7] {
-    let old = shots(tick);
-    let market = Shot {
-        name: "Market arcade",
-        pos: Pos::new(504., world::height(504., 12.), 12.),
-        yaw: 0.,
-        pitch: 0.15,
-        train: None,
+// A01 key.tsv in panel order. Never resurvey from terrain or move the
+// camera to chase a train or a weather front on a different revision.
+const REGISTER: [(&str, [u64; 7]); 5] = [
+    ("day", [145000; 7]),
+    ("peak", [73000, 73000, 73000, 74800, 74800, 73000, 73000]),
+    (
+        "rain",
+        [793000, 793000, 793450, 802000, 802000, 793000, 797500],
+    ),
+    (
+        "night",
+        [433000, 433000, 433000, 433000, 433000, 433000, 436600],
+    ),
+    (
+        "wet-night",
+        [
+            1801000, 1801000, 1801000, 1809550, 1809550, 1801000, 1807300,
+        ],
+    ),
+];
+
+fn register() -> [Shot; 7] {
+    let view = |name, x, y, z, yaw, pitch, train| Shot {
+        name,
+        pos: Pos::new(x, y, z),
+        yaw,
+        pitch,
+        train,
     };
-    let dock = Shot {
-        name: "dock pier",
-        pos: Pos::new(4736., 0., 276.),
-        yaw: PI,
-        pitch: -0.08,
-        train: None,
-    };
-    let ridge = Shot {
-        name: "ridge crest",
-        pos: Pos::new(4680., world::drive_height(4680., 414., 7.2), 414.),
-        yaw: PI / 2.,
-        pitch: -0.08,
-        train: None,
-    };
-    [old[0], old[4], market, dock, ridge, old[11], old[3]]
+    [
+        view("bakery exit", 24., 0., 16., -1.95, 0., None),
+        view("Salt Exchange", 0., 0., 13., PI, 0., None),
+        view("Market arcade", 504., 0., 12., 0., 0.15, None),
+        view("dock pier", 4736., 0., 276., PI, -0.08, None),
+        view("ridge crest", 4680., 7.2, 414., PI / 2., -0.08, None),
+        view(
+            "Ridge window",
+            233.58202,
+            7.43314,
+            2.1999998,
+            0.,
+            0.,
+            Some(0),
+        ),
+        view(
+            "country South Divide",
+            -1800.,
+            120.545296,
+            -3450.,
+            1.2,
+            0.,
+            None,
+        ),
+    ]
 }
 
 // Empty/occupied means no added witness vs one in front of camera one.
@@ -240,11 +275,9 @@ fn reference_game(tick: u64, shot: Shot, seats: usize, occupied: bool) -> Game {
         let distance = if shot.train.is_some() { 0.95 } else { 2.5 };
         witness.pos.x += distance * shot.yaw.sin();
         witness.pos.z += distance * shot.yaw.cos();
-        if matches!(
-            shot.name,
-            "country South Divide" | "bakery exit" | "Market arcade"
-        ) {
-            witness.pos.y = world::height(witness.pos.x, witness.pos.z);
+        // Only the country witness stands at a different grade.
+        if shot.name == "country South Divide" {
+            witness.pos.y = 120.49274;
         }
         witness.yaw = shot.yaw + PI;
         g.players.push(witness);
@@ -254,16 +287,26 @@ fn reference_game(tick: u64, shot: Shot, seats: usize, occupied: bool) -> Game {
 
 #[test]
 fn register_keeps_camera_and_changes_foreground() {
-    let base = register(CASES[0].1);
-    assert_eq!(base[4].pos.y, 7.2);
+    let base = register();
+    assert_eq!(base[4].pos.y, world::drive_height(4680., 414., 7.2));
     assert!(base[3].pos.y > world::height(4736., 276.));
-    for (case, tick) in CASES {
-        for (shot, pinned) in register(tick).into_iter().zip(base) {
-            let t = local_tick(case, tick, shot);
-            assert_eq!(shot.pos, pinned.pos);
+    for ((case, ticks), (label, tick)) in REGISTER.into_iter().zip(CASES) {
+        assert_eq!(case, label);
+        assert_eq!(base[5].pos, transit::passenger(tick, 0, 3., 0.));
+        for (shot, t) in base.into_iter().zip(ticks) {
+            assert_eq!(t, local_tick(case, tick, shot), "{case} {}", shot.name);
             assert_eq!(env::light(t) < 0.2, case.ends_with("night"));
         }
     }
+    let split = reference_game(REGISTER[0].1[6], base[6], 2, true);
+    assert_eq!(
+        split.players[1].pos,
+        Pos::new(-1799.692, 120.545296, -3450.7922)
+    );
+    assert_eq!(
+        split.players[2].pos,
+        Pos::new(-1797.6699, 120.49274, -3449.094)
+    );
     for shot in base {
         let empty = reference_game(CASES[0].1, shot, 1, false);
         let full = reference_game(CASES[0].1, shot, 1, true);
@@ -273,16 +316,77 @@ fn register_keeps_camera_and_changes_foreground() {
     }
 }
 
+// Test binary only. Count Rust allocation requests on the drawing thread,
+// including the full requested size of reallocs, not net growth or peak RSS.
+// Keep the allocator path allocation-free, non-panicking and destructor-free.
+struct DrawAllocator;
+#[global_allocator]
+static ALLOCATOR: DrawAllocator = DrawAllocator;
+thread_local! {
+    static DRAW: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+fn requested(size: usize) {
+    let _ = DRAW.try_with(|counter| {
+        if let Some((n, bytes)) = counter.get() {
+            counter.set(Some((n.saturating_add(1), bytes.saturating_add(size))));
+        }
+    });
+}
+
+// SAFETY: forward every operation to System with the original pointer,
+// layout and size; no allocation contents or lifetimes are changed.
+unsafe impl GlobalAlloc for DrawAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        requested(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        requested(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        requested(size);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn draw_cost(draw: impl FnOnce()) -> (u128, usize, usize) {
+    let now = std::time::Instant::now();
+    DRAW.set(Some((0, 0)));
+    draw();
+    let (calls, bytes) = DRAW.take().unwrap();
+    (now.elapsed().as_micros(), calls, bytes)
+}
+
+#[test]
+fn draw_cost_counts_only_scoped_requests() {
+    let (_, calls, bytes) = draw_cost(|| {
+        let mut v = std::hint::black_box(vec![0u8; 32]);
+        v.reserve_exact(64);
+        std::hint::black_box(v);
+    });
+    assert_eq!((calls, bytes), (2, 32 + 96));
+    assert_eq!(DRAW.get(), None);
+    let (_, calls, bytes) = draw_cost(|| {});
+    assert_eq!((calls, bytes), (0, 0));
+}
+
 #[test]
 #[ignore = "A01 paired foreground controls; distribute only numbered images and ANSI"]
 fn reference_sheets() {
     let mut key = String::from(
-        "sheet\tpanel\tcase\tname\ttick\tw\th\tseats\toccupied\tpitch\tplayers(x,y,z,yaw,train)\n",
+        "sheet\tpanel\tcase\tname\ttick\tw\th\tseats\toccupied\tpitch\tplayers(x,y,z,yaw,train)\tdraw\n",
     );
-    let mut costs = String::from("sheet\tpanel\tsolid_us\tglyph_us\tscene_vec_capacity_bytes\n");
+    let mut costs = String::from(
+        "sheet\tpanel\tsolid_us\tglyph_us\tscene_vec_capacity_bytes\tsolid_alloc_requests\tsolid_requested_bytes\tglyph_alloc_requests\tglyph_requested_bytes\n",
+    );
     let mut id = 0;
-    for (case, tick) in CASES {
-        let views = register(tick).map(|s| (local_tick(case, tick, s), s));
+    let views = register();
+    for (case, ticks) in REGISTER {
         for (w, h) in SIZES {
             let area = Rect::new(0, 0, w, h);
             for seats in 1..=2 {
@@ -290,7 +394,8 @@ fn reference_sheets() {
                 let name = format!("citylife/reference/{id:02}");
                 fs::create_dir_all(format!("target/{name}")).unwrap();
                 sheet(&name, area, views.len(), 2, |i, cx| {
-                    let (t, s) = views[i % views.len()];
+                    let index = i % views.len();
+                    let (t, s) = (ticks[index], views[index]);
                     let occupied = i >= views.len();
                     let g = reference_game(t, s, seats, occupied);
                     let panel = i + 1;
@@ -304,26 +409,23 @@ fn reference_sheets() {
                         let Pos { x, y, z } = p.pos;
                         write!(key, " {x},{y},{z},{},{:?}", p.yaw, p.train).unwrap();
                     }
-                    key.push('\n');
-                    let now = std::time::Instant::now();
-                    paint_views(cx, area, &g, s.pitch, false, seats);
-                    let solid = now.elapsed().as_micros();
+                    key.push_str("\tfresh;no-step;first;look-yaw=0;zoom=1;no-hud;solid-then-glyph;thread-alloc-v1\n");
+                    let (solid, sn, sb) =
+                        draw_cost(|| paint_views(cx, area, &g, s.pitch, false, seats));
                     let mut buf = Buffer::empty(area);
                     let mut frame = Frame::new(&mut buf);
-                    let now = std::time::Instant::now();
-                    paint_views(
-                        &mut PaintCx::new(&mut frame),
-                        area,
-                        &g,
-                        s.pitch,
-                        true,
-                        seats,
-                    );
-                    let glyph = now.elapsed().as_micros();
+                    let mut glyph_cx = PaintCx::new(&mut frame);
+                    let (glyph, gn, gb) = draw_cost(|| {
+                        paint_views(&mut glyph_cx, area, &g, s.pitch, true, seats);
+                    });
                     let reserved: usize = (0..seats)
                         .map(|seat| crate::scene::blocks(&g, seat).capacity() * size_of::<Block>())
                         .sum();
-                    writeln!(costs, "{id:02}\t{panel:02}\t{solid}\t{glyph}\t{reserved}").unwrap();
+                    writeln!(
+                        costs,
+                        "{id:02}\t{panel:02}\t{solid}\t{glyph}\t{reserved}\t{sn}\t{sb}\t{gn}\t{gb}"
+                    )
+                    .unwrap();
                     fs::write(format!("target/{name}/{panel:02}.ansi"), ansi(&buf, area)).unwrap();
                 });
             }
