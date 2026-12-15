@@ -1,3 +1,14 @@
+# Integrated Citylife and gameplay replay — `08db58d`
+
+**Independent acceptance open.** This section supersedes older results for the checks named here. Reproduce with `cargo test --release --offline --locked -- --include-ignored --test-threads=1` (also insert `--no-default-features` or `--all-features` before `--`). The isolated integrated builds passed 614 default, 496 headless and 615 all-features tests, including service-day, network and capture cases. Strict all-target Clippy with `-D warnings` passed in each configuration. Formatting, `verify-world` and whitespace checks passed. Local logs: `target/matrix-complete*.log`.
+
+- **Ground and access:** 170 suburban and 216 outer marked arms; 384 arms with at least one eligible adjacent unmarked refusal, checked in both directions. Basalt saddle remains unpainted. Raw bend survey: 2,747 interruptions in 91,690 sides, zero center obstructions. This counts rail cuts and overlapping road edges; a displaced crossing does not count as a clear tangent. Tests retain all 1,601 address walks, 72 station-side walks and 46 bus-bay through walks. This is not all-pairs multimodal routing.
+- **Travel and streets:** actual street tapers, emergency junction routes, steering and grade contact, dawn commuters, district shift inventory, cab handoffs and trip guidance. The 960-turn sweep now rejects overhangs. These are bounded tests, not proof of every possible collision or dispatch route.
+- **Buildings and jobs:** First Rise porch, Garden Belt garage/laundry links, Lantern Court rear delivery, meeting suites, dispatch mezzanine, guildhall overlook and distinct ordinary fitouts. Garage wear and release, contested ownership, ferry respawn and district trips have regressions. Seven controlled historical writer fixtures exercise versions 1–6; no private player corpus used.
+- **Presentation:** split `play` exercised via tmux at 120×40 in an isolated world, movement input, player-one atlas and normal exit to SQLite. Inspected the split wet-night sheet; dark stretches and bright entrances remain visible. `GTT_CITYLIFE_TTY=1` with `crossing_cost` in a PTY: draw p95 single solid/glyph 9.005/7.323 ms, split 19.423/7.963 ms. Single solid first draw 72.354 ms. PTY flush is not physical display latency. Local `target/citylife/crossing/costs.tsv`.
+
+Independent blind recognition, handling preference, unaided wayfinding and signed K07 review require actual reviewers. No WAN or physical display measurements are inferred from loopback or PTY checks.
+
 # Citylife station walks — `e1e326bf3fdc72df10199ca06a6157c1e27c8625`
 
 **Release open.** Supersedes the platform and pending service-day entries below. Local evidence in `target/`.

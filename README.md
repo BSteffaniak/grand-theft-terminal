@@ -23,7 +23,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Interact, board, exit or enter car | E | Enter |
 | Job action / arcade ability | F | U |
 | Cycle jobs / cancel | J / X | I / N |
-| Buy vehicle / garage / property | B / K / H | O / Y / P |
+| Buy vehicle or repair stopped owned ride ($25) / garage or impound release ($50) / property | B / K / H | O / Y / P |
 | Phone / map / next attraction | Tab / M / L | Backspace / . / ; |
 | First-person toggle / glyph mode | V / G | , / slash |
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
