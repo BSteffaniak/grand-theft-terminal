@@ -287,24 +287,22 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                     }
                     put(x, 1.06, 0.84, 4.24, 0.16, 0.97, BRASS);
                 }
-                if site.kind == Lantern {
-                    if matches!(a, Lunch | Dinner) {
-                        put(x, 0.77, 5.38, 5.13, 0.1, 0.84, WOOD);
-                        for offset in [-1.9, 1.9] {
-                            put(x + offset, 0.36, 5.38, 0.2, 0.72, 0.56, DARK);
-                        }
-                        for j in 0..5 {
-                            let u = side * (6.8 - j as f32 * 1.05);
-                            put(
-                                u,
-                                0.9,
-                                5.35,
-                                0.23,
-                                0.16,
-                                0.23,
-                                if a == Lunch { LINEN } else { 0x4d9289 },
-                            );
-                        }
+                if site.kind == Lantern && matches!(a, Lunch | Dinner) {
+                    put(x, 0.77, 5.38, 5.13, 0.1, 0.84, WOOD);
+                    for offset in [-1.9, 1.9] {
+                        put(x + offset, 0.36, 5.38, 0.2, 0.72, 0.56, DARK);
+                    }
+                    for j in 0..5 {
+                        let u = side * (6.8 - j as f32 * 1.05);
+                        put(
+                            u,
+                            0.9,
+                            5.35,
+                            0.23,
+                            0.16,
+                            0.23,
+                            if a == Lunch { LINEN } else { 0x4d9289 },
+                        );
                     }
                 }
             }
