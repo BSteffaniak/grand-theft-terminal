@@ -19,6 +19,10 @@ struct Turn {
 
 fn turn(p: &Program) -> Option<Turn> {
     let (name, finish, seconds, pay) = match (p.site.kind, p.activity()) {
+        (Rise, Dinner) => ("hot cart", "serve oven loaf", 4, 0),
+        (Rise, Train) => ("late edition", "board east at Salt Exchange", 1, 8),
+        (Lantern, Load) if p.stock == 0 => ("tea unloading", "shelve tea", 3, 5),
+        (Campus, Practice) => ("team practice", "touch mint then sprint back", 1, 0),
         (Rise, Trade) => ("paper round", "stock rack", 3, 4),
         (Lantern, Trade) => ("tea wholesale", "stack tea", 4, 6),
         (Lantern, Lunch | Dinner) => ("tea tray", "share tea", 4, 0),
@@ -52,12 +56,18 @@ fn turn(p: &Program) -> Option<Turn> {
 }
 
 fn mark(p: &Program, end: bool) -> Pos {
+    match (p.site.kind, p.activity(), end) {
+        (Rise, Train, true) => return ground(0., 6.),
+        (Rise, Dinner, _) => return p.site.point(if end { -3.2 } else { 3.2 }, 3.65),
+        (Lantern, Load, false) => return p.site.point(8.35, 4.),
+        _ => (),
+    }
     if end && p.site.kind == Workshop {
         // One metre across the tray from the mechanic, through the centre door.
         return p.site.point(0.55, -4.25);
     }
     let (x, d) = match p.activity() {
-        Games => (6.9, 3.1),
+        Games | Practice => (6.9, 3.1),
         Study => (3.3, 1.85),
         Lunch | Dinner => (2.25, 4.55),
         _ => (3.2, 3.65),
@@ -83,6 +93,25 @@ fn eligible(g: &Game, i: usize, s: Site) -> bool {
         && !g.changes.contains_key(&format!("service/ferry/{i}"))
 }
 
+// Late bundles can cross a Ridge headway, but never midnight. Only the
+// train occupied through normal boarding counts, not feet on the platform.
+fn available(p: &Program) -> u32 {
+    if p.activity() == Train {
+        1440 * 450 - p.time.now
+    } else {
+        p.ticks_left()
+    }
+}
+fn load_blocked(g: &Game, p: &Program) -> bool {
+    p.site.kind == Lantern && p.activity() == Load && !life::bay_clear(g, p.site)
+}
+fn boarded(g: &Game, i: usize) -> bool {
+    g.players
+        .get(i)
+        .and_then(|a| a.train)
+        .and_then(|id| transit::ridge_event(g.tick, id))
+        .is_some_and(|(start, from, to, _)| from == 0. && to > 0. && g.tick - start < 300)
+}
 fn stopped(g: &Game, i: usize, target: Pos) -> bool {
     let a = &g.players[i];
     !a.moving && a.pos.dist(target) < 0.94 && (a.pos.y - target.y).abs() < 0.65
@@ -144,11 +173,32 @@ pub(super) fn advance(g: &mut Game) {
         // No offer spans midnight. Bound the reservation by both real time
         // and the *original* service end, even for adjacent programs.
         let now = p.time.now as i32;
+        if load_blocked(g, &p) {
+            if owner.is_some() {
+                keys.clear(g);
+            }
+            continue;
+        }
         let Some(i) = owner else {
-            if p.ticks_left() < ((task.seconds + 4) * 30) as u32 {
+            if available(&p) < ((task.seconds + 4) * 30) as u32 {
                 continue;
             }
             let start = mark(&p, false);
+            // The HUD prioritises transport and job controls. Show the
+            // nearby walk-up instruction in the ordinary notice slot too,
+            // without replacing active messages or re-announcing each tick.
+            for i in 0..g.players.len() {
+                let a = &g.players[i];
+                if a.pos.dist(start) < 2.4
+                    && !a.moving
+                    && eligible(g, i, s)
+                    && (a.until <= g.tick || a.msg.starts_with("PORT MERIDIAN"))
+                    && !a.msg.starts_with(task.name)
+                    && g.changes.get(&receipt(&p, i)) != Some(&p.time.day)
+                {
+                    g.players[i].say(g.tick, format!("{} · stand on amber 2s", task.name));
+                }
+            }
             if let Some(i) = (0..g.players.len()).find(|&i| {
                 stopped(g, i, start)
                     && eligible(g, i, s)
@@ -156,14 +206,38 @@ pub(super) fn advance(g: &mut Game) {
             }) {
                 g.changes.insert(keys.owner.clone(), i as i32);
                 g.changes.insert(keys.progress.clone(), 1);
-                let budget = if p.activity() == Games { 270 } else { 900 };
-                let limit = now + p.ticks_left().min(budget) as i32;
+                let budget = match p.activity() {
+                    Practice => 360,
+                    Games => 270,
+                    Train => transit::LEG as u32 + 300,
+                    _ => 900,
+                };
+                let limit = now + available(&p).min(budget) as i32;
                 g.changes.insert(keys.until.clone(), limit);
             }
             continue;
         };
         let limit = g.changes.get(&keys.until).copied().unwrap_or(0);
-        if now >= limit || !eligible(g, i, s) {
+        let papers = p.activity() == Train && keys.progress(g) >= CLAIM;
+        let delivered = papers && boarded(g, i);
+        let valid = if papers {
+            delivered
+                || g.players.get(i).is_some_and(|a| {
+                    a.pos.dist(ground(14., 10.)) < 17.
+                        && a.job.is_empty()
+                        && a.car.is_none()
+                        && a.train.is_none()
+                        && !a.gait.airborne
+                        && !a.perched
+                        && !world::inside(a.pos)
+                        && (a.pos.y - world::height(a.pos.x, a.pos.z)).abs() < 0.6
+                        && !g.changes.contains_key(&format!("places:{i}:jade"))
+                        && !g.changes.contains_key(&format!("service/ferry/{i}"))
+                })
+        } else {
+            eligible(g, i, s)
+        };
+        if now >= limit || !valid {
             if now >= limit
                 && let Some(a) = g.players.get_mut(i)
             {
@@ -174,28 +248,51 @@ pub(super) fn advance(g: &mut Game) {
         }
         let progress = keys.progress(g);
         let carrying = progress >= CLAIM;
-        if !stopped(g, i, mark(&p, carrying))
+        if papers && !delivered {
+            continue;
+        }
+        let returning = p.activity() == Practice && progress > CLAIM;
+        let target = mark(&p, carrying && !returning);
+        if !delivered && !stopped(g, i, target)
             || (s.kind == Workshop && carrying && !world::inside(g.players[i].pos))
         {
             if !carrying {
                 keys.clear(g);
-            } else if progress > CLAIM {
+            } else if progress > CLAIM && !returning {
                 g.changes.insert(keys.progress.clone(), CLAIM);
             }
             continue;
         }
         let next = progress + 1;
         if next == CLAIM {
-            let msg = format!("{} · stand on mint · {}s", task.finish, task.seconds);
+            let msg = if p.activity() == Train {
+                "Late edition · west to mint · E board eastbound".to_owned()
+            } else {
+                format!("{} · stand on mint · {}s", task.finish, task.seconds)
+            };
             g.players[i].say(g.tick, msg);
         }
-        if next < CLAIM + task.seconds * 5 {
+        if p.activity() == Practice && progress == CLAIM {
+            g.changes.insert(keys.progress.clone(), CLAIM + 1);
+            g.players[i].say(g.tick, "Turn! Sprint back to amber");
+            continue;
+        }
+        if !delivered && !returning && next < CLAIM + task.seconds * 5 {
             g.changes.insert(keys.progress.clone(), next);
             continue;
         }
         keys.clear(g);
         if g.changes.insert(receipt(&p, i), p.time.day) == Some(p.time.day) {
             continue;
+        }
+        match (s.kind, p.activity()) {
+            (Rise, Dinner) => {
+                g.changes.insert(crate::places::STOCK.into(), p.stock - 1);
+            }
+            (Lantern, Load) => {
+                g.changes.insert(life::DELIVERY.into(), p.time.day + 1);
+            }
+            _ => (),
         }
         let a = &mut g.players[i];
         a.cash = a.cash.saturating_add(task.pay);
@@ -206,7 +303,7 @@ pub(super) fn advance(g: &mut Game) {
         } else if task.pay != 0 {
             format!("+${}", task.pay)
         } else {
-            "reading complete".to_owned()
+            task.finish.to_owned()
         };
         a.say(g.tick, format!("{} · {reward} · +1 point", task.name));
     }
@@ -224,6 +321,8 @@ pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
     }
     let text = match keys.owner(g) {
         Some(owner) if owner != i => "occupied".into(),
+        Some(_) if n > CLAIM && p.activity() == Practice => "sprint back to amber".into(),
+        Some(_) if n >= CLAIM && p.activity() == Train => format!("{} · E at mint", task.finish),
         Some(_) if n >= CLAIM => format!(
             "{} · mint {}% · {:.1}m · {}s left",
             task.finish,
@@ -233,7 +332,9 @@ pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
         ),
         Some(_) => format!("stay on amber {}%", n * 10),
         None if g.changes.get(&receipt(p, i)) == Some(&p.time.day) => "done today".into(),
-        None if p.ticks_left() < ((task.seconds + 4) * 30) as u32 => "closing".into(),
+        None if load_blocked(g, p) => "clear receiving bay".into(),
+        None if available(p) < ((task.seconds + 4) * 30) as u32 => "closing".into(),
+        None if p.activity() == Practice => "amber 2s → mint → amber · 12s total".into(),
         None if p.activity() == Games => format!(
             "amber 2s → run to mint · 9s total · {:.1}m",
             g.players[i].pos.dist(mark(p, false))
@@ -251,15 +352,19 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
     let keys = Keys::new(p.site);
     let owner = keys.owner(g);
     let n = keys.progress(g);
+    if load_blocked(g, p) {
+        return;
+    }
     let busy = owner.is_some_and(|i| i != seat);
     if owner.is_none() && g.changes.get(&receipt(p, seat)) == Some(&p.time.day) {
         return;
     }
     let end = n >= CLAIM;
-    let base = mark(p, end);
+    let returning = p.activity() == Practice && n > CLAIM;
+    let base = mark(p, end && !returning);
     let color = if busy {
         0xb75949
-    } else if end {
+    } else if end && !returning {
         MINT
     } else {
         AMBER
@@ -290,6 +395,19 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
             put(p.site.point(x, d), 0.025, Pos::new(0.23, 0.03, 0.23), color);
         }
     }
+    if end && p.activity() == Train {
+        for n in 1..=12 {
+            put(
+                ground(2. * n as f32, 14.35),
+                0.025,
+                Pos::new(0.38, 0.03, 0.14),
+                color,
+            );
+        }
+        for z in [8., 10., 12., 14.] {
+            put(ground(0., z), 0.025, Pos::new(0.14, 0.03, 0.38), color);
+        }
+    }
     put(base, 0.035, Pos::new(1.35, 0.05, 1.35), color);
     let fill = if end {
         (n - CLAIM) as f32 / (task.seconds * 5) as f32
@@ -313,8 +431,8 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
         base
     };
     let (size, tint) = match p.activity() {
-        Games => (Pos::new(0.26, 0.26, 0.26), 0xf58b39),
-        Study | Class | Bell => (Pos::new(0.36, 0.08, 0.25), 0xf1e5c9),
+        Games | Practice => (Pos::new(0.26, 0.26, 0.26), 0xf58b39),
+        Study | Class | Bell | Train => (Pos::new(0.36, 0.08, 0.25), 0xf1e5c9),
         Lunch | Dinner => (Pos::new(0.42, 0.08, 0.34), 0xd5aa65),
         _ => (Pos::new(0.41, 0.29, 0.32), p.site.paint),
     };

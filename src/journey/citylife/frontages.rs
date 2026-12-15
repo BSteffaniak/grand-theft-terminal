@@ -21,7 +21,9 @@ fn shift(minute: u64, path: [Point; 3], before: &str, offer: &str, pay: i32) {
         closed.contains(before) && !closed.contains(offer),
         "{closed}"
     );
-    if before != "hoist" {
+    if minute == 1140 {
+        assert!(closed.contains("team practice"), "{closed}");
+    } else if before != "hoist" {
         assert!(closed.contains("closed · 0 outside"), "{closed}");
     }
     let cash = t.game.players[0].cash;
@@ -35,17 +37,83 @@ fn shift(minute: u64, path: [Point; 3], before: &str, offer: &str, pay: i32) {
         active.contains(offer) && active.contains("mint"),
         "{active}"
     );
+    assert!(t.game.players[0].msg.contains("mint"));
     t.walk_to(mint.0, mint.1);
+    if before == "hoist" {
+        assert!(!world::inside(t.game.players[0].pos));
+    }
     t.idle(252);
     assert!(cue(&t).contains("done today"), "{}", cue(&t));
     assert_eq!(t.game.players[0].cash, cash + pay);
     assert_eq!(t.game.players[0].score, score + 1);
     t.walk_to(amber.0, amber.1);
+    t.idle(72);
+    assert!(cue(&t).contains("done today"));
+    assert_eq!(t.game.players[0].score, score + 1);
     t.walk_to(x, z);
     assert!(t.game.players[0].pos.dist(initial.players[0].pos) < 0.05);
     assert!(!world::inside(t.game.players[0].pos));
     eprintln!("{closed} -> {active}");
     t.replay(initial);
+}
+
+#[test]
+fn overlook_lodge_bags_and_quarry_samples() {
+    let path = [(2388.94, 3235.41), (2386.17, 3233.52), (2382.57, 3238.81)];
+    shift(540, path, "Overlook Hotel", "lodge porter", 6);
+    shift(960, path, "Overlook Hotel", "quarry samples", 6);
+}
+
+#[test]
+fn first_rise_paper_round_needs_flour() {
+    for flour in [false, true] {
+        let mut g = fresh(2);
+        // Start after the independent Ridge courier's 4458 drop, with the
+        // oven empty. Only this van can restock during the following walk.
+        g.tick = 4464;
+        g.players[0].pos = Pos::new(24., 0., 12.);
+        if !flour {
+            g.cars.push(crate::model::Car {
+                pos: Pos::new(4.7, world::height(4.7, 24.), 24.),
+                ..Default::default()
+            });
+        }
+        let mut t = Trip {
+            game: g.clone(),
+            script: vec![],
+        };
+        t.walk_to(27.2, 14.35);
+        t.idle(g.tick + 120 - t.game.tick);
+        assert!(
+            !districts::prompt(&t.game, 0)
+                .unwrap()
+                .contains("paper round")
+        );
+        t.idle(240);
+        assert_eq!(
+            t.game
+                .changes
+                .get(crate::places::STOCK)
+                .copied()
+                .unwrap_or_default(),
+            if flour { 4 } else { 0 }
+        );
+        assert_eq!(
+            districts::prompt(&t.game, 0)
+                .unwrap()
+                .contains("paper round"),
+            flour
+        );
+        t.walk_to(20.8, 14.35);
+        t.idle(108);
+        t.walk_to(24., 12.);
+        assert_eq!(t.game.players[0].score, u32::from(flour));
+        assert_eq!(
+            t.game.players[0].cash,
+            g.players[0].cash + if flour { 4 } else { 0 }
+        );
+        t.replay(g);
+    }
 }
 
 #[test]
@@ -74,6 +142,7 @@ fn guild_square_on_the_hour() {
 fn office_mail_and_after_hours_cleanup() {
     let path = [(436.72, -94.95), (436.05, -91.66), (442.32, -90.39)];
     shift(495, path, "Tidal Crown", "office mail", 5);
+    shift(1020, path, "Tidal Crown", "office mail", 5);
     shift(1220, path, "Tidal Crown", "cleanup", 6);
 }
 

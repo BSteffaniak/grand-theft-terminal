@@ -1,5 +1,6 @@
 //! J03 outings start on the actual High Lantern roof or the step-free forecourt.
 //! J02 uses separate destination fixtures to isolate the exact close tick.
+mod district_runs;
 use super::*;
 use crate::{ferry, places};
 
@@ -42,28 +43,57 @@ fn competing_consignments_straddle_close_and_reload_unpaid() {
         let mut ready = fresh(2);
         ready.tick = (open - 350) * 450;
         let cash = ready.players[0].cash;
-        for i in 0..2 {
-            ready.players[i].pos = buses::lantern();
-            for _ in 0..64 {
-                crate::jobs::act(&mut ready, i, 'j');
-                if ready.players[i].job == name {
-                    break;
+        for p in &mut ready.players {
+            p.pos = buses::lantern();
+        }
+        for _ in 0..64 {
+            crate::advance(&mut ready, &[key('j'); 2]);
+            if ready.players.iter().all(|p| p.job == name) {
+                break;
+            }
+        }
+        assert!(ready.players.iter().all(|p| p.job == name));
+        crate::advance(&mut ready, &[key('f'); 2]);
+        if name == "Market setup" {
+            // Separate destination fixture; no fast travel in the job.
+            for p in &mut ready.players {
+                p.pos = places::market_roof();
+            }
+            crate::advance(&mut ready, &[key('f'); 2]);
+        }
+        if name != "Night food" {
+            let work = ready.players[0].job.clone();
+            for _ in 0..88 {
+                crate::advance(&mut ready, &[]);
+            }
+            crate::advance(&mut ready, &[key('f'); 2]);
+            // The independent rooftop counter pays its ordinary shift at
+            // 90 samples (including arrival), one tick before setup can pay.
+            // Neither that stamp nor the premature F may close the order.
+            assert!(ready.players.iter().all(|p| p.job == work && p.score == 0));
+            assert!(!ready.changes.contains_key(receipt));
+            let bonus = if name == "Market setup" {
+                if env::rain_at(ready.tick, 504., 27.) {
+                    16
+                } else {
+                    14
                 }
-            }
-            assert_eq!(ready.players[i].job, name);
-            crate::jobs::act(&mut ready, i, 'f');
-            if name == "Market setup" {
-                ready.players[i].pos = places::market_roof();
-                crate::jobs::act(&mut ready, i, 'f');
-            }
+            } else {
+                0
+            };
+            assert!(ready.players.iter().all(|p| p.cash == cash + bonus));
+            ready = round_trip(&ready);
+            let finish = if name == "Noon parcel" {
+                key('f')
+            } else {
+                Input::default()
+            };
+            crate::advance(&mut ready, &[finish; 2]);
         }
-        ready.tick += 90;
-        for i in 0..2 {
-            if name == "Noon parcel" {
-                crate::jobs::act(&mut ready, i, 'f');
-            }
-            ready.players[i].pos = ready.players[i].goal.unwrap();
+        for p in &mut ready.players {
+            p.pos = p.goal.unwrap();
         }
+        let cash = ready.players[0].cash;
         let end = (close - 350) * 450;
         for tick in [end - 1, end, end + 1, (open + 1440 - 350) * 450] {
             let mut g = ready.clone();
