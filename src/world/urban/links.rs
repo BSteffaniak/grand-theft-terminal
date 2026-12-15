@@ -245,6 +245,7 @@ mod survey {
     fn bend_strips_and_margin_breaks() {
         let mut bends = 0;
         let mut lost = 0;
+        let mut detours = 0;
         let mut issues = BTreeMap::new();
         let mut center_obstructions = 0;
         let mut median_samples = BTreeMap::new();
@@ -253,8 +254,9 @@ mod survey {
         let mut breaks = BTreeMap::new();
         for (name, road) in road_routes() {
             for side in [-1., 1.] {
+                let mut hits = Vec::new();
                 let mut previous = None;
-                for triple in road.windows(3) {
+                for (i, triple) in road.windows(3).enumerate() {
                     let (a, b, c) = (triple[0], triple[1], triple[2]);
                     let (l, r) = (a.dist(b), b.dist(c));
                     if l.min(r) < 0.01 {
@@ -308,12 +310,14 @@ mod survey {
                         });
                         *issues.entry((reason, edge)).or_insert(0usize) += 1;
                         lost += 1;
+                        hits.push(i + 1);
                     }
                 }
+                detours += detours::verify(name, road, side, &hits);
             }
         }
         eprintln!(
-            "B04/09 bend sides={bends} interrupted={lost} \
+            "B04/09 bend sides={bends} interrupted={lost} replayed_runs={detours} \
              center obstructions={center_obstructions} \
              margins={margins:?} transitions={breaks:?}"
         );

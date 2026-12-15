@@ -8,6 +8,8 @@ enum Kind {
     BinBox,
     Post,
     Flowers,
+    FruitCrate,
+    LunchLocker,
     Seat,
     Lantern,
     CraneGuard,
@@ -27,9 +29,10 @@ impl Fixture {
     fn size(&self) -> (f32, f32, f32) {
         match self.kind {
             Tree => (0.42, 3.6, 0.42),
-            BinBox => (0.74, 0.86, 0.74),
+            // Vendors reuse the planter and bin envelopes, including jump tops.
+            BinBox | LunchLocker => (0.74, 0.86, 0.74),
             Post => (0.34, 0.96, 0.34),
-            Flowers => (0.8, 0.76, 0.8),
+            Flowers | FruitCrate => (0.8, 0.76, 0.8),
             Seat => (2.4, 0.46, 0.84),
             Lantern => (0.32, 3.5, 0.32),
             CraneGuard => (1.8, 0.94, 0.44),
@@ -40,9 +43,18 @@ impl Fixture {
             RingCourt => (0.88, 1.6, 2.4),
         }
     }
+    fn local_point(&self, p: Pos) -> Pos {
+        Pos::new(p.x - self.foot.x, p.y - self.foot.y, p.z - self.foot.z)
+            .unrotated(self.yaw, 0., 0.)
+    }
+    fn serves(&self, p: Pos) -> bool {
+        let q = self.local_point(p);
+        let (w, _, d) = self.size();
+        q.y.abs() <= 0.35 && q.x.abs() < w / 2. + 0.08 && (d / 2. + R..1.65).contains(&q.z)
+    }
     fn hits(&self, p: Pos) -> bool {
         let (w, _, d) = self.size();
-        let q = Pos::new(p.x - self.foot.x, 0., p.z - self.foot.z).unrotated(self.yaw, 0., 0.);
+        let q = self.local_point(p);
         q.x.abs() < w * 0.5 + R && q.z.abs() < d * 0.5 + R
     }
 }
@@ -51,9 +63,10 @@ impl Fixture {
 fn rhythm(name: &str, p: Pos) -> (&'static [Kind], f32) {
     match name {
         "Silk Exchange" | "Tea House Lane" | "Chinatown Gate" | "East Market" => {
-            (&[Lantern, Flowers, Seat, Lantern, Post], 4.4)
+            (&[Lantern, FruitCrate, Seat, Lantern, Post], 4.4)
         }
-        "Copper Quay" | "Railcut Road" => (&[CraneGuard, Post, Post, BinBox], 6.),
+        "Copper Quay" => (&[CraneGuard, Post, Post, LunchLocker], 6.),
+        "Railcut Road" => (&[CraneGuard, Post, Post, BinBox], 6.),
         _ => match neighborhood(p) {
             "Chinatown" => (&[Lantern, Seat, Flowers, Tree], 5.),
             "Old Town" => (&[Tree, Seat, Flowers, Seat, Post], 5.6),
@@ -117,7 +130,14 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
                     continue;
                 }
                 for side in [-1., 1.] {
-                    let kind = kinds[(index + usize::from(side > 0.)) % kinds.len()];
+                    // Keep the opposite curb for refuse and planting, not a
+                    // second row of vendors on the same block.
+                    let slot = (index + usize::from(side > 0.)) % kinds.len();
+                    let kind = match (kinds[slot], side > 0.) {
+                        (LunchLocker, true) => BinBox,
+                        (FruitCrate, true) => Flowers,
+                        (kind, _) => kind,
+                    };
                     // Place outside protected cycle and freight strips, even on the taper.
                     let offset = match name {
                         "Meridian Street"
@@ -204,7 +224,7 @@ const CLEANING: &str = "service/street/plaza/cleaning";
 
 fn counter(p: Pos) -> Option<&'static Fixture> {
     if !(8.0..9.4).contains(&p.x) || !(31.0..58.0).contains(&p.z) {
-        return None;
+        return local(p, 2.).find(|f| matches!(f.kind, FruitCrate | LunchLocker) && f.serves(p));
     }
     local(p, 2.5).find(|f| {
         matches!(f.kind, Washroom | TokenBooth | RingCourt)
@@ -216,10 +236,15 @@ fn counter(p: Pos) -> Option<&'static Fixture> {
 
 fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> {
     let f = counter(g.players.get(i)?.pos)?;
-    let ring = g
-        .changes
-        .contains_key(&format!("service/street/plaza/ring/{i}"));
+    let ring = || {
+        g.changes
+            .contains_key(&format!("service/street/plaza/ring/{i}"))
+    };
     let offer = match f.kind {
+        FruitCrate | LunchLocker if g.players[i].hp >= 100 => Err("Already at full health"),
+        FruitCrate if g.players[i].cash < 3 => Err("Market oranges · need $3"),
+        LunchLocker if g.players[i].cash < 8 => Err("Shift lunch · need $8"),
+        FruitCrate | LunchLocker => Ok(f.kind),
         Washroom
             if g.changes
                 .get(CLEANING)
@@ -229,9 +254,9 @@ fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> 
         }
         Washroom => Ok(Washroom),
         _ if !fair(g.tick) => Err("Ring fair · open 12:00–18:00"),
-        TokenBooth if ring => Err("Ring in hand · play past the bench"),
+        TokenBooth if ring() => Err("Ring in hand · play past the bench"),
         TokenBooth if g.players[i].cash < 1 => Err("Fair kiosk · need $1"),
-        RingCourt if !ring => Err("Ring toss · buy a ring at the striped kiosk"),
+        RingCourt if !ring() => Err("Ring toss · buy a ring at the striped kiosk"),
         kind => Ok(kind),
     };
     Some((offer, f.foot.z))
@@ -239,6 +264,8 @@ fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> 
 
 pub(crate) fn plaza_prompt(g: &Game, i: usize) -> Option<String> {
     let text = match plaza_offer(g, i)?.0 {
+        Ok(FruitCrate) => "E market oranges $3 · +12 HP",
+        Ok(LunchLocker) => "E shift lunch $8 · +40 HP",
         Ok(Washroom) => "E use public toilet · wash up",
         Ok(TokenBooth) => "E fair kiosk · one ring $1",
         Ok(RingCourt) => "E toss · line up with the green light",
@@ -256,6 +283,16 @@ pub(crate) fn plaza_use(g: &mut Game, i: usize) -> bool {
     let p = &mut g.players[i];
     let key = format!("service/street/plaza/ring/{i}");
     let result = match offer {
+        Ok(FruitCrate) => {
+            p.cash -= 3;
+            p.hp = (p.hp + 12).min(100);
+            "Fresh market oranges"
+        }
+        Ok(LunchLocker) => {
+            p.cash -= 8;
+            p.hp = (p.hp + 40).min(100);
+            "Copper Quay · shift lunch"
+        }
         Ok(Washroom) => {
             g.changes.insert(CLEANING.into(), (g.tick / 30) as i32 + 10);
             p.hp = (p.hp + 5).min(100);
@@ -285,13 +322,7 @@ pub(crate) fn plaza_use(g: &mut Game, i: usize) -> bool {
 // Sales hatch faces the street. Don't sell through the back wall, from
 // another level, or in place of the driver's entry action.
 pub(in crate::world) fn newsstand(p: Pos) -> bool {
-    local(p, 2.).any(|f| {
-        if f.kind != News || (p.y - f.foot.y).abs() > 0.35 {
-            return false;
-        }
-        let q = Pos::new(p.x - f.foot.x, 0., p.z - f.foot.z).unrotated(f.yaw, 0., 0.);
-        q.x.abs() < 0.88 && (f.size().2 / 2. + R..1.65).contains(&q.z)
-    })
+    local(p, 2.).any(|f| f.kind == News && f.serves(p))
 }
 
 #[test]
@@ -356,7 +387,34 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                     }
                 }
             }
+            FruitCrate => {
+                // Three slatted trays, with the fruit level at the jump surface.
+                add(0., 0.3, 0., w, 0.6, d, 0x99613a);
+                add(0., 0.68, 0., 0.68, 0.16, 0.68, 0xf49928);
+                if near {
+                    for y in [0.17, 0.37, 0.57] {
+                        add(0., y, 0.4, w, 0.055, 0.012, 0xe4bc83);
+                    }
+                    for x in [-0.2, 0., 0.2] {
+                        add(x, 0.69, 0.33, 0.14, 0.14, 0.1, 0xffbf49);
+                    }
+                }
+            }
+            LunchLocker => {
+                add(0., 0.37, 0., w, 0.74, d, IRON);
+                add(0., 0.8, 0., w, 0.12, d, GOLD);
+                if near {
+                    for y in [0.22, 0.55] {
+                        add(0., y, 0.37, 0.64, 0.28, 0.012, 0x8d9ba1);
+                        add(0., y, 0.38, 0.26, 0.05, 0.016, IRON);
+                    }
+                }
+            }
             Lantern => {
+                // Cantilever the market shades off the existing solid poles.
+                // Their low edge is above the lantern and clear of the walk.
+                add(0., 3.45, 0.48, 3.6, 0.1, 1.8, 0x23564f);
+                add(0., 3.31, 1.32, 3.6, 0.18, 0.12, 0xa23023);
                 add(0., h * 0.5, 0., w, h, d, 0x672d28);
                 add(0., 3.35, 0.48, 0.22, 0.18, 1.4, 0x23564f);
                 add(0., 2.84, 0.91, 0.7, 0.84, 0.7, 0xd6321c);
@@ -369,8 +427,12 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
             }
             News => {
                 add(0., 1.1, 0., w, 2.2, d, 0x23564f);
-                add(0., 2.275, 0.15, 2., 0.15, 1.24, 0x309699);
+                // Broad street-facing reading canopy, with the same solid kiosk.
+                add(0., 2.275, 0.57, 3.2, 0.15, 2.24, 0x309699);
                 if near {
+                    for x in [-0.7, 0.7] {
+                        add(x, 2.16, 0.98, 0.08, 0.08, 1.18, IRON);
+                    }
                     for y in [0.64, 1.16, 1.68] {
                         add(0., y, 0.42, 1.36, 0.4, 0.04, 0xf6e5bb);
                         add(-0.23, y + 0.07, 0.45, 0.76, 0.08, 0.02, IRON);
@@ -534,6 +596,70 @@ fn plaza_press(g: &mut Game, i: usize, expected: &str) {
             ..Default::default()
         }
     ));
+}
+
+#[test]
+fn curb_market_and_quay_walk_buy_and_leave() {
+    for (kind, label, price, gain) in [
+        (FruitCrate, "market oranges", 3, 12),
+        (LunchLocker, "shift lunch", 8, 40),
+    ] {
+        let f = STRIP.values().flatten().find(|f| f.kind == kind).unwrap();
+        let at = |z| {
+            let d = Pos::new(0., 0., z).rotated(f.yaw, 0., 0.);
+            let (x, z) = (f.foot.x + d.x, f.foot.z + d.z);
+            Pos::new(x, height(x, z), z)
+        };
+        let start = at(1.9);
+        let face = at(1.1);
+        let step = |p: Pos, q: Pos| walk(p, q.x - p.x, q.z - p.z, 0);
+        let pos = step(start, face);
+        assert!(pos.dist(face) < 0.002 && counter(start).is_none());
+        assert!(counter(at(-1.1)).is_none() && counter(f.foot).is_none());
+        assert!(
+            counter(Pos {
+                y: pos.y + 4.,
+                ..pos
+            })
+            .is_none()
+        );
+        let mut g = Game::default();
+        g.players.push(crate::model::Player {
+            pos,
+            hp: 55,
+            cash: price,
+            ..Default::default()
+        });
+        plaza_press(&mut g, 0, label);
+        plaza_press(&mut g, 0, "need $");
+        assert_eq!((g.players[0].cash, g.players[0].hp), (0, 55 + gain));
+        assert!(g.changes.is_empty());
+        assert!(step(g.players[0].pos, start).dist(start) < 0.002);
+    }
+}
+
+#[test]
+fn curb_market_and_exchange_canopies_keep_the_street_face_open() {
+    for (kind, width, y) in [(Lantern, 3.6, 3.45), (News, 3.2, 2.275)] {
+        let f = STRIP.values().flatten().find(|f| f.kind == kind).unwrap();
+        let mut scene = Vec::new();
+        emit(f.foot, &mut scene);
+        let roof = scene
+            .iter()
+            .find(|b| {
+                b.pos.dist(f.foot) < 1.
+                    && b.size.x == width
+                    && (b.pos.y - f.foot.y - y).abs() < 0.001
+            })
+            .unwrap();
+        assert_eq!(roof.yaw, f.yaw);
+        assert!(roof.pos.y - roof.size.y / 2. > f.foot.y + 2.1);
+        for x in [-0.9, 0., 0.9] {
+            let d = Pos::new(x, 0., 1.1).rotated(f.yaw, 0., 0.);
+            let p = Pos::new(f.foot.x + d.x, f.foot.y, f.foot.z + d.z);
+            assert!(top(p).is_none());
+        }
+    }
 }
 
 #[test]

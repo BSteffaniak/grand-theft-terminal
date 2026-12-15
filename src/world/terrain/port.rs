@@ -89,6 +89,9 @@ pub(super) fn landing(x: f32, z: f32) -> Option<f32> {
 pub(in crate::world) fn stranded(p: Pos) -> Option<Pos> {
     // Match walking clearance exactly: a legal approach to a control must
     // not become a pre-fence checkpoint on the next idle tick.
+    if p.y == 0. && COUNTER.contains(p.x, p.z, crate::world::R) {
+        return Some(Pos::new(p.x, 0., 283.));
+    }
     if p.y == 0. && p.x >= 4700. && (135.0..195.).contains(&p.z) {
         let inside = (4701.0..=4766.).contains(&p.x) && (136.0..=194.).contains(&p.z);
         if inside || fixture(p.x, p.z, crate::world::R).is_some() {
@@ -268,6 +271,21 @@ struct Fixture {
     h: f32,
     color: u32,
 }
+impl Fixture {
+    fn contains(&self, x: f32, z: f32, pad: f32) -> bool {
+        (x - self.x).abs() < self.w * 0.5 + pad && (z - self.z).abs() < self.d * 0.5 + pad
+    }
+}
+
+// Leave the through walk at z=282 and the serving side unobstructed.
+const COUNTER: Fixture = Fixture {
+    x: 4768.,
+    z: 285.5,
+    w: 5.,
+    d: 1.,
+    h: 1.05,
+    color: 0x965c43,
+};
 const QUAY: [Fixture; 10] = [
     // Closed customs fence. Public circulation passes south of the cranes
     // or along the separate 4772 ferry walk, never across the gantry rails.
@@ -325,12 +343,13 @@ const QUAY: [Fixture; 10] = [
     },
 ];
 pub(super) fn fixture(x: f32, z: f32, pad: f32) -> Option<f32> {
+    if COUNTER.contains(x, z, pad) {
+        return Some(COUNTER.h);
+    }
     if x < 4700. || !(135.0..195.).contains(&z) {
         return None;
     }
-    QUAY.iter()
-        .find(|f| (x - f.x).abs() < f.w * 0.5 + pad && (z - f.z).abs() < f.d * 0.5 + pad)
-        .map(|f| f.h)
+    QUAY.iter().find(|f| f.contains(x, z, pad)).map(|f| f.h)
 }
 
 // Fleet deck is 40 cm above the residual tide. The drowned mill crest
@@ -717,7 +736,7 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
     }
     draw_roads(eye, out);
     bank::yard(out);
-    for f in &QUAY {
+    for f in QUAY.iter().chain([&COUNTER]) {
         out.push(Block::new(
             Pos::new(f.x, f.h * 0.5, f.z),
             f.w,

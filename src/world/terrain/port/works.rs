@@ -13,8 +13,13 @@ const STATIONS: [(f32, f32, &str); 3] = [
     (4784., 161.8, "Start pumps • drain berth"),
     (4767.6, 185., "Release repaired launch • flood dock"),
 ];
+fn on_foot(g: &Game, i: usize) -> bool {
+    let p = &g.players[i];
+    p.car.is_none() && p.train.is_none() && !p.gait.airborne && !p.perched && p.pos.y == 0.
+}
+
 fn station(p: Pos) -> Option<usize> {
-    if p.x < 4752. || p.y.abs() > 0.4 {
+    if p.x < 4752. || p.y.abs() > 0.4 || super::fixture(p.x, p.z, crate::world::R).is_some() {
         return None;
     }
     STATIONS
@@ -39,11 +44,69 @@ fn available(g: &Game, i: usize) -> bool {
 // Public side of the promenade, between the flood steps and Basin Steps.
 // Serve from the verge, leaving the continuous z=282 walking line free.
 fn supper(p: Pos) -> bool {
-    p.y.abs() < 0.1 && (p.x - 4768.).hypot(p.z - 283.) < 1.2
+    p.y.abs() < 0.1 && (p.x - super::COUNTER.x).abs() < 1.5 && (282.0..284.7).contains(&p.z)
+}
+
+// Fish from the channel side of West Pier, opposite the moored boats.
+// One line per seat. A missed bite requires a fresh cast; only a landed
+// catch travels to the kitchen. Store the low clock word like other i32
+// changes and subtract modulo 2^32 across the signed boundary.
+const ROD: Pos = Pos {
+    x: 4737.5,
+    y: 0.,
+    z: 271.,
+};
+const BITE: u32 = 3 * 30;
+const ESCAPE: u32 = 7 * 30;
+
+enum Line {
+    Cast,
+    Wait,
+    Reel,
+    Landed,
+}
+
+impl Line {
+    fn hint(&self) -> &'static str {
+        match self {
+            Self::Cast => "E Cast from West Pier",
+            Self::Wait => "Line out • wait for a bite",
+            Self::Reel => "E Bite! Reel in",
+            Self::Landed => "Take fish east to Pier kitchen (4768, 283)",
+        }
+    }
+}
+
+fn fishing(g: &Game, i: usize) -> Option<Line> {
+    let p = g.players[i].pos;
+    if !super::pier(p.x, p.z) || p.dist(ROD) > 1.2 {
+        return None;
+    }
+    if g.changes.contains_key(&format!("jobs:{i}:catch")) {
+        return Some(Line::Landed);
+    }
+    let age = g
+        .changes
+        .get(&format!("jobs:{i}:cast"))
+        .map(|&t| (g.tick as u32).wrapping_sub(t as u32));
+    Some(match age {
+        Some(t) if t < BITE => Line::Wait,
+        Some(t) if t < ESCAPE => Line::Reel,
+        _ => Line::Cast,
+    })
 }
 
 pub(in crate::world) fn prompt(g: &Game, i: usize) -> Option<String> {
+    if !on_foot(g, i) {
+        return None;
+    }
+    if let Some(line) = fishing(g, i) {
+        return Some(line.hint().into());
+    }
     if supper(g.players[i].pos) {
+        if g.changes.contains_key(&format!("jobs:{i}:catch")) {
+            return Some("E Cook your catch • free fish supper (+15 HP)".into());
+        }
         return Some("E Pier kitchen • fish supper $6 (+15 HP)".into());
     }
     let id = station(g.players[i].pos)?;
@@ -58,10 +121,32 @@ pub(in crate::world) fn prompt(g: &Game, i: usize) -> Option<String> {
     })
 }
 pub(in crate::world) fn interact(g: &mut Game, i: usize) -> bool {
+    if !on_foot(g, i) {
+        return false;
+    }
+    if let Some(line) = fishing(g, i) {
+        let msg = match line {
+            Line::Cast => {
+                g.changes.insert(format!("jobs:{i}:cast"), g.tick as i32);
+                "Line out • reel in after 3 seconds"
+            }
+            Line::Reel => {
+                g.changes.remove(&format!("jobs:{i}:cast"));
+                g.changes.insert(format!("jobs:{i}:catch"), 1);
+                Line::Landed.hint()
+            }
+            _ => line.hint(),
+        };
+        g.players[i].say(g.tick, msg);
+        return true;
+    }
     if supper(g.players[i].pos) {
         let p = &mut g.players[i];
         let msg = if p.hp >= 100 {
             "Already at full health"
+        } else if g.changes.remove(&format!("jobs:{i}:catch")).is_some() {
+            p.hp = (p.hp + 15).min(100);
+            "Pier kitchen • cooked your catch"
         } else if p.cash < 6 {
             "Not enough cash"
         } else {
@@ -116,6 +201,24 @@ pub(in crate::world) fn emit(g: &Game, seat: usize, out: &mut Vec<Block>) {
             part(4731.5, water, z, 4., 0.6, 1.6, 0x48718b);
             part(4731.5, water + 0.3, z, 3.8, 0.1, 1.4, 0xeee0c4);
             part(4731., water + 2., z, 0.09, 4., 0.09, 0x604b3e);
+        }
+        // Mounted rod projects over the water, not across the ferry walk.
+        part(4737.9, 0.5, ROD.z, 0.12, 1., 0.12, 0x574236);
+        part(4738.6, 1., ROD.z, 1.6, 0.08, 0.08, 0xffdf91);
+        if let Some(line @ (Line::Wait | Line::Reel)) = fishing(g, seat) {
+            let bite = matches!(line, Line::Reel);
+            let tip = water + if bite { 0.01 } else { 0.12 };
+            part(
+                4739.4,
+                (1. + tip) * 0.5,
+                ROD.z,
+                0.04,
+                1. - tip,
+                0.04,
+                0xeee0c4,
+            );
+            let color = if bite { 0xff5534 } else { 0xffdf91 };
+            part(4739.4, tip, ROD.z, 0.22, 0.2, 0.22, color);
         }
         // Awning and task lights above the open-air dining counter.
         part(4768., 3.1, 285., 6., 0.18, 4., 0x9d4f41);
@@ -280,6 +383,78 @@ fn one_cradle_from_launch_to_truck_survives_reload_and_competing_inputs() {
     assert_eq!(g.changes["service/quay/loads"], 1);
     assert_eq!(g.changes["jobs:0:quay-receipt"], 1);
     assert!(!g.changes.contains_key("jobs:1:quay-receipt"));
+}
+
+#[test]
+fn west_pier_catch_survives_reload_and_feeds_only_the_angler_once() {
+    use crate::world::{interact, prompt, walk};
+    let mut g = crate::fresh(2);
+    g.tick = 450 * 970;
+    g.players[0].pos = ROD;
+    assert!(prompt(&g, 0).unwrap().contains("Cast"));
+    assert!(interact(&mut g, 0));
+    g.tick += u64::from(BITE - 1);
+    assert!(interact(&mut g, 0));
+    assert!(prompt(&g, 0).unwrap().contains("wait"));
+    g.tick += 1;
+    assert!(prompt(&g, 0).unwrap().contains("Reel"));
+    g.tick += u64::from(ESCAPE - BITE);
+    assert!(prompt(&g, 0).unwrap().contains("Cast"));
+    assert!(interact(&mut g, 0));
+    g.tick += u64::from(BITE);
+    assert!(interact(&mut g, 0));
+    g = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+    let mut p = g.players[0].pos;
+    for (x, z) in [(ROD.x, 282.), (4768., 282.), (4768., 283.)] {
+        p = walk(p, x - p.x, z - p.z, g.tick);
+        assert!(p.dist(Pos::new(x, 0., z)) < 0.1 && p.y == 0.);
+    }
+    for player in &mut g.players {
+        player.pos = p;
+        player.cash = 0;
+        player.hp = 70;
+    }
+    for (seat, hp) in [(1, 70), (0, 85), (0, 85)] {
+        assert!(interact(&mut g, seat));
+        assert_eq!((g.players[seat].hp, g.players[seat].cash), (hp, 0));
+    }
+}
+
+#[test]
+fn kitchen_counter_blocks_cars_and_feet_but_not_the_ferry_walk() {
+    use crate::world::walk;
+    let start = Pos::new(4768., 0., 282.);
+    let stop = walk(start, 0., 6., 0);
+    assert!((284.4..285.).contains(&stop.z) && supper(stop));
+    assert!(super::vehicle_blocked(4768., 285.5));
+    let exit = walk(Pos::new(4768., 0., 285.5), 0., 0., 0);
+    assert!(supper(exit));
+    assert_eq!(walk(exit, 0., 0., 0), exit);
+    for sign in [-1., 1.] {
+        assert!((walk(start, sign * 6., 0., 0).x - start.x) * sign > 5.95);
+    }
+}
+
+#[test]
+fn berth_controls_require_public_ground_before_advancing() {
+    let mut g = crate::fresh(1);
+    for (phase, (x, z, _)) in STATIONS.into_iter().enumerate() {
+        let p = Pos::new(x, 0., z);
+        g.players[0].pos = p;
+        g.players[0].gait.airborne = true;
+        assert!(prompt(&g, 0).is_none() && !interact(&mut g, 0));
+        g.players[0].gait.airborne = false;
+        g.players[0].pos = match phase {
+            0 => Pos::new(x, 0., 136.),
+            1 => Pos::new(x, 0., 163.),
+            _ => Pos::new(4766.2, 0., z),
+        };
+        assert!(prompt(&g, 0).is_none() && !interact(&mut g, 0));
+        assert_eq!(state(&g), phase);
+        g.players[0].pos = p;
+        assert!(interact(&mut g, 0));
+    }
+    assert_eq!(g.changes[LOADS], 1);
 }
 
 #[test]

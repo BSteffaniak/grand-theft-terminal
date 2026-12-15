@@ -490,3 +490,56 @@ fn camera_boom_retracts_below_slabs_and_clears_upper_jumps() {
         }
     }
 }
+
+#[test]
+fn box_girder_clearance_matches_both_render_lods_and_body_width() {
+    for span in layers::SPANS
+        .into_iter()
+        .filter(|s| !s.girders().is_empty())
+    {
+        for distance in [0., 800.] {
+            let mut blocks = Vec::new();
+            structures::emit(span.point(distance, 0., 0.), &mut blocks);
+            for i in -40..=40 {
+                let v = i as f32 * 0.125;
+                // Dry abutment shelf for Harbor: vehicles cannot enter water
+                // even if they clear the steel overhead.
+                let u = if span.kind == layers::Kind::Harbor {
+                    56.
+                } else {
+                    0.
+                };
+                let p = span.point(u, 0., v);
+                let underside = |pad: f32| {
+                    blocks
+                        .iter()
+                        .filter(|b| {
+                            b.pos.y > 4.
+                                && b.pos.y <= span.rise
+                                && (p.x - b.pos.x).abs() <= b.size.x / 2. + pad
+                                && (p.z - b.pos.z).abs() <= b.size.z / 2. + pad
+                        })
+                        .map(|b| b.pos.y - b.size.y / 2.)
+                        .fold(f32::INFINITY, f32::min)
+                };
+                let roof = underside(crate::world::R);
+                assert!(
+                    (ceiling(p).unwrap() + layers::BODY - roof).abs() < 0.001,
+                    "{p:?}"
+                );
+                let probe = underside(0.06);
+                assert!(!layers::blocked(Pos {
+                    y: probe - 0.02,
+                    ..p
+                }));
+                assert!(layers::blocked(Pos {
+                    y: probe + 0.02,
+                    ..p
+                }));
+            }
+            // The gap between beams really is open, not a full-depth slab.
+            let clear = |v| ceiling(span.point(0., 0., v)).unwrap();
+            assert!(clear(1.) - clear(0.) > 0.4);
+        }
+    }
+}

@@ -4,6 +4,7 @@ use super::*;
 use std::{collections::BTreeMap, sync::LazyLock};
 #[cfg(test)]
 mod audit;
+mod detours;
 mod faces;
 pub(crate) use furniture::{plaza_prompt, plaza_use};
 pub(super) mod footways;

@@ -31,7 +31,7 @@ pub(super) fn obstruction(plot: &Plot) -> Option<(f32, f32)> {
     first.is_finite().then_some((first - 4., last + 4.))
 }
 
-fn surface_point(x: f32, z: f32) -> Pos {
+pub(super) fn surface_point(x: f32, z: f32) -> Pos {
     Pos::new(x, height(x, z), z)
 }
 
@@ -120,7 +120,7 @@ fn clear(a: Pos, b: Pos) -> bool {
 }
 
 // Limit the length of a single walk command (and floating-point drift).
-fn line(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+pub(super) fn line(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     let n = (a.dist(b) / GRID).ceil().max(1.) as usize;
     let mut path = vec![a];
     let mut prev = a;
@@ -284,7 +284,24 @@ fn cut_through(a: Pos, b: Pos) -> Option<Vec<Pos>> {
                 surface_point(x, z)
             };
             if *out.last()? != to {
-                out.extend(line(*out.last()?, to)?.into_iter().skip(1));
+                let from = *out.last()?;
+                // A new drop can shift the first usable three-metre run
+                // around a bend. Follow the verge to the surveyed mouth.
+                let leg = line(from, to).or_else(|| {
+                    if i != 0 && i != path.len() {
+                        return None;
+                    }
+                    detours::route(from, to).or_else(|| {
+                        search(
+                            from,
+                            (0., 1.),
+                            |p| p.dist(to),
+                            |p| (p.dist(to) <= 1.).then(|| line(p, to)).flatten(),
+                            500,
+                        )
+                    })
+                })?;
+                out.extend(leg.into_iter().skip(1));
             }
         }
         return Some(out);
@@ -342,6 +359,13 @@ pub(super) fn route(from: Pos, to: Pos) -> Option<Vec<Pos>> {
         return None;
     }
     if let Some(path) = link(from, to) {
+        return Some(path);
+    }
+    if from.dist(to) <= 200.
+        && road_distance(from.x, from.z) < 9.
+        && road_distance(to.x, to.z) < 9.
+        && let Some(path) = detours::route(from, to)
+    {
         return Some(path);
     }
     let mut path = lead(from)?;
@@ -664,4 +688,16 @@ mod destinations {
         );
         assert!(reached == 1601 && reached + unresolved.len() == exits.len());
     }
+}
+
+#[test]
+fn milliners_landing_turns_into_the_garden_walk() {
+    let plot = LAND
+        .plots
+        .iter()
+        .find(|p| p.house.seed == 0xfc5930a5)
+        .unwrap();
+    let a = *connection(plot).unwrap().last().unwrap();
+    let b = surface_point(-595.92505, 205.33134);
+    assert!(link(a, b).is_some() && link(b, a).is_some(), "{a:?}");
 }

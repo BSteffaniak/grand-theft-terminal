@@ -118,6 +118,18 @@ impl Span {
             _ => 0.8,
         }
     }
+    // Longitudinal box girders on two-metre centres. Keep a centre beam
+    // over the service street and a pair beneath the recessed path lights.
+    pub fn girders(self) -> &'static [f32] {
+        match self.kind {
+            Kind::Freight => &[-4., -2., 0., 2., 4.],
+            Kind::Harbor => &[-8., -6., -4., -2., 0., 2., 4., 6., 8.],
+            _ => &[],
+        }
+    }
+    pub const FLANGE: f32 = 0.9;
+    pub const SKIN: f32 = 0.32;
+
     pub fn guard(self) -> f32 {
         if self.kind == Kind::Legacy { 1. } else { 1.5 }
     }
@@ -172,9 +184,20 @@ impl Span {
         } else {
             u
         };
+        let girders = self.girders();
+        let thickness = if !fill
+            && !girders.is_empty()
+            && girders
+                .iter()
+                .all(|&axis| (v - axis).abs() > Self::FLANGE * 0.5 + pad)
+        {
+            Self::SKIN
+        } else {
+            self.thickness(soffit_at)
+        };
         Some(Section {
             top,
-            soffit: top - self.thickness(soffit_at),
+            soffit: top - thickness,
             fill,
             rail: if side {
                 self.guard()

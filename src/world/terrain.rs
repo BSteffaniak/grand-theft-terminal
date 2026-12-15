@@ -178,7 +178,16 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
 /// Bare ground including local foundation cuts; bridge decks are separate.
 pub fn height(x: f32, z: f32) -> f32 {
     // A rotated foundation may cross the flat railway apron boundary.
-    port::bed(x, z, super::foundation(x, z, grade(x, z)))
+    let natural = grade(x, z);
+    let pad = super::foundation(x, z, natural);
+    // College Loop's west approach passes the toe of a raised foundation.
+    // Retain that pad behind the ditch, not across the walking shoulder.
+    if (x - 784.).abs() < 20. && (z - 180.).abs() < 22. {
+        let edge = ((x - 784.).abs() - 14.).max((z - 180.).abs() - 16.);
+        let blend = smooth((edge / 6.).max((road_distance(x, z) - 8.) / 2.));
+        return natural + blend * (pad - natural);
+    }
+    port::bed(x, z, pad)
 }
 
 /// Excavate only the background mesh and camera floor. Keep the railway

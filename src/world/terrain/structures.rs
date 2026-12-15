@@ -54,7 +54,25 @@ impl Span {
         };
         let ramp = u.abs() > self.opening;
         let width = self.half_width * 2.;
-        let depth = if ramp { 0.4 } else { self.thickness(u) };
+        // Even the longest distant chord must bear on the horizontal
+        // earthwork below its high end. The first chord bears on datum.
+        let depth = if ramp {
+            (ya - yb).abs().max(0.4)
+        } else if !self.girders().is_empty() {
+            for &axis in self.girders() {
+                self.beam(
+                    out,
+                    (a, ya - Self::SKIN),
+                    (b, yb - Self::SKIN),
+                    axis,
+                    (self.thickness(u) - Self::SKIN, Self::FLANGE),
+                    IRON,
+                );
+            }
+            Self::SKIN
+        } else {
+            self.thickness(u)
+        };
         self.beam(out, (a, ya), (b, yb), 0., (depth, width), deck);
         if ramp && ya.min(yb) > 0. {
             let h = ya.min(yb);
@@ -133,12 +151,15 @@ impl Span {
                 // Short chords on both vertical curves; longer runs on
                 // the straight part where only the masonry fill steps.
                 let limit = if a < -t { -t } else { self.end() };
+                // Split at both tangent points even when the stair mouth
+                // has shifted the sampling grid by three metres.
+                let remaining = limit - a;
                 let step = if !detail {
                     16.
-                } else if limit - a <= 4. || limit - a > self.ramp - 4. {
+                } else if remaining <= 4. || remaining > self.ramp - 4. {
                     1.
                 } else {
-                    4.
+                    (remaining - 4.).min(4.)
                 };
                 (a + step).min(limit)
             } else if self.kind == Kind::Arch {
@@ -182,11 +203,12 @@ impl Span {
                 IRON,
             ));
             if self.kind == Kind::Freight {
+                let soffit = self.rise - self.thickness(0.);
                 out.push(Block::new(
-                    self.point(sign * 18., 2.5, 0.),
+                    self.point(sign * 18., soffit / 2., 0.),
                     1.6,
-                    5.,
-                    12.,
+                    soffit,
+                    self.half_width * 2.,
                     STONE,
                 ));
             }
@@ -242,7 +264,7 @@ impl Span {
                         out.push(Block::new(
                             self.point(u, soffit + 0.075, v),
                             1.8,
-                            0.16,
+                            0.15,
                             0.7,
                             0xffedbb,
                         ));
@@ -310,6 +332,42 @@ fn harbor_both_shores_keep_the_shipping_envelope_open() {
     }
     blocks.push(Block::new(mid, 0.5, 10., 0.5, IRON));
     assert!(!clear(&blocks, mid));
+}
+
+#[test]
+fn approach_panels_meet_fill_and_track_wheel_grade() {
+    for span in SPANS.into_iter().chain([super::hillside::RIDGE]) {
+        for detail in [false, true] {
+            let mut blocks = Vec::new();
+            span.draw(&mut blocks, detail);
+            let mut run = 0.;
+            for b in blocks.iter().filter(|b| {
+                matches!(b.color, 0x968578 | 0x67707a) && (b.roll != 0. || b.pitch != 0.)
+            }) {
+                let length = if span.along_x() { b.size.x } else { b.size.z };
+                let angle = b.pitch + b.roll;
+                let horizontal = length * angle.cos();
+                run += horizontal;
+                // Vertical depth at a fixed station must cover the full
+                // rise above the stepped earthwork, including distant LOD.
+                assert!(b.size.y / angle.cos() >= length * angle.sin().abs() - 0.0001);
+                if detail {
+                    let middle = if span.along_x() {
+                        b.pos.x - span.x
+                    } else {
+                        b.pos.z - span.z
+                    };
+                    let u = middle - b.size.y * 0.5 * angle.sin();
+                    let y = b.pos.y + b.size.y * 0.5 * angle.cos();
+                    for i in -4..=4 {
+                        let d = horizontal * i as f32 / 8.;
+                        assert!((span.top(u + d) - (y + d * angle.tan())).abs() < 0.003);
+                    }
+                }
+            }
+            assert!((run - span.ramp * 2.).abs() < 0.001);
+        }
+    }
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {

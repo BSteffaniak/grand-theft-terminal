@@ -71,6 +71,7 @@ static INDEX: LazyLock<BTreeMap<Bin, Vec<Run>>> = LazyLock::new(|| {
     let crossings = FORKS
         .iter()
         .chain(OUTER.iter())
+        .chain(detours::TABLES.iter())
         .map(|&[(x, z), (u, v)]| {
             let dx = (u - x) * (1.2 / 14.);
             let dz = (v - z) * (1.2 / 14.);
