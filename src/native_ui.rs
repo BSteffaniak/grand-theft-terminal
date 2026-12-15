@@ -6,7 +6,9 @@ pub(crate) struct NativeUi {
     desk: Desk,
 }
 impl NativeUi {
-    pub(crate) fn new(count: usize) -> Self {
+    pub(crate) fn new(ids: &[usize], remote: bool) -> Self {
+        let mut seats: Vec<_> = ids.iter().map(|_| Controls::default()).collect();
+        seats[0].view.wait = solo_wait(remote, ids);
         Self {
             desk: Desk {
                 mouse: Default::default(),
@@ -14,7 +16,7 @@ impl NativeUi {
                     width: 0,
                     height: 0,
                 },
-                seats: (0..count).map(|_| Controls::default()).collect(),
+                seats,
                 exact: true,
                 focused: true,
             },
@@ -54,6 +56,9 @@ impl NativeUi {
         }
         self.desk.mouse.output.clear();
     }
+    pub(crate) fn apply_wait(&self, game: &mut Game, inputs: &mut [Input]) {
+        apply_wait(game, inputs, self.desk.seats[0].view.wait);
+    }
     pub(crate) fn sample(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
         self.desk.inputs(tick, game, seats)
     }
@@ -83,8 +88,27 @@ impl NativeUi {
 mod tests {
     use super::*;
     #[test]
+    fn phone_wait_is_local_and_consumed_once() {
+        for (seats, remote, ticks) in [
+            (&[0][..], false, 450),
+            (&[0][..], true, 0),
+            (&[0, 1][..], false, 0),
+        ] {
+            let mut game = crate::fresh(seats.len());
+            let mut ui = NativeUi::new(seats, remote);
+            let before = game.tick;
+            for key in [Key::Tab, Key::Char('d'), Key::Char('c')] {
+                ui.event(Event::Key(KeyStroke::simple(key)), Phase::Press, 0);
+            }
+            let mut inputs = ui.sample(0, &game, seats);
+            ui.apply_wait(&mut game, &mut inputs);
+            ui.apply_wait(&mut game, &mut inputs);
+            assert_eq!(game.tick - before, ticks);
+        }
+    }
+    #[test]
     fn relative_input_requires_grant_and_resets() {
-        let mut ui = NativeUi::new(2);
+        let mut ui = NativeUi::new(&[0, 1], false);
         let mut game = Game::default();
         game.players.resize_with(2, Default::default);
         ui.motion(100., 10.);

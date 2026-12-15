@@ -29,7 +29,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
-In solo terminal play, open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
 ### City services
 

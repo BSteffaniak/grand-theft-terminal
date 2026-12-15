@@ -326,11 +326,11 @@ impl ApplicationHandler for App {
         };
         let now = Instant::now();
         if now >= self.next {
-            if let Err(e) = self.session.step(self.ui.sample(
-                self.tick,
-                &self.session.game,
-                &self.session.seats,
-            )) {
+            let mut inputs = self
+                .ui
+                .sample(self.tick, &self.session.game, &self.session.seats);
+            self.ui.apply_wait(&mut self.session.game, &mut inputs);
+            if let Err(e) = self.session.step(inputs) {
                 self.error = Some(e);
                 self.unlock();
                 el.exit();
@@ -356,7 +356,7 @@ impl ApplicationHandler for App {
 pub fn run(session: Session) -> io::Result<()> {
     let el = EventLoop::new().map_err(io::Error::other)?;
     let mut app = App {
-        ui: NativeUi::new(session.seats.len()),
+        ui: NativeUi::new(&session.seats, session.remote.is_some()),
         session,
         window: None,
         renderer: None,
