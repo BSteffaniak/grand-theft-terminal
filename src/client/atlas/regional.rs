@@ -56,6 +56,7 @@ pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
 pub(super) fn count(mode: Guide) -> usize {
     match mode {
         Guide::Walk => DOORS.len(),
+        Guide::Plan => planner::count(),
         Guide::Bus => buses::atlas::stops(0).count(),
         Guide::Rail => transit::stations().count() * 2,
         Guide::Ferry => piers(0).len(),

@@ -19,6 +19,96 @@ fn e() -> Input {
     }
 }
 
+#[cfg(feature = "client")]
+#[test]
+fn planner_keeps_the_ticket_through_a_diversion() {
+    let mut g = game(Mouth, 1);
+    g.players[0].hp = 100;
+    g.tick = 6 * LEG + DWELL - 2;
+    let ready = g.tick + 1;
+    assert!(planner::rides(&g, 0, None, ready).is_empty());
+    let choices = planner::rides(&g, 0, Some(2), ready);
+    assert_eq!(choices.len(), 3);
+    let quay = choices.iter().find(|r| r.end == 1).unwrap();
+    assert_eq!((quay.board, quay.arrive), (ready, 8 * LEG));
+    assert_eq!(quay.cue, "E board");
+    assert_eq!(choices.iter().find(|r| r.end == 0).unwrap().board, 7 * LEG);
+    crate::advance(&mut g, &[e()]);
+    let aboard = planner::rides(&g, 0, None, g.tick + 1);
+    assert_eq!(aboard.len(), 4);
+    assert!(
+        aboard
+            .iter()
+            .all(|r| r.line == quay.line && r.cue.contains("Aboard"))
+    );
+    assert_eq!((aboard[0].end, aboard[0].arrive), (3, 7 * LEG));
+    assert_eq!(aboard.iter().find(|r| r.end == 0).unwrap().arrive, 10 * LEG);
+    crate::advance(&mut g, &[e()]); // too late to get off
+    assert!(ticket(&g, 0).is_some());
+    g.tick = 7 * LEG - 1;
+    let exit = &planner::rides(&g, 0, None, g.tick + 1)[0];
+    assert_eq!(
+        (exit.end, exit.arrive, exit.cue.as_str()),
+        (3, 7 * LEG, "E exit")
+    );
+    g.tick = quay.arrive - 1;
+    crate::advance(&mut g, &[e()]);
+    assert_eq!(g.players[0].pos, planner::stops()[quay.end].1);
+    assert_eq!(ticket(&g, 0), None);
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn planner_skips_missed_and_full_launches() {
+    let mut g = game(Steps, SEATS + 1);
+    let missed = planner::rides(&g, SEATS, Some(0), DWELL);
+    assert_eq!(missed[0].board, LEG);
+    assert!(missed[0].cue.contains("Missed"));
+    for i in 0..SEATS {
+        assert!(ride(&mut g, i, e()));
+    }
+    let later = planner::rides(&g, SEATS, Some(0), 1);
+    assert!(later[0].cue.contains("Full"));
+    assert_eq!(later[0].board, LEG);
+    assert!(ride(&mut g, SEATS, e()));
+    assert_eq!(ticket(&g, SEATS), None);
+    g.tick = later[0].board;
+    assert!(ride(&mut g, SEATS, e()));
+    assert!(ticket(&g, SEATS).is_some());
+    assert!(planner::rides(&g, 0, Some(4), LEG + 1).is_empty());
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn planner_dry_links_replay_both_ways() {
+    let mut links = vec![
+        (landing(), Relief.gate()),
+        (landing(), Mouth.gate()),
+        (Relief.gate(), Mouth.gate()),
+        (crane_quay(), crate::buses::quay_bay()),
+    ];
+    for (name, p) in crate::transit::planner::stops() {
+        if name == "East Ridge" {
+            links.push((crane_quay(), p));
+        }
+    }
+    assert_eq!(links.len(), 6);
+    for (a, b) in links {
+        for (start, end) in [(a, b), (b, a)] {
+            let path = planner::walk(start, end).unwrap_or_else(|| panic!("{start:?} to {end:?}"));
+            assert_eq!(path.first(), Some(&start));
+            assert_eq!(path.last(), Some(&end));
+            let mut feet = start;
+            for q in path.into_iter().skip(1) {
+                feet = world::walk(feet, q.x - feet.x, q.z - feet.z, TIDE / 4);
+                assert!(feet.dist(q) < 0.002 && feet.y == 0.);
+            }
+        }
+    }
+    assert!(planner::walk(landing(), crane_quay()).is_none());
+    assert!(planner::walk(Pos { y: 3., ..landing() }, Relief.gate()).is_none());
+}
+
 #[test]
 fn respawn_releases_only_the_recovered_riders_berth() {
     let mut g = game(Steps, SEATS + 1);

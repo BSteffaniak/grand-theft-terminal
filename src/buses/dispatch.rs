@@ -405,7 +405,11 @@ pub(super) fn nearby(p: Pos) -> Option<(&'static Route, usize)> {
     let s = &r.stops[k];
     let (sin, cos) = s.yaw.sin_cos();
     let side = (p.x - s.p.x) * cos - (p.z - s.p.z) * sin;
-    (p.dist(s.p) < 3. && (p.y - s.p.y).abs() < 0.55 && side > -1.4).then_some((r, k))
+    (p.dist(s.p) < 3.
+        && (p.y - s.p.y).abs() < 0.55
+        && side > -1.4
+        && !crate::transit::nearer_platform(p, s.p))
+    .then_some((r, k))
 }
 
 pub(super) fn times(r: &Route, k: usize, tick: u64) -> String {

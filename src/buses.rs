@@ -7,6 +7,8 @@ pub(crate) mod access;
 #[cfg(feature = "client")]
 pub mod atlas;
 mod dispatch;
+#[cfg(feature = "client")]
+pub(crate) mod planner;
 mod routes;
 mod shift;
 #[cfg(test)]

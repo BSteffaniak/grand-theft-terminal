@@ -3,6 +3,8 @@ mod alignment;
 mod connections;
 pub(crate) use connections::ridge_connection;
 mod line;
+#[cfg(feature = "client")]
+pub(crate) mod planner;
 mod track;
 use alignment::{FLOOR, HEAD};
 use line::Line;
@@ -163,6 +165,23 @@ pub fn train_pos(tick: u64, id: usize) -> Pos {
     Run::at(tick, id).pos()
 }
 
+impl Line {
+    fn platform(self, x: f32, dir: f32) -> Pos {
+        let side = 6. * dir;
+        self.world(x, self.ground(x, side), side)
+    }
+
+    fn outbound(self, x: f32, side: f32) -> f32 {
+        if x == self.start() {
+            1.
+        } else if x == self.end() || side < 0. {
+            -1.
+        } else {
+            1.
+        }
+    }
+}
+
 // Each platform has a departure in this slot or the next one.
 fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
     let player = g.players.get(i)?;
@@ -179,13 +198,7 @@ fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
         {
             continue;
         }
-        let dir = if x == line.start() {
-            1.
-        } else if x == line.end() || side < 0. {
-            -1.
-        } else {
-            1.
-        };
+        let dir = line.outbound(x, side);
         for wait in [0, LEG - g.tick % LEG] {
             for id in line.ids() {
                 let run = Run::at(g.tick + wait, id);
@@ -197,8 +210,18 @@ fn departure(g: &Game, i: usize) -> Option<(Run, u64)> {
     }
     None
 }
-fn occupancy(g: &Game, id: usize) -> usize {
-    g.players.iter().filter(|p| p.train == Some(id)).count() + crate::city::passengers(g.tick, id)
+// At a shared interchange E goes to the nearer boarding point, not
+// unconditionally to the bus just because its handler runs first.
+pub(crate) fn nearer_platform(p: Pos, bay: Pos) -> bool {
+    LINES.into_iter().any(|line| {
+        let (along, side) = line.local(p);
+        let x = line.start() + line.index(along) as f32 * SPACING;
+        let q = line.platform(x, side.signum());
+        q.dist(p) < p.dist(bay) && (q.y - p.y).abs() < 0.55 && q.dist(p) < 1.0
+    })
+}
+fn occupancy(g: &Game, id: usize, tick: u64) -> usize {
+    g.players.iter().filter(|p| p.train == Some(id)).count() + crate::city::passengers(tick, id)
 }
 
 fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static str> {
@@ -209,7 +232,7 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
     if !r.open() {
         return Err("Doors closed");
     }
-    if occupancy(g, r.id) >= CAPACITY {
+    if occupancy(g, r.id, g.tick) >= CAPACITY {
         return Err("Full");
     }
     let (along, side) = r.line.local(p);
@@ -250,7 +273,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let status = match boarding(g, i, r, remaining) {
         Err("Full") => format!("Full · next {}s", (LEG - g.tick % LEG).div_ceil(HZ)),
         Err(reason) => reason.to_owned(),
-        Ok(()) => format!("E board · {}/{CAPACITY}", occupancy(g, r.id)),
+        Ok(()) => format!("E board · {}/{CAPACITY}", occupancy(g, r.id, g.tick)),
     };
     Some(format!(
         "{} | {status} | {} to {} in {}s{}{} | {}",
@@ -276,8 +299,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         let p = &mut g.players[i];
         if input.action == 'e' && r.open() {
             p.train = None;
-            let side = 6. * r.dir;
-            p.pos = r.line.world(r.x, r.line.ground(r.x, side), side);
+            p.pos = r.line.platform(r.x, r.dir);
             p.drift = [0.; 2];
             let onward = r.onward(g);
             g.players[i].say(g.tick, format!("{}{onward}", r.line.name(r.x)));

@@ -1,9 +1,16 @@
 //! North-up survey. Static plates include a panning margin; live marks never enter the cache.
+mod planner;
 mod regional;
 use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, style};
 use crate::{buses, ferry, transit, world};
 use bmux_tui::style::Color::{self, Rgb};
-pub(super) use regional::street_hint;
+pub(super) fn street_hint(g: &Game, id: usize, local: usize, v: super::View) -> Option<String> {
+    if v.guide == Guide::Plan {
+        planner::street(g, id, local, v)
+    } else {
+        regional::street_hint(g, id, local, v)
+    }
+}
 use std::cell::RefCell;
 use world::urban::{self, Use};
 
@@ -651,6 +658,11 @@ pub(super) fn map(
             );
         }
     }
+    if let Some(a) = guide {
+        for &(q, ch) in &a.marks {
+            mark(q, ch, GOLD);
+        }
+    }
     for (i, q) in g.players.iter().enumerate() {
         if i != id {
             mark(q.pos, '+', ROSE);
@@ -860,6 +872,7 @@ pub(super) enum Guide {
     Ferry,
     Walk,
     Changes,
+    Plan,
 }
 impl Guide {
     pub(super) fn destinations(self) -> usize {
@@ -872,7 +885,8 @@ impl Guide {
             Self::Bus => Self::Rail,
             Self::Rail => Self::Ferry,
             Self::Ferry => Self::Walk,
-            Self::Walk => Self::Changes,
+            Self::Walk => Self::Plan,
+            Self::Plan => Self::Changes,
             Self::Changes => Self::Off,
         }
     }
@@ -880,6 +894,7 @@ impl Guide {
 pub(super) struct Journey {
     pub lines: Vec<String>,
     pub hint: String,
+    marks: Vec<(Pos, char)>,
     target: Option<Pos>,
     path: Vec<Pos>,
 }
@@ -958,6 +973,14 @@ fn ferry_board(g: &Game, id: usize, selection: usize) -> (Option<Pos>, String) {
 }
 
 pub(super) fn onboard(g: &Game, id: usize) -> Option<(Guide, String)> {
+    let (mode, board) = raw_onboard(g, id)?;
+    Some((
+        mode,
+        planner::rider_hint(g, id)
+            .map_or_else(|| board.clone(), |hint| format!("{hint} | {board}")),
+    ))
+}
+fn raw_onboard(g: &Game, id: usize) -> Option<(Guide, String)> {
     if let Some(board) = buses::atlas::onboard(g, id) {
         Some((Guide::Bus, board))
     } else if g.players[id].train.is_some() {
@@ -1210,7 +1233,14 @@ pub(super) fn journey(
 ) -> Option<Journey> {
     let p = g.players[id].pos;
     let closed = closures(g);
-    let riding = onboard(g, id);
+    if v.guide == Guide::Plan {
+        let mut trip = planner::map_trip(g, id, local, v, site);
+        trip.lines = wrap(&super::seat_text(&trip.lines.join(" "), local), w, h);
+        trip.hint = super::seat_text(&trip.hint, local);
+        return Some(trip);
+    }
+    planner::clear(local);
+    let riding = raw_onboard(g, id);
     let ride_panel = riding
         .as_ref()
         .filter(|(mode, _)| v.guide == Guide::Off || (v.guide == *mode && v.stop == 0));
@@ -1220,7 +1250,7 @@ pub(super) fn journey(
         (None, text.clone())
     } else {
         match v.guide {
-            Guide::Off => return None,
+            Guide::Off | Guide::Plan => return None,
             Guide::Bus => {
                 let (q, board) = buses::atlas::live_board(g, p, v.stop.checked_sub(1));
                 if let Some(index) = v.stop.checked_sub(1) {
@@ -1392,6 +1422,16 @@ pub(super) fn journey(
         regional::remember(local, id, v, &path, target, &closed);
     }
     board = super::seat_text(&board, local);
+    let lines = wrap(&board, w, h);
+    Some(Journey {
+        marks: vec![],
+        target,
+        path,
+        hint: super::seat_text(&hint, local),
+        lines,
+    })
+}
+fn wrap(board: &str, w: u16, h: u16) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in board.split_whitespace() {
         if lines.last().unwrap().chars().count() + word.chars().count() + 1
@@ -1406,12 +1446,7 @@ pub(super) fn journey(
         line.push_str(word);
     }
     lines.truncate(usize::from(h.saturating_sub(6)));
-    Some(Journey {
-        target,
-        path,
-        hint: super::seat_text(&hint, local),
-        lines,
-    })
+    lines
 }
 
 #[cfg(test)]

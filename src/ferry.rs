@@ -2,6 +2,8 @@
 //! saving: berth works, signals and hulls all follow the same host clock.
 use crate::model::{Block, Game, Input, Pos};
 
+#[cfg(feature = "client")]
+pub(crate) mod planner;
 #[cfg(test)]
 mod tests;
 

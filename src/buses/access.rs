@@ -83,6 +83,48 @@ pub(crate) fn between(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     None
 }
 
+// Use the same full-width station doglegs as the live transfer boards.
+#[cfg(feature = "client")]
+pub(crate) fn platform(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    for (bay, rail) in [(a, b), (b, a)] {
+        let Some((r, k)) = nearby(bay) else { continue };
+        if r.stops[k].p != bay {
+            continue;
+        }
+        let Some((x, _)) = interchange(bay) else {
+            continue;
+        };
+        if rail.z.abs() != 6. || rail != ground(x, rail.z) {
+            continue;
+        }
+        let exit = x + (bay.x - x).signum() * 7.6;
+        let turn = if x == 480. { 72.4 } else { bay.z };
+        let mut path = vec![rail];
+        for q in [
+            ground(exit, rail.z),
+            ground(exit, turn),
+            ground(bay.x, turn),
+            bay,
+        ] {
+            let p = *path.last()?;
+            if !clear(p, q) {
+                return None;
+            }
+            let n = (p.dist(q) * 2.).ceil() as usize;
+            for i in 1..n {
+                let t = i as f32 / n as f32;
+                path.push(ground(p.x + (q.x - p.x) * t, p.z + (q.z - p.z) * t));
+            }
+            path.push(q);
+        }
+        if a == bay {
+            path.reverse();
+        }
+        return Some(path);
+    }
+    None
+}
+
 #[test]
 fn every_advertised_ridge_exit_supports_both_wheel_tracks() {
     let mut count = 0;

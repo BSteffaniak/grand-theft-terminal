@@ -2,7 +2,7 @@
 //! actual vehicle's remaining calls, not a repeating line diagram.
 use super::*;
 
-pub(super) fn selected(index: usize) -> Option<(&'static Route, usize)> {
+pub(in crate::buses) fn selected(index: usize) -> Option<(&'static Route, usize)> {
     ROUTES
         .iter()
         .flat_map(|r| (0..r.stops.len()).map(move |k| (r, k)))
