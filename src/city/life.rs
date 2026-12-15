@@ -398,6 +398,7 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
     true
 }
 pub(super) fn advance(g: &mut Game) {
+    curb::reconcile_cab(g);
     // Boarding elsewhere takes priority; never keep a second occupied seat.
     for i in 0..g.players.len() {
         if !available(g, i) {

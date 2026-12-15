@@ -102,9 +102,19 @@ impl Movement {
         }
         // Cubic with tangent-aligned ends. Both turning and through traffic
         // feed the *same* receiving lane, not separate crossing circuits.
+        // On shallow rights the curb-side corner can leave both streets
+        // before the merge. Carry the pocket farther into the junction,
+        // tapering back to the shorter handles for tight turns.
+        let control = if turn && right {
+            let dot = (p.x - start.x) * (end.x - p.x) + (p.z - start.z) * (end.z - p.z);
+            let cosine = dot / (start.dist(p) * p.dist(end)).max(0.001);
+            5. - 2. * (3. * cosine).clamp(0., 1.)
+        } else {
+            5.
+        };
         let a = path[11];
-        let b = from.lane(roads, 5., -pocket);
-        let c = exit.lane(roads, 5., 2.2);
+        let b = from.lane(roads, control, -pocket);
+        let c = exit.lane(roads, control, 2.2);
         let d = exit.lane(roads, 10., 2.2);
         for k in 1..=12 {
             let t = k as f32 / 12.;
@@ -632,7 +642,13 @@ mod tests {
                         blocked += 1;
                         eprintln!("blocked {:?} {from}->{} at {p:?}", j.center, m.to);
                     }
-                    overhang += usize::from(offset > world::urban::streets::LANE_EDGE);
+                    if offset > world::urban::streets::LANE_EDGE {
+                        overhang += 1;
+                        eprintln!(
+                            "overhang {:?} {from}->{} {:?}: {offset:.3}m",
+                            j.center, m.to, m.class
+                        );
+                    }
                     worst = worst.max(offset);
                 }
             }
@@ -641,7 +657,7 @@ mod tests {
             "{turns} turns, {probes} probes, {blocked} blocked, \
              {overhang} lane overhangs, max offset {worst:.3}m"
         );
-        assert_eq!((turns, blocked), (960, 0));
+        assert_eq!((turns, blocked, overhang), (960, 0, 0));
     }
 
     #[test]

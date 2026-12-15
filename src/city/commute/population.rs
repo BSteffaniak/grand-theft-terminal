@@ -132,7 +132,7 @@ fn region(tick: u64) -> impl Iterator<Item = (i32, Group)> {
     })
 }
 
-fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos)) {
+fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool)) {
     // settlement::compile preserves a north frontage at each of these rows.
     let row = (eye.x / 480.).round() as i32;
     let x = row as f32 * 480.;
@@ -146,6 +146,11 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos))
         let Some((progress, back)) = group.street else {
             continue;
         };
+        // Match people::street::household::transfers on both sides of the
+        // corner. A change of route owner must not change the viewer's LOD.
+        let transfer =
+            matches!((row, group.pair), (1, Students) | (-1, Staff)) && places::day(tick) % 7 < 5;
+        let (range, detail) = if transfer { (60., 22.) } else { (90., 38.) };
         for (slot, id) in group.ids(row).into_iter().enumerate() {
             let side = if slot == 0 { -0.55 } else { 0.55 };
             let door = x + 24. + side;
@@ -160,22 +165,23 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos))
                 w.yaw += PI;
             }
             let p = ground(w.x, w.z);
-            if eye.dist(p) <= 90. && (eye.y - p.y).abs() < 12. {
-                visit(id, group.activity, w, p);
+            let distance = eye.dist(p);
+            let height = (eye.y - p.y).abs();
+            if distance <= range && (height < 12. || (transfer && height == 12.)) {
+                visit(id, group.activity, w, p, distance < detail);
             }
         }
     }
 }
 
 pub(super) fn blocks(tick: u64, eye: Pos, out: &mut Vec<Block>) {
-    local(tick, eye, |id, activity, w, p| {
+    local(tick, eye, |id, activity, w, p, near| {
         if p.z > 15.5 {
             let door = ground((p.x / 480.).round() * 480. + 24., 18.);
             if !crate::districts::approach(out, eye, door, p) {
                 return;
             }
         }
-        let near = eye.dist(p) < 38.;
         super::super::draw_person(out, p, w, id, tick, p.z < 18., near);
         if !near {
             return;
@@ -277,7 +283,7 @@ mod tests {
                             views.reverse();
                         }
                         for view in views {
-                            local(tick, view, |id, activity, w, p| {
+                            local(tick, view, |id, activity, w, p, _| {
                                 assert_eq!(view, eye);
                                 let pose = [p.x, p.y, p.z, w.yaw].map(f32::to_bits);
                                 assert!(bodies.insert(id, (activity, pose, w.walking)).is_none());
@@ -302,6 +308,65 @@ mod tests {
     }
 
     #[test]
+    fn corner_handoffs_keep_both_residents_across_detail_and_visibility_edges() {
+        use crate::model::{Game, Player, Shape};
+
+        let mut g = Game {
+            players: vec![Player::default()],
+            ..Default::default()
+        };
+        // Absolute weekday minutes, including each station's wave offset.
+        for (x, times) in [(490., [467, 692, 717, 902]), (-470., [514, 724, 749, 1024])] {
+            let corner = ground(x, 10.);
+            let [start, lunch, resume, finish] = times.map(at);
+            for boundary in [start + u64::from(CORNER), lunch, resume, finish] {
+                let mut previous: Option<Vec<(Pos, u32, Pos)>> = None;
+                for tick in boundary - 3..=boundary + 3 {
+                    g.tick = tick;
+                    let before = census(tick);
+                    let mut reference = None;
+                    for distance in [18., 26., 58., 63., 58., 26., 18.] {
+                        let eye = Pos::new(x, corner.y, corner.z - distance);
+                        g.players[0].pos = eye;
+                        let mut out = Vec::new();
+                        crate::people::blocks(&g, 0, &mut out);
+                        blocks(tick, eye, &mut out);
+                        // Trousers are centred on the root at both detail levels.
+                        out.retain(|b| b.pos.dist(corner) < 2.);
+                        let roots: Vec<_> = out
+                            .iter()
+                            .filter(|b| b.shape == Shape::Trousers)
+                            .map(|b| (b.pos, b.color, b.size))
+                            .collect();
+                        let soles = out
+                            .iter()
+                            .filter(|b| b.shape == Shape::Sole && b.color == 0xd9d3bf)
+                            .count();
+                        assert_eq!(soles, if distance < 22. { 4 } else { 0 });
+                        if distance > 60. {
+                            assert!(roots.is_empty());
+                            continue;
+                        }
+                        assert_eq!(roots.len(), 2, "{x} at {tick}, eye {distance}");
+                        assert_eq!(reference.get_or_insert_with(|| roots.clone()), &roots);
+                    }
+                    let current = reference.unwrap();
+                    if let Some(last) = previous {
+                        for ((p, color, size), &(q, next_color, next_size)) in
+                            last.into_iter().zip(&current)
+                        {
+                            assert!(q.dist(p) < 0.047);
+                            assert_eq!((color, size), (next_color, next_size));
+                        }
+                    }
+                    previous = Some(current);
+                    assert_eq!(census(tick), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn regional_counts_match_unique_local_ids_through_release_and_night() {
         for (minute, expected, activity) in [
             (465, 14, Walk),
@@ -319,7 +384,7 @@ mod tests {
             let mut ids = BTreeMap::new();
             for row in -10..=10 {
                 let eye = ground(row as f32 * 480. + 20., 14.);
-                local(tick, eye, |id, state, w, _| {
+                local(tick, eye, |id, state, w, _, _| {
                     assert_eq!(state, activity);
                     assert!(ids.insert(id, w).is_none());
                 });
@@ -342,7 +407,7 @@ mod tests {
         let near = ground(17., 10.);
         let sample = |tick, eye| {
             let mut people = vec![];
-            local(tick, eye, |id, _, w, _| people.push((id, w)));
+            local(tick, eye, |id, _, w, _, _| people.push((id, w)));
             people
         };
         let pair = sample(g.tick, near);

@@ -330,6 +330,15 @@ pub(super) fn parking(g: &Game, n: i32) -> Car {
         )
     }
 }
+// Keep Meridian, regional courts and Copper Quay on one demand clock.
+// Copper has fewer off-peak releases than the surface bays.
+pub(super) fn parking_headway(tick: u64, off_peak: u64) -> u64 {
+    match (crate::places::day(tick) % 7 < 5, env::minutes(tick)) {
+        (true, 420..=539 | 960..=1110) => 900,
+        (false, 600..=959) => 1800,
+        _ => off_peak,
+    }
+}
 fn turnover(g: &mut Game) {
     let n = get(g, PARK);
     let m = env::minutes(g.tick);
@@ -338,12 +347,7 @@ fn turnover(g: &mut Game) {
         {
             return;
         }
-        let headway = if matches!(m,420..=539|960..=1110) {
-            900
-        } else {
-            3600
-        };
-        if !g.tick.is_multiple_of(headway) {
+        if !g.tick.is_multiple_of(parking_headway(g.tick, 3600)) {
             return;
         }
         let Some(b) = bays().iter().rev().find(|b| {
@@ -664,13 +668,7 @@ fn copper(g: &mut Game) {
     }
     if gate == 0 {
         let slot = g.tick / 900 * 900;
-        let m = env::minutes(slot);
-        let weekend = crate::places::day(slot) % 7 >= 5;
-        let interval = match (weekend, m) {
-            (false, 420..=539 | 960..=1110) => 900,
-            (true, 600..=959) => 1800,
-            _ => 7200,
-        };
+        let interval = parking_headway(slot, 7200);
         if g.tick - slot > 300 || !slot.is_multiple_of(interval) {
             return;
         }
@@ -1082,26 +1080,45 @@ fn regional_completed_court_turnover_tracks_peak_and_weekend() {
         let mut g = Game::default();
         let start = day * DAY + (minute - 350) * 450;
         let mut regions = BTreeMap::new();
+        let mut approach = None;
         let mut destination = None;
         for tick in start..start + 7200 {
             g.tick = tick;
             let before = get(&g, "service/street/court-done");
-            curb::dispatch::step(&mut g);
+            step(&mut g);
             let n = get(&g, "service/street/court");
-            if n == 1 {
-                destination = None;
-            } else if n == 200 {
-                let (car, _) = curb::dispatch::vehicles(&g)[0].clone().unwrap();
-                destination = Some(world::neighborhood(car.pos));
+            if matches!(n, 1 | 200 | 500) {
+                let bodies = curb::dispatch::round_bodies(&g);
+                let pos = bodies[0].as_ref().unwrap().0.pos;
+                match n {
+                    1 => {
+                        approach = Some(pos);
+                        destination = None;
+                    }
+                    200 => {
+                        assert!(pos.dist(approach.unwrap()) > 12.);
+                        destination = Some((world::neighborhood(pos), pos));
+                    }
+                    _ => assert!(pos.dist(destination.unwrap().1) > 10.),
+                }
             }
             if get(&g, "service/street/court-done") > before {
-                let area = destination.take().expect("completed without parking");
+                assert_eq!(n, 0);
+                assert!(curb::dispatch::round_bodies(&g)[0].is_none());
+                let (area, _) = destination.take().expect("completed without parking");
                 *regions.entry(area).or_insert(0) += 1;
             }
         }
         let total = get(&g, "service/street/court-done");
         assert_eq!(total, regions.values().sum::<i32>());
-        eprintln!("day {day} minute {minute}: {total} completed {regions:?}");
+        let meridian = get(&g, TOTAL);
+        eprintln!(
+            "day {day} minute {minute}: {total} courts {regions:?}, {meridian} Meridian releases"
+        );
+        assert_eq!(
+            meridian, total,
+            "unobstructed releases at day {day}, minute {minute}"
+        );
         total
     };
     let morning = audit(0, 478);

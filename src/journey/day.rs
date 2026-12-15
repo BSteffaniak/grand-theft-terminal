@@ -123,11 +123,39 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
     let mut queue = 0;
     let mut aboard = 0;
     log.overdue = 0;
+    let mut slots = 0;
     let mut seats = Vec::new();
-    if let Some(&bus) = g.changes.get(RIDER) {
-        seats.push((bus, g.changes["places:1:bus:seat"]));
+    for i in 0..g.players.len() {
+        let bus = g.changes.get(&format!("places:{i}:jade"));
+        let seat = g.changes.get(&format!("places:{i}:bus:seat"));
+        assert_eq!(
+            bus.is_some(),
+            seat.is_some(),
+            "stale passenger at {}",
+            g.tick
+        );
+        if let (Some(&id), Some(&n)) = (bus, seat) {
+            assert!((0..12).contains(&n) && !seats.contains(&(id, n)));
+            assert!(!g.changes.contains_key(&format!("places:{i}:bus:queue")));
+            seats.push((id, n));
+        }
     }
+    // Public load excludes rail transfers; compare private riders separately.
+    let players = seats.len();
+    let mut reported = 0;
     for (key, &state) in &g.changes {
+        if let Some(id) = key
+            .strip_prefix("service/bus/")
+            .and_then(|s| s.strip_suffix("/load"))
+        {
+            let bus = id.parse::<i32>().unwrap();
+            assert_eq!(
+                state as usize,
+                seats[..players].iter().filter(|(b, _)| *b == bus).count()
+            );
+            reported += state as usize;
+        }
+        slots += usize::from(key.starts_with("service/bus/slot/"));
         let Some(slot) = key.strip_prefix("service/bus/rail/") else {
             continue;
         };
@@ -142,6 +170,7 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
         }
         if state >= 0 {
             let seat = g.changes[&format!("service/bus/slot/{start}")];
+            assert!((0..12).contains(&seat));
             assert!(!seats.contains(&(state, seat)), "duplicate at {}", g.tick);
             seats.push((state, seat));
         }
@@ -178,6 +207,8 @@ fn transfers(g: &Game, old: &mut BTreeMap<u64, i32>, log: &mut Ledger) {
         log.stuck += usize::from(g.tick - start == LIMIT + 1);
         log.transitions.push((g.tick, start, None));
     }
+    assert_eq!(slots, aboard, "orphan rail seat at {}", g.tick);
+    assert_eq!(reported + aboard, seats.len(), "missing load at {}", g.tick);
     log.queue_ticks += queue as u64;
     log.peak_queue = log.peak_queue.max(queue);
     assert_eq!(log.spawned, log.finished + now.len());
@@ -226,7 +257,6 @@ fn replay(near: bool) -> Ledger {
             log.incidents += 1;
         }
         buses::advance(&mut g);
-        transfers(&g, &mut roster, &mut log);
         let bypass = g.changes.iter().any(|(key, &value)| {
             key.starts_with("service/bus/") && key.ends_with("/movement") && value & 63 == 48
         });
@@ -290,6 +320,8 @@ fn replay(near: bool) -> Ledger {
                 log.door_obstructions += usize::from(!g.changes.contains_key(RIDER));
             }
         }
+        // Audit after all claims and releases, before next tick's load repair.
+        transfers(&g, &mut roster, &mut log);
         open = doors;
         if t.is_multiple_of(1800) {
             let mut blocks = Vec::new();
@@ -333,6 +365,7 @@ fn replay(near: bool) -> Ledger {
         log.cleared,
         log.resumed
     );
+    assert_eq!((alarms.overlaps, alarms.clips, alarms.jumps), (0, 0, 0));
     assert_eq!(log.road_ticks, DAY + 9001);
     assert!(moving_ticks > DAY);
     assert!(!detouring && !g.changes.contains_key(INCIDENT) && !g.changes.contains_key(SITE));
@@ -382,12 +415,14 @@ fn moving_split_seats_survive_host_reload_and_observer_crossings() {
     for tick in 0..90 {
         blocks.clear();
         buses::blocks(&restored, (tick / 15) % 2, &mut blocks);
+        crate::city::blocks(&restored, (tick / 15) % 2, &mut blocks);
         for state in [&mut g, &mut restored] {
             crate::advance(state, &[]);
             assert_eq!(tickets(state), ids);
             assert_eq!(state.changes[&load], 2);
             assert_eq!(state.changes[SITE], 48);
         }
+        assert_eq!(crate::hash(&restored), crate::hash(&g));
         assert_eq!(restored.changes, g.changes);
         for (a, b) in restored.players.iter().zip(&g.players) {
             assert_eq!(a.pos, b.pos);
@@ -396,6 +431,34 @@ fn moving_split_seats_survive_host_reload_and_observer_crossings() {
     for (p, player) in before.into_iter().zip(&g.players) {
         assert!(p.dist(player.pos) > 0.1);
     }
+}
+
+#[test]
+fn split_seats_balance_with_rail_transfers_before_load_repair() {
+    let mut g = fresh(2);
+    let mut roster = BTreeMap::new();
+    let mut log = Ledger::default();
+    for p in &mut g.players {
+        p.pos = Pos::new(25., crate::world::height(25., 87.6), 87.6);
+    }
+    for tick in 1..=9_000 {
+        g.tick = tick;
+        buses::advance(&mut g);
+        for i in 0..2 {
+            let exit = tick > 300 && buses::prompt(&g, i).is_some_and(|s| s.starts_with("E leave"));
+            let input = Input {
+                action: if tick == 1 || exit { 'e' } else { '\0' },
+                ..Default::default()
+            };
+            buses::ride(&mut g, i, input);
+        }
+        transfers(&g, &mut roster, &mut log);
+        if tick == 1 {
+            assert!(g.changes.contains_key(RIDER) && g.changes.contains_key("places:0:jade"));
+        }
+    }
+    assert!(!g.changes.contains_key(RIDER) && !g.changes.contains_key("places:0:jade"));
+    assert!(log.boarded > 0 && log.alighted > 0);
 }
 
 #[test]

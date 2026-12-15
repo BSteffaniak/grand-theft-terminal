@@ -80,6 +80,18 @@ fn clear(g: &mut Game) {
     }
 }
 
+// Just like the central rank, release a lost seat without moving or
+// charging its former occupant. A different service now owns their pose.
+pub(in crate::city::life) fn reconcile_cab(g: &mut Game) {
+    let owner = get(g, OWNER);
+    if owner != 0 {
+        let i = owner as usize - 1;
+        if !available(g, i) || riding(g, i) || get(g, &mode(i)) != 0 {
+            clear(g);
+        }
+    }
+}
+
 pub(super) fn cab_input(g: &mut Game, i: usize, input: Input) -> bool {
     let owner = get(g, OWNER);
     let e = input.action == 'e';
