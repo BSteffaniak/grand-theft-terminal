@@ -3,6 +3,8 @@
 use super::*;
 use crate::districts;
 
+mod outer;
+
 type Point = (f32, f32);
 
 fn shift(minute: u64, path: [Point; 3], before: &str, offer: &str, pay: i32) {

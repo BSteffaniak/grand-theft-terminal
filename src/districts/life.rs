@@ -270,7 +270,8 @@ impl Program {
             (Campus, Study) => "library · reading room open",
             (Divide, Load) => "mountain lodge · luggage drop",
             (Garden, Load) => "garden market · produce delivery",
-            (_, Pickup) => "school release",
+            (Divide, Trade) => "quarry turnout · afternoon sorting",
+            (_, Pickup) => "school release · follow the pairs",
             (_, Games) => "weekend game",
             (_, Class) => "class change",
             (_, Clean) => "cleaning crew",
@@ -288,6 +289,11 @@ impl Program {
     // seat is held through both walks, even when its occupant takes shelter.
     fn batch(&self) -> (u32, u32) {
         let w = self.window;
+        // Two release groups, not a third one-minute rush that would turn
+        // the line back before the last pair cleared the doorway.
+        if w.activity == Pickup && self.time.now >= w.start + 12 * 450 {
+            return (w.start + 12 * 450, w.end);
+        }
         let start = w.start + (self.time.now - w.start) / (12 * 450) * (12 * 450);
         (start, (start + 12 * 450).min(w.end))
     }
@@ -351,7 +357,10 @@ impl Program {
         let edge = self.tick / 90 * 90;
         let old = rain(edge.saturating_sub(90));
         let wet = old + (rain(edge) - old) * (self.tick % 90) as f32 / 90.;
-        let cohort = if a == Practice || self.first_readers(start) {
+        let cohort = if self.site.kind == School && a == Pickup && slot < 8 {
+            // Both morning classes return in order, with one escort each.
+            470 + (start - self.window.start) / 450
+        } else if a == Practice || self.first_readers(start) {
             960
         } else {
             start / 450
@@ -422,7 +431,7 @@ impl Program {
             if busker {
                 yaw = self.site.yaw + FRAC_PI_2;
             }
-            if matches!(a, Shift | Class | Pickup) {
+            if matches!(a, Shift | Class) {
                 // Outbound and inbound lines trade sides on separate paths.
                 // Meet back at the reserved spot before filing through the door.
                 let period = 600;

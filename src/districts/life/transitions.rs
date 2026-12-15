@@ -17,6 +17,71 @@ fn party(p: &Program) -> BTreeMap<u32, Visit> {
 }
 
 #[test]
+fn both_classes_reassemble_in_pairs_without_losing_or_cloning_pupils() {
+    for (class, release) in [(470, 900), (482, 912)] {
+        let roster = party(&sample(School, 0, class, 540));
+        assert_eq!(roster.len(), 8);
+        for kind in [School, Garden] {
+            let p = sample(kind, 0, release, 540);
+            let group = party(&p);
+            assert_eq!(group.len(), 9);
+            let ids: Vec<_> = group.keys().copied().collect();
+            if kind == School {
+                assert!(roster.keys().copied().eq(ids[..8].iter().copied()));
+            }
+            for i in [0, 1, 4, 5] {
+                let a = group[&ids[i]];
+                let b = group[&ids[i + 2]];
+                assert!((a.p.dist(b.p) - 0.9).abs() < 0.01);
+                assert!((a.yaw - b.yaw).cos() < -0.99);
+            }
+            let duration = if release == 900 { 12 } else { 13 };
+            let origin = p.site.point(0., if kind == School { -2.5 } else { 5.8 });
+            for (slot, id) in ids.iter().enumerate() {
+                let delay = slot as u64 * 22;
+                let entering = party(&sample(kind, 0, release, delay));
+                let leaving = party(&sample(kind, 0, release, duration * MINUTE - 1 - delay));
+                assert_eq!(entering.len(), slot + 1);
+                assert_eq!(leaving.len(), slot + 1);
+                assert!(entering[id].p.dist(origin) < 0.01);
+                assert!(leaving[id].p.dist(origin) < 0.06);
+            }
+            assert_eq!(sample(kind, 0, 925, 0).count(), 0);
+            assert_eq!(sample(kind, 5, release, 0).activity(), Games);
+        }
+    }
+}
+
+#[test]
+fn gate_relief_takes_four_loads_and_returns_by_public_side() {
+    for (minute, length) in [(830, 12), (842, 8)] {
+        let mid = length * MINUTE / 2;
+        let before = party(&sample(Works, 0, minute, mid - 1));
+        let after = party(&sample(Works, 0, minute, mid));
+        assert_eq!(before.len(), 8);
+        assert_eq!(after.values().filter(|v| v.goods).count(), 4);
+        let site = sample(Works, 0, minute, 0).site;
+        for (slot, (&id, v)) in before.iter().enumerate() {
+            assert_eq!(v.goods, slot < 4);
+            assert_ne!(v.goods, after[&id].goods);
+            assert!(v.p.dist(after[&id].p) < 0.05);
+            let other = &after[&(id - slot as u32 + (slot ^ 6) as u32)];
+            assert!((v.p.dist(other.p) - 1.).abs() < 0.04);
+            assert!((v.yaw - other.yaw).cos() < -0.99);
+            let origin = if slot < 4 {
+                site.point(0., -2.5)
+            } else {
+                site.point(if slot % 2 == 0 { 7.75 } else { -7.75 }, 5.75)
+            };
+            let last = length * MINUTE - slot as u64 * 22 - 1;
+            let exit = party(&sample(Works, 0, minute, last));
+            assert!(exit[&id].p.dist(origin) < 0.06);
+        }
+    }
+    assert_eq!(sample(Works, 0, 850, 0).count(), 0);
+}
+
+#[test]
 fn two_office_waves_leave_the_lobby_once() {
     let mut exits = BTreeMap::new();
     for (start, duration) in [(1020, 12), (1032, 8)] {

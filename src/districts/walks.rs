@@ -1,5 +1,4 @@
-//! Public shortcuts. A private stamp records a continuous crossing in either
-//! direction; no new court, NPC, payout or collision surface.
+//! Private stamps for through walks and one-time field inspections.
 use super::*;
 
 struct Walk {
@@ -46,12 +45,54 @@ static WALKS: LazyLock<Vec<Walk>> = LazyLock::new(|| {
             marks: (0..=3).map(|i| s.point(0., 7.55 - 2. * i as f32)).collect(),
         });
     }
+    // Survey stakes on the open side of the rows, not on the raised strips.
+    // These short inspections have a turnaround, unlike a through passage.
+    for (id, name, (x, z), (dx, dz)) in [
+        (
+            "orchard",
+            "Quarry Lane · check the crop",
+            (-512.91, 454.98),
+            (10.26, 12.28),
+        ),
+        (
+            "slate",
+            "Slate Gorge · survey spoil",
+            (-2884.72, 160.33),
+            (-3.62, 15.58),
+        ),
+        (
+            "mine",
+            "Old Mine Lane · check the high cut",
+            (-2835.29, -2982.92),
+            (-0.92, -15.97),
+        ),
+        (
+            "vine",
+            "Vineyard Run · check the vines",
+            (2968.68, -165.37),
+            (7.17, -14.30),
+        ),
+    ] {
+        let marks = (0..=2 * TURN)
+            .map(|j| {
+                let t = (TURN - TURN.abs_diff(j)) as f32 / TURN as f32;
+                ground(x + dx * t, z + dz * t)
+            })
+            .collect();
+        walks.push(Walk { id, name, marks });
+    }
     walks
 });
 
+const TURN: usize = 8;
+const RETURNING: i32 = TURN as i32 + 1;
 const STAMP: i32 = i32::MAX;
 
 impl Walk {
+    fn inspection(&self) -> bool {
+        self.marks.first() == self.marks.last()
+    }
+
     fn key(&self, seat: usize) -> String {
         format!("places:{seat}:walk:{}", self.id)
     }
@@ -114,16 +155,18 @@ pub(super) fn advance(g: &mut Game) {
     for i in 0..g.players.len() {
         let pos = g.players[i].pos;
         for walk in WALKS.iter() {
+            let nearby = walk.near(pos, 2.);
             let key = walk.key(i);
             let count = g.changes.get(&key).copied().unwrap_or(0);
             if count == STAMP {
                 continue;
             }
-            let next = if walk.near(pos, 2.) && on_foot(g, i) {
-                walk.step(pos, count)
-            } else {
-                0
-            };
+            let next =
+                if nearby && on_foot(g, i) && (!walk.inspection() || g.players[i].job.is_empty()) {
+                    walk.step(pos, count)
+                } else {
+                    0
+                };
             if next == count {
                 continue;
             }
@@ -132,7 +175,13 @@ pub(super) fn advance(g: &mut Game) {
             } else {
                 g.changes.insert(key, next);
                 let a = &mut g.players[i];
-                if next == STAMP && (a.until <= g.tick || a.msg.starts_with("PORT MERIDIAN")) {
+                if walk.inspection() && next == STAMP {
+                    a.score = a.score.saturating_add(1);
+                    a.say(g.tick, format!("{} · checked · +1 point", walk.name));
+                } else if walk.inspection() && next == RETURNING {
+                    a.say(g.tick, "Checked · follow blue back to the first stake");
+                } else if next == STAMP && (a.until <= g.tick || a.msg.starts_with("PORT MERIDIAN"))
+                {
                     a.say(g.tick, format!("Walk discovered · {}", walk.name));
                 }
             }
@@ -154,8 +203,15 @@ pub(super) fn hint(g: &Game, i: usize) -> Option<String> {
     if !on_foot(g, i) {
         return None;
     }
+    if walk.inspection() && !g.players[i].job.is_empty() {
+        return None;
+    }
     let state = match g.changes.get(&walk.key(i)) {
+        Some(&STAMP) if walk.inspection() => "inspection complete",
         Some(&STAMP) => "walk discovered",
+        Some(&n) if walk.inspection() && n >= RETURNING => "return along blue · +1 point",
+        None if walk.inspection() => "start at the brass stake · out and back",
+        Some(&1) if walk.inspection() => "follow blue out and back · +1 point",
         Some(_) => "follow blue to the far tile",
         None => "start at either end",
     };
@@ -165,10 +221,48 @@ pub(super) fn hint(g: &Game, i: usize) -> Option<String> {
 pub(super) fn draw(g: &Game, i: usize, out: &mut Vec<Block>) {
     let eye = g.players[i].pos;
     for w in WALKS.iter().filter(|w| w.near(eye, 36.)) {
-        let stamped = g.changes.get(&w.key(i)) == Some(&STAMP);
+        let progress = g.changes.get(&w.key(i)).copied().unwrap_or(0);
+        let stamped = progress == STAMP;
+        let inspection = w.inspection();
         for (j, &p) in w.marks.iter().enumerate() {
+            if inspection && j > TURN {
+                break;
+            }
             if eye.dist(p) > 36. || (eye.y - p.y).abs() > 2. {
                 continue;
+            }
+            if inspection && (j == 0 || j == TURN) {
+                let checked = stamped || (j == TURN && progress >= RETURNING);
+                let next = w.marks[1];
+                let start = w.marks[0];
+                let stake = ground(
+                    p.x + (next.z - start.z) * 0.36,
+                    p.z - (next.x - start.x) * 0.36,
+                );
+                for (h, size, paint) in [
+                    (0.43, Pos::new(0.09, 0.86, 0.09), 0x755542),
+                    (
+                        0.86,
+                        Pos::new(0.31, 0.27, 0.31),
+                        if checked {
+                            0x65cf88
+                        } else if j == 0 {
+                            0xe2bc75
+                        } else {
+                            0x54bcff
+                        },
+                    ),
+                ] {
+                    out.push(Block::part(
+                        stake,
+                        Pos::new(0., h, 0.),
+                        size,
+                        paint,
+                        0.,
+                        0.,
+                        0.,
+                    ));
+                }
             }
             let size = if j == 0 || j + 1 == w.marks.len() {
                 0.65
@@ -195,8 +289,8 @@ mod tests {
 
     #[test]
     fn ordinary_controls_cross_each_walk_in_both_directions() {
-        assert_eq!(WALKS.len(), 5);
-        for w in WALKS.iter() {
+        assert_eq!(WALKS.iter().filter(|w| !w.inspection()).count(), 5);
+        for w in WALKS.iter().filter(|w| !w.inspection()) {
             let mut g = crate::fresh(2);
             let a = w.marks[0];
             let b = *w.marks.last().unwrap();
@@ -272,7 +366,11 @@ mod tests {
             g.players[0].pos = w.marks[0];
             advance(&mut g);
             assert_eq!(g.changes.get(&key), Some(&1));
-            g.players[0].pos = *w.marks.last().unwrap();
+            g.players[0].pos = w.marks[if w.inspection() {
+                TURN
+            } else {
+                w.marks.len() - 1
+            }];
             advance(&mut g);
             assert!(!g.changes.contains_key(&key));
             for (j, &p) in w.marks.iter().enumerate() {

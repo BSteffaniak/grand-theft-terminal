@@ -1,8 +1,10 @@
 //! One public walk-up place beside (not in) each scheduled NPC party.
-//! Stop at the amber tray to take a turn, then carry it across the aisle.
+//! Amber claims the turn; follow the live markers for the current program.
 //! Only the authority samples feet. A private receipt limits repeat payouts.
 use super::*;
 use life::Activity::*;
+mod street;
+use street::Round;
 
 const STEP: u64 = 6;
 const CLAIM: i32 = 10; // two seconds at five samples per second
@@ -247,38 +249,14 @@ pub(super) fn advance(g: &mut Game) {
             continue;
         }
         let progress = keys.progress(g);
-        let carrying = progress >= CLAIM;
         if papers && !delivered {
             continue;
         }
-        let returning = p.activity() == Practice && progress > CLAIM;
-        let target = mark(&p, carrying && !returning);
-        if !delivered && !stopped(g, i, target)
-            || (s.kind == Workshop && carrying && !world::inside(g.players[i].pos))
-        {
-            if !carrying {
-                keys.clear(g);
-            } else if progress > CLAIM && !returning {
-                g.changes.insert(keys.progress.clone(), CLAIM);
-            }
-            continue;
-        }
-        let next = progress + 1;
-        if next == CLAIM {
-            let msg = if p.activity() == Train {
-                "Late edition · west to mint · E board eastbound".to_owned()
-            } else {
-                format!("{} · stand on mint · {}s", task.finish, task.seconds)
-            };
-            g.players[i].say(g.tick, msg);
-        }
-        if p.activity() == Practice && progress == CLAIM {
-            g.changes.insert(keys.progress.clone(), CLAIM + 1);
-            g.players[i].say(g.tick, "Turn! Sprint back to amber");
-            continue;
-        }
-        if !delivered && !returning && next < CLAIM + task.seconds * 5 {
-            g.changes.insert(keys.progress.clone(), next);
+        let finished = match Round::active(&p, progress) {
+            Some(round) => round.play(g, i, &p, keys),
+            None => handoff(g, i, &p, keys, &task, delivered),
+        };
+        if !finished {
             continue;
         }
         keys.clear(g);
@@ -309,6 +287,46 @@ pub(super) fn advance(g: &mut Game) {
     }
 }
 
+fn handoff(g: &mut Game, i: usize, p: &Program, keys: &Keys, task: &Turn, delivered: bool) -> bool {
+    let progress = keys.progress(g);
+    let carrying = progress >= CLAIM;
+    let returning = p.activity() == Practice && progress > CLAIM;
+    let target = mark(p, carrying && !returning);
+    if !delivered && !stopped(g, i, target)
+        || (p.site.kind == Workshop && carrying && !world::inside(g.players[i].pos))
+    {
+        if !carrying {
+            keys.clear(g);
+        } else if progress > CLAIM && !returning {
+            g.changes.insert(keys.progress.clone(), CLAIM);
+        }
+        return false;
+    }
+    let next = progress + 1;
+    if next == CLAIM {
+        let msg = if p.activity() == Train {
+            "Late edition · west to mint · E board eastbound".to_owned()
+        } else if p.activity() == Fair {
+            "Chorus · move on mint, wait on amber · 3 hits".to_owned()
+        } else if let Some(round) = Round::active(p, next) {
+            round.cue(p)
+        } else {
+            format!("{} · stand on mint · {}s", task.finish, task.seconds)
+        };
+        g.players[i].say(g.tick, msg);
+    }
+    if p.activity() == Practice && progress == CLAIM {
+        g.changes.insert(keys.progress.clone(), CLAIM + 1);
+        g.players[i].say(g.tick, "Turn! Sprint back to amber");
+        return false;
+    }
+    if !delivered && !returning && next < CLAIM + task.seconds * 5 {
+        g.changes.insert(keys.progress.clone(), next);
+        return false;
+    }
+    true
+}
+
 pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
     let task = turn(p)?;
     if !eligible(g, i, p.site) {
@@ -318,6 +336,11 @@ pub(super) fn hint(g: &Game, i: usize, p: &Program) -> Option<String> {
     let n = keys.progress(g);
     if p.site.kind == Workshop && world::inside(g.players[i].pos) && keys.owner(g) != Some(i) {
         return None;
+    }
+    if keys.owner(g) == Some(i)
+        && let Some(round) = Round::active(p, n)
+    {
+        return Some(format!("{} · {}", task.name, round.cue(p)));
     }
     let text = match keys.owner(g) {
         Some(owner) if owner != i => "occupied".into(),
@@ -380,6 +403,10 @@ pub(super) fn draw(g: &Game, seat: usize, p: &Program, out: &mut Vec<Block>) {
             0.,
         ));
     };
+    if let Some(round) = Round::active(p, n) {
+        round.draw(p, busy, put);
+        return;
+    }
     if end && p.site.kind == Workshop {
         // Lead the carrier around the jamb, not diagonally through the wall.
         for (x, d) in [

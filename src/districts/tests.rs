@@ -79,7 +79,12 @@ fn fair_delays_collection_until_cleanup_and_empties() {
 fn regional_frontage_ledger() {
     use world::urban::{self, Use};
     let mut fronts = Vec::new();
-    world::buildings(-5000., -4000., 5000., 4000., |p, _, name| {
+    let mut blocks = std::collections::BTreeMap::new();
+    let block = |p: Pos| ((p.x / 80.).floor() as i32, (p.z / 80.).floor() as i32);
+    world::buildings(-5000., -4000., 5000., 4000., |p, floors, name| {
+        let row = blocks.entry(block(p)).or_insert([0usize; 3]);
+        row[0] += 1;
+        row[1] += usize::from(floors >= 12);
         let floor = world::AtlasFloor::at(p).expect("missing ground floor");
         let door = floor.entry();
         fronts.push((door, floor.yaw, name));
@@ -139,6 +144,7 @@ fn regional_frontage_ledger() {
     // Sample both backs of the verge along every surveyed route, not only
     // runs that already have a tenant. Report each gap once per contiguous
     // run, with an owner and a reproducible location for the next sweep.
+    let mut breaks = std::collections::BTreeMap::new();
     let mut walked = 0;
     for (road, points) in world::road_routes() {
         for side in [-1., 1.] {
@@ -154,10 +160,12 @@ fn regional_frontage_ledger() {
                     a.x + side * 14. * (b.z - a.z) / len,
                     a.z - side * 14. * (b.x - a.x) / len,
                 );
+                blocks.entry(block(p)).or_default()[2] += 1;
                 let use_now = urban::ground(p.x, p.z).usage;
                 let vacant =
                     world::downtown(p.x, p.z) && matches!(use_now, Use::Field | Use::Vacant);
                 if vacant && !gap {
+                    breaks.entry(world::quarter(p)).or_insert([0usize; 2])[0] += 1;
                     eprintln!("{}: {road} review {use_now:?} at {p:?}", world::quarter(p));
                 }
                 gap = vacant;
@@ -169,6 +177,7 @@ fn regional_frontage_ledger() {
                             | (Use::Forecourt | Use::Works | Use::Building, Use::Field)
                     )
                 {
+                    breaks.entry(world::quarter(p)).or_insert([0usize; 2])[1] += 1;
                     eprintln!(
                         "{}: {road} abrupt {before:?}/{use_now:?} at {p:?}",
                         world::quarter(p)
@@ -180,7 +189,36 @@ fn regional_frontage_ledger() {
         }
     }
     assert!(walked > 0);
-    eprintln!("{walked} approach samples");
+    // Include blocks without a single door or route. Empty hillside is not
+    // a frontage defect; separate it from streets without a building centre.
+    let mut inventory = std::collections::BTreeMap::new();
+    for x in -63..63 {
+        for z in -50..50 {
+            let p = ground(
+                (x as f32 * 80. + 40.).clamp(-4980., 4980.),
+                z as f32 * 80. + 40.,
+            );
+            let owner = world::quarter(p);
+            assert!(!owner.is_empty());
+            let [doors, tall, samples] = blocks.get(&(x, z)).copied().unwrap_or_default();
+            let row = inventory.entry(owner).or_insert([0usize; 5]);
+            row[0] += 1;
+            row[1] += doors;
+            row[2] += usize::from(doors == 0 && samples == 0);
+            row[3] += usize::from(doors == 0 && samples != 0);
+            if tall >= 3 {
+                row[4] += 1;
+                eprintln!("{owner}: {tall} tall buildings near {p:?}");
+            }
+        }
+    }
+    assert_eq!(
+        inventory.values().map(|r| r[1]).sum::<usize>(),
+        fronts.len()
+    );
+    eprintln!("blocks / doors / open / verge only / tower clusters: {inventory:?}");
+    eprintln!("vacant runs / abrupt boundaries: {breaks:?}");
+    eprintln!("{walked} approach samples, {} doors", fronts.len());
 }
 
 #[test]

@@ -3,6 +3,27 @@ use super::{Game, pilot_gate, reserved};
 
 const REPAIR: i32 = 25;
 const RELEASE: i32 = 50;
+const PAINT: i32 = 45;
+
+// Copper Quay's three ramp heads overlap in plan. Only the flat parking
+// decks count, never the ramps, street approach or a car passing overhead.
+fn booth(pos: super::Pos) -> Option<(&'static str, u32)> {
+    if (pos.x + 84.).abs() > 10. || (pos.z + 36.).abs() > 5. {
+        return None;
+    }
+    [
+        (-4., "Teal", 0x129988),
+        (0., "Coral", 0xf55d50),
+        (4., "Indigo", 0x6054ca),
+    ]
+    .into_iter()
+    .find(|(y, _, _)| (pos.y - y).abs() < 0.35)
+    .map(|(_, name, color)| (name, color))
+}
+
+fn service_fee(pos: super::Pos) -> i32 {
+    if booth(pos).is_some() { 0 } else { REPAIR }
+}
 
 fn wear_key(i: usize, n: usize) -> String {
     format!("jobs:{i}:wear:{n}")
@@ -65,10 +86,19 @@ fn worn(g: &Game, i: usize) -> Option<usize> {
 
 pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
     let p = &g.players[i];
-    if worn(g, i).is_some() {
-        return Some(format!(
-            "Stop • B repair ${REPAIR} for shifts • free roam OK"
-        ));
+    if let Some(n) = owned_driver(g, i) {
+        let c = &g.cars[n];
+        if g.changes.contains_key(&wear_key(i, n)) {
+            let fee = service_fee(c.pos);
+            return Some(format!("Stop • B repair ${fee} • free at Quay X−84 Z−36"));
+        }
+        return Some(match booth(c.pos) {
+            Some((name, color)) if color == c.color => {
+                format!("{name} applied • change decks for another color")
+            }
+            Some((name, _)) => format!("Stop • B paint {name} ${PAINT} • color by deck"),
+            None => format!("Quay X−84 Z−36 • paint ${PAINT} • free repair"),
+        });
     }
     if p.car.is_none() && p.owned.first().is_some_and(|&n| held(g, i, n)) {
         return Some(format!("K impound ${RELEASE} • walk or E loaner for free"));
@@ -85,21 +115,42 @@ pub(super) fn needs_service(g: &Game, i: usize) -> bool {
 
 // False leaves B to the usual purchase path, including its existing conflict checks.
 pub(super) fn repair(g: &mut Game, i: usize) -> bool {
-    let Some(n) = worn(g, i) else {
+    let Some(n) = owned_driver(g, i) else {
         return false;
     };
     let c = &g.cars[n];
+    let key = wear_key(i, n);
+    let paint = if g.changes.contains_key(&key) {
+        None
+    } else if g.players[i].job.is_empty()
+        && let Some(finish) = booth(c.pos)
+    {
+        Some(finish)
+    } else {
+        return false;
+    };
+    let fee = service_fee(c.pos);
     let stopped =
         c.speed.hypot(c.lateral) <= 0.1 && c.vertical.abs() <= 0.1 && c.yaw_rate.abs() <= 0.1;
     let p = &mut g.players[i];
     if !stopped {
-        p.say(g.tick, "Stop before repairing");
-    } else if p.cash < REPAIR {
-        p.say(g.tick, format!("Repair ${REPAIR} • free roam or E loaner"));
+        p.say(g.tick, "Stop before service");
+    } else if let Some((name, color)) = paint {
+        if c.color == color {
+            p.say(g.tick, "Already painted • change decks for another color");
+        } else if p.cash < PAINT {
+            p.say(g.tick, format!("Paint costs ${PAINT}"));
+        } else {
+            p.cash -= PAINT;
+            g.cars[n].color = color;
+            p.say(g.tick, format!("{name} • -${PAINT}"));
+        }
+    } else if p.cash < fee {
+        p.say(g.tick, format!("Repair ${fee} • free at Quay X−84 Z−36"));
     } else {
-        p.cash -= REPAIR;
-        g.changes.remove(&wear_key(i, n));
-        p.say(g.tick, format!("Repaired • -${REPAIR} • ready for shifts"));
+        p.cash -= fee;
+        g.changes.remove(&key);
+        p.say(g.tick, format!("Repaired • -${fee} • ready for shifts"));
     }
     true
 }
@@ -120,6 +171,61 @@ mod tests {
             }],
             cars: vec![Car::default(), Car::default()],
             ..Game::default()
+        }
+    }
+
+    #[test]
+    fn drive_to_quay_for_free_service_and_deck_specific_paint() {
+        use crate::model::{Input, Pos};
+        let buy = Input {
+            action: 'b',
+            ..Input::default()
+        };
+        for (side, color) in [(-1., 0x129988), (0., 0xf55d50), (1., 0x6054ca)] {
+            let mut g = driving();
+            wear(&mut g, 0);
+            let pos = Pos::new(-84. + side * 8., 0., -77.);
+            g.cars[1].pos = pos;
+            let p = &mut g.players[0];
+            p.pos = pos;
+            p.hp = 100;
+            p.cash = 0;
+            p.job.clear();
+            crate::advance(&mut g, &[buy]);
+            assert_eq!(worn(&g, 0), Some(1));
+            for _ in 0..620 {
+                let c = &g.cars[1];
+                let reached = c.pos.z > -38.;
+                if reached && c.speed.abs() < 0.05 {
+                    break;
+                }
+                let drive = Input {
+                    forward: if reached || c.speed.abs() > 5. {
+                        0.
+                    } else {
+                        1.
+                    },
+                    handbrake: reached,
+                    ..Input::default()
+                };
+                crate::advance(&mut g, &[drive]);
+            }
+            assert!(
+                crate::jobs::prompt(&g, 0).contains("B repair $0"),
+                "{side}: {:?} {}",
+                g.cars[1],
+                crate::jobs::prompt(&g, 0)
+            );
+            crate::advance(&mut g, &[buy]);
+            assert_eq!(worn(&g, 0), None);
+            crate::advance(&mut g, &[buy]);
+            assert_eq!(g.cars[1].color, 0);
+            g.players[0].cash = PAINT * 2;
+            for _ in 0..2 {
+                crate::advance(&mut g, &[buy]);
+            }
+            assert_eq!(g.cars[1].color, color);
+            assert_eq!(g.players[0].cash, PAINT);
         }
     }
 

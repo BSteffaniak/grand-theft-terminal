@@ -16,6 +16,8 @@ pub(super) const ROOF: &str = "Roof to quay";
 const CRATES: &str = "Market crates";
 const SETUP: &str = "Raise stall";
 const FOOD: &str = "Hot rolls";
+const PACK: &str = "Pack trays";
+const BULK: &str = "Four trays";
 const RETURN: &str = "Return crate";
 const QUAY: &str = "Basin Steps";
 const RESTOCK: &str = "service/first-rise/night-food";
@@ -38,7 +40,7 @@ fn order(job: &str) -> Option<Order> {
             open: 690,
             close: 750,
         }),
-        NIGHT | FOOD => Some(Order {
+        NIGHT | PACK | FOOD | BULK => Some(Order {
             receipt: RESTOCK,
             open: 1200,
             close: 1360,
@@ -110,7 +112,10 @@ pub(super) fn advance(g: &mut Game, i: usize) {
     {
         return start_walk(g, i);
     }
-    if !matches!(p.job.as_str(), CRATES | FOOD | SETUP | LOAD | SEALED) {
+    if !matches!(
+        p.job.as_str(),
+        CRATES | PACK | FOOD | BULK | SETUP | LOAD | SEALED
+    ) {
         return;
     }
     let t = g.tick;
@@ -118,6 +123,9 @@ pub(super) fn advance(g: &mut Game, i: usize) {
         let p = &mut g.players[i];
         stage(p, RETURN, buses::lantern(), t);
         p.say(t, "Order closed • F return crate to Lantern • no pay");
+    } else if p.job == PACK && !at(p, buses::lantern()) {
+        // Leaving the counter forfeits the extra trays, not the single order.
+        stage(&mut g.players[i], FOOD, places::bakery(), t);
     } else if p.job == LOAD && !at(p, buses::lantern()) {
         stage(&mut g.players[i], PARCEL, buses::lantern(), t);
     } else if p.job == SETUP && !at(p, places::market_roof()) {
@@ -130,6 +138,11 @@ pub(super) fn interact(g: &mut Game, i: usize) {
     let p = &g.players[i];
     if p.job == ROOF && at(p, places::market_entrance()) {
         return start_walk(g, i);
+    }
+    if p.job == PACK && at(p, buses::lantern()) && t.saturating_sub(p.job_start) >= WORK {
+        let p = &mut g.players[i];
+        stage(p, BULK, places::bakery(), t);
+        return p.say(t, "4 trays • cross south for Jade → Salt • by 22:40");
     }
     if !p.goal.is_some_and(|a| at(p, a)) {
         let hint = super::prompt(g, i);
@@ -179,8 +192,11 @@ pub(super) fn interact(g: &mut Game, i: usize) {
                 stage(p, CRATES, places::market_roof(), t);
                 p.say(t, "Crates loaded • Rooftop Market by 09:00 • west stairs");
             } else {
-                stage(p, FOOD, places::bakery(), t);
-                p.say(t, "Hot rolls loaded • First Rise by 22:40");
+                stage(p, PACK, places::bakery(), t);
+                p.say(
+                    t,
+                    "First Rise by 22:40 • stay 3s then F for 4 trays (+$25/extra)",
+                );
             }
         }
         CRATES => {
@@ -192,14 +208,22 @@ pub(super) fn interact(g: &mut Game, i: usize) {
             g.changes.insert(places::STALL.into(), day);
             pay(g, i, 260);
         }
-        FOOD => {
+        FOOD | BULK => {
+            let trays = if p.job == BULK { 4 } else { 1 };
             let stock = g.changes.entry(places::STOCK.into()).or_default();
             if *stock >= 16 {
                 return p.say(t, "First Rise full • wait for a sale");
             }
-            *stock += 1;
+            // A van or another sale may have changed shelf space en route.
+            let accepted = trays.min(16_i32.saturating_sub(*stock));
+            *stock += accepted;
             g.changes.insert(RESTOCK.into(), day);
-            pay(g, i, 135);
+            pay(g, i, 135 + 25 * (accepted - 1));
+            if trays > 1 {
+                g.players[i]
+                    .msg
+                    .push_str(&format!(" • {accepted}/4 stocked"));
+            }
         }
         RETURN => {
             cancel(p);
@@ -249,6 +273,11 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         CRATES => "Market roof • west stairs",
         SETUP if g.tick.saturating_sub(p.job_start) < WORK => return "Stay by stall 3s".into(),
         SETUP => "Open stall",
+        PACK if g.tick.saturating_sub(p.job_start) >= WORK => {
+            return "F load 4 trays or leave with 1 • by 22:40".into();
+        }
+        PACK => "First Rise or stay 3s for 4 trays",
+        BULK => "First Rise • 4 trays",
         _ => "First Rise",
     };
     let mut hint = format!(
@@ -296,6 +325,148 @@ mod tests {
                 2
             ],
             ..Game::default()
+        }
+    }
+
+    #[test]
+    fn jade_home_with_four_trays() {
+        use crate::model::Input;
+        let mut g = game(1200);
+        g.players.truncate(1);
+        let press = |g: &mut Game, action| {
+            crate::advance(
+                g,
+                &[Input {
+                    action,
+                    ..Input::default()
+                }],
+            )
+        };
+        for _ in 0..64 {
+            press(&mut g, 'j');
+            if g.players[0].job == NIGHT {
+                break;
+            }
+        }
+        press(&mut g, 'f');
+        for _ in 1..WORK {
+            crate::advance(&mut g, &[]);
+        }
+        press(&mut g, 'f');
+        assert_eq!(g.players[0].job, BULK);
+        // The order desk is on the westbound curb. Cross for Salt.
+        for _ in 0..110 {
+            if buses::prompt(&g, 0).is_some_and(|s| s.contains("Jade 1 → Salt Exchange North")) {
+                break;
+            }
+            crate::advance(
+                &mut g,
+                &[Input {
+                    forward: -1.,
+                    run: true,
+                    ..Input::default()
+                }],
+            );
+        }
+        for _ in 0..2790 {
+            if buses::prompt(&g, 0)
+                .is_some_and(|s| s.starts_with("E board Jade 1 → Salt Exchange North"))
+            {
+                break;
+            }
+            crate::advance(&mut g, &[]);
+        }
+        press(&mut g, 'e');
+        assert!(
+            g.changes.contains_key("places:0:jade"),
+            "{:?} {:?}",
+            g.players[0].pos,
+            buses::prompt(&g, 0)
+        );
+        for _ in 0..930 {
+            if buses::prompt(&g, 0).as_deref() == Some("E leave · Salt Exchange North") {
+                break;
+            }
+            crate::advance(&mut g, &[]);
+        }
+        press(&mut g, 'e');
+        for (x, z) in [
+            (7.6, 87.6),
+            (7.6, 75.),
+            (7.6, 45.),
+            (7.6, 15.),
+            (24., 15.),
+            (24., 21.),
+        ] {
+            for _ in 0..200 {
+                let pos = g.players[0].pos;
+                if (pos.x - x).hypot(pos.z - z) < 0.05 {
+                    break;
+                }
+                crate::advance(
+                    &mut g,
+                    &[Input {
+                        run: true,
+                        strafe: (x - pos.x) * 5.,
+                        forward: (z - pos.z) * 5.,
+                        ..Input::default()
+                    }],
+                );
+            }
+            let pos = g.players[0].pos;
+            assert!((pos.x - x).hypot(pos.z - z) < 0.05, "blocked at {pos:?}");
+        }
+        let before = g.changes.get(places::STOCK).copied().unwrap_or_default();
+        press(&mut g, 'f');
+        assert_eq!(g.players[0].cash, 210);
+        assert_eq!(g.changes[places::STOCK], before + 4);
+        // Same counter, now buying back a portion through the usual F action.
+        g.players[0].hp = 60;
+        press(&mut g, 'f');
+        assert_eq!(g.players[0].cash, 205);
+        assert_eq!(g.changes[places::STOCK], before + 3);
+    }
+
+    #[test]
+    fn tray_loading_requires_staying_and_pays_only_for_shelf_space() {
+        use crate::model::Input;
+        let mut g = game(1200);
+        let key = |action| Input {
+            action,
+            ..Input::default()
+        };
+        for _ in 0..64 {
+            crate::advance(&mut g, &[key('j'); 2]);
+            if g.players[0].job == NIGHT {
+                break;
+            }
+        }
+        crate::advance(&mut g, &[key('f'); 2]);
+        for _ in 1..WORK - 1 {
+            crate::advance(&mut g, &[]);
+        }
+        crate::advance(&mut g, &[key('f'); 2]);
+        assert_eq!(g.players[0].job, PACK);
+        crate::advance(&mut g, &[key('f'); 2]);
+        assert!(g.players.iter().all(|p| p.job == BULK));
+        let mut late = g.clone();
+        late.tick = (1360 - 350) * 450 - 1;
+        crate::advance(&mut late, &[]);
+        assert!(late.players.iter().all(|p| p.job == RETURN && p.cash == 0));
+        for p in &mut g.players {
+            p.pos = places::bakery();
+        }
+        g.changes.insert(places::STOCK.into(), 16);
+        crate::advance(&mut g, &[key('f'); 2]);
+        assert!(g.players.iter().all(|p| p.job == BULK && p.cash == 0));
+        for (stock, amount) in [(12, 210), (14, 160), (15, 135)] {
+            let mut retry = g.clone();
+            retry.changes.insert(places::STOCK.into(), stock);
+            crate::advance(&mut retry, &[key('f'); 2]);
+            assert_eq!(retry.changes[places::STOCK], 16);
+            assert_eq!(retry.players[0].cash, amount);
+            assert_eq!(retry.players[1].cash, 0);
+            assert_eq!(retry.players[1].job, RETURN);
         }
     }
 
@@ -404,6 +575,9 @@ mod tests {
         select(&mut g, 1, NIGHT);
         for i in 0..2 {
             act(&mut g, i, 'f');
+            assert_eq!(g.players[i].job, PACK);
+            g.players[i].pos.x += 3.;
+            act(&mut g, i, '\0');
             assert_eq!(g.players[i].job, FOOD);
             g.players[i].pos = places::bakery();
         }

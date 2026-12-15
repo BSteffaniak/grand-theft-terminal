@@ -26,7 +26,53 @@ impl Program {
         let rank = (slot / 2) as f32;
         let x = side * (6.8 - rank * 1.05);
         let (start, end) = self.batch();
-        let (u, d, yaw, moving) = if self.exodus() {
+        let (u, d, yaw, moving) = if self.activity() == Pickup {
+            // Single file to the fork, then two pairs per side. Keep a wider
+            // gap between households. Closest to the door leaves first, so
+            // nobody crosses a waiting pair even during a rain diversion.
+            let at = [6.8, 5.9, 4.35, 3.45, 2.4][slot as usize / 2];
+            let origin = if self.site.kind == School { -2.5 } else { 5.8 };
+            let target = 4.65 - 2.6 * wet;
+            let mut pose = path(
+                &[(0., origin), (0., 3.), (side * at, 3.), (side * at, target)],
+                elapsed.min(remaining) as f32 / 20.,
+                remaining < elapsed,
+            );
+            if !pose.3 {
+                pose.2 = if slot == 8 {
+                    PI
+                } else if slot % 4 < 2 {
+                    -side * FRAC_PI_2
+                } else {
+                    side * FRAC_PI_2
+                };
+                pose.3 = wet > 0. && wet < 1.;
+            }
+            pose
+        } else if self.site.kind == Works && self.activity() == Shift {
+            // Outgoing crew from the hall, relief crew from the public gates.
+            // Two files per side meet across a clear strip, exchange satchels,
+            // then retrace their own routes. Never walk through the hoist base.
+            let relief = slot >= 4;
+            let bay = side * if (slot % 4 < 2) != relief { 6.25 } else { 4.4 };
+            let from = if relief {
+                (side * 7.75, 5.75)
+            } else {
+                (0., -2.5)
+            };
+            let lane = if relief { 5.25 } else { 2.05 };
+            let meet = 3.65 - wet * 1.42 + if relief { 0.5 } else { -0.5 };
+            let mut pose = path(
+                &[from, (from.0, lane), (bay, lane), (bay, meet)],
+                elapsed.min(remaining) as f32 / 20.,
+                remaining < elapsed,
+            );
+            if !pose.3 {
+                pose.2 = if relief { 0. } else { PI };
+                pose.3 = wet > 0. && wet < 1.;
+            }
+            pose
+        } else if self.exodus() {
             // Queue under the glass, then peel off towards the garage side
             // exits. The head of each line leaves first, never via the lobby.
             let left = end - self.time.now - (self.window.capacity - 1 - slot) * 22;
@@ -96,10 +142,11 @@ impl Program {
             p: self.site.point(u, d),
             yaw: self.site.yaw + yaw,
             moving,
-            goods: false,
+            goods: self.site.kind == Works
+                && (slot >= 4) == (self.time.now >= start + (end - start) / 2),
             performs: false,
             sweeping: false,
-            sheltered: u.abs() > 2. && d <= 2.5,
+            sheltered: u.abs() > 2. && d <= if self.site.kind == Works { 2.75 } else { 2.5 },
             seated: self.activity() == Study && !moving,
         })
     }

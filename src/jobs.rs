@@ -3,6 +3,7 @@ use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
 mod common;
+mod crew;
 mod garage;
 mod rounds;
 pub(crate) use rounds::ferry_call;
@@ -450,6 +451,7 @@ fn cancel(p: &mut Player) {
     p.job_start = 0;
 }
 fn cycle(g: &mut Game, i: usize) {
+    let paired = crew::partner(g, i).is_some();
     let p = &mut g.players[i];
     let count = MENU.len() - usize::from(!g.pvp);
     let next = MENU
@@ -470,7 +472,16 @@ fn cycle(g: &mut Game, i: usize) {
         "Pixel Pop" => Some(leg(p.pos, 10.)),
         _ => Some(closest_road(p.pos).ground()),
     };
-    p.say(g.tick, format!("{} • J next • X cancel", p.job));
+    if p.job == "Crew" && paired {
+        p.say(
+            g.tick,
+            "Private escort • follow gold gate • stay within 12m • X leave",
+        );
+    } else if p.job == "Crew" {
+        p.say(g.tick, "Crew • both K within 8m to pair • F heal • X leave");
+    } else {
+        p.say(g.tick, format!("{} • J next • X cancel", p.job));
+    }
 }
 fn stage(p: &mut Player, name: &str, goal: Pos, t: u64) {
     p.job = name.into();
@@ -497,15 +508,26 @@ fn pay(g: &mut Game, i: usize, base: i32) {
     garage::wear(g, i);
     let t = g.tick;
     let pos = g.players[i].pos;
-    let mut crew = false;
-    for (s, q) in g.players.iter_mut().enumerate() {
-        if s != i && q.job == "Crew" && q.train.is_none() && near(q.pos, pos, 12.) {
-            crew = true;
-            let cut = base / 2;
-            q.cash = q.cash.saturating_add(cut);
-            q.score = q.score.saturating_add(1);
-            q.say(t, format!("Crew assist +${cut}"));
-        }
+    let helpers: Vec<_> = g
+        .players
+        .iter()
+        .enumerate()
+        .filter(|(s, q)| {
+            *s != i
+                && q.job == "Crew"
+                && q.train.is_none()
+                && near(q.pos, pos, 12.)
+                && crew::compatible(g, i, *s)
+        })
+        .map(|(s, _)| s)
+        .collect();
+    let crew = !helpers.is_empty();
+    for s in helpers {
+        let q = &mut g.players[s];
+        let cut = base / 2;
+        q.cash = q.cash.saturating_add(cut);
+        q.score = q.score.saturating_add(1);
+        q.say(t, format!("Crew assist +${cut}"));
     }
     let p = &mut g.players[i];
     let amount = base + if crew { 40 } else { 0 } + if p.home.is_some() { 30 } else { 0 };
@@ -556,10 +578,15 @@ fn checkpoint(g: &mut Game, i: usize) {
                 .iter()
                 .enumerate()
                 .find(|(s, q)| {
-                    *s != i && q.job == "Crew" && q.train.is_none() && near(q.pos, a, 8.)
+                    *s != i
+                        && q.job == "Crew"
+                        && q.train.is_none()
+                        && near(q.pos, a, 8.)
+                        && crew::compatible(g, i, *s)
                 })
                 .map(|(s, _)| s);
             if let Some(s) = partner {
+                crew::withdraw(g, s);
                 let finish = leg(a, 80. * dir);
                 // Transfer, don't clone, the last leg. The original runner can escort.
                 let runner = &mut g.players[i];
@@ -702,7 +729,7 @@ fn action(g: &mut Game, i: usize) {
             _ => pay(g, i, 120),
         };
     }
-    if !pop(&p.job) && p.goal.is_some_and(|a| near(p.pos, a, 8.)) {
+    if p.job != "Crew" && !pop(&p.job) && p.goal.is_some_and(|a| near(p.pos, a, 8.)) {
         return checkpoint(g, i);
     }
     if p.job == "Boost" {
@@ -750,6 +777,7 @@ fn action(g: &mut Game, i: usize) {
                     && q.job != "Duel"
                     && q.hp > 0
                     && q.hp < 100
+                    && crew::compatible(g, i, *s)
                     && q.train.is_none()
                     && near(p.pos, q.pos, 8.)
             })
@@ -806,6 +834,16 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
     if i >= g.players.len() {
         return;
     }
+    if g.players[i].job == "Crew" && (matches!(action_key, 'x' | 'j') || g.players[i].hp <= 0) {
+        crew::withdraw(g, i);
+    }
+    if action_key == 'x' {
+        crew::leave(g, i);
+    }
+    dispatch(g, i, action_key);
+    crew::guide(g, i);
+}
+fn dispatch(g: &mut Game, i: usize, action_key: char) {
     let t = g.tick;
     if let Some(life) = g.changes.get_mut(&format!("jobs:{i}:burst")) {
         *life = (*life - 1).max(0);
@@ -824,6 +862,7 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
     if p.heat > 0 {
         chase(g, i);
     }
+    let pair = action_key == 'k' && crew::partner(g, i).is_none();
     let p = &mut g.players[i];
     if p.hp <= 0 {
         return recover(g, i);
@@ -848,8 +887,14 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
         'e' => enter_exit(g, i),
         'f' if common::active(&p.job) => common::interact(g, i),
         'f' if rounds::active(&p.job) => rounds::interact(g, i),
+        'f' if p.job.is_empty() => {
+            if !crate::places::invest(g, i) {
+                action(g, i);
+            }
+        }
         'f' => action(g, i),
         'b' => garage(g, i, true),
+        'k' if p.job == "Crew" && pair => crew::invite(g, i),
         'k' => garage(g, i, false),
         'h' => property(g, i),
         _ => (),
@@ -860,12 +905,18 @@ pub fn prompt(g: &Game, i: usize) -> String {
     let Some(p) = g.players.get(i) else {
         return String::new();
     };
+    if let Some(offer) = crate::places::share_prompt(g, i) {
+        return offer;
+    }
     if (p.job.is_empty() || garage::needs_service(g, i))
         && p.train.is_none()
         && p.heat == 0
         && let Some(hint) = garage::prompt(g, i)
     {
         return hint;
+    }
+    if p.job == "Crew" && p.heat == 0 {
+        return crew::prompt(g, i);
     }
     if let Some(a) = p.goal {
         if common::active(&p.job) {
@@ -899,9 +950,6 @@ pub fn prompt(g: &Game, i: usize) -> String {
             "Patrol {:.0}m • F pulse <15m • flee",
             patrol(g, i).dist(p.pos)
         );
-    }
-    if p.job == "Crew" {
-        return "Crew • F heal 8m • escort 12m for half pay".into();
     }
     if p.job == "Duel" {
         return if duelist(p) {
@@ -1035,6 +1083,7 @@ fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(p) = g.players.get(seat) else { return };
     common::blocks(g, seat, out);
+    crew::marker(g, seat, out);
     let pilot = if p.job == "Lantern Drive" {
         Some(0)
     } else {

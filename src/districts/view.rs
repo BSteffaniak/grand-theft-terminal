@@ -119,23 +119,39 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
         ));
     }
     if r < 32. && matches!(program.activity(), Class | Pickup) {
-        // The bags leave with their owners, including during a rain diversion.
-        out.push(
-            Block::part(
+        // Paired satchels match across the single-file portion of the route.
+        // The escort has a reflective sash rather than a ninth pupil's bag.
+        if program.activity() == Pickup && v.id % 10 == 8 {
+            out.push(Block::part(
                 v.p,
-                Pos::new(0., 1.12, -0.24),
-                Pos::new(0.39, 0.49, 0.23),
-                if v.id.is_multiple_of(2) {
-                    BRASS
-                } else {
-                    program.site.paint
-                },
+                Pos::new(0., 1.16, 0.),
+                Pos::new(0.52, 0.11, 0.32),
+                0xffbd27,
                 v.yaw,
                 0.,
-                0.,
-            )
-            .shaped(Shape::Satchel),
-        );
+                0.48,
+            ));
+        } else {
+            out.push(
+                Block::part(
+                    v.p,
+                    Pos::new(0., 1.12, -0.24),
+                    Pos::new(0.39, 0.49, 0.23),
+                    if program.activity() == Pickup || program.site.kind == School {
+                        [BRASS, program.site.paint, 0xb45048, 0x5364a7]
+                            [((v.id % 10) / 4 * 2 + v.id % 2) as usize]
+                    } else if v.id.is_multiple_of(2) {
+                        BRASS
+                    } else {
+                        program.site.paint
+                    },
+                    v.yaw,
+                    0.,
+                    0.,
+                )
+                .shaped(Shape::Satchel),
+            );
+        }
     }
     if r < 32. && program.activity() == Shift {
         let dock = program.site.kind == Works;

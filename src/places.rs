@@ -160,14 +160,73 @@ fn pin(g: &Game, i: usize) -> Option<usize> {
     let n = *g.changes.get(&format!("places:{i}:pin"))? as usize;
     (n < TOUR.len()).then_some(n)
 }
+const SHARE: i32 = 80;
+const DIVIDEND: i32 = 25;
+
+// A counter share pays on work at *other* stops, not for waiting at home.
+// The shift receipt also settles the dividend; no passive clock or second claim.
+fn share(i: usize) -> String {
+    format!("places:{i}:co-op")
+}
+fn offer(g: &Game, i: usize) -> Option<usize> {
+    let p = &g.players[i];
+    let n = pin(g, i)?;
+    let a = &TOUR[n];
+    (n != 0
+        && p.job.is_empty()
+        && p.heat == 0
+        && p.train.is_none()
+        && p.car.is_none()
+        && a.near(p.pos)
+        && !g.changes.contains_key(&share(i))
+        && g.changes.get(&paid_key(i, a)) == Some(&day(g.tick)))
+    .then_some(n)
+}
+pub(crate) fn share_prompt(g: &Game, i: usize) -> Option<String> {
+    offer(g, i).map(|_| format!("F buy co-op share ${SHARE} • +${DIVIDEND} per other L shift"))
+}
+pub(crate) fn invest(g: &mut Game, i: usize) -> bool {
+    let Some(n) = offer(g, i) else {
+        return false;
+    };
+    let p = &mut g.players[i];
+    if p.cash < SHARE {
+        p.say(g.tick, format!("Co-op costs ${SHARE} • L find more shifts"));
+    } else {
+        p.cash -= SHARE;
+        g.changes.insert(share(i), n as i32);
+        p.say(
+            g.tick,
+            format!(
+                "{} share -${SHARE} • L work elsewhere +${DIVIDEND}",
+                TOUR[n].name
+            ),
+        );
+    }
+    true
+}
+fn dividend(g: &Game, i: usize, n: usize) -> i32 {
+    match g.changes.get(&share(i)) {
+        Some(&home) if (home as usize) < TOUR.len() && home as usize != n => DIVIDEND,
+        _ => 0,
+    }
+}
+
 pub fn select(g: &mut Game, i: usize) {
     let key = format!("places:{i}:pin");
     let n = pin(g, i).map_or(0, |n| n + 1);
     if let Some(place) = TOUR.get(n) {
         g.changes.insert(key, n as i32);
+        let note = if dividend(g, i, n) > 0 {
+            " • +$25 co-op"
+        } else if n != 0 && !g.changes.contains_key(&share(i)) {
+            " • shift then F share $80"
+        } else {
+            ""
+        };
         g.players[i].say(
             g.tick,
-            format!("{} / {}", place.name, district(place.base())),
+            format!("{} / {}{note}", place.name, district(place.base())),
         );
     } else {
         g.changes.remove(&key);
@@ -262,6 +321,7 @@ pub fn visit(g: &mut Game, i: usize) {
     }
     let elapsed = progress(g, i, n) + 1;
     let (task, pay) = a.shift(g.tick);
+    let pay = pay + dividend(g, i, n);
     let p = &mut g.players[i];
     if !p.visited.iter().any(|v| v == a.name) {
         p.visited.push(a.name.into());
@@ -307,6 +367,7 @@ pub fn guide(g: &Game, i: usize) -> String {
             return format!("{name} • stamped • L next");
         }
         let (task, pay) = a.shift(g.tick);
+        let pay = pay + dividend(g, i, n);
         return format!(
             "{name}: {task} ${pay} • stay {}s",
             (SHIFT - progress(g, i, n) + 29) / 30

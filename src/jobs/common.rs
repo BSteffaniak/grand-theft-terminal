@@ -1,6 +1,6 @@
 //! Switchback Common: a practice court and a daily timed shuttle run.
 //! The markers are chalk, not obstacles; each seat keeps its own rally.
-use super::{Block, Game, HZ, Pos, pay, rounds::at, stage, street};
+use super::{Block, Game, HZ, Pos, cancel, pay, rounds::at, stage, street};
 use crate::{env::minutes, places::day};
 
 pub(super) const COURT: &str = "Court volley";
@@ -67,7 +67,7 @@ pub(super) fn interact(g: &mut Game, i: usize) {
     let t = g.tick;
     let job = p.job.as_str();
     let target = mark(job);
-    if !at(p, target) || won(g, i) || (job == RACE && !open(t)) {
+    if !at(p, target) || (job == RACE && !open(t)) {
         let hint = prompt(g, i, target);
         return g.players[i].say(t, hint);
     }
@@ -83,9 +83,32 @@ pub(super) fn interact(g: &mut Game, i: usize) {
         RACE => TURN,
         TURN => FINISH,
         MATCH | FINISH => {
-            let amount = if job == MATCH { 65 } else { 95 };
-            g.changes.insert(receipt(i, job), day(t));
-            return pay(g, i, amount);
+            let practice = won(g, i);
+            let key = receipt(i, job);
+            let sprint = job == FINISH;
+            let result = if sprint {
+                let ticks = t.saturating_sub(p.job_start) as i32;
+                let best = g.changes.entry(format!("{key}:best")).or_insert(ticks);
+                *best = (*best).min(ticks);
+                format!(
+                    "{:.2}s • best {:.2}s",
+                    ticks as f32 / HZ as f32,
+                    *best as f32 / HZ as f32
+                )
+            } else {
+                "3 returns".into()
+            };
+            if practice {
+                let p = &mut g.players[i];
+                cancel(p);
+                return p.say(t, format!("Practice • {result} • J retry"));
+            }
+            g.changes.insert(key, day(t));
+            pay(g, i, if sprint { 95 } else { 65 });
+            if sprint {
+                g.players[i].msg.push_str(&format!(" • {result}"));
+            }
+            return;
         }
         _ => return,
     };
@@ -109,9 +132,11 @@ pub(super) fn interact(g: &mut Game, i: usize) {
 pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
     let p = &g.players[i];
     let age = g.tick.saturating_sub(p.job_start);
-    if won(g, i) {
-        return "Won today • J next".into();
-    }
+    let practice = if matches!(p.job.as_str(), COURT | RACE) && won(g, i) {
+        "Practice only • "
+    } else {
+        ""
+    };
     let cue = match p.job.as_str() {
         RACE if !open(g.tick) => return "Switchback sprint • 16:00–18:00 • J next".into(),
         RACE => "F start 10s sprint".into(),
@@ -124,7 +149,11 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         _ if age < HZ => format!("{} • wait", p.job),
         _ => format!("{} • F now!", p.job),
     };
-    format!("{cue} • ΔX{:+.0} Z{:+.0}", a.x - p.pos.x, a.z - p.pos.z)
+    format!(
+        "{practice}{cue} • ΔX{:+.0} Z{:+.0}",
+        a.x - p.pos.x,
+        a.z - p.pos.z
+    )
 }
 
 pub(super) fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {
@@ -217,6 +246,49 @@ mod tests {
         act(&mut g, 0, 'f');
         assert_eq!(g.players[0].cash, 65);
         assert!(g.changes.contains_key(&receipt(0, COURT)));
+    }
+
+    #[test]
+    fn sprint_practice_improves_best_without_another_purse() {
+        use crate::model::Input;
+        let mut g = enter(RACE, 960);
+        let key = |action| Input {
+            action,
+            ..Input::default()
+        };
+        for (delay, best, prizes) in [(15, 217, 1), (0, 202, 1), (10, 202, 2)] {
+            if prizes == 2 {
+                g.tick += 1440 * 450;
+            }
+            for _ in 0..64 {
+                if g.players[0].job == RACE {
+                    break;
+                }
+                crate::advance(&mut g, &[key('j')]);
+            }
+            assert_eq!(crate::jobs::prompt(&g, 0).contains("Practice"), delay == 0);
+            crate::advance(&mut g, &[key('f')]);
+            for _ in 0..delay {
+                crate::advance(&mut g, &[]);
+            }
+            for forward in [1., -1.] {
+                for _ in 0..100 {
+                    crate::advance(
+                        &mut g,
+                        &[Input {
+                            forward,
+                            run: true,
+                            ..Input::default()
+                        }],
+                    );
+                }
+                crate::advance(&mut g, &[key('f')]);
+            }
+            assert!(g.players[0].job.is_empty());
+            assert_eq!(g.players[0].cash, 95 * prizes);
+            assert_eq!(g.players[0].score, prizes as u32);
+            assert_eq!(g.changes["jobs:0:sprint:best"], best);
+        }
     }
 
     #[test]
