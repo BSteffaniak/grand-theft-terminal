@@ -56,6 +56,7 @@ struct View {
     stairs: bool,
     swap: bool,
     scroll: usize,
+    wait: Option<crate::env::SoloWait>,
     confirm: Option<(usize, u64)>,
 }
 
@@ -194,6 +195,12 @@ impl Controls {
                     }
                     _ => {}
                 }
+            } else if self.view.panel == Panel::Phone
+                && (2..4).contains(&i)
+                && phase == Phase::Press
+                && let Some(wait) = &mut self.view.wait
+            {
+                wait.cycle(i == 3);
             } else if self.view.panel == Panel::Phone && i < 2 {
                 self.view.scroll = if i == 0 {
                     self.view.scroll.saturating_sub(1)
@@ -423,6 +430,25 @@ fn viewport(area: Rect, count: usize, index: usize) -> Rect {
         }
     }
 }
+// Only a local authority with one active seat can offer a wait. Other saved
+// players may still exist, but cannot join during a local session.
+fn solo_wait(remote: bool, seats: &[usize]) -> Option<crate::env::SoloWait> {
+    (!remote && seats.len() == 1).then(crate::env::SoloWait::default)
+}
+
+fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::SoloWait>) {
+    if let (Some(wait), [input]) = (wait, inputs)
+        && input.action == 'c'
+    {
+        // Consume C before Session::step's default hour. No held controls
+        // during the skip; apply them once on the ordinary live step.
+        input.action = '\0';
+        for _ in 0..wait.ticks() {
+            crate::advance(game, &[]);
+        }
+    }
+}
+
 fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io::Result<()> {
     let mut desk = Desk {
         mouse: Default::default(),
@@ -431,6 +457,7 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
         exact: false,
         focused: true,
     };
+    desk.seats[0].view.wait = solo_wait(session.remote.is_some(), &session.seats);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (mut tty, mut decoder) = {
         desk.mouse.raw = true;
@@ -482,7 +509,9 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
             thread::sleep((next - now).min(Duration::from_millis(6)));
             continue;
         }
-        session.step(desk.inputs(tick, &session.game, &session.seats))?;
+        let mut inputs = desk.inputs(tick, &session.game, &session.seats);
+        apply_wait(&mut session.game, &mut inputs, desk.seats[0].view.wait);
+        session.step(inputs)?;
         tick += 1;
         next += STEP;
         // Don't replay seconds of stale movement after suspension or time skip.
@@ -1277,7 +1306,18 @@ fn phone(
             if v.swap { "turn" } else { "strafe" }
         ),
         seat_text("E interact  F action  J job  X cancel", local),
-        seat_text("B buy  H home  K garage  C wait (solo)", local),
+        match v.wait {
+            Some(wait) => format!(
+                "{}  {} wait {} min → {} ({}/{} adjust)",
+                seat_text("B buy  H home  K garage", local),
+                key('c'),
+                wait.minutes(),
+                crate::env::clock(g.tick + wait.ticks()),
+                key('a'),
+                key('d')
+            ),
+            None => seat_text("B buy  H home  K garage  C wait (solo)", local),
+        },
         seat_text("M map  L places  V camera  G style  Tab back", local),
         format!("{cancel} back · Ctrl+C quit · GTT_KEYS remap"),
         format!("JOB    {route}"),
@@ -1351,6 +1391,63 @@ mod tests {
     fn key(k: Key) -> Event {
         Event::Key(KeyStroke::simple(k))
     }
+    #[test]
+    fn solo_wait_requires_private_authority_and_explicit_action() {
+        assert!(solo_wait(true, &[0]).is_none());
+        assert!(solo_wait(false, &[0, 1]).is_none());
+        let mut game = crate::fresh(1);
+        let wait = solo_wait(false, &[0]);
+        let mut inputs = [Input::default()];
+        apply_wait(&mut game, &mut inputs, wait);
+        inputs[0].action = 'c';
+        apply_wait(&mut game, &mut inputs, None);
+        assert_eq!(game.tick, 0);
+    }
+
+    #[test]
+    fn solo_wait_matches_idle_replay_at_delayed_bus_doors() {
+        let mut d = desk();
+        d.seats.truncate(1);
+        d.seats[0].view.wait = solo_wait(false, &[0]);
+        for k in [Key::Tab, Key::Char('d'), Key::Char('c'), Key::Char('w')] {
+            d.event(key(k), Phase::Press, 0);
+        }
+        let wait = d.seats[0].view.wait;
+        assert_eq!(wait.unwrap().minutes(), 1);
+        let (_, stop, open, close, _, _) = crate::buses::atlas::replay_call(true);
+        let mut g = crate::fresh(1);
+        g.tick = 648_000 + open - 450;
+        let mut expected = g.clone();
+        let mut inputs = d.inputs(0, &g, &[0]);
+        apply_wait(&mut g, &mut inputs, wait);
+        assert_eq!(inputs[0].action, '\0');
+        assert_eq!(inputs[0].forward, 1.);
+        for _ in 0..450 {
+            crate::advance(&mut expected, &[]);
+        }
+        assert_eq!(crate::hash(&g), crate::hash(&expected));
+        let doors = |g: &Game| {
+            crate::buses::atlas::live_board(g, stop, None)
+                .1
+                .contains("/12")
+        };
+        assert!(doors(&g));
+        crate::advance(&mut g, &inputs);
+        crate::advance(
+            &mut expected,
+            &[Input {
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        assert_eq!(crate::hash(&g), crate::hash(&expected));
+        for _ in open + 1..close {
+            assert!(doors(&g));
+            crate::advance(&mut g, &[]);
+        }
+        assert!(!doors(&g));
+    }
+
     #[test]
     fn physical_keys_and_labels_route_to_same_local_seat() {
         let mut d = desk();

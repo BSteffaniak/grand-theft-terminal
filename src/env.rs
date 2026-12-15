@@ -4,6 +4,30 @@ use std::f32::consts::TAU;
 // 30 Hz, four calendar minutes per real minute. The timetable also uses this
 // mapping; don't scale just the display or the sun for a private demo.
 const MINUTE: u64 = 450;
+
+/// A bounded calendar jump for private demos, not a new physics time step.
+/// Keep the original one-hour wait until the player chooses another interval.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SoloWait(usize);
+
+#[cfg(feature = "client")]
+impl SoloWait {
+    const OPTIONS: [u64; 5] = [60, 1, 5, 15, 30];
+
+    pub fn cycle(&mut self, forward: bool) {
+        let n = Self::OPTIONS.len();
+        self.0 = (self.0 + if forward { 1 } else { n - 1 }) % n;
+    }
+
+    pub fn minutes(self) -> u64 {
+        Self::OPTIONS[self.0]
+    }
+
+    pub fn ticks(self) -> u64 {
+        self.minutes() * MINUTE
+    }
+}
 pub fn minutes(tick: u64) -> u32 {
     ((350 + tick / MINUTE) % 1440) as u32
 }
@@ -124,6 +148,22 @@ pub fn front(tick: u64, x: f32, z: f32) -> Front {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "client")]
+    #[test]
+    fn solo_wait_uses_calendar_minutes_across_midnight() {
+        let mut wait = SoloWait::default();
+        assert_eq!(wait.ticks(), 27_000);
+        for minutes in [1, 5, 15, 30, 60] {
+            wait.cycle(true);
+            assert_eq!(wait.minutes(), minutes);
+            assert_eq!(wait.ticks(), minutes * 15 * 30);
+        }
+        wait.cycle(false);
+        let start = (1080 * MINUTE) + 17;
+        assert_eq!(clock(start), "23:50");
+        assert_eq!(clock(start + wait.ticks()), "00:20");
+        assert_eq!(crate::places::day(start + wait.ticks()), 1);
+    }
     #[test]
     fn tide_and_time() {
         assert_eq!(clock(0), "05:50");
