@@ -133,7 +133,7 @@ thread_local! {static PASSES:RefCell<Vec<Pass>>=const {RefCell::new(Vec::new())}
 // not a second copy of the rail alignment or a blanket exclusion at z = 0.
 fn sheltered(p: &Player, blocks: &[Block]) -> bool {
     p.train.is_some()
-        || world::inside(p.pos)
+        || env::covered(p.pos)
         || blocks.iter().any(|b| {
             b.size.x >= 2.
                 && b.size.z >= 2.
@@ -250,20 +250,22 @@ pub fn draw_look(
         blocks.truncate(avatar_start);
     }
     let day = env::light(game.tick);
-    let rain = env::rain_at(game.tick, p.pos.x, p.pos.z);
-    let drops = rain && !sheltered(p, &blocks);
+    let front = env::front(game.tick, p.pos.x, p.pos.z);
+    let drops = front.rain > 0. && !sheltered(p, &blocks[..avatar_start]);
+    // The scene places reflection plates at road grade. Filter by the
+    // plate's support, not the observer (including observers on the deck).
+    blocks.retain(|b| b.color != 0x68859a || b.size.y != 0.016 || !env::covered(b.pos));
     world::skyline(p.pos, &mut blocks);
     let accent = district_light(p.pos);
-    let weather = Weather::new(game.tick, day, accent, rain, drops);
+    let weather = Weather::from_front(game.tick, day, accent, front, drops);
     let sun = lighting::daylight(day);
     let environment = Environment {
         sky: rgb(weather.horizon).rgb().unwrap(),
         ambient: if indoor {
             0.60
-        } else if rain {
-            lighting::rain_ambient(sun)
         } else {
-            0.20 + 0.29 * f64::from(sun)
+            let clear = 0.20 + 0.29 * f64::from(sun);
+            clear + (lighting::rain_ambient(sun) - clear) * f64::from(weather.overcast)
         },
         light: DirectionalLight {
             direction: if indoor {
@@ -279,11 +281,11 @@ pub fn draw_look(
             color: rgb(if indoor {
                 0xffe5c6
             } else {
-                if rain {
-                    mix(0x1a2846, 0xc3d0da, sun)
-                } else {
-                    mix(mix(0x263762, 0xfff2d7, sun), 0xffab69, weather.twilight)
-                }
+                mix(
+                    mix(mix(0x263762, 0xfff2d7, sun), 0xffab69, weather.twilight),
+                    mix(0x1a2846, 0xc3d0da, sun),
+                    weather.overcast,
+                )
             })
             .rgb()
             .unwrap(),
@@ -424,8 +426,9 @@ struct Weather {
     twilight: f32,
     sun: Vec3,
     drift: f32,
-    storm: bool,
-    rain: bool,
+    front: env::Front,
+    overcast: f32,
+    drops: bool,
     tick: u64,
 }
 
@@ -435,36 +438,46 @@ fn smooth(t: f32) -> f32 {
 }
 
 impl Weather {
-    fn new(tick: u64, day: f32, accent: u32, storm: bool, rain: bool) -> Self {
-        let time = env::minutes(tick) as f64 + (tick % 450) as f64 / 450.;
+    // Pose calibration has no world coordinates; use a fixed clear sky.
+    #[cfg(test)]
+    fn new(tick: u64, day: f32, accent: u32, storm: bool, drops: bool) -> Self {
+        let front = env::front(if storm { 2000 } else { 0 }, 0., 0.);
+        Self::from_front(tick, day, accent, front, drops)
+    }
+    fn from_front(tick: u64, day: f32, accent: u32, front: env::Front, drops: bool) -> Self {
+        let time = env::minute_of_day(tick);
         let (east, vertical) = (time * std::f64::consts::TAU / 1440.).sin_cos();
         let sun = Vec3::new(east, 0.075 - vertical * 0.85, 0.36)
             .normalized()
             .unwrap();
         let twilight = smooth(1. - (vertical.abs() as f32 / 0.52));
         let noon = smooth((day - 0.09) / 0.91);
-        let (zenith, horizon, cloud) = if storm {
-            (
-                mix(0x090f20, 0x536779, noon),
-                mix(0x263246, 0xacc2ca, noon),
-                mix(0x1a2437, 0x6a7a89, noon),
-            )
-        } else {
-            let dusk = if east > 0. { 0xffbb89 } else { 0xff9366 };
-            (
-                mix(mix(0x050920, 0x2067a7, noon), 0x404988, twilight),
-                mix(mix(0x14223f, 0xc9e7f3, noon), dusk, twilight),
-                mix(mix(0x1e2e4c, 0xf6f5ee, noon), 0xf5b7ad, twilight),
-            )
-        };
+        let overcast = smooth((front.cloud - 0.35) / 0.55);
+        let dusk = if east > 0. { 0xffbb89 } else { 0xff9366 };
+        let zenith = mix(
+            mix(mix(0x050920, 0x2067a7, noon), 0x404988, twilight),
+            mix(0x090f20, 0x536779, noon),
+            overcast,
+        );
+        let horizon = mix(
+            mix(mix(0x14223f, 0xc9e7f3, noon), dusk, twilight),
+            mix(0x263246, 0xacc2ca, noon),
+            overcast,
+        );
+        let cloud = mix(
+            mix(mix(0x1e2e4c, 0xf6f5ee, noon), 0xf5b7ad, twilight),
+            mix(0x1a2437, 0x6a7a89, noon),
+            overcast,
+        );
         Self {
             zenith,
             horizon: mix(horizon, accent, 0.13 * (1. - day)),
             cloud,
             sun,
             twilight,
-            storm,
-            rain,
+            front,
+            overcast,
+            drops,
             tick,
             drift: (tick % 108000) as f32 * std::f32::consts::TAU / 108000.,
         }
@@ -473,16 +486,9 @@ impl Weather {
     // Two saturating terms preserve contrast even on the farthest ridge.
     fn haze(&self, color: u32, depth: f32) -> u32 {
         let d = (depth - 12.).max(0.);
-        let near = if self.storm {
-            0.58 * d / (d + 105.)
-        } else {
-            0.22 * d / (d + 135.)
-        };
-        let far = if self.storm {
-            0.82 * d / (d + 900.)
-        } else {
-            0.80 * d / (d + 2450.)
-        };
+        let near = (0.22 + 0.36 * self.front.rain + 0.58 * self.front.fog) * d
+            / (d + 135. - 100. * self.front.fog);
+        let far = (0.8 + 0.16 * self.front.fog) * d / (d + self.front.visibility);
         let air = mix(self.horizon, self.zenith, 0.32);
         mix(mix(color, air, near), self.horizon, far)
     }
@@ -498,22 +504,21 @@ impl Weather {
         let glow = facing.powi(12) * smooth((self.sun.y as f32 + 0.12) * 8.);
         let elevation = (h * 1.65).min(1.);
         let mut sky = mix(self.horizon, self.zenith, elevation * (2. - elevation));
-        if !self.storm {
-            sky = mix(sky, 0xffdb9e, glow * (0.15 + 0.59 * self.twilight));
-            sky = mix(sky, 0xfffbe2, smooth((facing - 0.9986) * 1200.));
-        }
+        let direct = 1. - self.overcast;
+        sky = mix(sky, 0xffdb9e, glow * (0.15 + 0.59 * self.twilight) * direct);
+        sky = mix(sky, 0xfffbe2, smooth((facing - 0.9986) * 1200.) * direct);
         let x = ray.x as f32;
         let z = ray.z as f32;
         let front = (x * 5. + z * 3. + self.drift).sin();
         let ripple = (z * 13. - x * 9. + h * 15. + self.drift * 2.).sin();
         let bank = (h * 22. + front * 1.8 + ripple * 0.55).sin() + 0.48 * front + 0.2 * ripple;
-        let cover = smooth((bank - if self.storm { -0.55 } else { 0.38 }) * 1.7) * smooth(h * 11.);
-        let rim = mix(
-            self.cloud,
-            0xfff2d0,
-            if self.storm { 0. } else { glow * 0.7 },
-        );
-        mix(sky, rim, cover * (0.56 + 0.2 * front))
+        let cover = smooth((bank - 0.8 + self.front.cloud * 1.5) * 1.7) * smooth(h * 11.);
+        let rim = mix(self.cloud, 0xfff2d0, glow * 0.7 * direct);
+        mix(
+            mix(sky, rim, cover * (0.56 + 0.2 * front)),
+            self.horizon,
+            self.front.fog * 0.75,
+        )
     }
 }
 
@@ -599,14 +604,24 @@ impl Pass {
                 rgb(weather.sky(ray)).rgb().unwrap()
             }
         };
+        // Project the same world wind onto each lens. Shear by row, not
+        // elapsed time: a small gust must not teleport the whole particle field.
+        let [east, south] = weather.front.wind;
+        let wind = lens
+            .basis
+            .right
+            .dot(Vec3::new(east.into(), 0., -f64::from(south))) as f32;
+        let density = (weather.front.rain * 6.).ceil() as u32;
         let drop_at = |x: u16, row: u16| {
-            // A sparse field advected diagonally in screen space, independent of refresh rate.
             let t = (weather.tick / 2) as u32;
-            let seed = u32::from(x).wrapping_add(t / 3).wrapping_mul(0x9e3779b9)
+            let drift = (wind * f32::from(row) / 14.).round() as i32;
+            let seed = u32::from(x)
+                .wrapping_sub_signed(drift)
+                .wrapping_mul(0x9e3779b9)
                 ^ u32::from(row).wrapping_sub(t).wrapping_mul(0x85ebca6b);
 
-            weather.rain
-                && seed >> 26 == 0
+            weather.drops
+                && seed >> 24 < density
                 && frame
                     .depth(x * scale + scale / 2, 2 * row * scale + scale / 2)
                     .unwrap_or(160.)
@@ -616,10 +631,11 @@ impl Pass {
             // Use the unquantized lit pixels, not an enlarged half-block grid.
             let payload = frame.image_payload_shaded(|x, y, _| {
                 let c = pixel(x, y);
-                if weather.rain && drop_at(x / scale, y / (2 * scale)) {
+                if weather.drops && drop_at(x / scale, y / (2 * scale)) {
                     let step = y % (2 * scale);
                     let streak = scale / 2 + 1 - step / 4;
-                    if x % scale == streak.min(scale - 1) {
+                    let left = streak.min(scale - 1);
+                    if x % scale == if wind > 0. { scale - 1 - left } else { left } {
                         let base = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
                         return rgb(mix(base, 0xbcd6f2, if step < scale { 0.33 } else { 0.56 }))
                             .rgb()
@@ -646,7 +662,10 @@ impl Pass {
                     let band = &mut self.bands[usize::from(row) * w + usize::from(x)];
                     let line = edge(&self.frame, x, y);
                     if drop {
-                        ("/", Style::new().fg(rgb(0xaccde8)).bg(rgb(0x202e42)))
+                        (
+                            if wind > 0. { "\\" } else { "/" },
+                            Style::new().fg(rgb(0xaccde8)).bg(rgb(0x202e42)),
+                        )
                     } else if self.frame.depth(x, y).is_none()
                         && self.frame.depth(x, y + 1).is_none()
                         && line.is_none()
@@ -727,7 +746,15 @@ mod tests {
     fn sunset_clouds_are_stable_in_both_cell_styles() {
         let area = Rect::new(0, 0, 80, 24);
         let tick = 730 * 450;
-        let make_sky = || Weather::new(tick, env::light(tick), 0xb8a0ff, false, false);
+        let make_sky = || {
+            Weather::from_front(
+                tick,
+                env::light(tick),
+                0xb8a0ff,
+                env::front(tick, 0., 0.),
+                false,
+            )
+        };
         let sky = make_sky();
         assert!(sky.sun.x < -0.9);
         let west = sky.sky(sky.sun);
@@ -1013,6 +1040,50 @@ mod tests {
                 }));
             }
             assert_ne!(digests[0], digests[1]);
+        }
+    }
+
+    #[test]
+    fn weather_cover_tracks_the_support_not_the_column() {
+        let h = world::height(0., 120.);
+        for (x, z, bottom, top) in [(0., 120., h, h + 5.), (4708., 390., 0., 7.2)] {
+            assert!(env::covered(Pos::new(x, bottom, z)));
+            assert!(!env::covered(Pos::new(x, top, z)));
+        }
+        assert!(!env::covered(Pos::new(4768., 0., 390.)));
+    }
+
+    #[test]
+    fn night_fog_preserves_near_contrast_in_both_styles() {
+        let tick = 18 * 24300 + 10600;
+        assert!(env::light(tick) < 0.2);
+        let fog = env::front(tick, 0., 0.);
+        assert!(fog.fog >= 0.6 && fog.visibility < 110. && fog.rain == 0.);
+        let sky = Weather::from_front(tick, env::light(tick), 0xb8a0ff, fog, false);
+        let contrast = |d| (sky.haze(0xffffff, d) & 255) - (sky.haze(0, d) & 255);
+        assert_eq!(contrast(12.), 255);
+        assert!(contrast(160.) < 100);
+        let area = Rect::new(0, 0, 60, 20);
+        let mut g = crate::fresh(1);
+        g.tick = tick;
+        for glyph in [true, false] {
+            for pos in [Pos::new(120., 0., 0.), Pos::new(3., 0., 42.)] {
+                g.players[0].pos = pos;
+                let mut output = Buffer::empty(area);
+                draw(
+                    &mut PaintCx::new(&mut Frame::new(&mut output)),
+                    area,
+                    &g,
+                    0,
+                    glyph,
+                    true,
+                );
+                let row: Vec<_> = (0..area.width)
+                    .map(|x| output.get(Point::new(x, 10)).unwrap().style)
+                    .collect();
+                assert!(row.windows(2).any(|pair| pair[0] != pair[1]));
+                assert!(row.iter().all(|style| style.fg != Some(rgb(0xaccde8))));
+            }
         }
     }
 
