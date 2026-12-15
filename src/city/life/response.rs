@@ -391,6 +391,12 @@ fn advance_units(g: &mut Game) {
             set(g, &key, run.handle);
             set(g, &format!("{key}/post"), run.post + 1);
             set(g, &format!("{key}/travel"), run.travel);
+            // Long trips reserve only their extra round-trip time. Keep the
+            // public countdown in range and never extend the warning phase.
+            let extra = (2 * run.travel.abs() + TREATMENT + 18 - left).max(0);
+            if run.travel > 246 {
+                set(g, &format!("{key}/extension"), extra);
+            }
         }
         let progress = format!("{key}/progress");
         let previous = get(g, &progress);
@@ -400,6 +406,7 @@ fn advance_units(g: &mut Game) {
             g.changes.remove(&progress);
             g.changes.remove(&format!("{key}/post"));
             g.changes.remove(&format!("{key}/travel"));
+            g.changes.remove(&format!("{key}/extension"));
             continue;
         }
         let Some(run) = run else {
@@ -412,11 +419,9 @@ fn advance_units(g: &mut Game) {
         if !clear(c.pos)
             || busy(g, c.pos)
             || closures(g).any(|cut| near(cut, c.pos))
-            || calls.iter().any(|&(other, _)| {
-                p != other
-                    && other.dist(c.pos) < 150.
-                    && crew(g, other).is_some_and(|b| near(b.pos, c.pos))
-            })
+            || calls
+                .iter()
+                .any(|&(other, _)| p != other && crew(g, other).is_some_and(|b| near(b.pos, c.pos)))
         {
             continue;
         }
@@ -431,14 +436,26 @@ fn advance_units(g: &mut Game) {
 fn advance_regional(g: &mut Game) {
     advance_units(g);
     let mut expired = Vec::new();
+    let mut extensions = Vec::new();
     for (key, remaining) in g.changes.range_mut::<str, _>((Included(REGION), Unbounded)) {
         if !key.starts_with(REGION) {
             break;
         }
         if (2..=LIFETIME).contains(remaining) {
+            if *remaining == 2 {
+                extensions.push(key.clone());
+            }
             *remaining -= 1;
         } else {
             expired.push(key.clone());
+        }
+    }
+    for key in extensions {
+        let budget = format!("{UNIT}{}/extension", &key[REGION.len()..]);
+        let left = get(g, &budget);
+        if (1..=2 * junction::MAX_TRAVEL + TREATMENT + 18).contains(&left) {
+            set(g, &budget, left - 1);
+            set(g, &key, 2);
         }
     }
     for key in expired {
@@ -659,6 +676,71 @@ mod tests {
         assert_eq!(get(&g, REGIONAL_DONE), 1);
         assert!(!g.changes.keys().any(|k| k.starts_with(UNIT)));
         assert!(closures(&g).next().is_none());
+    }
+
+    #[test]
+    fn upstream_dispatch_search_reloads_waits_and_returns() {
+        for required in [3, 4] {
+            exercise_upstream(required);
+        }
+    }
+
+    fn exercise_upstream(required: usize) {
+        let (mut g, site) = library_relief();
+        // Occupy the nearer posts, leaving the intervening roads open.
+        let mut run = route(&g, site).unwrap();
+        for _ in 0..24 {
+            if junction::depth(run) >= required {
+                break;
+            }
+            g.cars.push(run.car(site, 1).unwrap());
+            run = route(&g, site).expect("upstream access");
+        }
+        eprintln!(
+            "{} junctions, {} travel ticks, {} nearer posts occupied",
+            junction::depth(run),
+            run.travel,
+            g.cars.len()
+        );
+        assert!(junction::depth(run) >= required && run.travel > 246);
+        let key = crew_key(site);
+        let mut blocked: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        advance_calls(&mut blocked, 1);
+        blocked.cars.push(crew(&blocked, site).unwrap());
+        advance_calls(&mut blocked, 2 * run.travel + TREATMENT + 18);
+        assert_eq!(get(&blocked, REGIONAL_DONE), 0);
+        assert!(closures(&blocked).next().is_none());
+        assert!(!blocked.changes.keys().any(|k| k.starts_with(UNIT)));
+        advance_calls(&mut g, 1);
+        assert_eq!(Run::load(&g, &key).unwrap().post, run.post);
+        g.cars.clear();
+        let first = crew(&g, site).unwrap();
+        let mut prev = first.pos;
+        for n in 2..=run.travel {
+            if n == run.travel / 2 {
+                g.cars.push(run.car(site, n).unwrap());
+                advance_calls(&mut g, 10);
+                assert_eq!(crew(&g, site).unwrap().pos, prev);
+                g.cars[0].pos.y += 8.;
+                g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+            }
+            advance_calls(&mut g, 1);
+            let p = crew(&g, site).unwrap().pos;
+            assert!((0.3..0.7).contains(&prev.dist(p)), "{n}: {prev:?} to {p:?}");
+            assert!(world::road_distance(p.x, p.z) < 5.5);
+            prev = p;
+        }
+        assert!((6.5..7.5).contains(&prev.dist(site)));
+        advance_calls(&mut g, TREATMENT - 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 0);
+        advance_calls(&mut g, 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        advance_calls(&mut g, run.travel - 1);
+        assert_eq!(crew(&g, site).unwrap().pos, first.pos);
+        advance_calls(&mut g, 30);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        assert!(closures(&g).next().is_none());
+        assert!(!g.changes.keys().any(|k| k.starts_with(UNIT)));
     }
 
     #[test]

@@ -317,6 +317,7 @@ pub(in crate::city::life) struct ServiceTurn {
     pub at: f32,
     pub sign: f32,
     pub path: &'static [Pos],
+    pub through: bool,
     pub inbound: (usize, usize),
     pub next: Option<((usize, usize), f32)>,
 }
@@ -324,22 +325,20 @@ pub(in crate::city::life) fn service_turns() -> impl Iterator<Item = ServiceTurn
     let map = graph();
     map.nodes.iter().enumerate().flat_map(move |(node, j)| {
         j.arms.iter().enumerate().flat_map(move |(arm, a)| {
-            a.exits
-                .iter()
-                .filter(|m| m.class != Turn::Through)
-                .map(move |m| {
-                    let exit = &j.arms[m.to];
-                    ServiceTurn {
-                        survey: map.fragments[exit.road],
-                        at: exit.at,
-                        sign: exit.sign,
-                        path: &m.path[..24],
-                        inbound: (node, arm),
-                        next: exit
-                            .next
-                            .map(|(n, i)| ((n, i), (map.nodes[n].arms[i].at - exit.at).abs())),
-                    }
-                })
+            a.exits.iter().map(move |m| {
+                let exit = &j.arms[m.to];
+                ServiceTurn {
+                    through: m.class == Turn::Through,
+                    survey: map.fragments[exit.road],
+                    at: exit.at,
+                    sign: exit.sign,
+                    path: &m.path[..24],
+                    inbound: (node, arm),
+                    next: exit
+                        .next
+                        .map(|(n, i)| ((n, i), (map.nodes[n].arms[i].at - exit.at).abs())),
+                }
+            })
         })
     })
 }

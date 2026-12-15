@@ -187,7 +187,7 @@ fn promote(tick: u64, row: i32) -> Row {
     })
 }
 
-fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool)) {
+fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool, bool)) {
     // settlement::compile preserves a north frontage at each of these rows.
     let row = (eye.x / 480.).round() as i32;
     if !(-10..=10).contains(&row) || (eye.x - row as f32 * 480.).abs() > 116. {
@@ -214,21 +214,24 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, 
             let distance = eye.dist(p);
             let height = (eye.y - p.y).abs();
             if distance <= range && (height < 12. || (group.transfer && height == 12.)) {
-                visit(id, group.activity, w, p, distance < detail);
+                visit(id, group.activity, w, p, distance < detail, group.transfer);
             }
         }
     }
 }
 
 pub(super) fn blocks(tick: u64, eye: Pos, out: &mut Vec<Block>) {
-    local(tick, eye, |id, activity, w, p, near| {
+    local(tick, eye, |id, activity, w, p, near, transfer| {
         if p.z > 15.5 {
             let door = ground((p.x / 480.).round() * 480. + 24., 18.);
             if !crate::districts::approach(out, eye, door, p) {
                 return;
             }
         }
-        super::super::draw_person(out, p, w, id, tick, p.z < 18., near);
+        // The onward household route uses shelter diversion, not an umbrella.
+        // Keep its walkers dressed consistently across all four corner switches.
+        let umbrella = p.z < 18. && !transfer;
+        super::super::draw_person(out, p, w, id, tick, umbrella, near);
         if !near {
             return;
         }
@@ -333,7 +336,7 @@ mod tests {
                             views.reverse();
                         }
                         for &view in &views[..if split { 3 } else { 1 }] {
-                            local(tick, view, |id, activity, w, p, near| {
+                            local(tick, view, |id, activity, w, p, near, _| {
                                 assert_ne!(view, far);
                                 assert_eq!(near, view == eye);
                                 visits += 1;
@@ -360,6 +363,76 @@ mod tests {
             }
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn transfer_home_leaves_open_once_in_both_directions() {
+        use crate::model::{Game, Player, Shape};
+
+        for (x, leave, finish) in [(504., at(467), at(902)), (-456., at(514), at(1024))] {
+            let eye = ground(x, 13.);
+            let mut g = Game {
+                players: vec![Player {
+                    pos: eye,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let home = finish + u64::from(CORNER);
+            for (tick, crossing) in [
+                (leave - 1, false),
+                (leave + 2 * WALK_TICKS, true),
+                (home - 2 * WALK_TICKS, true),
+                (home, false),
+            ] {
+                g.tick = tick;
+                let mut out = Vec::new();
+                crate::world::blocks(&g, 0, &mut out);
+                let leaf = |b: &Block| {
+                    b.color == 0x405064
+                        && b.size == Pos::new(3., 2.7, 0.1)
+                        && b.pos.dist(ground(x, 18.)) < 0.01
+                };
+                let index = out.iter().position(leaf).expect("closed home leaf");
+                let first = out.len();
+                super::super::blocks(&g, eye, &mut out);
+                assert_eq!(out[index].pos.x, if crossing { x + 3. } else { x });
+                let roots = out[first..]
+                    .iter()
+                    .filter(|b| b.shape == Shape::Trousers && b.pos.dist(ground(x, 18.)) < 0.6);
+                assert_eq!(roots.count(), if crossing { 2 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn rainy_corner_keeps_the_same_gear_across_route_owners() {
+        use crate::model::{Game, Player, Shape};
+
+        let mut g = Game {
+            players: vec![Player::default()],
+            ..Default::default()
+        };
+        let canopy = Pos::new(1.12, 0.13, 1.12);
+        for (x, boundary, wet, umbrellas) in [
+            (490., at(467) + u64::from(CORNER), true, 0),
+            (490., at(692), false, 0),
+            // The ordinary student pair still carries rain gear on the apron.
+            (10., at(465) + u64::from(CORNER) - 2, true, 2),
+        ] {
+            let eye = ground(x, 10.);
+            g.players[0].pos = eye;
+            for tick in [boundary - 1, boundary] {
+                assert_eq!(env::rain_at(tick, x, 10.), wet);
+                g.tick = tick;
+                let mut out = Vec::new();
+                crate::people::blocks(&g, 0, &mut out);
+                blocks(tick, eye, &mut out);
+                out.retain(|b| b.pos.dist(eye) < 2.);
+                assert_eq!(out.iter().filter(|b| b.shape == Shape::Trousers).count(), 2);
+                assert_eq!(out.iter().filter(|b| b.size == canopy).count(), umbrellas);
+            }
+        }
     }
 
     #[test]
@@ -439,7 +512,7 @@ mod tests {
             let mut ids = BTreeMap::new();
             for row in -10..=10 {
                 let eye = ground(row as f32 * 480. + 20., 14.);
-                local(tick, eye, |id, state, w, _, _| {
+                local(tick, eye, |id, state, w, _, _, _| {
                     assert_eq!(state, activity);
                     assert!(ids.insert(id, w).is_none());
                 });
@@ -514,7 +587,7 @@ mod tests {
         let near = ground(17., 10.);
         let sample = |tick, eye| {
             let mut people = vec![];
-            local(tick, eye, |id, _, w, _, _| people.push((id, w)));
+            local(tick, eye, |id, _, w, _, _, _| people.push((id, w)));
             people
         };
         let pair = sample(g.tick, near);

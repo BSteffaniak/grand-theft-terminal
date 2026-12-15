@@ -3,7 +3,9 @@
 use super::*;
 use std::sync::LazyLock;
 
+#[derive(Clone)]
 struct Approach {
+    nodes: Vec<usize>,
     handle: i32,
     sign: f32,
     merge: f32,
@@ -20,9 +22,22 @@ fn distances(path: &[Pos]) -> Vec<f32> {
     metres
 }
 
+// Half-metre steps at 30 Hz; reserve at most 24 seconds each way.
+pub(super) const MAX_TRAVEL: i32 = 720;
 static APPROACHES: LazyLock<Vec<Approach>> = LazyLock::new(|| {
-    let movements: Vec<_> = traffic::service_turns().collect();
-    let mut turns: Vec<_> = movements
+    let mut movements: Vec<_> = traffic::service_turns().collect();
+    movements.sort_by_key(|m| m.through);
+    let posts = movements.partition_point(|m| !m.through);
+    let mut incoming = BTreeMap::new();
+    for (i, m) in movements.iter().enumerate() {
+        if let Some((edge, distance)) = m.next {
+            incoming
+                .entry(edge)
+                .or_insert_with(Vec::new)
+                .push((i, distance));
+        }
+    }
+    let turns: Vec<_> = movements
         .iter()
         .map(|m| {
             let (id, first, last) = m.survey;
@@ -32,6 +47,7 @@ static APPROACHES: LazyLock<Vec<Approach>> = LazyLock::new(|| {
             let merge = road.metres[first] + at + sign * 10.;
             let limit = road.metres[if sign > 0. { last } else { first }];
             Approach {
+                nodes: vec![m.inbound.0],
                 handle: -(2 * id as i32 + 1),
                 metres: distances(&path),
                 sign,
@@ -42,45 +58,64 @@ static APPROACHES: LazyLock<Vec<Approach>> = LazyLock::new(|| {
         })
         .collect();
 
-    // Preserve all one-turn post indices. Compile only one extra block,
-    // independent of current cuts and occupancy, in fleet survey order.
-    let mut pairs = Vec::new();
-    for (last, dest) in turns.iter().zip(&movements) {
-        for (first, source) in turns.iter().zip(&movements) {
-            // Join only adjacent, directed arms in the fleet graph. The
-            // first turn ends 10 m past its box; the next starts 32 m out.
-            let Some((edge, distance)) = source.next else {
-                continue;
-            };
-            if edge != dest.inbound {
-                continue;
+    // Search backwards from every receiving turn once, in deterministic
+    // survey order. Through movements can connect posts but aren't new
+    // staging points. Reject loops, rail cuts and over-budget paths before
+    // copying geometry. Dispatch filters these paths against live obstacles.
+    let mut queue = std::collections::VecDeque::new();
+    let mut legacy = Vec::new();
+    let mut extra = Vec::new();
+    for i in 0..posts {
+        queue.push_back((i, turns[i].clone(), true));
+    }
+    while let Some((head, last, old)) = queue.pop_front() {
+        if let Some(edges) = incoming.get(&movements[head].inbound) {
+            for &(i, distance) in edges {
+                let first = &turns[i];
+                let gap = distance - 42.;
+                let cost = first.length() + gap + last.length();
+                if gap < 0.
+                    || gap + 32. > first.room
+                    || cost > MAX_TRAVEL as f32 * 0.5
+                    || last.nodes.contains(&first.nodes[0])
+                {
+                    continue;
+                }
+                let mut path = first.path.clone();
+                for m in 1..gap.ceil() as usize {
+                    path.push(
+                        first
+                            .road()
+                            .lane(first.merge + first.sign * m as f32, first.sign)
+                            .pos,
+                    );
+                }
+                path.extend_from_slice(&last.path);
+                let mut nodes = first.nodes.clone();
+                nodes.extend_from_slice(&last.nodes);
+                let next = Approach {
+                    nodes,
+                    handle: last.handle,
+                    metres: distances(&path),
+                    sign: last.sign,
+                    merge: last.merge,
+                    room: last.room,
+                    path,
+                };
+                // Keep the original one- and two-turn snapshot indices.
+                queue.push_back((i, next, last.nodes.len() == 1 && cost <= 123.));
             }
-            let gap = distance - 42.;
-            if gap < 0. || gap + 32. > first.room || first.length() + gap + last.length() > 123. {
-                continue;
+        }
+        if head < posts {
+            if old {
+                legacy.push(last);
+            } else {
+                extra.push(last);
             }
-            let mut path = first.path.clone();
-            for m in 1..gap.ceil() as usize {
-                path.push(
-                    first
-                        .road()
-                        .lane(first.merge + first.sign * m as f32, first.sign)
-                        .pos,
-                );
-            }
-            path.extend_from_slice(&last.path);
-            pairs.push(Approach {
-                handle: last.handle,
-                metres: distances(&path),
-                sign: last.sign,
-                merge: last.merge,
-                room: last.room,
-                path,
-            });
         }
     }
-    turns.extend(pairs);
-    turns
+    legacy.extend(extra);
+    legacy
 });
 
 impl Approach {
@@ -100,8 +135,13 @@ fn approach(run: Run) -> Option<&'static Approach> {
     APPROACHES.get(index as usize)
 }
 
+#[cfg(test)]
+pub(super) fn depth(run: Run) -> usize {
+    approach(run).map_or(0, |a| a.nodes.len())
+}
+
 pub(super) fn valid(run: Run) -> bool {
-    (1..=246).contains(&run.travel)
+    (1..=MAX_TRAVEL).contains(&run.travel)
         && approach(run).is_some_and(|a| {
             a.handle == run.handle
                 && (0.0..=a.room).contains(&(run.travel as f32 * 0.5 - a.length()))
