@@ -1,0 +1,137 @@
+//! Opt-in wall-clock test: no virtual ticks or simulated clients bypassing TLS.
+use super::*;
+
+pub(super) struct Sample {
+    pub started: Instant,
+    pub work: Duration,
+    pub simulation: Duration,
+    pub checkpoint: Option<Duration>,
+    pub late: Duration,
+}
+
+#[test]
+fn load_fixtures() {
+    for n in [4, 16, 32, 64, 100] {
+        for dispersed in [false, true] {
+            population::population(n, dispersed);
+        }
+    }
+}
+
+fn percentile(mut values: Vec<Duration>, p: usize) -> Duration {
+    values.sort_unstable();
+    values[(p * values.len()).div_ceil(100) - 1]
+}
+
+fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Result<bool> {
+    let game = population::population(n, dispersed);
+    let root = env::temp_dir().join(format!(
+        "gtt-sustain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root)?;
+    server_config(&root)?;
+    let cert = fs::read(root.join("server.der"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let dir = root.clone();
+    let host = thread::spawn(move || {
+        let mut log = Vec::new();
+        host_loop(listener, &dir, game, "test".into(), n, Some(&mut log))?;
+        Ok::<_, io::Error>(log)
+    });
+    let result = std::panic::catch_unwind(|| -> io::Result<_> {
+        let mut clients = Vec::new();
+        let join = if impaired {
+            client::Remote::join_impaired
+        } else {
+            client::Remote::join
+        };
+        for i in 0..n {
+            let (remote, view, seats) = join(&addr, 1, "test".into(), cert.clone(), [i as u8; 32])?;
+            assert_eq!(seats, [i]);
+            clients.push((remote, view.tick, 0));
+        }
+        let before: Vec<_> = clients.iter().map(|(r, _, _)| r.bytes.totals()).collect();
+        let start = Instant::now();
+        let mut turned = false;
+        while start.elapsed() < Duration::from_secs(seconds) {
+            for (i, (remote, last, count)) in clients.iter_mut().enumerate() {
+                let cmd = Input {
+                    turn: 0.5,
+                    forward: if dispersed && i == 1 { 1. } else { 0. },
+                    ..Default::default()
+                };
+                if let Some(view) = remote.step(vec![cmd])? {
+                    assert!(view.tick > *last);
+                    assert_eq!(view.players.len(), n);
+                    assert!(view.players[i].cash > 0);
+                    assert_eq!(view.players[(i + 1) % n].cash, 0);
+                    if i == 1 && (view.players[0].yaw - std::f32::consts::PI).abs() > 0.01 {
+                        turned = true;
+                    }
+                    *last = view.tick;
+                    *count += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let end = Instant::now();
+        assert!(turned);
+        let mut up = 0;
+        let mut down = 0;
+        let mut min_frames = usize::MAX;
+        for ((remote, _, count), (u, d)) in clients.iter().zip(before) {
+            let (sent, recv) = remote.bytes.totals();
+            up += sent - u;
+            down += recv - d;
+            min_frames = min_frames.min(*count);
+        }
+        assert!(min_frames >= seconds as usize);
+        Ok((start, end, min_frames, up / n as u64, down / n as u64))
+    });
+    fs::write(root.join("STOP"), [])?;
+    let mut samples = host.join().unwrap()?;
+    let saved = crate::store::load(&root)?.unwrap();
+    fs::remove_dir_all(root)?;
+    let (start, end, frames, up, down) = result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    assert_eq!(saved.players.len(), n);
+    samples.retain(|s| (start..end).contains(&s.started));
+    let hz = samples.len() as f64 / (end - start).as_secs_f64();
+    let work = |p| percentile(samples.iter().map(|s| s.work).collect(), p);
+    let (p95, p99, max) = (work(95), work(99), work(100));
+    let sim99 = percentile(samples.iter().map(|s| s.simulation).collect(), 99);
+    let late = samples.iter().map(|s| s.late).max().unwrap();
+    let missed = samples.iter().filter(|s| s.late + s.work > TICK).count();
+    let saves: Vec<_> = samples.iter().filter_map(|s| s.checkpoint).collect();
+    assert!(!saves.is_empty());
+    eprintln!(
+        "n={n} dispersed={dispersed} impaired={impaired} ticks={} hz={hz:.3} work95/99/max={p95:.3?}/{p99:.3?}/{max:.3?} sim99={sim99:.3?} late_max={late:.3?} misses={missed} saves={} save_max={:.3?} min_frames={frames} bytes/player={up}/{down}",
+        samples.len(),
+        saves.len(),
+        saves.iter().max().unwrap()
+    );
+    Ok(hz >= 29.9 && p95 < Duration::from_millis(22) && p99 < Duration::from_millis(33))
+}
+
+#[test]
+#[ignore = "wall-clock release capacity check; run serially"]
+fn sustained_tls() -> io::Result<()> {
+    let n = env::var("GTT_TEST_SEATS").map_or(4, |s| s.parse().unwrap());
+    assert!([4, 16, 32, 64, 100].contains(&n));
+    let mut passed = true;
+    for impaired in [true, false] {
+        for dispersed in [false, true] {
+            passed &= measure(n, dispersed, impaired, 60)?;
+        }
+    }
+    assert!(
+        passed,
+        "missed sustained rate or authority work budget; see per-case measurements"
+    );
+    Ok(())
+}

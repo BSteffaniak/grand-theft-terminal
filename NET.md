@@ -76,6 +76,28 @@ cargo test --release --locked --offline --no-default-features -- net:: store:: -
 - `reconnect_split_during_two_moving_services` runs two split connections during a street closure. One pair rides a bus and ferry while the other queues and earns the stall reward. Both see the closure countdown, loads and shared receipt, but not the other pair’s private queue ticket, bus ticket or payout. **Ferry occupancy is public** (`service/ferry/…`). The test replaces both live connections, checks the prior clients disconnect and verifies both mappings in the stopped host’s save. `hundred_mixed_reconnect` adds 98 single-seat TLS clients (102 actors total); each must observe its own authoritative turn between replacements, the shared closure and stall receipt, and no private payout or tickets. This tests concurrent input, not 100 full journeys.
 - `v5_workshop_and_receipts_survive_upgrade_and_restore` uses synthetic JSON based on revision `5cae2a6`, not a collected historic save. It checks a retained stop, construction stage, incident and receipts through upgrade and backup/restore, then retries a paid task. Save validation rejects non-finite jump and drift state before JSON can turn it into `null`.
 
+### Impaired clients and sustained authority
+
+`net::recovery::impaired_ridge_late_join_reconnect_and_restart` uses two independent pinned `Remote` connections, not the solo client. It checks the same departure and cabin-relative pose at different ticks, a camera turn confirmed by the other socket, an owner-only balance and shared stall receipt through SQLite, disconnect aboard, rejoin and graceful host restart. After the initial baseline, the test exchange adds 50/100/65/85 ms each way in a repeating cycle (100–200 ms **injected** RTT plus scheduling, host and publication waits). It holds reply 2 until after 3, duplicates 3 and drops 4. The mailbox rejects stale ticks even after polling; 5 repairs the gap without replaying an action. On ordinary ordered TLS an unexpected non-increasing reply ends the session. This is decoded observation loss, not TCP packet loss; commands still travel reliably and discarded frames still cost bytes. No network configuration changes or external targets.
+
+```sh
+GTT_TEST_SEATS=4 cargo test --release --locked --offline --no-default-features net::sustained::sustained_tls -- --ignored --exact --nocapture
+```
+
+Choose 4 (default), 16, 32, 64 or 100. Run serially. Each population runs four 60-second samples after admission, one real TLS client per seat. Compare a rainy night at Salt Exchange with one platform witness and widely spread drivers, moving lanes seeded at 27 m/s. Everyone turns, one driver applies throttle. This changes physics **and** spacing, not just interest distance. The host retains up to three ticks of scheduling debt to recover from transient stalls without skipping rules or changing the timestep. The test fails below 29.9 Hz or at work p95 ≥22 ms or p99 ≥33 ms. Work includes simulation, saves and snapshot preparation, not sleep, socket threads or presentation.
+
+Apple M4, macOS arm64, release headless tests on a shared machine. Cells are **Hz · p95/p99 ms**, one run each; bold misses a gate.
+
+| Seats | Platform impaired | Dispersed impaired | Platform clean | Dispersed clean |
+|---:|---:|---:|---:|---:|
+|4|29.998 · 1.82/3.64|29.996 · 2.80/14.18|29.995 · 1.97/5.20|29.996 · 2.73/9.84|
+|16|29.999 · 1.88/3.67|29.996 · 5.87/10.96|29.994 · 2.64/6.38|29.995 · 6.47/18.64|
+|32|29.962 · 1.83/2.50|29.995 · 8.69/13.32|29.993 · 3.18/7.95|29.996 · 8.89/18.95|
+|64|29.991 · 3.29/7.36|29.993 · 16.52/25.34|29.998 · 4.57/5.90|**29.780 · 26.06/53.62**|
+|100|29.999 · 4.28/10.96|**21.248 · 93.05/122.20**|29.997 · 5.53/7.43|**29.848 · 22.49/37.06**|
+
+Keep the default 16-seat cap unless retested. 32 was the largest passing all four; platform alone passed 100. At 100 dispersed impaired, simulation alone reached 118.99 ms p99 with 998 late completions; do not infer causality from link labels. Even the passing 32 platform impaired run saw a 179.76 ms save. The test prints maximum start lateness, deadline misses, slowest save, simulation p99, minimum observed frames and average encrypted socket bytes per player (up/down). Four impaired platform clients each saw at least 165 frames and averaged 50,084/3,653,302 bytes versus ≥1,797 and 273,486/19,944,804 clean. `/usr/bin/time -l` on the four-seat test binary reported 38,371,328 B peak RSS for host, clients and harness combined. No chunk/path-query or physics substep counters are exposed here; this does not measure rendering, streaming stalls or a WAN.
+
 ### Measured loopback traffic
 
 One macOS arm64 release run, 100 one-seat TLS clients joining in groups of eight and turning in place. Each client observed 48–50 full-population frames in 5.025 seconds after admission.

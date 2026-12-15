@@ -416,12 +416,38 @@ pub fn serve(addr: &str, dir: &Path, game: Game) -> io::Result<()> {
     run(listener, dir, game, password, cap)
 }
 
+#[cfg(test)]
+mod population;
+#[cfg(test)]
+mod recovery;
+#[cfg(test)]
+mod sustained;
+
 fn run(
+    listener: TcpListener,
+    dir: &Path,
+    game: Game,
+    password: String,
+    cap: usize,
+) -> io::Result<()> {
+    host_loop(
+        listener,
+        dir,
+        game,
+        password,
+        cap,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn host_loop(
     listener: TcpListener,
     dir: &Path,
     mut game: Game,
     password: String,
     cap: usize,
+    #[cfg(test)] mut samples: Option<&mut Vec<sustained::Sample>>,
 ) -> io::Result<()> {
     if game.players.len() > cap {
         return Err(io::Error::other("saved players exceed GTT_MAX_PLAYERS"));
@@ -440,6 +466,8 @@ fn run(
     let mut next = Instant::now();
     let mut saved = next;
     while !stop.try_exists()? {
+        #[cfg(test)]
+        let started = Instant::now();
         workers.retain(|(_, w)| !w.is_finished());
         for _ in 0..4 {
             let socket = match listener.accept() {
@@ -475,11 +503,23 @@ fn run(
         let mut inputs = vec![Input::default(); game.players.len()];
         peers.retain_mut(|peer| peer.sample(&mut inputs));
         let balances: Vec<_> = game.players.iter().map(|p| p.cash).collect();
+        #[cfg(test)]
+        let sim = Instant::now();
         crate::advance(&mut game, &inputs);
+        #[cfg(test)]
+        let simulation = sim.elapsed();
+        #[cfg(test)]
+        let mut checkpoint = None;
         dirty |= game.players.iter().map(|p| p.cash).ne(balances);
         if dirty || saved.elapsed() >= Duration::from_secs(5) {
+            #[cfg(test)]
+            let saving = Instant::now();
             crate::save(dir, &game)?;
             saved = Instant::now();
+            #[cfg(test)]
+            {
+                checkpoint = Some(saved - saving);
+            }
         }
         // Coalesce pending replies at high fanout; a stalled socket never
         // requests a second observation until its first one is consumed.
@@ -496,11 +536,25 @@ fn run(
                 let _ = peer.replies.try_send(frame);
             }
         }
-        next += TICK;
-        if next < Instant::now() {
-            next = Instant::now();
+        #[cfg(test)]
+        if let Some(log) = samples.as_mut() {
+            log.push(sustained::Sample {
+                started,
+                simulation,
+                checkpoint,
+                work: started.elapsed(),
+                late: started.saturating_duration_since(next),
+            });
         }
-        thread::sleep(next.saturating_duration_since(Instant::now()));
+        // Keep phase through a slow checkpoint or a late wake-up instead of
+        // permanently losing its overrun. Bound debt after a long suspension;
+        // catch-up still samples inputs and runs every fixed simulation step.
+        next += TICK;
+        let now = Instant::now();
+        if now.saturating_duration_since(next) > TICK * 3 {
+            next = now - TICK * 3;
+        }
+        thread::sleep(next.saturating_duration_since(now));
     }
     drop(listener);
     drop(peers);
@@ -632,6 +686,7 @@ mod client {
         actions: Vec<VecDeque<(Instant, char)>>,
         last: Instant,
         in_flight: [f32; 2],
+        newest: Option<u64>,
         latest: Option<Game>,
         disconnected: bool,
     }
@@ -642,6 +697,7 @@ mod client {
                 actions: vec![VecDeque::new(); count],
                 last: Instant::now(),
                 in_flight: [0.; 2],
+                newest: None,
                 latest: None,
                 disconnected: false,
             }
@@ -678,9 +734,15 @@ mod client {
             }
             batch
         }
-        fn acknowledge(&mut self, game: Game) {
+        fn acknowledge(&mut self, game: Game) -> bool {
+            // Keep the watermark even after the UI has consumed `latest`.
+            if self.newest.is_some_and(|tick| game.tick <= tick) {
+                return false;
+            }
+            self.newest = Some(game.tick);
             self.latest = Some(game);
             self.in_flight = [0.; 2];
+            true
         }
     }
     // Count actual encrypted socket I/O, not estimated JSON or UI polls.
@@ -777,6 +839,36 @@ mod client {
             cert: Vec<u8>,
             secret: [u8; 32],
         ) -> io::Result<(Self, Game, Vec<usize>)> {
+            Self::open(
+                addr,
+                count,
+                token,
+                cert,
+                secret,
+                #[cfg(test)]
+                false,
+            )
+        }
+
+        #[cfg(test)]
+        pub(super) fn join_impaired(
+            addr: &str,
+            count: usize,
+            token: String,
+            cert: Vec<u8>,
+            secret: [u8; 32],
+        ) -> io::Result<(Self, Game, Vec<usize>)> {
+            Self::open(addr, count, token, cert, secret, true)
+        }
+
+        fn open(
+            addr: &str,
+            count: usize,
+            token: String,
+            cert: Vec<u8>,
+            secret: [u8; 32],
+            #[cfg(test)] impaired: bool,
+        ) -> io::Result<(Self, Game, Vec<usize>)> {
             if !(1..=2).contains(&count) {
                 return Err(invalid());
             }
@@ -822,11 +914,19 @@ mod client {
             {
                 return Err(invalid());
             }
-            let mailbox = Arc::new(Mutex::new(Mailbox::new(count)));
+            let mut state = Mailbox::new(count);
+            state.newest = Some(game.tick);
+            let mailbox = Arc::new(Mutex::new(state));
             let output = mailbox.clone();
             let assigned = seats.clone();
             thread::Builder::new().spawn(move || {
-                let _ = exchange(&mut tls, &output, assigned);
+                let _ = exchange(
+                    &mut tls,
+                    &output,
+                    assigned,
+                    #[cfg(test)]
+                    impaired,
+                );
                 if let Ok(mut state) = output.lock() {
                     state.disconnected = true;
                 }
@@ -946,19 +1046,97 @@ mod client {
         assert!(!expired[0].handbrake);
     }
 
+    // Impair whole application messages, never corrupt the reliable TLS stream.
+    #[cfg(test)]
+    #[derive(Default)]
+    struct Script {
+        round: usize,
+        delayed: Option<Game>,
+    }
+    #[cfg(test)]
+    impl Script {
+        fn delay(&self) -> Duration {
+            Duration::from_millis([50, 100, 65, 85][self.round % 4])
+        }
+        fn deliver(&mut self, state: &mut Mailbox, frame: Game) -> io::Result<()> {
+            self.round += 1;
+            match self.round % 4 {
+                0 => (), // lose the entire reply; the next full snapshot repairs the gap
+                2 => self.delayed = Some(frame),
+                3 => {
+                    if !state.acknowledge(frame.clone())
+                        || state.acknowledge(frame)
+                        || state.acknowledge(self.delayed.take().ok_or_else(invalid)?)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => {
+                    if !state.acknowledge(frame) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn loss_reorder_and_duplicate_recover_on_full_snapshot() -> io::Result<()> {
+        let mut script = Script::default();
+        let mut state = Mailbox::new(1);
+        for (tick, expected) in [
+            (1, Some(1)),
+            (2, None),
+            (3, Some(3)),
+            (4, None),
+            (5, Some(5)),
+        ] {
+            script.deliver(
+                &mut state,
+                Game {
+                    tick,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(state.latest.take().map(|g| g.tick), expected);
+        }
+        assert!(!state.acknowledge(Game {
+            tick: 5,
+            ..Default::default()
+        }));
+        Ok(())
+    }
+
     fn exchange(
         tls: &mut StreamOwned<ClientConnection, impl Read + Write>,
         mailbox: &Mutex<Mailbox>,
         seats: Vec<usize>,
+        #[cfg(test)] impaired: bool,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        let mut script = Script::default();
         loop {
             let batch = mailbox.lock().map_err(|_| closed())?.take_batch();
+            #[cfg(test)]
+            if impaired {
+                thread::sleep(script.delay());
+            }
             send(tls, &serde_json::to_vec(&batch)?, COMMAND)?;
             let (frame, ids) = read_frame(tls)?;
             if ids != seats {
                 return Err(invalid());
             }
-            mailbox.lock().map_err(|_| closed())?.acknowledge(frame);
+            #[cfg(test)]
+            if impaired {
+                thread::sleep(script.delay());
+                script.deliver(&mut *mailbox.lock().map_err(|_| closed())?, frame)?;
+                continue;
+            }
+            if !mailbox.lock().map_err(|_| closed())?.acknowledge(frame) {
+                return Err(invalid());
+            }
         }
     }
 }
