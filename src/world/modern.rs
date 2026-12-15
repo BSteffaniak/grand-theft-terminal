@@ -73,9 +73,21 @@ impl Building<'_> {
             if f == 0 { None } else { self.plan.stair },
             if roof { None } else { self.plan.lift },
             if f == 0 { None } else { self.plan.court },
+            self.h.overlook(f),
         ];
         // Keep the ground finish above the coplanar terrain mesh. Only the
         // rendered top moves; slab underside and walking datum stay fixed.
+        if let Some(Rect(x, z, w, d)) = self.h.overlook(f) {
+            for sign in [-1., 1.] {
+                for rail in [
+                    Rect(x + sign * w / 2., z, 0.16, d),
+                    Rect(x, z + sign * d / 2., w, 0.16),
+                ] {
+                    self.add(rail, y, 0.9, style.wood);
+                    self.add(rail, y + 0.9, 0.15, 0xd99b47);
+                }
+            }
+        }
         let finish = if f == 0 { 0.015 } else { 0. };
         // Only the occupied room needs a separate soffit material. Both
         // layers use the exact same cut so no lining crosses a shaft.
@@ -116,8 +128,13 @@ impl Building<'_> {
                     Rect(x + u, z + sign * (d - WALL) / 2., len, thickness)
                 }
             };
-            let entry = first == 0 && !side && sign < 0.;
-            let door = self.plan.entry - x;
+            let opening = if first != 0 || side {
+                None
+            } else if sign < 0. {
+                Some((self.plan.entry, 2.4))
+            } else {
+                self.h.rear_gate()
+            };
             let mut bay = |a: f32, b: f32| {
                 let count = ((b - a) / spacing).round().max(1.) as i32;
                 let width = pier.min((b - a) * 0.45);
@@ -140,11 +157,28 @@ impl Building<'_> {
                     self.add(wall, self.h.y(f + 1) - SLAB - head, head, paint);
                 }
             };
-            if entry {
-                bay(-span / 2., door - 1.2);
-                bay(door + 1.2, span / 2.);
+            if let Some((center, width)) = opening {
+                let door = center - x;
+                bay(-span / 2., door - width / 2.);
+                bay(door + width / 2., span / 2.);
                 let lintel = bottom + if domestic { 2.3 } else { 2.55 };
-                self.add(strip(door, 2.4, WALL), lintel, top - lintel, paint);
+                self.add(strip(door, width, WALL), lintel, top - lintel, paint);
+                if sign > 0. {
+                    for s in [-1., 1.] {
+                        self.add(
+                            strip(door + s * (width / 2. + 0.07), 0.14, 0.34),
+                            bottom,
+                            lintel - bottom,
+                            self.h.style().wood,
+                        );
+                    }
+                    self.add(
+                        strip(door, width + 0.28, 0.36),
+                        lintel,
+                        0.18,
+                        self.h.style().trim,
+                    );
+                }
             } else {
                 bay(-span / 2., span / 2.);
             }
@@ -166,7 +200,24 @@ impl Building<'_> {
                 color,
             );
         }
-        self.add(Rect(x, z + d / 2., w, 0.16), y, height, color);
+        if self.h.landmark() == Some(Landmark::Court) && self.plan.court == Some(Rect(x, z, w, d)) {
+            for s in [-1., 1.] {
+                self.add(
+                    Rect(x + s * (w - jamb) / 2., z + d / 2., jamb, 0.16),
+                    y,
+                    height,
+                    color,
+                );
+            }
+            self.add(
+                Rect(x, z + d / 2., opening, 0.16),
+                y + 2.55,
+                height - 2.55,
+                color,
+            );
+        } else {
+            self.add(Rect(x, z + d / 2., w, 0.16), y, height, color);
+        }
     }
 
     fn cores(&mut self, tick: u64, level: i32) {
@@ -590,6 +641,11 @@ impl Building<'_> {
             return;
         }
         let y = h.y(f);
+        if h.landmark() == Some(Landmark::Works) {
+            dispatch::structure(|r, base, height, color| {
+                self.add(r, y + base, height, color);
+            });
+        }
         fitout::visit(h, f, |item| {
             // Preserve partitions and long internal vistas; only drop small
             // furnishings deep behind a distant exterior window.
@@ -607,13 +663,17 @@ impl Building<'_> {
                 for j in 0..nz {
                     let u = x + w * ((i as f32 + 0.5) / nx as f32 - 0.5);
                     let v = z + side as f32 * d * 0.5 * (j as f32 + 0.5) / nz as f32;
-                    if [self.plan.stair, self.plan.lift, self.plan.court]
-                        .into_iter()
-                        .flatten()
-                        .any(|Rect(a, b, w, d)| {
-                            (a - u).abs() < w / 2. + 0.65 && (b - v).abs() < d / 2. + 0.18
-                        })
-                    {
+                    if [
+                        self.plan.stair,
+                        self.plan.lift,
+                        self.plan.court,
+                        h.overlook(f + 1),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|Rect(a, b, w, d)| {
+                        (a - u).abs() < w / 2. + 0.65 && (b - v).abs() < d / 2. + 0.18
+                    }) {
                         continue;
                     }
                     self.add(
@@ -653,8 +713,8 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
             building.perimeter(first, f + 1);
             first = f + 1;
         }
-        if (level == f || (adjacent && (level - f).abs() == 1))
-            && eye.y >= h.y(f) - 8.
+        if (level == f || ((adjacent || h.overlook(1).is_some()) && (level - f).abs() == 1))
+            && (h.overlook(f).is_some() || eye.y >= h.y(f) - 8.)
             && eye.y <= h.y(f + 1) + 8.
         {
             building.rooms(g, f);

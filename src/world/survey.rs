@@ -404,3 +404,206 @@ fn scale_and_repetition() {
         "Ordinary ground floors: {matches}/{pairs} exact structural mask matches among adjacent street pairs within 80 m"
     );
 }
+
+#[test]
+fn dispatch_overlook_to_loading_aisle_and_back() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Works))
+        .unwrap();
+    let at = |x, dy, z| h.point(x, h.c.y + dy, z);
+    let mut t = 0;
+    let route = [
+        at(0., 0., -35.),
+        at(0., 0., -19.),
+        at(-61.5, 0., -19.),
+        at(-61.5, 3.88, -32.),
+        at(-38., 3.88, -32.),
+        at(-38., 3.88, -27.),
+    ];
+    let mut p = route[0];
+    for &q in &route[1..] {
+        p = go(p, q, &mut t);
+    }
+    check_column(&scene(p, t), p, 0.02);
+    assert_eq!(relocate(p, t), p);
+    let beyond = at(-38., 3.88, -22.);
+    let stop = walk(p, beyond.x - p.x, beyond.z - p.z, t);
+    assert!(h.metric(stop).1 < -26.3 && (stop.y - p.y).abs() < 0.01);
+    assert_eq!(contact(at(-38., 3.88, -25.), t), None);
+    assert_eq!(contact(at(-38., 0., -27.), t), Some(h.c.y));
+    for &q in route.iter().rev().skip(1) {
+        p = go(p, q, &mut t);
+    }
+}
+
+#[test]
+fn garden_belt_from_front_door_to_bed_and_kitchen() {
+    let h = addresses()
+        .find(|h| {
+            h.modern()
+                && h.floors == 1
+                && neighborhood(h.c) == "Garden Belt"
+                && h.purpose(0) == "Farmhouse"
+                && (h.seed >> 7) & 1 == 0
+                && h.w() > 18.
+                && h.d() > 14.
+        })
+        .unwrap();
+    let front = -h.d() / 2. + 3.36;
+    let edge = h.w() / 2. - 0.34;
+    let entry = h.layout().entry;
+    let at = |x, z| h.point(x, h.c.y, front + z);
+    let mut t = 0;
+    let mut p = at(entry, -3.36);
+    let hall = edge - 4.15;
+    let path = [at(entry, 3.18), at(edge - 1.34, 3.18), at(edge - 1.34, 5.6)];
+    for &q in &path {
+        p = go(p, q, &mut t);
+    }
+    assert!(contact(at(hall, 5.6), t).is_none());
+    for &q in path.iter().rev().skip(1) {
+        p = go(p, q, &mut t);
+    }
+    p = go(p, at(entry, h.d() - 5.2), &mut t);
+    go(p, at(entry + 2.45, h.d() - 5.2), &mut t);
+}
+
+#[test]
+fn archive_balustrade_overlooks_the_assembly_room() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Guild))
+        .unwrap();
+    let mut t = 0;
+    let at = |x, z| h.point(x, h.y(1), z);
+    let p = go(at(0., -20.), at(-9., -20.), &mut t);
+    let p = go(p, at(-9., -18.), &mut t);
+    let gap = at(-9., -13.4);
+    assert_eq!(contact(gap, t), None);
+    assert!(h.metric(walk(p, gap.x - p.x, gap.z - p.z, t)).1 < -17.7);
+    let mut blocks = Vec::new();
+    modern::emit(&visitor(p, t), h, p, &mut blocks);
+    check_column(&blocks, p, 0.01);
+    let crosses = |y: f32| {
+        blocks.iter().any(|b| {
+            let (x, z) = h.metric(b.pos);
+            (x + 9.).abs() < b.size.x / 2.
+                && (z + 13.4).abs() < b.size.z / 2.
+                && (b.pos.y - y).abs() < b.size.y / 2.
+        })
+    };
+    assert!(!crosses(h.y(1) - 0.05));
+    assert!(crosses(h.y(2) - 0.05));
+    assert!(crosses(h.y(0) - 0.05));
+}
+
+// Use the live rotated plots, including the terrain seam outside each gate.
+fn rear_walk(h: House, path: &[(f32, f32)]) {
+    let (x, width) = h.rear_gate().unwrap();
+    let rear = h.d() / 2.;
+    let at = |u, z| h.point(u, h.c.y, z);
+    let outside = |u| {
+        let mut p = at(u, rear + 1.25);
+        p.y = height(p.x, p.z);
+        p
+    };
+    let mut t = 0;
+    let mut p = outside(x);
+    assert!(!inside(p));
+    for &(u, z) in path {
+        p = go(p, at(u, z), &mut t);
+    }
+    for &(u, z) in path.iter().rev().skip(1) {
+        p = go(p, at(u, z), &mut t);
+    }
+    go(p, outside(x), &mut t);
+    let blocks = scene(at(x, rear - 1.), t);
+    for s in [-1., 1.] {
+        let u = x + s * (width / 2. - R - 0.06);
+        let q = go(outside(u), at(u, rear - 1.), &mut t);
+        go(q, outside(u), &mut t);
+        for dz in [-0.18, -0.02] {
+            check_column(&blocks, at(u, rear + dz), 0.03);
+        }
+        let wrong = x + s * (width / 2. + 0.12);
+        assert!(contact(at(wrong, rear), t).is_none());
+        let a = outside(wrong);
+        let b = at(wrong, rear - 1.);
+        for (from, to) in [(a, b), (b, a)] {
+            let stop = walk(from, to.x - from.x, to.z - from.z, t);
+            assert!(
+                (h.metric(stop).1 - rear) * (h.metric(from).1 - rear) > 0.,
+                "escaped {h:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn garden_garages_connect_through_laundry() {
+    let mut count = 0;
+    for h in addresses().filter(|h| h.modern() && h.floors == 1 && h.rear_gate().is_some()) {
+        let x = -h.w() / 2. + 2.18;
+        let turn = -h.d() / 2. + 3.36 + 2.85;
+        rear_walk(
+            h,
+            &[
+                (x, h.d() / 2. - 1.),
+                (x, turn),
+                (h.layout().entry, turn),
+                (h.layout().entry, -h.d() / 2. + 2.5),
+            ],
+        );
+        assert!(contact(h.point(x + 1., h.c.y, h.d() / 2. - 6.14), 0).is_none());
+        // Neither the opposite elevation nor the roof inherits the cut.
+        let front = -h.d() / 2.;
+        let p = h.point(x, h.c.y, front + 1.);
+        let q = h.point(x, h.c.y, front - 1.);
+        assert!(h.metric(walk(p, q.x - p.x, q.z - p.z, 0)).1 > front);
+        assert!(contact(h.point(x, h.y(1), -front), 0).is_none());
+        check_column(
+            &scene(h.point(x, h.c.y, turn), 0),
+            h.point(x, h.c.y, h.d() / 2. - 6.14),
+            0.03,
+        );
+        count += 1;
+    }
+    assert_eq!(count, 25);
+}
+
+#[test]
+fn tea_delivery_from_yard_through_court_to_prep() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Court))
+        .unwrap();
+    rear_walk(
+        h,
+        &[
+            (0., 28.),
+            (0., 15.),
+            (0., 0.),
+            (0., -14.),
+            (2.3, -14.),
+            (2.3, -22.2),
+            (4., -22.2),
+        ],
+    );
+    let blocks = scene(h.point(0., h.c.y, 15.), 0);
+    for x in [-0.81, 0.81] {
+        check_column(&blocks, h.point(x, h.c.y, 14.5), 0.03);
+    }
+    // The other courtyard building has a closed back, not a delivery route.
+    let guild = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Guild))
+        .unwrap();
+    for z in [11.5, 22.] {
+        assert!(contact(guild.point(0., guild.c.y, z), 0).is_none());
+    }
+    for z in [14.5, 30.] {
+        assert!(contact(h.point(1.4, h.c.y, z), 0).is_none());
+        assert!(contact(h.point(0., h.y(1), z), 0).is_none());
+    }
+}

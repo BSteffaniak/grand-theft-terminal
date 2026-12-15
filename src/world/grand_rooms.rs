@@ -177,6 +177,15 @@ impl<F: FnMut(Fixture)> Room<F> {
                     }
                     if i == 0 || f == 1 || f % 9 == 0 {
                         self.block(Rect(x - 4.3, z, 0.16, 6.8), 0., self.rise - 0.2, STONE);
+                        // Close the meeting room at the rear and far end;
+                        // approach through the offset gap in the glass.
+                        self.block(Rect(x + 4.3, z, 0.16, 6.8), 0., self.rise - 0.2, STONE);
+                        self.block(
+                            Rect(x, z + side * 3.32, 8.6, 0.16),
+                            0.,
+                            self.rise - 0.2,
+                            STONE,
+                        );
                         self.piece(
                             Rect(x - 1.1, z - side * 3.3, 6.4, 0.14),
                             0.,
@@ -316,6 +325,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                 }
             }
             for x in [5., 12., 19., 26.] {
+                if f == 0 && s < 0. && x < 15. {
+                    continue;
+                }
                 self.truss(x * s, -14., 12., 4, OAK);
                 self.pendant(
                     x * s,
@@ -348,7 +360,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                 }
             } else {
                 for x in [5., 13., 21.] {
-                    self.table(s * x, -14., 5., OAK);
+                    if s > 0. || x > 15. {
+                        self.table(s * x, -14., 5., OAK);
+                    }
                 }
                 for z in [-4., 1., 6., 11.] {
                     self.block(Rect(16. * s, z, 0.34, 3.), 0., 0.95, OAK);
@@ -453,6 +467,12 @@ impl<F: FnMut(Fixture)> Room<F> {
                     self.block(Rect(x, front, 7.5, 0.44), 2.4, 0.35, OAK);
                     self.pendant(x - s * 2.6, front + dir * 0.7, 2.35, self.rise, RED);
                     if f == 0 {
+                        // Cut a pantry off the tea bar. The passage beside the
+                        // screen leads to the prep bench, not a dead-end shelf.
+                        if i == 0 && dir > 0. {
+                            self.block(Rect(s * 5.54, -21.52, 1.08, 0.14), 0., 2.3, OAK);
+                            self.block(Rect(s * 5., -21.52, 7.32, 0.14), 2.3, 0.32, RED);
+                        }
                         // Tea bar, storage jars and a separate prep bench.
                         self.block(Rect(x + s * 1.4, z, 0.8, 5.), 0., 0.9, OAK);
                         for k in -1..=1 {

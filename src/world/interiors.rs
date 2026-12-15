@@ -1,5 +1,5 @@
-//! Local coordinates: front is -Z. Each floor pairs a public room with a
-//! second use across the hall. Only the door frames and circulation are fixed.
+//! Historic floors are unscaled metres, front toward -Z. Keep the sliding
+//! doors, stair circuit, lift approach and service interlock in the shell's frame.
 use super::{House, Rect, STOREY, neighborhood};
 use crate::model::{Block, Pos, Shape};
 
@@ -343,6 +343,8 @@ enum Finish {
     Hearth,
     BreadRack,
     Basin,
+    Toilet,
+    Hob,
     Coverlet,
     Banquette,
     Globe,
@@ -381,6 +383,12 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         // Enclosed rooms have long returns; public halls spill out to the
         // stair aisle, and the workshops have a short sound baffle instead.
         let (west, east, paint) = match room {
+            // The stair gallery wraps round the ticket island. At the arcade
+            // a transverse lane runs between the stalls all the way to the lift.
+            Waiting if name == "Brine Hall" => (0., 7., 0x547375),
+            Shop if name == "Market arcade" => (0., 0., 0x366c65),
+            Freezer if name == "Canal cold store" => (7., 7., 0x88a6b2),
+            Lounge if name == "Alley flats" => (7., 7., 0xc88b63),
             Oven if name == "First Rise Bakery" => (3., 1.96, 0xa64b32),
             TeaHouse | Apothecary => (5., 7., 0x934337),
             Guildhall | Printworks => (2.6, 5., 0xa9845d),
@@ -413,10 +421,18 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                 Plain,
             );
         }
-        // The bays beyond the lift are not part of the main through route.
-        // Give public buildings a side destination and quiet floors a snug.
         // On service floors the entire rear bay belongs to the lock cabinet.
-        if (s < 0. || !h.service(f)) && name != "First Rise Bakery" {
+        if name == "Home apartment" && s < 0. {
+            // A separate bedsit entered off the lift landing, with a
+            // short return screening the bed from the open cabin.
+            part(5.5, 5.25, 1., 0.16, STOREY, paint, Plain);
+            part(9.55, 5.25, 4.9, 0.16, STOREY, paint, Plain);
+            part(7.18, 5.93, 0.16, 1.2, STOREY, paint, Plain);
+            part(10.35, 7.32, 1.42, 2.08, 0.32, WOOD, Coverlet);
+            part(8.45, 5.72, 2.1, 0.72, 0.84, TILE, Basin);
+            part(6.38, 8.26, 2.25, 0.68, 0.74, WOOD, TeaSet);
+            part(5.87, 7.42, 0.46, 0.46, 0.45, WOOD, Plain);
+        } else if (s < 0. || !h.service(f)) && name != "First Rise Bakery" {
             match room {
                 Workshop | Garage | Freight | Freezer | Printworks => {
                     part(10.5, 7., 1.6, 3., 1.3, IRON, Motor);
@@ -540,10 +556,21 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                 part(3., 6.5, 2.4, 1., 0.82, LINEN, Monitor);
                 part(3.8, 3.3, 1.55, 1., 1.55, TILE, Jars);
             }
+            Bedroom if name == INN.0 => {
+                // A pair of independently entered 18/25 m² rooms. The
+                // shared entry gallery ends at the centre window.
+                for (x, jamb) in [(-2.65, -1.17), (3.18, 1.17)] {
+                    part(jamb, 2.62, 0.16, 1.08, STOREY, paint, Plain);
+                    part(jamb, 6.64, 0.16, 4.72, STOREY, paint, Plain);
+                    part(x, 2.56, 2.22, 0.78, 0.74, WOOD, Lamp);
+                    part(x, 7.02, 1.5, 2.06, 0.32, WOOD, Coverlet);
+                }
+                part(4.52, 4.52, 0.68, 2.1, 2.12, WOOD, Plain);
+            }
             Bedroom => {
                 part(-2.65, 5., 2.7, 0.16, 2.7, paint, Plain);
                 part(-3.15, 3.5, 1.1, 2., 2.3, WOOD, Plain);
-                part(3., 6.5, 2.1, 2.6, 0.52, 0x50758c, Quilt);
+                part(3., 6.5, 1.65, 2.08, 0.32, WOOD, Coverlet);
                 part(1.45, 7.35, 0.7, 0.8, 0.6, WOOD, Lamp);
             }
             Lounge => {
@@ -681,17 +708,20 @@ fn historic_bay(
             part(-2.55, 3.2, 2.45, 2.1, 0.89, 0x963f29, Hearth);
             part(-2.55, 4.6, 2.45, 0.7, 0.85, IRON, Bread);
             part(-1.67, 6.34, 0.69, 2.78, 0.96, WOOD, Plain);
-            part(2.82, 5.7, 3.38, 0.82, 0.91, 0x98442e, BreadRack);
+            // Street merchandise (places.rs) sits at z=-6.5, bottom 1 m.
+            // Keep the cross aisle at -4.75 clear of both counter and rack.
+            part(2.82, 5.72, 3.38, 0.6, 0.91, 0x98442e, BreadRack);
+            part(3., 6.52, 2.1, 1., 1., WOOD, Plain);
             part(4.42, 3.05, 0.8, 1.85, 1.23, TILE, Jars);
             for x in [7.15, 10.15] {
-                part(x, 8.18, 2.1, 0.68, 0.41, WOOD, Banquette);
+                part(x, 8.18, 2.1, 0.68, 0.33, WOOD, Banquette);
                 part(x, 7.24, 1.58, 0.82, 0.74, WOOD, TeaSet);
                 part(x, 6.47, 0.49, 0.49, 0.46, 0xcc5833, Plain);
             }
         }
         (24, true) if f == 0 => {
             // Dough benches and cooling shelves face the scullery.
-            part(-2.55, 2.55, 2.56, 0.8, 0.91, TILE, Basin);
+            part(-2.55, 2.55, 2.56, 0.8, 0.84, TILE, Basin);
             part(-3.43, 5.54, 0.78, 5.16, 0.92, TILE, Plain);
             part(-1.6, 6.04, 0.76, 2.4, 0.86, WOOD, Jars);
             part(3., 6.5, 3.1, 1.17, 0.88, WOOD, Bread);
@@ -699,15 +729,26 @@ fn historic_bay(
             part(4.3, 8.19, 1., 1., 0.46, WOOD, Hopper);
         }
         (24, true) => {
-            // Stacked wet wall. A short return screens the sink from
-            // the landing; a half-height bookcase hides the bed foot.
-            part(-2.55, 2.55, 2.56, 0.8, 0.91, TILE, Basin);
-            part(-1.2, 2.62, 0.14, 1.08, STOREY, 0x54817e, Plain);
-            part(-2.56, 4.49, 2.48, 0.72, 0.91, WOOD, Jars);
-            part(3.08, 2.47, 3.45, 0.68, 2.19, 0x865338, Plain);
-            part(3.27, 4.75, 3.25, 0.46, 1.04, WOOD, Books);
-            part(2.78, 6.97, 1.74, 2.19, 0.37, WOOD, Coverlet);
-            part(1.49, 7.6, 0.66, 0.64, 0.55, WOOD, Lamp);
+            // A 9 x 7 m flat, not a bedroom dependent on the kitchen across
+            // the landing. Wet rooms stack above the bakery scullery. The
+            // 1.1 m washroom door faces the galley, not the bed or landing.
+            part(-1.2, 2.62, 0.2, 1.08, STOREY, 0x54817e, Plain);
+            part(-1.2, 4.58, 0.2, 0.64, STOREY, 0x54817e, Plain);
+            part(-2.22, 2.55, 1.48, 0.8, 0.84, TILE, Basin);
+            part(-3.45, 2.58, 0.64, 0.85, 0.38, LINEN, Toilet);
+            part(-2.64, 4.52, 2.4, 0.54, 0.88, TILE, Plain);
+            // L-shaped working kitchen and tall pantry inside the door.
+            part(1.81, 2.51, 0.85, 0.78, 2.14, LINEN, Plain);
+            part(2.97, 2.51, 1.44, 0.78, 0.84, TILE, Basin);
+            part(4.28, 2.51, 1.18, 0.78, 0.87, WOOD, Hob);
+            part(4.52, 3.85, 0.7, 1.9, 0.9, WOOD, Jars);
+            // Full-height crosswall and a recessed bedside opening. Leave
+            // both starting seats a straight path under the existing light.
+            part(-2.5, 4.98, 2.84, 0.16, STOREY, 0x54817e, Plain);
+            part(3., 4.98, 3.84, 0.16, STOREY, 0xc7ae94, Plain);
+            part(1.56, 7.76, 0.16, 2.48, STOREY, 0xc7ae94, Plain);
+            part(3.12, 7.22, 1.6, 2.08, 0.32, WOOD, Coverlet);
+            part(4.43, 7.96, 0.61, 0.64, 0.55, WOOD, Lamp);
             part(
                 -2.42,
                 8.09,
@@ -718,13 +759,13 @@ fn historic_bay(
                 if f == 5 { Monitor } else { TeaSet },
             );
             part(-2.47, 7.17, 0.49, 0.5, 0.45, 0x34635e, Plain);
-            part(-1.27, 5.53, 0.6, 0.61, 0.52, 0xad5338, Leaves);
+            part(-3.52, 6.14, 0.68, 1.92, 1.04, WOOD, Books);
         }
         (24, false) if f == 5 => {
-            part(-2.56, 2.55, 2.55, 0.8, 0.91, TILE, Basin);
+            part(-2.56, 2.55, 2.55, 0.8, 0.84, TILE, Basin);
             part(-3.49, 5.22, 0.69, 4.52, 0.91, TILE, Jars);
             part(-1.95, 6.96, 2.38, 0.78, 0.91, WOOD, Bread);
-            part(3., 8.11, 3.47, 0.72, 0.41, WOOD, Banquette);
+            part(3., 8.11, 3.47, 0.72, 0.33, WOOD, Banquette);
             part(3., 6.71, 1.86, 1., 0.74, WOOD, TeaSet);
             for x in [2.42, 3.58] {
                 part(x, 5.76, 0.52, 0.52, 0.45, 0xbb583b, Plain);
@@ -732,22 +773,28 @@ fn historic_bay(
             part(4., 2.59, 1.62, 0.79, 2.04, LINEN, Plain);
         }
         (-456, false) if f == 0 => {
-            // Brine Hall ticket windows and paired waiting benches.
-            for x in [-2.56, 3.] {
-                part(x, 3.18, 2.49, 0.75, 1., 0x28575c, Monitor);
-                for z in [5.46, 7.58] {
-                    part(x, z, 2.58, 0.61, 0.43, IRON, Banquette);
-                }
+            // Ticket island: queue from the portico or pass behind the
+            // clerks on the stair side. The east benches face the wicket.
+            part(-2.83, 5.4, 0.22, 3.4, STOREY, 0x547375, Plain);
+            for z in [4.24, 6.56] {
+                part(-1.97, z, 1.5, 1.08, 1., WOOD, Monitor);
+            }
+            part(-3.38, 5.4, 0.88, 3.4, 0.92, IRON, Books);
+            for z in [3.36, 5.47, 7.58] {
+                part(3., z, 2.58, 0.61, 0.33, IRON, Banquette);
             }
         }
         (-376, false) => {
-            // Insulated chests in parallel banks, compressor at back.
+            // A transverse insulated wall separates receiving from the
+            // compressor chamber. Leave a central pallet lane and two
+            // working aisles, rather than inaccessible rows of chests.
+            part(-2.51, 5.6, 2.82, 0.26, STOREY, 0xb5d5de, Plain);
+            part(3.01, 5.6, 3.82, 0.26, STOREY, 0xb5d5de, Plain);
             for x in [-2.62, 2.86] {
-                for z in [5., 7.57] {
-                    part(x, z, 2.25, 1.55, 1.19, 0xb5d5de, Plain);
-                }
-                part(x, 2.78, 1.65, 1.04, 1.3, IRON, Motor);
+                part(x, 7.92, 2.25, 1.12, 1.19, 0xb5d5de, Plain);
+                part(x, 2.95, 1.65, 1.04, 1.3, IRON, Motor);
             }
+            part(4.36, 4.1, 0.86, 2.5, 2.4, IRON, Plain);
         }
         (-536, false) => {
             for z in [3.49, 5.61, 7.73] {
@@ -763,9 +810,14 @@ fn historic_bay(
             }
         }
         (504, false) if f == 0 => {
-            for (z, goods) in [(3.32, Fruit), (5.5, Jars), (7.68, Bread)] {
-                part(-2.58, z, 2.41, 1., 0.82, WOOD, goods);
-                part(3., z, 3., 1., 0.74, 0x366c65, goods);
+            // Paired L-shaped stalls bookend a through arcade at z=-5.
+            // Inner posts mark the corners; the outer ends are open.
+            for (x, side) in [(-2.96, -1.), (3.35, 1.)] {
+                part(x, 2.72, 3.1, 0.88, 0.9, WOOD, Fruit);
+                part(x, 7.98, 3.1, 0.88, 0.9, WOOD, Bread);
+                part(x + side * 1.15, 3.6, 0.8, 0.88, 1., WOOD, Jars);
+                part(x - side * 1.15, 6.84, 0.8, 1.4, 1., WOOD, Jars);
+                part(x - side * 1.33, 3.33, 0.26, 0.26, STOREY, IRON, Plain);
             }
         }
         (504, true) if room == Lab => {
@@ -794,16 +846,23 @@ fn historic_bay(
             }
         }
         (104, false) => {
-            part(-2.32, 5.6, 2.93, 0.18, 2.25, 0x427370, Plain);
-            part(-2.33, 4.96, 2.72, 0.83, 0.4, WOOD, Banquette);
-            part(-2.33, 7.48, 1.66, 2.04, 0.39, WOOD, Coverlet);
+            // Enter the sleeping alcove sideways at the foot of the bed.
+            part(-2.54, 5.6, 2.76, 0.16, STOREY, 0x427370, Plain);
+            part(-1.24, 7.84, 0.16, 2.32, STOREY, 0x427370, Plain);
+            part(-2.49, 4.96, 2.72, 0.83, 0.33, WOOD, Banquette);
+            part(-2.95, 7.63, 1.54, 2., 0.32, WOOD, Coverlet);
             part(3., 6.51, 2.32, 0.89, 0.78, WOOD, Monitor);
         }
         (-56, true) => {
-            for x in [-2.65, 3.] {
-                part(x, 6.75, 1.34, 2.16, 0.39, WOOD, Coverlet);
+            // Twin study rooms entered off opposite sides of a narrow
+            // gallery. Bookshelves screen the beds from the desk doors.
+            for (x, jamb) in [(-2.65, -1.22), (3., 1.22)] {
+                part(jamb, 2.63, 0.16, 1.1, STOREY, 0xad784d, Plain);
+                part(jamb, 5.16, 0.16, 1.68, STOREY, 0xad784d, Plain);
+                part(jamb, 8.2, 0.16, 1.6, STOREY, 0xad784d, Plain);
+                part(x, 6.99, 1.1, 2.04, 0.32, WOOD, Coverlet);
                 part(x, 5.28, 2.24, 0.42, 1.13, WOOD, Books);
-                part(x, 2.57, 2.27, 0.74, 0.77, WOOD, Lamp);
+                part(x, 2.57, 2.27, 0.74, 0.74, WOOD, Lamp);
             }
         }
         (184, true) => {
@@ -879,16 +938,28 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
                 top(Column, 0., 0.06, -0.3, 0.06, 0.34, 0.06, IRON);
                 top(Bevel, 0., 0.35, -0.18, 0.07, 0.06, 0.28, IRON);
             }
+            Toilet => {
+                top(Drum, 0., 0., 0.1, 0.54, 0.08, 0.56, 0xfff7ea);
+                top(Bevel, 0., 0., -0.29, 0.59, 0.49, 0.23, 0xfff7ea);
+                top(Drum, 0., 0.49, -0.29, 0.08, 0.02, 0.08, IRON);
+            }
+            Hob => {
+                top(Bevel, 0., 0., 0., w, 0.03, d, IRON);
+                for dx in [-0.24, 0.24] {
+                    top(Drum, dx, 0.03, 0., 0.34, 0.03, 0.34, 0x24282b);
+                }
+            }
             Coverlet => {
+                let head = z.signum() * d;
                 top(Bevel, 0., 0., 0., w, 0.18, d, 0xffefd4);
-                top(Bevel, 0., 0.18, -0.13 * d, w, 0.09, d * 0.74, 0x286765);
-                top(Bevel, 0., 0.27, -0.36 * d, w, 0.06, 0.32, 0xd96b3a);
+                top(Bevel, 0., 0.18, -0.13 * head, w, 0.09, d * 0.74, 0x286765);
+                top(Bevel, 0., 0.27, -0.36 * head, w, 0.06, 0.32, 0xd96b3a);
                 for side in [-1., 1.] {
                     top(
                         Bevel,
                         side * w * 0.24,
                         0.18,
-                        d * 0.36,
+                        head * 0.36,
                         w * 0.43,
                         0.16,
                         0.44,
@@ -1032,6 +1103,9 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
 }
 
 #[cfg(test)]
+mod walks;
+
+#[cfg(test)]
 mod tests {
     use super::super::{houses, nearby, spawn, verify_plan};
     use super::*;
@@ -1132,7 +1206,8 @@ mod tests {
                 houses(i, j, |h| {
                     for f in 0..h.floors {
                         let name = h.purpose(f);
-                        if !checked.insert((name, f == 0, h.service(f), h.modern())) {
+                        // Equal tenancies can have different historic partitions.
+                        if h.modern() && !checked.insert((name, f == 0, h.service(f))) {
                             continue;
                         }
                         if h.modern() {
@@ -1160,7 +1235,6 @@ mod tests {
 
     #[test]
     fn real_floor_plans_keep_routes_and_have_distinct_footprints() {
-        let mut checked = HashSet::new();
         let mut footprints = HashSet::new();
         for i in -62..62 {
             for j in -50..50 {
@@ -1171,9 +1245,6 @@ mod tests {
                     }
                     for f in 0..h.floors {
                         let name = h.purpose(f);
-                        if !checked.insert((name, f == 0, h.service(f))) {
-                            continue;
-                        }
                         let mut solids = Vec::new();
                         rooms(h, f, |r, y, _| {
                             assert!(r.2 > 0. && r.3 > 0. && y > 0. && y <= STOREY);

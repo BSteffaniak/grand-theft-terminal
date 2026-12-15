@@ -122,26 +122,42 @@ impl Elevation<'_> {
     fn entrance(&mut self, span: f32, projection: f32, color: u32) {
         let x = self.h.layout().entry;
         let z = -self.h.d() * 0.5;
+        // Compress the street passage at the guild and tea court. At
+        // the tower and glasshouse the braces climb to a much higher visor.
+        // These are soffits, not fictitious extra-height doors.
+        let (soffit, reveal) = match self.h.landmark().unwrap() {
+            Landmark::Crown => (4.65, 0.48),
+            Landmark::Glass => (4.12, 0.36),
+            Landmark::Guild => (2.96, 0.92),
+            Landmark::Court => (3.12, 0.64),
+            Landmark::Works => (3.48, 0.56),
+            Landmark::Hotel => (3.76, 0.8),
+        };
         self.part(
-            [x, 3.37, z - projection * 0.5],
+            [x, soffit + 0.17, z - projection * 0.5],
             [span, 0.34, projection + 0.12],
             color,
         );
-        self.part([x, 3.22, z - projection], [span, 0.09, 0.16], GOLD);
+        self.part([x, soffit + 0.02, z - projection], [span, 0.09, 0.16], GOLD);
         if !self.nearby(x, z) {
             return;
         }
         for s in BOTH {
-            self.part([x + s * 1.32, 1.6, z - 0.11], [0.22, 3.2, 0.25], IRON);
-            self.part([x + s * 1.32, 1.85, z - 0.25], [0.07, 2.3, 0.05], GOLD);
+            let jamb = x + s * 1.32;
             self.part(
-                [x + s * 0.96, 3.16, z - projection * 0.6],
+                [jamb, soffit * 0.5, z - reveal * 0.5],
+                [0.22, soffit, reveal],
+                IRON,
+            );
+            self.part([jamb, 1.55, z - reveal], [0.07, 1.7, 0.05], GOLD);
+            self.part(
+                [x + s * 0.96, soffit - 0.04, z - projection * 0.6],
                 [0.16, 0.1, projection * 0.55],
                 0xffebac,
             );
             self.beam(
-                [x + s * 1.32, 2.57, z - 0.18],
-                [x + s * (span * 0.45), 3.2, z - projection * 0.9],
+                [jamb, 2.66, z - reveal],
+                [x + s * (span * 0.45), soffit, z - projection * 0.9],
                 0.11,
                 IRON,
             );

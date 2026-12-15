@@ -330,7 +330,11 @@ impl Street<'_> {
         let (x, width, projection) = match self.family {
             Home if self.key & 2 == 0 => (entry, 4.1, 1.35),
             Home | Flats => (entry + w * 0.09, w * 0.62, 1.65),
-            Shop | Campus | Hall => (0., w + 0.36, 1.98),
+            // A shop door gets its own narrow hood. Shade the display runs
+            // separately, on the actual window grid rather than stretching
+            // one awning across a whole block.
+            Shop => (entry, 4.2, if self.key & 2 == 0 { 2.56 } else { 1.48 }),
+            Campus | Hall => (0., w + 0.36, 1.98),
             Industrial => (entry, w * 0.68, 2.35),
             Hotel => (entry, w * 0.54, 2.65),
             Clinic => (0., w * 0.83, 2.15),
@@ -392,6 +396,36 @@ impl Street<'_> {
                 );
             }
         }
+        if self.family == Shop {
+            // Group one or two bays. Start at the edge of the entrance
+            // hood; stop at the last pier. Leave clerestories above.
+            for side in SIDES {
+                let span = w * 0.5 - side * entry - 1.2;
+                let (n, bay, pier) = self.grid(span);
+                let mut left = width * 0.5;
+                let group = if self.key & 4 == 0 { 1 } else { 2 };
+                for i in (0..n).step_by(group) {
+                    let right = 1.2 + pier * 0.5 + (i + group as i32).min(n) as f32 * bay;
+                    let length = right - left - 0.06;
+                    if length > 0.35 {
+                        let u = entry + side * (left + right) * 0.5;
+                        let run: f32 = if projection > 2. { 1.32 } else { 2.08 };
+                        let fall: f32 = if cloth { 0.54 } else { 0.28 };
+                        self.piece(
+                            [u, base + 0.12 - fall * 0.5, z - run * 0.5],
+                            [length, 0.12, run.hypot(fall)],
+                            accent,
+                            Shape::Box,
+                        )
+                        .pitch = -fall.atan2(run);
+                        if self.range < 42. {
+                            self.slab([u, base - fall, z - run], [length, 0.18, 0.1], wood);
+                        }
+                    }
+                    left = right;
+                }
+            }
+        }
         if self.range > 82. {
             return;
         }
@@ -413,8 +447,14 @@ impl Street<'_> {
             let span = w * 0.5 - s * entry - 1.2;
             let (n, bay, pier) = self.grid(span);
             let start = entry + s * (1.2 + 0.5 * pier);
-            let depth = if arcaded { 0.53 } else { 0.23 };
             for i in 0..=n {
+                let depth = if i == 0 && self.family == Shop {
+                    0.78
+                } else if arcaded {
+                    0.53
+                } else {
+                    0.23
+                };
                 let u = start + s * i as f32 * bay;
                 if i == 0 || arcaded || self.family == Shop || i == n || self.range < 30. {
                     let column = matches!(idiom, Marble);
@@ -491,6 +531,17 @@ impl Street<'_> {
         self.slab([entry, base - 0.06, z - 0.63], [1.26, 0.07, 0.18], 0xffdaa0);
         // Fixtures attach to the canopy or a jamb, never to the paving.
         match idiom {
+            Lantern if low => {
+                // A hanging tassel under a house eave would be at face
+                // height. Recess a pair of lights into the porch instead.
+                for side in SIDES {
+                    self.slab(
+                        [entry + side * 1.58, base - 0.08, outer + 0.28],
+                        [0.32, 0.09, 0.32],
+                        0xffdaa0,
+                    );
+                }
+            }
             Lantern => {
                 for side in SIDES {
                     let u = entry + side * 1.58;
@@ -608,6 +659,12 @@ impl Street<'_> {
                     continue;
                 }
                 let x = start + i as f32 * bay;
+                if !front
+                    && h.rear_gate()
+                        .is_some_and(|(u, width)| (u - x).abs() < (width + pier) / 2.)
+                {
+                    continue;
+                }
                 let depth = if vertical {
                     projection + 0.18
                 } else {
@@ -824,6 +881,48 @@ mod tests {
                 assert!(low >= h.y(h.floors) + 2.25, "{idiom:?}: {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn shop_shades_stop_at_the_door_and_break_on_piers() {
+        let h = House {
+            sx: 1.6,
+            sz: 1.,
+            c: Pos::default(),
+            yaw: 0.63,
+            seed: 0,
+            floors: 3,
+        };
+        let entry = -0.12 * h.w();
+        let mut counts = Vec::new();
+        for key in [0, 6] {
+            let mut out = Vec::new();
+            let mut street = Street {
+                h,
+                out: &mut out,
+                family: Family::Shop,
+                style: Style {
+                    idiom: Steel,
+                    ..h.style()
+                },
+                key,
+                range: 2.,
+            };
+            street.threshold(entry);
+            let mut count = 0;
+            for b in street.out.iter().filter(|b| b.pitch != 0.) {
+                let (x, _) = h.metric(b.pos);
+                let edge = (x - entry).abs() - b.size.x * 0.5;
+                assert!(edge > 2.09, "display awning crosses entry: {b:?}");
+                let span = h.w() * 0.5 - (x - entry).signum() * entry - 1.2;
+                let (_, bay, pier) = street.grid(span);
+                let end = (edge + b.size.x + 0.03 - 1.2 - pier * 0.5) / bay;
+                assert!((end - end.round()).abs() < 0.001, "off-grid shade: {b:?}");
+                count += 1;
+            }
+            counts.push(count);
+        }
+        assert!(counts[0] > counts[1] && counts[1] > 1);
     }
 
     #[test]
