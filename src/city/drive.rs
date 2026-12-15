@@ -78,12 +78,22 @@ struct Patch {
     drag: f32,
 }
 fn patch(p: Pos, t: u64) -> Patch {
-    let (mu, drag) = world::wet_surface(p.x, p.z, env::wet(t, p.x, p.z));
-    Patch {
-        y: world::drive_height(p.x, p.z, p.y),
-        mu,
-        drag,
+    let y = world::drive_height(p.x, p.z, p.y);
+    let mut wet = env::wet(t, p.x, p.z);
+    if wet > 0. && env::covered(Pos::new(p.x, y, p.z)) {
+        wet = 0.;
     }
+    let (mu, drag) = world::wet_surface(p.x, p.z, wet);
+    Patch { y, mu, drag }
+}
+
+#[test]
+fn sheltered_tyres_stay_dry_below_a_wet_deck() {
+    let base = world::height(0., 120.);
+    let lower = Pos::new(0., base, 120.);
+    let deck = Pos::new(0., base + 5., 120.);
+    assert_eq!(patch(lower, 0).mu, patch(lower, 3000).mu);
+    assert!(patch(deck, 3000).mu < patch(deck, 0).mu);
 }
 fn point(c: &Car, x: f32, y: f32, z: f32) -> Pos {
     let v = Pos::new(x, y, z).rotated(c.yaw, c.pitch, c.roll);

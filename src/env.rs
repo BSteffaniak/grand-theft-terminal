@@ -50,7 +50,6 @@ pub fn wet(tick: u64, x: f32, z: f32) -> f32 {
     0.
 }
 
-#[cfg(feature = "client")]
 pub fn covered(p: crate::model::Pos) -> bool {
     // Probe the upper support, not just the height field (Stonecut bore,
     // garages and bridge decks). Never dry a deck because of a road below.
