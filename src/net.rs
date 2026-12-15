@@ -220,6 +220,9 @@ impl Peer {
 }
 
 mod delta;
+mod interest;
+#[cfg(any(feature = "client", test))]
+mod interpolate;
 mod policy;
 
 // A validated command implicitly acknowledges the preceding pair of frames.
@@ -371,20 +374,40 @@ fn write_car(out: &mut Vec<u8>, c: &Car) -> io::Result<()> {
     out.push(traffic.into());
     Ok(())
 }
+// Keep the v9 indices stable across interest changes. Never retain a hidden
+// actor's support, gait or orientation, or a hidden car's dynamics.
+const HIDDEN: Pos = Pos {
+    x: 1_000_000.,
+    y: 0.,
+    z: 1_000_000.,
+};
+
+#[cfg(test)]
 fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
+    encode_public(game, None)
+}
+
+fn encode_public(game: &Game, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
     let public = Public {
         tick: game.tick,
         pvp: game.pvp,
         poses: game
             .players
             .iter()
-            .map(|p| (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait))
+            .enumerate()
+            .map(|(i, p)| {
+                if visible.is_none_or(|m| m.player(i)) {
+                    (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait)
+                } else {
+                    (HIDDEN, 0., None, None, 0, false, Default::default())
+                }
+            })
             .collect(),
         world: game
             .changes
             .iter()
             .filter(|(k, _)| {
-                k.starts_with("light/")
+                (k.starts_with("light/") && visible.is_none_or(|m| m.lights.contains(k.as_str())))
                     || k.starts_with("service/")
                     || k.as_str() == "city/first-rise/stock"
             })
@@ -396,8 +419,19 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
     }
     let mut body = Vec::with_capacity(4 + CAR_BYTES * game.cars.len());
     body.extend((game.cars.len() as u32).to_be_bytes());
-    for car in &game.cars {
-        write_car(&mut body, car)?;
+    let hidden = Car {
+        pos: HIDDEN,
+        ..Default::default()
+    };
+    for (i, car) in game.cars.iter().enumerate() {
+        write_car(
+            &mut body,
+            if visible.is_none_or(|m| m.car(i)) {
+                car
+            } else {
+                &hidden
+            },
+        )?;
     }
     body.extend(encode(&public, SNAPSHOT - body.len())?);
     Ok(Arc::new(body))
@@ -614,8 +648,17 @@ fn host_loop(
             _ => 3,
         };
         if game.tick.is_multiple_of(stride) && peers.iter().any(|p| p.waiting) {
-            let public = public_frame(&game)?;
+            // Share only identical visibility sets, and only within this tick.
+            let mut frames = BTreeMap::new();
             for peer in peers.iter_mut().filter(|p| p.waiting) {
+                let mask = interest::Interest::new(&game, &peer.seats).mask(&game);
+                let public = match frames.entry(mask) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let public = encode_public(&game, Some(entry.key()))?;
+                        entry.insert(public)
+                    }
+                };
                 let frame = observation(&game, &peer.seats, public.clone())?;
                 peer.waiting = false;
                 let _ = peer.replies.try_send(frame);
@@ -894,6 +937,7 @@ mod client {
         mailbox: Arc<Mutex<Mailbox>>,
         seats: Vec<usize>,
         base: Game,
+        transition: Option<(Game, Instant, Duration)>,
         deferred: [f32; 2],
     }
     impl Drop for Remote {
@@ -1048,6 +1092,7 @@ mod client {
                     mailbox,
                     seats: seats.clone(),
                     base: game.clone(),
+                    transition: None,
                     deferred: [0.; 2],
                 },
                 game,
@@ -1055,7 +1100,13 @@ mod client {
             ))
         }
 
-        pub fn step(&mut self, mut inputs: Vec<Input>) -> io::Result<Option<Game>> {
+        // Both BMUX and native sessions poll this on their own clock. The
+        // mailbox and delta decoder only ever hold authoritative endpoints.
+        pub fn step(&mut self, inputs: Vec<Input>) -> io::Result<Option<Game>> {
+            self.sample(inputs, Instant::now())
+        }
+
+        fn sample(&mut self, mut inputs: Vec<Input>, now: Instant) -> io::Result<Option<Game>> {
             // Fast-forward is a solo-only UI command.
             for input in &mut inputs {
                 if input.action == 'c' {
@@ -1094,13 +1145,32 @@ mod client {
             }
             drop(state);
             if let Some(frame) = frame {
-                self.base = frame;
-            } else if inputs.iter().all(|i| i.look_yaw == 0.) {
+                let prior = std::mem::replace(&mut self.base, frame);
+                let gap = self.base.tick.saturating_sub(prior.tick);
+                // One source interval of delay at most. Never extrapolate or
+                // interpolate through an extended stall, loss or suspension.
+                self.transition = (1..=6)
+                    .contains(&gap)
+                    .then(|| (prior, now, TICK * gap as u32));
+            } else if self.transition.is_none() && inputs.iter().all(|i| i.look_yaw == 0.) {
                 return Ok(None);
+            }
+            let mut view = self.base.clone();
+            if let Some((prior, start, span)) = &self.transition {
+                let elapsed = now.saturating_duration_since(*start);
+                if elapsed >= *span {
+                    self.transition = None;
+                } else {
+                    interpolate::blend(
+                        &mut view,
+                        prior,
+                        &self.seats,
+                        elapsed.div_duration_f32(*span),
+                    );
+                }
             }
             // Predict only the local unacknowledged camera turn, never feed
             // an already predicted pose back into the next frame.
-            let mut view = self.base.clone();
             for (&seat, angle) in self.seats.iter().zip(pending) {
                 let p = &mut view.players[seat];
                 if p.car.is_none() && angle != 0. {
@@ -1109,6 +1179,53 @@ mod client {
             }
             Ok(Some(view))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn remote_poll_presents_between_replies_without_feeding_back() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let socket = TcpStream::connect(listener.local_addr()?)?;
+        let mut first = crate::fresh(3);
+        first.players[2].moving = true;
+        let mut last = first.clone();
+        last.tick += 3;
+        last.players[0].cash += 1;
+        last.players[1].pos.x += 1.;
+        last.players[2].pos.x += 0.75;
+        let mut mailbox = Mailbox::new(2);
+        assert!(mailbox.acknowledge(last.clone()));
+        let mut remote = Remote {
+            bytes: Arc::default(),
+            socket,
+            mailbox: Arc::new(Mutex::new(mailbox)),
+            seats: vec![0, 1],
+            base: first.clone(),
+            transition: None,
+            deferred: [0.; 2],
+        };
+        let now = Instant::now();
+        let mut inputs = vec![Input::default(); 2];
+        inputs[0].look_yaw = 0.5;
+        let start = remote.sample(inputs, now)?.unwrap();
+        assert_eq!(start.players[2].pos, first.players[2].pos);
+        let poll = |r: &mut Remote, ticks| r.sample(vec![Input::default(); 2], now + TICK * ticks);
+        let mid = poll(&mut remote, 1u32)?.unwrap();
+        assert_eq!(mid.tick, last.tick);
+        assert_eq!(mid.players[2].pos.x, first.players[2].pos.x + 0.25);
+        assert_eq!(mid.players[0].cash, last.players[0].cash);
+        assert_eq!(mid.players[0].yaw, first.players[0].yaw + 0.5);
+        assert_eq!(mid.players[1].pos, last.players[1].pos);
+        assert_eq!(
+            poll(&mut remote, 3)?.unwrap().players[2].pos,
+            last.players[2].pos
+        );
+        assert!(poll(&mut remote, 4)?.is_none());
+        assert_eq!(
+            serde_json::to_vec(&remote.base)?,
+            serde_json::to_vec(&last)?
+        );
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1554,7 +1671,7 @@ mod tests {
                         turn: 0.5,
                         ..Default::default()
                     }])? {
-                        if game.players.len() != n {
+                        if game.players.len() != n || game.tick == ticks[i] {
                             continue;
                         }
                         first_tick.get_or_insert(game.tick);
@@ -2061,9 +2178,9 @@ mod tests {
                         assert!((frame.players[2].yaw - expected).abs() < 1e-5);
                     }
                     if let Some(frame) = split.step(vec![Input::default(); 2])?
-                        && frame.players[2].yaw != view.players[2].yaw
+                        && (frame.players[2].yaw - expected).abs() < 1e-5
                     {
-                        assert!((frame.players[2].yaw - expected).abs() < 1e-5);
+                        assert_ne!(frame.players[2].yaw, view.players[2].yaw);
                         confirmations += 1;
                     }
                     thread::sleep(Duration::from_millis(10));

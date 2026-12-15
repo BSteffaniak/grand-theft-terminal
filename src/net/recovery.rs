@@ -77,7 +77,8 @@ fn impaired_ridge_late_join_reconnect_and_restart() -> io::Result<()> {
     for id in [rider_id, worker_id] {
         assign(&mut game, &digest(&id), 1, 2).unwrap();
     }
-    game.tick = transit::LEG / 3;
+    // Approach the observer's market stop inside its live subscription.
+    game.tick = transit::LEG * 7 / 10;
     game.players[0].train = Some(0);
     game.players[0].pos = transit::passenger(game.tick, 0, 3., 0.5);
     let worker = &mut game.players[1];
@@ -320,6 +321,79 @@ fn live_roster_ban_and_session_consent() -> io::Result<()> {
     host.join().unwrap()?;
     result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
     fs::remove_dir_all(root)
+}
+
+#[test]
+fn v9_separated_split_interest_over_tls() -> io::Result<()> {
+    assert_eq!(VERSION, 9);
+    let root = env::temp_dir().join(format!("gtt-interest-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    server_config(&root)?;
+    let pin = fs::read(root.join("server.der"))?;
+    let mut game = crate::fresh(0);
+    let household = [7; 32];
+    let solo = [9; 32];
+    assign(&mut game, &digest(&household), 2, 5).unwrap();
+    assign(&mut game, &digest(&solo), 1, 5).unwrap();
+    assign(&mut game, &digest(&[12; 32]), 2, 5).unwrap();
+    game.players[1].pos = places::market_roof();
+    game.players[3].pos = game.players[1].pos;
+    game.players[4].pos = Pos::new(-1440., crate::world::height(-1440., 0.), 0.);
+    game.players[4].msg = "not for subscribers".into();
+    game.changes.insert("places:3:pin".into(), 2);
+    let lights = ["light/24/27/5/0", "light/504/27/0/1", "light/-1440/0/0/1"];
+    for key in lights {
+        game.changes.insert(key.into(), 1);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let dir = root.clone();
+    let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 5));
+    let result = std::panic::catch_unwind(|| -> io::Result<()> {
+        let join = |n, id| client::Remote::join(&addr, n, "test".into(), pin.clone(), id);
+        let (mut split, initial, seats) = join(2, household)?;
+        assert_eq!(seats, [0, 1]);
+        let (_other, single, _) = join(1, solo)?;
+        assert_eq!(single.players[1].pos, HIDDEN);
+        assert_eq!(single.players[3].pos, HIDDEN);
+        assert!(!single.changes.contains_key(lights[1]));
+        let check = |g: &Game| {
+            assert_eq!(g.players.len(), 5);
+            assert!(g.players[..4].iter().all(|p| p.pos != HIDDEN));
+            assert_eq!(g.players[4].pos, HIDDEN);
+            assert!(g.players[4].msg.is_empty() && g.players[3].cash == 0);
+            assert!(!g.changes.contains_key("places:3:pin"));
+            assert!(g.changes.contains_key(lights[0]) && g.changes.contains_key(lights[1]));
+            assert!(!g.changes.contains_key(lights[2]));
+            assert!(g.cars.iter().any(|c| c.pos == HIDDEN));
+            assert!(g.cars.iter().any(|c| c.pos != HIDDEN));
+        };
+        check(&initial);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(next) = split.step(vec![Input::default(); 2])?
+                && next.tick > single.tick
+            {
+                check(&next);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(TICK);
+        }
+        let (_, view, restored) = join(2, household)?;
+        assert_eq!(restored, seats);
+        check(&view);
+        Ok(())
+    });
+    fs::write(root.join("STOP"), [])?;
+    host.join().unwrap()?;
+    let saved = crate::store::load(&root)?.unwrap();
+    fs::remove_dir_all(root)?;
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    assert!(saved.players.iter().all(|p| p.pos != HIDDEN));
+    assert!(saved.cars.iter().all(|c| c.pos != HIDDEN));
+    assert!(saved.changes.contains_key(lights[2]));
+    Ok(())
 }
 
 #[test]

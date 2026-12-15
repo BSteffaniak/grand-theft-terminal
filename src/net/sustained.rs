@@ -74,12 +74,19 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
                     forward: if dispersed && i == 1 { 1. } else { 0. },
                     ..Default::default()
                 };
-                if let Some(view) = remote.step(vec![cmd])? {
+                if let Some(view) = remote.step(vec![cmd])?
+                    && view.tick != *last
+                {
                     assert!(view.tick > *last);
                     assert_eq!(view.players.len(), n);
                     assert!(view.players[i].cash > 0);
                     assert_eq!(view.players[(i + 1) % n].cash, 0);
-                    if i == 1 && (view.players[0].yaw - std::f32::consts::PI).abs() > 0.01 {
+                    // Dispersed drivers are outside the witness's subscription.
+                    let witness = usize::from(!dispersed);
+                    if i == witness
+                        && view.players[0].pos != HIDDEN
+                        && (view.players[0].yaw - std::f32::consts::PI).abs() > 0.01
+                    {
                         turned = true;
                     }
                     *last = view.tick;
