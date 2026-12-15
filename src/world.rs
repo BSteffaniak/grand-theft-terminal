@@ -7,7 +7,9 @@ pub(crate) use lifts::{clear_panel, select_floor};
 type Changes = std::collections::BTreeMap<String, i32>;
 
 mod plan;
-pub(crate) use jump::{motion, motion_live};
+#[cfg(test)]
+pub(crate) use jump::motion;
+pub(crate) use jump::motion_live;
 mod style;
 #[cfg(feature = "client")]
 pub use style::quarter;

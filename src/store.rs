@@ -251,7 +251,7 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
             car.pos = safe;
         }
     }
-    let rehome = |p: &mut Pos| *p = world::relocate(*p, game.tick);
+    let rehome = |p: &mut Pos| *p = world::relocate_live(*p, game.tick, &game.changes);
     for (seat, p) in game.players.iter_mut().enumerate() {
         if let Some(home) = &mut p.home {
             rehome(home);

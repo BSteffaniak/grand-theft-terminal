@@ -45,6 +45,7 @@ fn outdoor(q: Pos, feet: f32, tick: u64) -> Option<f32> {
     Some(top)
 }
 
+#[cfg(test)]
 pub(crate) fn motion(p: &mut Player, dx: f32, dz: f32, pressed: bool, tick: u64) {
     motion_live(p, dx, dz, pressed, tick, &Changes::new());
 }

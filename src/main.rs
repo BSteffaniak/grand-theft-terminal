@@ -103,12 +103,13 @@ fn advance(g: &mut Game, inputs: &[Input]) {
                 let (s, c) = p.yaw.sin_cos();
                 let speed =
                     if cmd.run { 6.0 } else { 3.1 } / 30. / cmd.forward.hypot(cmd.strafe).max(1.);
-                world::motion(
+                world::motion_live(
                     p,
                     (s * cmd.forward + c * cmd.strafe) * speed,
                     (c * cmd.forward - s * cmd.strafe) * speed,
                     cmd.handbrake,
                     g.tick,
+                    &g.changes,
                 );
                 let destination = p.pos;
                 if people::blocked(g, origin, destination) {

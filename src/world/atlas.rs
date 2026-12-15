@@ -340,6 +340,7 @@ impl AtlasFloor {
     pub fn site(self) -> Option<&'static str> {
         self.h.landmark().map(|site| site.name())
     }
+    #[cfg(test)]
     pub fn navigate(
         self,
         p: Pos,

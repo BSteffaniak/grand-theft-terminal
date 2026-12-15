@@ -682,9 +682,9 @@ fn navigation(
     };
     if f.modern() {
         return f
-            .navigate(
+            .navigate_live(
                 pos,
-                g.tick,
+                g,
                 stairs,
                 p.goal.filter(|_| site.is_none()),
                 site.is_some_and(|(name, _)| Some(name) == f.site()),
