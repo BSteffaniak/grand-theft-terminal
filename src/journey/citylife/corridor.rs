@@ -111,6 +111,9 @@ fn corridor(initial: Game, night: bool, full: bool) {
     assert!(transit::prompt(&t.game, 0).unwrap().contains("Closed"));
     t.interact();
     assert_eq!(t.game.players[0].train, Some(train));
+    // Cross a save boundary during the rail leg as well as on the bus.
+    t.game = round_trip(&t.game);
+    assert_eq!(t.game.players[0].train, Some(train));
     t.idle(boarding + transit::LEG - t.game.tick);
     assert_eq!(transit::station(t.game.players[0].pos.x), "Salt Exchange");
     t.interact();

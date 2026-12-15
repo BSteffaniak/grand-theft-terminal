@@ -167,6 +167,25 @@ fn onward(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     };
     let mut start = lead(a);
     let end = lead(b);
+    // Include the lower service road: it isn't an urban parcel and cannot
+    // be connected by a straight projected line across the freight deck.
+    for (from, to, reverse) in [(a, b, false), (b, a, true)] {
+        if let Some(mut path) = buses::atlas::street(from) {
+            if path.last() == Some(&to) {
+                if reverse {
+                    path.reverse();
+                }
+                return Some(path);
+            }
+            if let Some(tail) = urban::accessible_walk(*path.last()?, to) {
+                path.extend(tail.into_iter().skip(1));
+                if reverse {
+                    path.reverse();
+                }
+                return Some(path);
+            }
+        }
+    }
     if start.len() == 1 && end.len() == 1 {
         return None;
     }
@@ -230,6 +249,23 @@ pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
         } else {
             urban::accessible_walk(a, b).or_else(|| onward(a, b))
         }
+        .or_else(|| {
+            // The search budget is directional, but each accepted edge is
+            // swept in both directions. Reuse the reverse survey first.
+            if !buses::near_stop(a) || !buses::near_stop(b) {
+                return None;
+            }
+            let mut path = urban::accessible_walk(b, a)?;
+            path.reverse();
+            Some(path)
+        })
+        .or_else(|| buses::access::between(a, b))
+        .or_else(|| {
+            buses::access::between(b, a).map(|mut path| {
+                path.reverse();
+                path
+            })
+        })
         .unwrap_or_default();
         for &c in closed {
             if blocked(&points, c) {
@@ -297,7 +333,12 @@ pub(in crate::client) fn street_hint(
 ) -> Option<String> {
     let player = &g.players[seat];
     let p = player.pos;
-    if player.car.is_some() || player.train.is_some() || v.guide == Guide::Off {
+    if player.car.is_some()
+        || player.train.is_some()
+        || v.guide == Guide::Off
+        || g.changes.contains_key(&format!("places:{seat}:jade"))
+        || g.changes.contains_key(&format!("service/ferry/{seat}"))
+    {
         return None;
     }
     FOLLOW
@@ -306,6 +347,10 @@ pub(in crate::client) fn street_hint(
                 .as_ref()
                 .filter(|t| t.seat == seat && t.choice == choice(v))?;
             if plan.closed != closures(g)
+                || plan
+                    .points
+                    .windows(2)
+                    .any(|w| crate::people::blocked(g, w[0], w[1]))
                 || (v.guide == Guide::Walk
                     && v.stop != 0
                     && walk_target(g, v.stop).is_some_and(|(_, q)| q != plan.goal))
@@ -634,6 +679,56 @@ mod tests {
                 "{feet:?} != {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn selected_jade_trip_survives_reload_and_rejects_a_closed_bay() {
+        let mut g = crate::fresh(1);
+        g.tick = 0;
+        let start = buses::atlas::stops(0).next().unwrap().0;
+        let end = buses::lantern();
+        g.players[0].pos = start;
+        let v = View {
+            panel: crate::client::Panel::Map,
+            guide: Guide::Bus,
+            stop: 2,
+            stairs: false,
+            ..Default::default()
+        };
+        let map = |g: &Game| journey(g, 0, 0, v, None, 40, 12).unwrap();
+        let cordon = format!(
+            "service/street/closure/{:.0}/{:.0}/{:.0}",
+            end.x * 10.,
+            end.y * 10.,
+            end.z * 10.
+        );
+        g.changes.insert(cordon.clone(), 300);
+        let j = map(&g);
+        assert!(j.path.is_empty() && j.hint.contains("closed"));
+        g.changes.remove(&cordon);
+        assert_eq!(map(&g).target, Some(start));
+        assert!(map(&g).lines.join(" ").contains("E board"));
+        let e = crate::model::Input {
+            action: 'e',
+            ..Default::default()
+        };
+        assert!(buses::ride(&mut g, 0, e));
+        g.tick = 410;
+        assert!(buses::ride(&mut g, 0, e));
+        g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let j = map(&g);
+        assert!(j.hint.contains("Requested") && j.hint.contains("Lantern Court"));
+        assert!(street_hint(&g, 0, 0, v).is_none());
+        g.tick = 930;
+        assert!(map(&g).hint.contains("E leave now"));
+        assert!(buses::ride(&mut g, 0, e));
+        let j = map(&g);
+        assert_eq!(j.path.first(), Some(&end));
+        assert!(j.target.unwrap().dist(end) >= 6.);
+        replay(&j.path);
+        g.changes.insert(cordon, 300);
+        assert!(street_hint(&g, 0, 0, v).unwrap().contains("replan"));
+        assert!(map(&g).path.is_empty());
     }
 
     #[test]

@@ -1,5 +1,92 @@
 //! Read-only client projections. Keep route selection and the service clock in dispatch.
 use super::*;
+pub(crate) mod itinerary;
+
+// Extend a landing to a real stretch of public footway. A short segment
+// through the shelter or a lone verge pixel cannot complete the transfer.
+pub(crate) fn street(p: Pos) -> Option<Vec<Pos>> {
+    let (r, k) = nearby(p)?;
+    let s = &r.stops[k];
+    if s.p != p {
+        return None;
+    }
+    // This survey is immutable; live fences and cordons are checked by
+    // the client after lookup. Build only the exit the rider needs.
+    s.exit.get_or_init(|| survey(r, k)).clone()
+}
+
+fn survey(r: &Route, k: usize) -> Option<Vec<Pos>> {
+    use world::urban::{self, Use};
+    let s = &r.stops[k];
+    let p = s.p;
+    if r.circular {
+        return routes::night_walk(p, s.yaw);
+    }
+    if r.quay() {
+        // The port service road isn't in the town parcel index. Keep to
+        // its actual shoulder, then the waterfront past both cranes.
+        let gate = crate::ferry::crane_quay();
+        let z = if k == 0 { gate.z } else { p.z + 18. };
+        let mut path = vec![p];
+        for b in [Pos::new(p.x, world::height(p.x, z), z)]
+            .into_iter()
+            .chain((k == 0).then_some(gate))
+        {
+            let a = *path.last()?;
+            if !access::clear(a, b) {
+                return None;
+            }
+            let n = (a.dist(b) * 2.).ceil() as usize;
+            for i in 1..n {
+                let u = i as f32 / n as f32;
+                let x = a.x + (b.x - a.x) * u;
+                let z = a.z + (b.z - a.z) * u;
+                path.push(Pos::new(x, world::height(x, z), z));
+            }
+            path.push(b);
+        }
+        return Some(path);
+    }
+    for along in [18., -18., 12., -12., 8., -8.] {
+        let (base, yaw) = r.curb(k, along);
+        for side in [0., -0.5, 0.5, -1., 1.] {
+            let mut q = offset(base, yaw, side, 0.);
+            q.y = world::height(q.x, q.z);
+            if q.dist(p) < 6.
+                || !matches!(urban::ground(q.x, q.z).usage, Use::Shoulder | Use::Sidewalk)
+            {
+                continue;
+            }
+            if let Some(path) = urban::accessible_walk(p, q) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn through_all_bays() {
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (p, _) in stops(0) {
+        let Some(mut path) = street(p) else {
+            failed.push((p, world::urban::ground(p.x, p.z).usage));
+            continue;
+        };
+        assert!(street(Pos { y: p.y + 4., ..p }).is_none());
+        for _ in 0..2 {
+            let mut feet = path[0];
+            for &q in &path[1..] {
+                feet = world::walk(feet, q.x - feet.x, q.z - feet.z, 0);
+                assert!(feet.dist(q) < 0.002 && (feet.y - q.y).abs() < 0.002);
+            }
+            path.reverse();
+        }
+        count += 1;
+    }
+    assert_eq!(count, 46, "{failed:?}");
+}
 
 pub fn stop(p: Pos) -> Pos {
     let (r, k) = nearest(p);
@@ -47,12 +134,7 @@ pub fn queue_board(g: &Game, seat: usize) -> Option<String> {
 // A selected bay is an index in stops(), not a nearest-stop query. In
 // particular, two services can have adjacent flags with different clocks.
 pub fn live_board(g: &Game, p: Pos, selected: Option<usize>) -> (Pos, String) {
-    let selected = selected.and_then(|index| {
-        ROUTES
-            .iter()
-            .flat_map(|r| (0..r.stops.len()).map(move |k| (r, k)))
-            .nth(index)
-    });
+    let selected = selected.and_then(itinerary::selected);
     let (r, k) = selected.unwrap_or_else(|| nearest(p));
     let stop = &r.stops[k];
     let distance = if selected.is_none() {

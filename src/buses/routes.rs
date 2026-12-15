@@ -10,6 +10,8 @@ pub(super) struct Stop {
     pub name: &'static str,
     pub p: Pos,
     pub yaw: f32,
+    #[cfg(feature = "client")]
+    pub exit: std::sync::OnceLock<Option<Vec<Pos>>>,
     d: f32,
     dir: f32,
 }
@@ -198,6 +200,20 @@ fn clear(p: Pos) -> bool {
     !world::inside(p) && !world::solid(Pos::new(p.x, p.y + 0.6, p.z))
 }
 
+// A rounded corner can leave a clear sill in a gutter. Only accept a
+// Night flag with a walkable continuation along the public footway.
+pub(super) fn night_walk(p: Pos, yaw: f32) -> Option<Vec<Pos>> {
+    use world::urban::{self, Use};
+    [-10., 10.].into_iter().find_map(|along| {
+        let mut q = offset(p, yaw, 0., along);
+        q.y = world::height(q.x, q.z);
+        if !matches!(urban::ground(q.x, q.z).usage, Use::Shoulder | Use::Sidewalk) {
+            return None;
+        }
+        urban::accessible_walk(p, q)
+    })
+}
+
 impl Route {
     fn new(
         name: &'static str,
@@ -262,8 +278,11 @@ impl Route {
                     ([0., -0.8, 0.8]
                         .into_iter()
                         .all(|z| clear(offset(p, yaw, 0., z)))
-                        && landing(p, yaw))
+                        && landing(p, yaw)
+                        && (!circular || night_walk(p, yaw).is_some()))
                     .then_some(Stop {
+                        #[cfg(feature = "client")]
+                        exit: Default::default(),
                         name,
                         p,
                         yaw,

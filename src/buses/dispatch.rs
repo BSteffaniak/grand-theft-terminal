@@ -414,31 +414,12 @@ pub(super) fn times(r: &Route, k: usize, tick: u64) -> String {
     let delay = r
         .doors(k, (tick % DAY + a) % DAY)
         .map_or(0, |(_, c)| c.delay);
+    // Never translate a straight-line distance to a catchable service. The
+    // two end points may be on different decks or behind a cordon.
     let alternative = if a > 3600 && !r.circular && tick % DAY + a >= NIGHT - 9000 {
-        let night = ROUTES.iter().find(|line| line.circular).unwrap();
-        let p = r.stops[k].p;
-        let (j, s) = night
-            .stops
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| a.p.dist(p).total_cmp(&b.p.dist(p)))
-            .unwrap();
-        let walk = ((p.x - s.p.x).abs() + (p.z - s.p.z).abs()) * 10.;
-        let ready = tick + walk.ceil() as u64;
-        let board = ready + night.arrivals(j, ready)[0];
-        if board < tick + a {
-            format!(
-                " · walk ~{:.0}m to Night 4 {} bay {} · {}s",
-                walk / 10.,
-                s.name,
-                bay(night, j),
-                (board - tick).div_ceil(30)
-            )
-        } else {
-            " · Night 4 missed · walk or bike".into()
-        }
+        " · Check Night 4 on map"
     } else {
-        String::new()
+        ""
     };
     format!(
         "{}s / {}s · +{}s · last {}{}",
