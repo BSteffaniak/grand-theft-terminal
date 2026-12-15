@@ -20,6 +20,30 @@ fn e() -> Input {
 }
 
 #[test]
+fn respawn_releases_only_the_recovered_riders_berth() {
+    let mut g = game(Steps, SEATS + 1);
+    for p in &mut g.players {
+        p.hp = 100;
+    }
+    crate::advance(&mut g, &[e(); SEATS + 1]);
+    let berth = ticket(&g, 0).unwrap();
+    let neighbor = ticket(&g, 1).unwrap();
+    assert_eq!(ticket(&g, SEATS), None);
+    g.players[0].hp = 0;
+    let mut inputs = [Input::default(); SEATS + 1];
+    inputs[SEATS] = e();
+    crate::advance(&mut g, &inputs);
+    assert_eq!(g.players[0].hp, 100);
+    assert_eq!(ticket(&g, 0), None);
+    assert_eq!(ticket(&g, SEATS), Some(berth));
+    assert_eq!(ticket(&g, 1), Some(neighbor));
+    let home = g.players[0].pos;
+    g.tick += DWELL;
+    crate::advance(&mut g, &[]);
+    assert_eq!(g.players[0].pos, home);
+}
+
+#[test]
 fn timed_ferry_to_bus_and_back_on_foot() {
     use crate::buses;
     let mut g = game(Steps, 1);

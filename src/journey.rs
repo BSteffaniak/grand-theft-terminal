@@ -8,6 +8,7 @@ use std::{fs, path::PathBuf, time::SystemTime};
 
 mod citylife;
 mod day;
+mod delivery;
 mod release;
 
 struct SaveDir(PathBuf);

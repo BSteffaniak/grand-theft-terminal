@@ -110,6 +110,10 @@ fn boat(id: usize, tick: u64) -> Pos {
 fn key(i: usize) -> String {
     format!("service/ferry/{i}")
 }
+// Recovery releases capacity without stamping a delivery at a landing.
+pub(crate) fn release(g: &mut Game, i: usize) {
+    g.changes.remove(&key(i));
+}
 fn ticket(g: &Game, i: usize) -> Option<usize> {
     let n = *g.changes.get(&key(i))? as usize;
     (n < COLORS.len() * SEATS).then_some(n)
@@ -302,7 +306,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     let n = if let Some(n) = ticket(g, i) {
         if e && g.tick % LEG < DWELL {
             let stop = call(n / SEATS, g.tick / LEG);
-            g.changes.remove(&key(i));
+            release(g, i);
             let transfer = (stop == Works).then(|| onward(g));
             let p = &mut g.players[i];
             p.pos = stop.gate();
