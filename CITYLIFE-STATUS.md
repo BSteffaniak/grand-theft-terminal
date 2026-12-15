@@ -1,3 +1,11 @@
+# Citylife station walks — `e1e326bf3fdc72df10199ca06a6157c1e27c8625`
+
+**Release open.** Supersedes the platform and pending service-day entries below. Local evidence in `target/`.
+
+- K02: 72/72 platform sides now join a street and continue at least 3 m, 8,002.6 m one way. Bidirectional replay, 1.80 m tested width, maximum accepted grade 4.364%, 596 wheel turns. Fixed straight probes remain 5/144; the routed paths use bends and long collectors (`rail-proof.log`).
+- `station_walks_on_host` replayed 126,498 movement inputs out and back across 72 independent fixtures (`hostrail.log`). 66 start with E aboard an open train; the six opposite terminal sides start on foot because terminal runs reverse direction. Not 72 scheduled alightings or a timing guarantee.
+- Locked offline release: 531 passed including ignored apart from the two separately run cases (`rail-integration.log`), including the corrected Basalt rural control and regional door census. Host replay passed separately on this source. The earlier full run finished: `actual_service_day` passed, 530 passed overall, one failure (Basalt before correction, `routes-full.log`). Not a fresh service day on the station revision. Strict all-target Clippy default/headless/all features, release `verify-world`, rustfmt and whitespace passed.
+
 # Citylife regional routing — `5d07e55a6b1b617294b8202bb40aa3fb1d22c9d8`
 
 **Release open.** Default locked offline release, local logs under `target/`. No reviewer verdict.
