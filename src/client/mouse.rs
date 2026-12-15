@@ -72,7 +72,7 @@ impl Desk {
             || self
                 .seats
                 .get(i)
-                .is_none_or(|s| s.view.panel != Panel::Street)
+                .is_none_or(|s| s.view.panel != Panel::Street || s.view.calm)
         {
             return;
         }
@@ -90,7 +90,6 @@ impl Desk {
         }
         let s = &mut self.seats[i];
         s.view.mouse = Mode::Cell;
-        s.view.calm = false;
         s.held.fill(0);
         s.tapped.fill(false);
     }
@@ -184,7 +183,7 @@ impl Desk {
             let s = &mut self.seats[i];
             let input = &mut inputs[i];
             if game.players.get(seats[i]).is_some_and(|p| p.car.is_some()) {
-                s.view.look.yaw = (s.view.look.yaw + delta + PI).rem_euclid(TAU) - PI;
+                input.look_yaw += delta;
                 // A/D always steer in a vehicle, even with the walk swap enabled.
                 if s.view.swap {
                     std::mem::swap(&mut input.turn, &mut input.strafe);
@@ -199,13 +198,21 @@ impl Desk {
                 } else {
                     0.
                 };
-                s.view.look.yaw = 0.;
-                input.look_yaw = (delta + edge).clamp(-PI, PI);
+                input.look_yaw = (input.look_yaw + delta + edge).clamp(-PI, PI);
                 if !s.view.swap {
                     std::mem::swap(&mut input.turn, &mut input.strafe);
                 }
                 input.run = s.sprint && (input.forward != 0. || input.strafe != 0.);
             }
+        }
+        for ((s, input), &id) in self.seats.iter_mut().zip(&mut inputs).zip(seats) {
+            if game.players.get(id).is_some_and(|p| p.car.is_some()) {
+                s.view.look.yaw = (s.view.look.yaw + input.look_yaw + PI).rem_euclid(TAU) - PI;
+                input.look_yaw = 0.;
+            } else {
+                s.view.look.yaw = 0.;
+            }
+            s.confirm_action(tick, game, id, input);
         }
         inputs
     }

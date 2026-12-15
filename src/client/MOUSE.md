@@ -1,6 +1,6 @@
 # Mouse look
 
-Press **5** (first local seat) or **0** (second) in the street view. The pointer belongs to that seat, even over the other viewport. Press the same key or **Esc** to release; press the other seat's key to transfer. Esc releases before closing a menu or quitting. Opening the owner's map/phone, enabling calm view, losing focus, changing terminal size or exiting also releases. Capture leaves calm view. Release clears accumulated motion and recenters the camera, not the character.
+Press **5** (first local seat) or **0** (second) in the street view. The pointer belongs to that seat, even over the other viewport. Press the same key or that seat's back key (**Esc** / **Delete**) to release; press the other seat's key to transfer. Cancel any pending traffic confirmation first. Opening the owner's map/phone, enabling calm view, losing focus, changing terminal size or exiting also releases. Turn calm off before capturing. Release clears accumulated motion and recenters the camera, not the character. See [controls and remapping](CONTROLS.md).
 
 - Move or drag to look. On foot **A/D** strafe and **Q/R** turn; seat two uses left/right to strafe and brackets to turn. The mouse turns your character, not just the picture.
 - In a car the mouse looks around without steering; A/D or left/right steer. Hold **Space** or seat two's **backslash** for handbrake. Terminals without release events use a short hold timeout.

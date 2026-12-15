@@ -324,6 +324,9 @@ mod tests {
         assert_eq!(d.seats[1].view.mouse, Mode::Relative);
         assert_eq!(d.seats[0].view.mouse, Mode::Off);
         feed(&mut d, b"\x1b[27u");
+        assert!(d.seats[0].view.panel == Panel::Street);
+        assert_eq!(d.seats[1].view.mouse, Mode::Relative);
+        feed(&mut d, b"\x1b[3~");
         assert!(d.mouse.output.ends_with(OFF));
         assert_eq!(d.inputs(1, &g, &[0, 1])[1].look_yaw, 0.);
         d.capture(1);
@@ -333,9 +336,9 @@ mod tests {
         d.capture(1);
         d.event(Event::Resize(Size::new(99, 20)), Phase::Press, 2);
         assert!(d.mouse.output.ends_with(OFF));
-        d.capture(1);
+        d.capture(0);
         feed(&mut d, b"\x1b\x1b[<35;2;3M");
-        assert_eq!(d.seats[1].view.mouse, Mode::Off);
+        assert_eq!(d.seats[0].view.mouse, Mode::Off);
         d.capture(1);
         feed(&mut d, b"\x1b[O\x1b[I");
         assert!(d.mouse.output.ends_with(OFF));

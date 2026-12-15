@@ -1,6 +1,8 @@
 //! Input and simulation stay on the caller's clock. Only immutable snapshots cross
 //! to the BMUX presenter; a blocked terminal can never accumulate a frame queue.
 mod atlas;
+mod bindings;
+mod confirm;
 mod mouse;
 #[cfg(feature = "native")]
 #[path = "native_ui.rs"]
@@ -54,14 +56,15 @@ struct View {
     stairs: bool,
     swap: bool,
     scroll: usize,
+    confirm: Option<(usize, u64)>,
 }
 
-// In binding order: forward, reverse, left, right, sidestep left/right.
+// In binding order: forward, reverse, left, right, sidestep left/right, brake, solo look left/right/up/down.
 #[derive(Default)]
 struct Controls {
     view: View,
-    held: [u64; 7],
-    tapped: [bool; 7],
+    held: [u64; 11],
+    tapped: [bool; 11],
     sprint: bool,
     actions: VecDeque<char>,
     last: Option<(Key, u64)>,
@@ -69,35 +72,56 @@ struct Controls {
 
 // Convert the other keyboard half to the same command vocabulary. Never copy
 // the focused player's movement or menu state to a second seat.
-fn binding(key: Key) -> (usize, Key) {
+// One source of truth for routing and key legends. Keys are normalized by bindings::map.
+const SECOND: &[(Key, Key)] = {
     use Key::*;
-    let command = match key {
-        Up => Char('w'),
-        Down => Char('s'),
-        Left => Char('a'),
-        Right => Char('d'),
-        Char('[' | '{') => Char('q'),
-        Char(']' | '}') => Char('r'),
-        Enter => Char('e'),
-        Char('u') => Char('f'),
-        Char(';' | ':') => Char('l'),
-        Char('i') => Char('j'),
-        Char('o') => Char('b'),
-        Char('p') => Char('h'),
-        Char('n') => Char('x'),
-        Char('y') => Char('k'),
-        Char('t') => Char('c'),
-        Char(c @ '6'..='9') => Char((c as u8 - 5) as char),
-        Char('-' | '_') => Char('z'),
-        Char('0') => Char('5'),
-        Char('\\' | '|') => Space,
-        Backspace => Tab,
-        Char('.' | '>') => Char('m'),
-        Char(',' | '<') => Char('v'),
-        Char('/' | '?') => Char('g'),
-        _ => return (0, key),
+    &[
+        (Up, Char('w')),
+        (Down, Char('s')),
+        (Left, Char('a')),
+        (Right, Char('d')),
+        (Char('['), Char('q')),
+        (Char(']'), Char('r')),
+        (Enter, Char('e')),
+        (Char('u'), Char('f')),
+        (Char(';'), Char('l')),
+        (Char('i'), Char('j')),
+        (Char('o'), Char('b')),
+        (Char('p'), Char('h')),
+        (Char('n'), Char('x')),
+        (Char('y'), Char('k')),
+        (Char('t'), Char('c')),
+        (Char('6'), Char('1')),
+        (Char('7'), Char('2')),
+        (Char('8'), Char('3')),
+        (Char('9'), Char('4')),
+        (Char('0'), Char('5')),
+        (Char('-'), Char('z')),
+        (Char('\\'), Space),
+        (Backspace, Tab),
+        (Char('.'), Char('m')),
+        (Char(','), Char('v')),
+        (Char('/'), Char('g')),
+        (Delete, Escape),
+    ]
+};
+fn binding(key: Key) -> (usize, Key) {
+    if let Some((_, command)) = SECOND.iter().find(|&&(k, _)| k == key) {
+        (1, *command)
+    } else {
+        (0, key)
+    }
+}
+fn label(local: usize, command: Key) -> String {
+    let physical = if local == 0 {
+        command
+    } else {
+        SECOND
+            .iter()
+            .find(|&&(_, c)| c == command)
+            .map_or(command, |&(k, _)| k)
     };
-    (1, command)
+    bindings::label(physical)
 }
 impl Controls {
     fn panel(&mut self, panel: Panel) {
@@ -106,6 +130,7 @@ impl Controls {
         } else {
             panel
         };
+        self.view.confirm = None;
         self.view.scroll = 0;
         self.view.atlas_zoom = 0;
         self.held.fill(0);
@@ -122,9 +147,15 @@ impl Controls {
         } else {
             key
         };
-        if let Key::Char(ch) = key
-            && let Some(i) = "wsadqr ".find(ch)
-        {
+        let axis = match key {
+            Key::Char(ch) => "wsadqr ".find(ch),
+            Key::Left => Some(7),
+            Key::Right => Some(8),
+            Key::Up => Some(9),
+            Key::Down => Some(10),
+            _ => None,
+        };
+        if let Some(i) = axis {
             if phase == Phase::Release {
                 self.held[i] = 0;
                 return;
@@ -135,7 +166,7 @@ impl Controls {
                 }
                 self.held[i] = if exact { u64::MAX } else { tick + 6 };
                 self.tapped[i] = true;
-                if i != 6 {
+                if i < 6 {
                     self.sprint = shift;
                 }
             } else if self.view.panel == Panel::Map && i < 2 {
@@ -167,7 +198,7 @@ impl Controls {
                 self.view.scroll = if i == 0 {
                     self.view.scroll.saturating_sub(1)
                 } else {
-                    (self.view.scroll + 1).min(24)
+                    (self.view.scroll + 1).min(64)
                 };
             }
             return;
@@ -186,7 +217,12 @@ impl Controls {
             Key::Tab => self.panel(Panel::Phone),
             Key::Char('m') => self.panel(Panel::Map),
             Key::Char('1') => self.view.contrast ^= true,
-            Key::Char('2') => self.view.calm ^= true,
+            Key::Char('2') => {
+                self.view.calm ^= true;
+                self.view.look = Default::default();
+                self.held[7..].fill(0);
+                self.tapped[7..].fill(false);
+            }
             Key::Char('3') => self.view.stairs ^= true,
             Key::Char('4') => self.view.swap ^= true,
             Key::Char('z') => self.view.edge ^= true,
@@ -196,7 +232,8 @@ impl Controls {
                 if self.view.panel == Panel::Phone {
                     self.panel(Panel::Street);
                 }
-                if self.actions.len() < 8 {
+                // A burst queued before the prompt is visible must not confirm it.
+                if self.actions.len() < 8 && !(c == 'e' && self.actions.contains(&'e')) {
                     self.actions.push_back(c);
                 }
             }
@@ -208,6 +245,9 @@ impl Controls {
             let down = |i: usize| u8::from(self.tapped[i] || self.held[i] > tick) as f32;
             down(a) - down(b)
         };
+        if !self.view.calm {
+            self.view.look.pitch = (self.view.look.pitch + axis(9, 10) * 0.045).clamp(-1.25, 1.25);
+        }
         let mut input = Input {
             forward: axis(0, 1),
             turn: axis(3, 2),
@@ -215,7 +255,7 @@ impl Controls {
             run: false,
             action: self.actions.pop_front().unwrap_or_default(),
             handbrake: self.tapped[6] || self.held[6] > tick,
-            look_yaw: 0.,
+            look_yaw: axis(8, 7) * 0.076,
         };
         if self.view.swap {
             std::mem::swap(&mut input.turn, &mut input.strafe);
@@ -247,7 +287,10 @@ impl Desk {
                 self.focused = focus == FocusEvent::Gained;
                 for seat in &mut self.seats {
                     *seat = Controls {
-                        view: seat.view,
+                        view: View {
+                            confirm: None,
+                            ..seat.view
+                        },
                         ..Default::default()
                     };
                 }
@@ -267,23 +310,32 @@ impl Desk {
                 if m.ctrl && key == Key::Char('c') && phase == Phase::Press {
                     return true;
                 }
-                if key == Key::Escape && phase == Phase::Press {
-                    if self.uncapture() {
-                        return false;
-                    }
-                    if let Some(seat) = self
-                        .seats
-                        .iter_mut()
-                        .find(|s| s.view.panel != Panel::Street)
-                    {
-                        seat.panel(Panel::Street);
-                    } else {
-                        return true;
+                let key = bindings::map(key);
+                if matches!(key, Key::Escape | Key::Delete) && phase == Phase::Press {
+                    let i = usize::from(key == Key::Delete);
+                    let solo = self.seats.len() == 1;
+                    if let Some(seat) = self.seats.get_mut(i) {
+                        if seat.view.confirm.is_some()
+                            || seat.view.panel != Panel::Street
+                            || !seat.actions.is_empty()
+                        {
+                            seat.panel(Panel::Street);
+                        } else if seat.view.mouse != mouse::Mode::Off {
+                            self.uncapture();
+                        } else if solo {
+                            return true;
+                        }
                     }
                 } else if phase == Phase::Release
                     || !(m.ctrl || m.alt || m.super_key || m.meta || m.hyper)
                 {
-                    let (index, command) = binding(key);
+                    let (index, command) = if self.seats.len() == 1
+                        && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right)
+                    {
+                        (0, key)
+                    } else {
+                        binding(key)
+                    };
                     if let Some(seat) = self.seats.get_mut(index) {
                         let toggle = command == Key::Char('5')
                             && phase == Phase::Press
@@ -453,6 +505,7 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
     }
 }
 pub fn run(session: crate::Session) -> io::Result<()> {
+    bindings::validate()?;
     let seats = session.seats.clone();
     if !(1..=2).contains(&seats.len()) {
         return Err(io::Error::other("expected one or two local seats"));
@@ -529,22 +582,16 @@ fn rider_rows(text: &str, width: u16) -> (&str, &str) {
     (&text[..split], text[split..].trim_start())
 }
 fn seat_text(s: &str, local: usize) -> String {
-    if local == 0 {
-        return s.into();
-    }
     s.split(' ')
         .map(|word| match word {
-            "E" => "Enter",
-            "F" => "U",
-            "L" => ";",
-            "J" => "I",
-            "B" => "O",
-            "H" => "P",
-            "X" => "N",
-            "K" => "Y",
-            "Tab" => "BS",
-            "M" => ".",
-            _ => word,
+            "Tab" => label(local, Key::Tab),
+            "Esc" => label(local, Key::Escape),
+            "Space" => label(local, Key::Space),
+            _ if word.len() == 1 && "EFLJBHXKCMVG".contains(word) => label(
+                local,
+                Key::Char(word.as_bytes()[0].to_ascii_lowercase() as char),
+            ),
+            _ => word.to_owned(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -877,10 +924,12 @@ fn draw(
     if header.chars().count() + 2 > w as usize {
         header = format!("P{} {} {} {}", id + 1, heading, mode, place);
     }
+    let cancel = label(local, Key::Escape);
+    let key = |c| label(local, Key::Char(c));
     let mouse_key = if local == 0 { "5" } else { "0" };
     if v.mouse != mouse::Mode::Off {
         header = format!(
-            "P{} {} {} {:.1}x Esc free  {} {}",
+            "P{} {} {} {:.1}x {cancel} free  {} {}",
             id + 1,
             heading,
             v.mouse.label(),
@@ -895,11 +944,7 @@ fn draw(
         header.push_str(&format!("  {mouse_key} mouse"));
     }
     let status = format!("${}  HP {}  HEAT {}", p.cash, p.hp, p.heat);
-    let help = if local == 0 {
-        "Tab phone   M map   V camera   G style"
-    } else {
-        "BS phone   . map   , camera   / style"
-    };
+    let help = seat_text("Tab phone   M map   V camera   G style", local);
     match v.panel {
         Panel::Street => {
             let scene = Rect::new(0, 1, w, h - 3);
@@ -943,16 +988,17 @@ fn draw(
                     .map_or_else(|| crate::prompt(g, id), |(_, text)| text.clone()),
                 local,
             );
-            let reminder = if local == 0 {
-                "WASD · Tab help · M map"
-            } else {
-                "Arrows · BS help · . map"
-            };
+            let reminder = format!(
+                "{}{}{}{} · {} help · {} map",
+                key('w'),
+                key('a'),
+                key('s'),
+                key('d'),
+                label(local, Key::Tab),
+                key('m')
+            );
             let prompt = if prompt.contains("Room light") {
-                format!(
-                    "{reminder}  ·  {} light",
-                    if local == 0 { "E" } else { "Enter" }
-                )
+                format!("{reminder}  ·  {} light", key('e'))
             } else {
                 prompt
             };
@@ -961,9 +1007,11 @@ fn draw(
             } else {
                 (prompt.as_str(), "")
             };
-            if let Some(route) = &instructions {
+            if v.confirm.is_some() {
+                bar(cx, w, h - 2, "Take occupied car? +heat", PAPER, SLATE);
+            } else if let Some(route) = &instructions {
                 let other = if v.stairs { "lift" } else { "stairs" };
-                let switch = if local == 0 { 3 } else { 8 };
+                let switch = key('3');
                 let extra = if floor.is_some_and(|f| f.level > 1 && !f.roof && f.has_choice()) {
                     format!("  ·  {switch} for {other}")
                 } else {
@@ -978,9 +1026,11 @@ fn draw(
             } else if let Some(goal) = p.goal {
                 format!("{}  {}  ·  {}", p.job, bearing(p.pos, goal), help)
             } else {
-                help.into()
+                help
             };
-            let footer = if instructions.is_some() {
+            let footer = if v.confirm.is_some() {
+                format!("{} again · {cancel} cancel", key('e'))
+            } else if instructions.is_some() {
                 if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN") {
                     format!("{}  ·  {prompt}", seat_text(&p.msg, local))
                 } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
@@ -1067,22 +1117,13 @@ fn draw(
                     bar(cx, w, h - 3, &names, MINT, INK);
                 }
             }
-            let select = if !matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes) {
-                if local == 0 {
-                    "A/D target"
-                } else {
-                    "←/→ target"
-                }
-            } else if local == 0 {
-                "A/D site"
+            let kind = if matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes) {
+                "site"
             } else {
-                "←/→ site"
+                "target"
             };
-            let zoom = if local == 0 {
-                "W/S zoom"
-            } else {
-                "Up/Down zoom"
-            };
+            let select = format!("{}/{} {kind}", key('a'), key('d'));
+            let zoom = format!("{}/{} zoom", key('w'), key('s'));
             bar(
                 cx,
                 w,
@@ -1093,11 +1134,7 @@ fn draw(
                         DIR[compass(f.yaw)]
                     )
                 } else {
-                    let keys = if local == 0 {
-                        "Q layer R trip 3 access"
-                    } else {
-                        "[ layer ] trip 8 access"
-                    };
+                    let keys = format!("{} layer {} trip {} access", key('q'), key('r'), key('3'));
                     format!(
                         "{} {keys}  {zoom}  {select}  b bay B bus F ferry P pier R relief T rail ◆ train * goal",
                         v.layer.name()
@@ -1126,7 +1163,7 @@ fn draw(
                 h - 1,
                 &if let Some(f) = plan {
                     format!(
-                        "{} {:+.1}m  {}  ·  {}  Esc back",
+                        "{} {:+.1}m  {}  ·  {}  {cancel} back",
                         f.label(),
                         p.pos.y,
                         instructions.unwrap_or_else(|| "No route".into()),
@@ -1196,65 +1233,53 @@ fn phone(
         .home
         .map(|q| bearing(p.pos, q))
         .unwrap_or_else(|| "no deed".into());
-    let keys = if local == 0 {
-        [
-            "WASD move/turn  Q R strafe  Shift run",
-            "E interact  F action  J job  X cancel",
-            "B buy  H home  K garage  C wait (solo)",
-            "M map  L places  V camera  G style  Tab back",
-        ]
-    } else {
-        [
-            "Arrows move/turn  [ ] strafe  Shift run",
-            "Enter interact  U action  I job  N cancel",
-            "O buy  P home  Y garage  T wait (solo)",
-            ". map  ; places  , camera  / style  BS back",
-        ]
-    };
-    let base = if local == 0 { 1 } else { 6 };
+    let key = |c| label(local, Key::Char(c));
+    let cancel = label(local, Key::Escape);
     let on = |flag| if flag { "on" } else { "off" };
     let rows = [
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
-        if local == 0 {
-            "5 mouse · Space jump/brake"
-        } else {
-            "0 mouse · \\ jump/brake"
-        }
-        .into(),
-        "Mouse: A/D or arrows strafe · wheel zoom · Esc release".into(),
         format!(
-            "{} edge turn {} (cell, on foot)",
-            if local == 0 { "Z" } else { "-" },
-            on(v.edge)
+            "{} mouse · {} jump/brake",
+            key('5'),
+            label(local, Key::Space)
         ),
+        format!(
+            "Mouse: {}/{} strafe · wheel zoom · {cancel} release",
+            key('a'),
+            key('d')
+        ),
+        format!("{} edge turn {} (cell, on foot)", key('z'), on(v.edge)),
         "Driving: mouse looks · keys steer".into(),
         format!("PLACES  {}", seat_text(&crate::places::guide(g, id), local)),
         format!(
-            "{base} contrast {}  {} calm {}",
+            "{} contrast {}  {} calm (reduced motion) {}",
+            key('1'),
             on(v.contrast),
-            base + 1,
+            key('2'),
             on(v.calm)
         ),
         format!(
             "{} via {}  {} swap {}",
-            base + 2,
+            key('3'),
             if v.stairs { "stairs" } else { "lift" },
-            base + 3,
+            key('4'),
             on(v.swap)
         ),
-        if v.swap {
-            if local == 0 {
-                "A D strafe  Q R turn"
-            } else {
-                "Left/Right strafe  [ ] turn"
-            }
-        } else {
-            keys[0]
-        }
-        .into(),
-        keys[1].into(),
-        keys[2].into(),
-        keys[3].into(),
+        format!(
+            "{}/{} move  {}/{} {}  {}/{} {}  Shift run",
+            key('w'),
+            key('s'),
+            key('a'),
+            key('d'),
+            if v.swap { "strafe" } else { "turn" },
+            key('q'),
+            key('r'),
+            if v.swap { "turn" } else { "strafe" }
+        ),
+        seat_text("E interact  F action  J job  X cancel", local),
+        seat_text("B buy  H home  K garage  C wait (solo)", local),
+        seat_text("M map  L places  V camera  G style  Tab back", local),
+        format!("{cancel} back · Ctrl+C quit · GTT_KEYS remap"),
         format!("JOB    {route}"),
         format!("RAIL   {}  {}", station_name, bearing(p.pos, station)),
         format!("HOME   {home}  ·  {} cars", p.owned.len()),
@@ -1304,13 +1329,11 @@ fn phone(
         );
     }
     let back = if overflow == 0 {
-        "Esc back  ·  world live"
-    } else if local == 0 {
-        "W/S scroll · Esc back"
+        format!("{cancel} back · world live")
     } else {
-        "Up/Dn scroll · Esc back"
+        format!("{}/{} scroll · {cancel} back", key('w'), key('s'))
     };
-    bar(cx, w, h - 1, back, PAPER, SLATE);
+    bar(cx, w, h - 1, &back, PAPER, SLATE);
 }
 
 #[cfg(test)]
@@ -1328,6 +1351,114 @@ mod tests {
     fn key(k: Key) -> Event {
         Event::Key(KeyStroke::simple(k))
     }
+    #[test]
+    fn physical_keys_and_labels_route_to_same_local_seat() {
+        let mut d = desk();
+        bindings::validate().unwrap();
+        for (local, physical) in [Key::Char('e'), Key::Enter].into_iter().enumerate() {
+            let k = bindings::map(physical);
+            d.event(key(k), Phase::Press, 0);
+            assert_eq!(d.seats[local].sample(0).action, 'e');
+            assert_eq!(
+                seat_text("E board", local),
+                format!("{} board", bindings::label(physical))
+            );
+        }
+        let k = bindings::map(Key::Up);
+        d.event(key(k), Phase::Press, 1);
+        assert_eq!(d.seats[1].sample(1).forward, 1.);
+        d.event(key(k), Phase::Release, 2);
+        assert_eq!(d.seats[1].sample(2).forward, 0.);
+    }
+
+    #[test]
+    fn solo_look_never_moves_or_steers_and_releases_on_focus_loss() {
+        let mut d = desk();
+        d.seats.truncate(1);
+        let mut g = crate::fresh(1);
+        for k in [Key::Up, Key::Right] {
+            d.event(key(k), Phase::Press, 0);
+        }
+        let cmd = d.inputs(0, &g, &[0])[0];
+        assert!(cmd.look_yaw > 0. && d.seats[0].view.look.pitch > 0.);
+        assert_eq!((cmd.forward, cmd.turn), (0., 0.));
+        g.players[0].car = Some(0);
+        let cmd = d.inputs(1, &g, &[0])[0];
+        assert_eq!((cmd.look_yaw, cmd.turn), (0., 0.));
+        assert!(d.seats[0].view.look.yaw > 0.);
+        d.event(Event::Focus(FocusEvent::Lost), Phase::Press, 2);
+        g.players[0].car = None;
+        assert_eq!(d.inputs(2, &g, &[0])[0].look_yaw, 0.);
+    }
+
+    #[test]
+    fn cancel_and_accessibility_stay_with_their_seat() {
+        let mut d = desk();
+        for k in [Key::Tab, Key::Char('.'), Key::Escape] {
+            assert!(!d.event(key(k), Phase::Press, 0));
+        }
+        assert!(d.seats[0].view.panel == Panel::Street && d.seats[1].view.panel == Panel::Map);
+        assert!(!d.event(key(Key::Escape), Phase::Press, 1));
+        assert!(d.seats[1].view.panel == Panel::Map);
+        d.capture(0);
+        assert!(!d.event(key(Key::Delete), Phase::Press, 2));
+        assert!(d.seats[1].view.panel == Panel::Street);
+        assert_eq!(d.seats[0].view.mouse, mouse::Mode::Cell);
+        for c in ['1', '2', '5'] {
+            d.event(key(Key::Char(c)), Phase::Press, 3);
+        }
+        assert_eq!(d.seats[0].view.mouse, mouse::Mode::Off);
+        assert!(d.seats[0].view.contrast && d.seats[0].view.calm);
+        assert!(!d.seats[1].view.contrast && !d.seats[1].view.calm);
+    }
+
+    #[test]
+    fn traffic_prompt_is_local_and_boarding_is_immediate() {
+        let mut d = desk();
+        let mut g = crate::fresh(2);
+        let p = Pos::new(160., crate::world::height(160., 0.), 0.);
+        g.players[0].pos = p;
+        g.cars = vec![crate::model::Car {
+            pos: p,
+            traffic: true,
+            ..Default::default()
+        }];
+        d.event(key(Key::Enter), Phase::Press, 0);
+        assert_eq!(d.inputs(0, &g, &[1, 0])[1].action, '\0');
+        assert!(d.seats[0].view.confirm.is_none());
+        assert_eq!(d.seats[1].view.confirm, Some((0, 0)));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Snapshot {
+            size: d.size,
+            game: g.clone(),
+            views: d.seats.iter().map(|s| s.view).collect(),
+            focused: true,
+        })
+        .unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        present(&mut bytes, &[1, 0], rx).unwrap();
+        let frame = String::from_utf8_lossy(&bytes);
+        assert!(
+            frame.contains("Take occupied car?") && frame.contains("Enter again · Del cancel"),
+            "{frame}"
+        );
+        d.event(key(Key::Enter), Phase::Repeat, 6);
+        assert_eq!(d.inputs(6, &g, &[1, 0])[1].action, '\0');
+        d.event(key(Key::Delete), Phase::Press, 7);
+        d.event(key(Key::Enter), Phase::Press, 8);
+        assert_eq!(d.inputs(8, &g, &[1, 0])[1].action, '\0');
+        d.event(key(Key::Enter), Phase::Press, 15);
+        assert_eq!(d.inputs(15, &g, &[1, 0])[1].action, 'e');
+        g.players[0].pos = Pos::new(0., 0., 6.);
+        g.cars[0].pos = g.players[0].pos;
+        d.event(key(Key::Char('e')), Phase::Press, 22);
+        let cmds = d.inputs(22, &g, &[0, 1]);
+        assert_eq!(cmds[0].action, 'e');
+        crate::advance(&mut g, &cmds);
+        assert!(g.players[0].train.is_some());
+    }
+
     #[test]
     fn split_focus_and_ordered_actions() {
         let mut d = desk();
