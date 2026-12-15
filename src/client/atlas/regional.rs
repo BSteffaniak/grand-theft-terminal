@@ -390,7 +390,7 @@ pub(in crate::client) fn street_hint(
                 super::super::bearing(p, next)
             ))
         })
-        .map(|text| super::super::seat_text(&text, local))
+        .map(|text| super::super::seat_text(&text, v.legend(local)))
 }
 
 #[cfg(test)]

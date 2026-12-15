@@ -360,7 +360,7 @@ pub(super) fn street(g: &Game, id: usize, local: usize, v: View) -> Option<Strin
             }
         }
         let trip = n.show(g, id, v, site);
-        Some(super::super::seat_text(&trip.hint, local))
+        Some(super::super::seat_text(&trip.hint, v.legend(local)))
     })
 }
 

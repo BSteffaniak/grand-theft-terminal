@@ -1235,8 +1235,12 @@ pub(super) fn journey(
     let closed = closures(g);
     if v.guide == Guide::Plan {
         let mut trip = planner::map_trip(g, id, local, v, site);
-        trip.lines = wrap(&super::seat_text(&trip.lines.join(" "), local), w, h);
-        trip.hint = super::seat_text(&trip.hint, local);
+        trip.lines = wrap(
+            &super::seat_text(&trip.lines.join(" "), v.legend(local)),
+            w,
+            h,
+        );
+        trip.hint = super::seat_text(&trip.hint, v.legend(local));
         return Some(trip);
     }
     planner::clear(local);
@@ -1421,13 +1425,13 @@ pub(super) fn journey(
     if v.panel == super::Panel::Map {
         regional::remember(local, id, v, &path, target, &closed);
     }
-    board = super::seat_text(&board, local);
+    board = super::seat_text(&board, v.legend(local));
     let lines = wrap(&board, w, h);
     Some(Journey {
         marks: vec![],
         target,
         path,
-        hint: super::seat_text(&hint, local),
+        hint: super::seat_text(&hint, v.legend(local)),
         lines,
     })
 }

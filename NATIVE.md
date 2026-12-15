@@ -11,3 +11,27 @@ The optional window uses winit for local events and BTerm's native renderer for 
 - If the backend rejects `Locked`, the cursor stays visible and keyboard controls remain available. There is no confinement or cursor-warp fallback. Motion uses winit's relative device units, not absolute screen coordinates; sensitivity can vary by device and platform.
 
 For a manual check, move continuously past what would be the screen edge, switch applications, return without clicking, then click again and test Esc. Confirm the system cursor is visible and free after closing while captured.
+
+## Two local keyboards (backend dependent)
+
+Run `cargo run --release --locked --features native -- play --native --split`.
+Start with [shared controls](src/client/CONTROLS.md). With the window focused,
+tap **F9** on seat one's keyboard, then **F9** on seat two's. Check the window
+title: only **paired keyboards** means the switch succeeded. If nothing happens
+or the title still says shared, keep using shared controls. Pairing requires
+winit raw key events with two distinct device IDs and reliable key releases;
+some backends merge keyboards or don't send raw keys. This isn't gamepad
+support, identification of physical hardware, or a guarantee of rollover.
+
+- Paired: both keyboards use solo keys (US physical positions), including
+  arrows for looking, Tab for phone and Esc for back. Shift is per keyboard.
+  `GTT_KEYS` remaps the first and `GTT_KEYS2` independently remaps the second,
+  e.g. `GTT_KEYS2='e=f,tab=enter'`. Shared mode uses only `GTT_KEYS`.
+  The single mouse stays with seat one. Ctrl+C exits.
+- **F8** returns to shared controls or cancels setup. A reported removal of a
+  claimed device also resets pairing. If unplugging doesn't notify the game,
+  use F8. Switching clears queued and held input; losing focus clears input
+  and cancels incomplete pairing. Assignments aren't saved.
+- Check with both holding W, only one using Shift. Release W on one keyboard,
+  open its map, then close it. The other should keep walking. Try F8 and verify
+  arrows move seat two again.

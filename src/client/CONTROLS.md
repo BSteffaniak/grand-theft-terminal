@@ -12,4 +12,8 @@ Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to 
 
 Each comma-separated pair swaps two physical keys before seat selection, including press and release. Here F interacts for seat 1, U interacts for seat 2, = backs out for seat 2 and I replaces Up. In solo the same I tilts the view. Swapping across seats transfers the controls. Unset `GTT_KEYS` to restore defaults.
 
-Use ASCII letters, digits, punctuation or `esc`, `delete`, `enter`, `space`, `tab`, `backspace`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `insert`. Spell comma and = as `comma` and `equals`. Case and shifted US punctuation name the same physical key. Each key may appear only once. Shift run, Ctrl+C quit and mouse capture **5** / **0** are reserved. Invalid settings stop terminal startup. Use keys your keyboard and terminal actually send; native windows support fewer named keys (swap Delete to a printable key for seat 2) and keep OS pointer release on Escape.
+Use ASCII letters, digits, punctuation or `esc`, `delete`, `enter`, `space`, `tab`, `backspace`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `insert`. Spell comma and = as `comma` and `equals`. Case and shifted US punctuation name the same physical key. Each key may appear only once. Shift run, Ctrl+C quit and mouse capture **5** / **0** are reserved. Invalid settings stop terminal startup. Use keys your keyboard and terminal actually send; native windows keep OS pointer release on Escape. See [native keyboard pairing](../../NATIVE.md) for optional separate keyboards and `GTT_KEYS2`.
+
+## Resizing
+
+Two seats stack on narrow or tall displays and sit side by side on wide or short ones. Allow at least 48×8 cells across or 24×16 stacked (24×8 solo); use a larger window for longer directions. Below those limits one resize notice replaces both views. The city keeps running. Enlarge the window to return to the same panels.

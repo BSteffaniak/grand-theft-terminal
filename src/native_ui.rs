@@ -6,8 +6,60 @@ pub(crate) struct NativeUi {
     desk: Desk,
 }
 impl NativeUi {
+    pub(crate) fn validate(count: usize) -> io::Result<()> {
+        bindings::validate()?;
+        if count == 2 {
+            bindings::validate_config(true)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn assign(&mut self, paired: bool) {
+        // Flush presses, taps, queued actions and confirmation at the boundary,
+        // but retain each seat's panels, appearance and camera.
+        self.desk.uncapture();
+        self.desk.mouse.output.clear();
+        for (i, seat) in self.desk.seats.iter_mut().enumerate() {
+            *seat = Controls {
+                view: View {
+                    second_keyboard: paired && i == 1,
+                    confirm: None,
+                    ..seat.view
+                },
+                ..Default::default()
+            };
+        }
+    }
+    pub(crate) fn assigned_key(
+        &mut self,
+        local: usize,
+        stroke: KeyStroke,
+        phase: Phase,
+        tick: u64,
+    ) -> bool {
+        if !self.desk.focused {
+            return false;
+        }
+        let seat = &mut self.desk.seats[local];
+        let KeyStroke { key, modifiers: m } = stroke.binding();
+        if m.ctrl && key == Key::Char('c') && phase == Phase::Press {
+            return true;
+        }
+        let key = bindings::mapped(key, local == 1);
+        if key == Key::Escape && phase == Phase::Press {
+            seat.panel(Panel::Street);
+        } else if phase == Phase::Release || !(m.ctrl || m.alt || m.super_key) {
+            seat.key(key, m.shift, phase, tick, true);
+            self.desk.check_panel();
+            self.desk.mouse.output.clear();
+        }
+        false
+    }
+
     pub(crate) fn new(ids: &[usize], remote: bool) -> Self {
         let mut seats: Vec<_> = ids.iter().map(|_| Controls::default()).collect();
+        for seat in &mut seats {
+            seat.view.native = true;
+        }
         seats[0].view.wait = solo_wait(remote, ids);
         Self {
             desk: Desk {
@@ -63,6 +115,9 @@ impl NativeUi {
         self.desk.inputs(tick, game, seats)
     }
     pub(crate) fn draw(&self, cx: &mut PaintCx<'_, '_>, area: Rect, game: &Game, seats: &[usize]) {
+        if resize_hint(cx, area, seats.len()) {
+            return;
+        }
         for (local, &id) in seats.iter().enumerate() {
             let r = viewport(area, seats.len(), local);
             cx.with_child(
@@ -87,6 +142,36 @@ impl NativeUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_keys_are_independent_and_unpair_flushes_input() {
+        let mut ui = NativeUi::new(&[1, 0], false);
+        ui.assign(true);
+        let w = KeyStroke::simple(Key::Char('w'));
+        for i in 0..2 {
+            ui.assigned_key(i, w, Phase::Press, 1);
+        }
+        let g = crate::fresh(2);
+        assert!(ui.sample(1, &g, &[1, 0]).iter().all(|i| i.forward == 1.));
+        ui.assigned_key(1, w, Phase::Release, 2);
+        let inputs = ui.sample(2, &g, &[1, 0]);
+        assert_eq!((inputs[0].forward, inputs[1].forward), (1., 0.));
+        ui.assigned_key(1, KeyStroke::simple(Key::Tab), Phase::Press, 3);
+        assert!(
+            ui.desk.seats[0].view.panel == Panel::Street
+                && ui.desk.seats[1].view.panel == Panel::Phone
+        );
+        assert_eq!(seat_text("Tab", ui.desk.seats[1].view.legend(1)), "Tab");
+        ui.assigned_key(1, KeyStroke::simple(Key::Escape), Phase::Press, 4);
+        ui.assigned_key(1, KeyStroke::simple(Key::Char('e')), Phase::Press, 5);
+        ui.assign(false);
+        assert_eq!(seat_text("Tab", ui.desk.seats[1].view.legend(1)), "BS");
+        ui.event(Event::Key(KeyStroke::simple(Key::Up)), Phase::Press, 6);
+        let inputs = ui.sample(6, &g, &[1, 0]);
+        assert_eq!(
+            (inputs[0].forward, inputs[1].forward, inputs[1].action),
+            (0., 1., '\0')
+        );
+    }
     #[test]
     fn phone_wait_is_local_and_consumed_once() {
         for (seats, remote, ticks) in [

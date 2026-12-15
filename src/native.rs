@@ -1,4 +1,6 @@
 //! Direct native host. Only a local button press can enter relative mode.
+#[path = "native_keys.rs"]
+mod keys;
 use crate::{Session, client::NativeUi};
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers, csi_u::KeyEventKind as Phase};
 use bmux_tui::{
@@ -8,6 +10,7 @@ use bmux_tui::{
     presentation::PresentationState,
 };
 use bterm_native_renderer::{NativeRenderer, PhysicalSize, RenderError, RendererOptions};
+use keys::Keyboards;
 use std::{
     future::Future,
     io,
@@ -20,7 +23,7 @@ use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{Key, ModifiersState, NamedKey},
+    keyboard::{Key, KeyCode as Code, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
 
@@ -53,6 +56,12 @@ fn key_code(key: &Key) -> Option<KeyCode> {
         Key::Named(NamedKey::Escape) => KeyCode::Escape,
         Key::Named(NamedKey::Enter) => KeyCode::Enter,
         Key::Named(NamedKey::Tab) => KeyCode::Tab,
+        Key::Named(NamedKey::Delete) => KeyCode::Delete,
+        Key::Named(NamedKey::Home) => KeyCode::Home,
+        Key::Named(NamedKey::End) => KeyCode::End,
+        Key::Named(NamedKey::PageUp) => KeyCode::PageUp,
+        Key::Named(NamedKey::PageDown) => KeyCode::PageDown,
+        Key::Named(NamedKey::Insert) => KeyCode::Insert,
         Key::Named(NamedKey::Backspace) => KeyCode::Backspace,
         Key::Named(NamedKey::ArrowUp) => KeyCode::Up,
         Key::Named(NamedKey::ArrowDown) => KeyCode::Down,
@@ -71,6 +80,7 @@ struct App {
     occluded: bool,
     focused: bool,
     locked: bool,
+    keyboards: Keyboards<DeviceId>,
     modifiers: ModifiersState,
     tick: u64,
     next: Instant,
@@ -79,12 +89,31 @@ struct App {
 }
 
 impl App {
+    fn title(&self) -> &'static str {
+        if self.session.seats.len() == 2 {
+            self.keyboards.title()
+        } else {
+            TITLE
+        }
+    }
+    fn refresh_keys(&mut self) {
+        self.unlock();
+        self.ui.assign(self.keyboards.paired());
+        if let Some(window) = &self.window {
+            window.set_title(self.title());
+        }
+    }
+    fn shared(&mut self) {
+        self.keyboards = Keyboards::new();
+        self.refresh_keys();
+    }
+
     fn unlock(&mut self) {
         if self.locked
             && let Some(window) = &self.window
         {
             window.set_cursor_visible(true);
-            window.set_title(TITLE);
+            window.set_title(self.title());
             if let Err(e) = window.set_cursor_grab(CursorGrabMode::None) {
                 self.error
                     .get_or_insert_with(|| io::Error::other(format!("mouse release: {e}")));
@@ -98,7 +127,11 @@ impl App {
     fn focus(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.keyboards.blur();
             self.unlock();
+            if let Some(window) = &self.window {
+                window.set_title(self.title());
+            }
             self.modifiers = ModifiersState::empty();
         }
         let focus = if focused {
@@ -224,6 +257,18 @@ impl App {
                 is_synthetic: false,
                 ..
             } if self.focused => {
+                // F8 also works when a backend stops delivering raw input.
+                if self.session.seats.len() == 2
+                    && event.physical_key == Code::F8
+                    && !event.repeat
+                    && event.state.is_pressed()
+                {
+                    self.shared();
+                    return Ok(());
+                }
+                if self.keyboards.paired() {
+                    return Ok(());
+                }
                 let Some(key) = key_code(&event.logical_key) else {
                     return Ok(());
                 };
@@ -269,7 +314,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none() {
             let attrs = Window::default_attributes()
-                .with_title(TITLE)
+                .with_title(self.title())
                 .with_inner_size(winit::dpi::LogicalSize::new(1100, 700));
             match el.create_window(attrs) {
                 Ok(window) => self.window = Some(Arc::new(window)),
@@ -308,12 +353,44 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        if self.locked
-            && self.focused
-            && let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-        {
-            self.ui.motion(dx, dy);
+    fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        match event {
+            DeviceEvent::Removed if self.keyboards.removed(id) => self.shared(),
+            DeviceEvent::MouseMotion { delta: (dx, dy) } if self.locked && self.focused => {
+                self.ui.motion(dx, dy)
+            }
+            DeviceEvent::Key(raw) if self.focused && self.session.seats.len() == 2 => {
+                let PhysicalKey::Code(code) = raw.physical_key else {
+                    return;
+                };
+                if code == Code::F9 && raw.state.is_pressed() && !self.keyboards.paired() {
+                    self.keyboards.claim(id);
+                    if self.keyboards.paired() {
+                        self.refresh_keys();
+                    } else if let Some(window) = &self.window {
+                        window.set_title(self.title());
+                    }
+                    return;
+                }
+                let Some((seat, stroke, phase)) = self.keyboards.key(id, code, raw.state) else {
+                    return;
+                };
+                if self.locked
+                    && seat == 0
+                    && stroke.key == KeyCode::Escape
+                    && phase == Phase::Press
+                {
+                    self.unlock();
+                    return;
+                }
+                if self.ui.assigned_key(seat, stroke, phase, self.tick) {
+                    el.exit();
+                }
+                if self.locked && !self.ui.can_capture() {
+                    self.unlock();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -354,6 +431,7 @@ impl ApplicationHandler for App {
 }
 
 pub fn run(session: Session) -> io::Result<()> {
+    NativeUi::validate(session.seats.len())?;
     let el = EventLoop::new().map_err(io::Error::other)?;
     let mut app = App {
         ui: NativeUi::new(&session.seats, session.remote.is_some()),
@@ -364,6 +442,7 @@ pub fn run(session: Session) -> io::Result<()> {
         occluded: false,
         focused: false,
         locked: false,
+        keyboards: Keyboards::new(),
         modifiers: ModifiersState::empty(),
         tick: 0,
         next: Instant::now(),

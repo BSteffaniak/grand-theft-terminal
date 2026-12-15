@@ -1,4 +1,4 @@
-//! Terminal key swaps, applied before seat selection. See CONTROLS.md.
+//! Shared keyboard swaps and optional second raw keyboard overrides. See CONTROLS.md.
 use super::Key;
 use std::{collections::BTreeMap, env, io, sync::OnceLock};
 
@@ -64,7 +64,7 @@ fn parse_key(name: &str) -> Result<Key, &'static str> {
 fn parse(value: &str) -> Result<Swaps, String> {
     let mut swaps = Swaps::new();
     for (i, pair) in value.split(',').enumerate() {
-        let error = |why: &str| format!("GTT_KEYS swap {}: {why}", i + 1);
+        let error = |why: &str| format!("swap {}: {why}", i + 1);
         let (a, b) = pair
             .split_once('=')
             .ok_or_else(|| error("expected key=key"))?;
@@ -79,25 +79,39 @@ fn parse(value: &str) -> Result<Swaps, String> {
     Ok(swaps)
 }
 
-fn config() -> &'static Result<Swaps, String> {
-    static CONFIG: OnceLock<Result<Swaps, String>> = OnceLock::new();
-    CONFIG.get_or_init(|| match env::var("GTT_KEYS") {
-        Ok(value) => parse(&value),
+fn config(second: bool) -> &'static Result<Swaps, String> {
+    static FIRST: OnceLock<Result<Swaps, String>> = OnceLock::new();
+    static SECOND: OnceLock<Result<Swaps, String>> = OnceLock::new();
+    let (name, cache) = if second {
+        ("GTT_KEYS2", &SECOND)
+    } else {
+        ("GTT_KEYS", &FIRST)
+    };
+    cache.get_or_init(|| match env::var(name) {
+        Ok(value) => parse(&value).map_err(|e| format!("{name} {e}")),
         Err(env::VarError::NotPresent) => Ok(Swaps::new()),
-        Err(env::VarError::NotUnicode(_)) => Err("GTT_KEYS must be valid Unicode".into()),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid Unicode")),
     })
 }
 
 pub(super) fn validate() -> io::Result<()> {
-    config()
+    validate_config(false)
+}
+
+pub(super) fn validate_config(second: bool) -> io::Result<()> {
+    config(second)
         .as_ref()
         .map(|_| ())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.clone()))
 }
 
 pub(super) fn map(key: Key) -> Key {
+    mapped(key, false)
+}
+
+pub(super) fn mapped(key: Key, second: bool) -> Key {
     let key = physical(key);
-    config()
+    config(second)
         .as_ref()
         .ok()
         .and_then(|swaps| swaps.get(&key))
@@ -110,7 +124,7 @@ pub(super) fn label(default_physical: Key) -> String {
     display(map(default_physical))
 }
 
-fn display(key: Key) -> String {
+pub(super) fn display(key: Key) -> String {
     match key {
         Key::Char(c) => c.to_ascii_uppercase().to_string(),
         Key::Escape => "Esc".into(),

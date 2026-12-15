@@ -40,6 +40,8 @@ enum Panel {
 }
 #[derive(Default, Clone, Copy)]
 struct View {
+    second_keyboard: bool,
+    native: bool,
     look: crate::model::Look,
     mouse: mouse::Mode,
     edge: bool,
@@ -113,8 +115,28 @@ fn binding(key: Key) -> (usize, Key) {
         (0, key)
     }
 }
-fn label(local: usize, command: Key) -> String {
-    let physical = if local == 0 {
+#[derive(Clone, Copy)]
+enum Legend {
+    Primary,
+    SharedSecond,
+    PairedSecond,
+}
+impl View {
+    fn legend(self, local: usize) -> Legend {
+        if local == 0 {
+            Legend::Primary
+        } else if self.second_keyboard {
+            Legend::PairedSecond
+        } else {
+            Legend::SharedSecond
+        }
+    }
+}
+fn label(local: Legend, command: Key) -> String {
+    if matches!(local, Legend::PairedSecond) {
+        return bindings::display(bindings::mapped(command, true));
+    }
+    let physical = if matches!(local, Legend::Primary) {
         command
     } else {
         SECOND
@@ -386,6 +408,9 @@ fn present(
             terminal.resize(area);
         }
         terminal.draw(|cx| {
+            if resize_hint(cx, area, seats.len()) {
+                return;
+            }
             for (local, (&id, view)) in seats.iter().zip(&frame.views).enumerate() {
                 let r = viewport(area, seats.len(), local);
                 cx.with_child(
@@ -409,12 +434,38 @@ fn present(
     }
     Ok(())
 }
+fn resize_hint(cx: &mut PaintCx<'_, '_>, area: Rect, count: usize) -> bool {
+    let pane = viewport(area, count, count - 1);
+    if pane.width >= 24 && pane.height >= 8 {
+        return false;
+    }
+    if cx.picture_capabilities().draws_pictures() {
+        cx.declare_images();
+    }
+    let need = if count == 1 { "24x8" } else { "48x8 or 24x16" };
+    text(cx, 0, 0, &format!("Resize: {need}"), PAPER, INK);
+    if area.height > 1 {
+        text(cx, 0, 1, "Ctrl+C quit", GOLD, INK);
+    }
+    true
+}
 fn viewport(area: Rect, count: usize, index: usize) -> Rect {
     if count == 1 {
         return area;
     }
     let (w, h) = (area.width, area.height);
-    if w >= h.saturating_mul(3) || h < 30 {
+    // Prefer readable panes over aspect ratio. Stack even on short screens
+    // when halving the width would make the HUD unusable.
+    let across = w >= 48 && h >= 8;
+    let stacked = w >= 24 && h >= 16;
+    if !across && !stacked {
+        return if index == 0 {
+            area
+        } else {
+            Rect::new(0, 0, 0, 0)
+        };
+    }
+    if across && (!stacked || (w >= 80 && w >= h.saturating_mul(3))) {
         let cut = w / 2;
         if index == 0 {
             Rect::new(0, 0, cut, h)
@@ -610,7 +661,7 @@ fn rider_rows(text: &str, width: u16) -> (&str, &str) {
     let split = text[..end].rfind(' ').unwrap_or(end);
     (&text[..split], text[split..].trim_start())
 }
-fn seat_text(s: &str, local: usize) -> String {
+fn seat_text(s: &str, local: Legend) -> String {
     s.split(' ')
         .map(|word| match word {
             "Tab" => label(local, Key::Tab),
@@ -637,7 +688,7 @@ impl Floor {
 #[derive(Clone, Copy)]
 struct Cue(&'static str, Option<Pos>);
 impl Cue {
-    fn describe(self, p: Pos, yaw: f32, local: usize) -> String {
+    fn describe(self, p: Pos, yaw: f32, local: Legend) -> String {
         let Some(q) = self.1 else {
             return seat_text(self.0, local);
         };
@@ -916,7 +967,8 @@ fn draw(
         Some((name, q))
     });
     let cue = navigation(g, id, floor, v.stairs, site);
-    let instructions = cue.map(|c| c.describe(p.pos, p.yaw, local));
+    let legend = v.legend(local);
+    let instructions = cue.map(|c| c.describe(p.pos, p.yaw, legend));
     let accent = if v.contrast {
         PAPER
     } else if local == 0 {
@@ -953,8 +1005,8 @@ fn draw(
     if header.chars().count() + 2 > w as usize {
         header = format!("P{} {} {} {}", id + 1, heading, mode, place);
     }
-    let cancel = label(local, Key::Escape);
-    let key = |c| label(local, Key::Char(c));
+    let cancel = label(legend, Key::Escape);
+    let key = |c| label(legend, Key::Char(c));
     let mouse_key = if local == 0 { "5" } else { "0" };
     if v.mouse != mouse::Mode::Off {
         header = format!(
@@ -969,11 +1021,12 @@ fn draw(
         if v.edge && v.mouse == mouse::Mode::Cell {
             header = header.replace("CELL", "EDGE");
         }
-    } else if v.panel == Panel::Street && header.chars().count() + 11 <= usize::from(w) {
+    } else if !v.native && v.panel == Panel::Street && header.chars().count() + 11 <= usize::from(w)
+    {
         header.push_str(&format!("  {mouse_key} mouse"));
     }
     let status = format!("${}  HP {}  HEAT {}", p.cash, p.hp, p.heat);
-    let help = seat_text("Tab phone   M map   V camera   G style", local);
+    let help = seat_text("Tab phone   M map   V camera   G style", legend);
     match v.panel {
         Panel::Street => {
             let scene = Rect::new(0, 1, w, h - 3);
@@ -1015,7 +1068,7 @@ fn draw(
                 &rider
                     .as_ref()
                     .map_or_else(|| crate::prompt(g, id), |(_, text)| text.clone()),
-                local,
+                legend,
             );
             let reminder = format!(
                 "{}{}{}{} · {} help · {} map",
@@ -1023,7 +1076,7 @@ fn draw(
                 key('a'),
                 key('s'),
                 key('d'),
-                label(local, Key::Tab),
+                label(legend, Key::Tab),
                 key('m')
             );
             let prompt = if prompt.contains("Room light") {
@@ -1051,7 +1104,7 @@ fn draw(
                 bar(cx, w, h - 2, prompt, PAPER, SLATE);
             }
             let notice = if g.tick < p.until && !p.msg.is_empty() {
-                seat_text(&p.msg, local)
+                seat_text(&p.msg, legend)
             } else if let Some(goal) = p.goal {
                 format!("{}  {}  ·  {}", p.job, bearing(p.pos, goal), help)
             } else {
@@ -1061,7 +1114,7 @@ fn draw(
                 format!("{} again · {cancel} cancel", key('e'))
             } else if instructions.is_some() {
                 if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN") {
-                    format!("{}  ·  {prompt}", seat_text(&p.msg, local))
+                    format!("{}  ·  {prompt}", seat_text(&p.msg, legend))
                 } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
                     format!("{reminder}  ·  {prompt}")
                 } else {
@@ -1262,22 +1315,38 @@ fn phone(
         .home
         .map(|q| bearing(p.pos, q))
         .unwrap_or_else(|| "no deed".into());
+    let local = v.legend(local);
     let key = |c| label(local, Key::Char(c));
     let cancel = label(local, Key::Escape);
     let on = |flag| if flag { "on" } else { "off" };
     let rows = [
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
-        format!(
-            "{} mouse · {} jump/brake",
-            key('5'),
-            label(local, Key::Space)
-        ),
-        format!(
-            "Mouse: {}/{} strafe · wheel zoom · {cancel} release",
-            key('a'),
-            key('d')
-        ),
-        format!("{} edge turn {} (cell, on foot)", key('z'), on(v.edge)),
+        if v.native {
+            format!(
+                "{} jump/brake · arrows look (solo/paired)",
+                label(local, Key::Space)
+            )
+        } else {
+            format!(
+                "{} mouse · {} jump/brake",
+                key('5'),
+                label(local, Key::Space)
+            )
+        },
+        if v.native {
+            "Mouse: P1 click to lock · Esc release".into()
+        } else {
+            format!(
+                "Mouse: {}/{} strafe · wheel zoom · {cancel} release",
+                key('a'),
+                key('d')
+            )
+        },
+        if v.native {
+            format!("{cancel} back · Ctrl+C quit")
+        } else {
+            format!("{} edge turn {} (cell, on foot)", key('z'), on(v.edge))
+        },
         "Driving: mouse looks · keys steer".into(),
         format!("PLACES  {}", seat_text(&crate::places::guide(g, id), local)),
         format!(
@@ -1457,7 +1526,7 @@ mod tests {
             d.event(key(k), Phase::Press, 0);
             assert_eq!(d.seats[local].sample(0).action, 'e');
             assert_eq!(
-                seat_text("E board", local),
+                seat_text("E board", View::default().legend(local)),
                 format!("{} board", bindings::label(physical))
             );
         }
@@ -1773,6 +1842,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn readable_split_or_resize_notice() {
+        for (w, h, across) in [
+            (48, 8, true),
+            (24, 16, false),
+            (47, 25, false),
+            (80, 24, true),
+            (120, 50, false),
+        ] {
+            let r = viewport(Rect::new(0, 0, w, h), 2, 1);
+            assert_eq!(r.x > 0, across);
+            assert!(r.width >= 24 && r.height >= 8);
+        }
+        let (tx, rx) = mpsc::channel();
+        tx.send(Snapshot {
+            size: Size {
+                width: 22,
+                height: 4,
+            },
+            game: crate::fresh(2),
+            views: vec![View::default(); 2],
+            focused: true,
+        })
+        .unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        present(&mut bytes, &[0, 1], rx).unwrap();
+        let output = String::from_utf8_lossy(&bytes);
+        assert!(output.contains("Resize"), "{output:?}");
+    }
     #[test]
     fn split_terminal_and_panels() {
         let (tx, rx) = mpsc::channel();
