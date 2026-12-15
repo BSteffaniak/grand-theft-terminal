@@ -2,8 +2,8 @@
 //! `service/` is the existing replicated public world namespace.
 use crate::{model::*, world};
 use std::sync::LazyLock;
-#[cfg(test)]
-mod access;
+#[cfg(any(test, feature = "client"))]
+pub(crate) mod access;
 #[cfg(feature = "client")]
 pub mod atlas;
 mod dispatch;

@@ -1214,6 +1214,8 @@ pub(super) fn journey(
     let ride_panel = riding
         .as_ref()
         .filter(|(mode, _)| v.guide == Guide::Off || (v.guide == *mode && v.stop == 0));
+    let mut ride_hint = None;
+    let mut planned = None;
     let (target, mut board) = if let Some((_, text)) = ride_panel {
         (None, text.clone())
     } else {
@@ -1221,7 +1223,46 @@ pub(super) fn journey(
             Guide::Off => return None,
             Guide::Bus => {
                 let (q, board) = buses::atlas::live_board(g, p, v.stop.checked_sub(1));
-                (Some(q), board)
+                if let Some(index) = v.stop.checked_sub(1) {
+                    use buses::atlas::itinerary;
+                    let blocked = closed.iter().any(|&c| regional::blocked(&[q], c));
+                    if blocked {
+                        ride_hint = Some("Bay closed · choose another stop".to_string());
+                        (Some(q), format!("Cordon · {board}"))
+                    } else if let Some(cue) = itinerary::riding(g, id, index) {
+                        ride_hint = Some(cue.clone());
+                        (Some(q), cue)
+                    } else if riding.is_none()
+                        && g.players[id].car.is_none()
+                        && let Some(origin) = itinerary::approach(p, index)
+                        && let walk =
+                            if p == origin && !closed.iter().any(|&c| regional::blocked(&[p], c)) {
+                                vec![p]
+                            } else {
+                                live_route(g, p, origin, true, &closed)
+                            }
+                        && walk.last() == Some(&origin)
+                        && let Some(text) =
+                            itinerary::departure(g, id, index, origin, directions(p, &walk).1)
+                    {
+                        planned = Some(walk);
+                        (Some(origin), text)
+                    } else if p == q
+                        && let Some(path) = buses::atlas::street(q)
+                        && !closed.iter().any(|&c| regional::blocked(&path, c))
+                        && path
+                            .windows(2)
+                            .all(|w| !crate::people::blocked(g, w[0], w[1]))
+                    {
+                        let target = path.last().copied();
+                        planned = Some(path);
+                        (target, format!("Street exit · {board}"))
+                    } else {
+                        (Some(q), board)
+                    }
+                } else {
+                    (Some(q), board)
+                }
             }
             Guide::Rail => rail_board(g, id, v.stop),
             Guide::Ferry => ferry_board(g, id, v.stop),
@@ -1277,7 +1318,9 @@ pub(super) fn journey(
     };
     let mut path = vec![];
     let mode = if v.stairs { "Walk" } else { "Step-free" };
-    let hint = if let Some((mode, _)) = ride_panel {
+    let hint = if let Some(text) = ride_hint {
+        text
+    } else if let Some((mode, _)) = ride_panel {
         match mode {
             Guide::Bus => buses::prompt(g, id).unwrap_or_default(),
             Guide::Ferry => "Leave at an open ramp · stay aboard for the next pier".into(),
@@ -1290,10 +1333,14 @@ pub(super) fn journey(
         } else if riding.is_some() || g.players[id].car.is_some() {
             "Alight before walking".into()
         } else {
-            path = live_route(g, p, q, !v.stairs, &closed);
+            path = planned.unwrap_or_else(|| live_route(g, p, q, !v.stairs, &closed));
             if path.is_empty()
-                && let Some(exit) =
-                    urban::street_exit(p).or_else(|| world::platform_walk::street_exit(p))
+                && let Some(exit) = urban::street_exit(p)
+                    .or_else(|| world::platform_walk::street_exit(p))
+                    .or_else(|| buses::atlas::street(p))
+                && exit
+                    .windows(2)
+                    .all(|w| !crate::people::blocked(g, w[0], w[1]))
                 && !closed.iter().any(|&c| regional::blocked(&exit, c))
             {
                 path = exit;

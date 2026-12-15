@@ -7,7 +7,7 @@ fn ground(x: f32, z: f32) -> Pos {
     Pos::new(x, world::height(x, z), z)
 }
 
-fn clear(a: Pos, b: Pos) -> bool {
+pub(super) fn clear(a: Pos, b: Pos) -> bool {
     let length = a.dist(b);
     if length < 0.001 {
         return true;
@@ -34,6 +34,53 @@ fn clear(a: Pos, b: Pos) -> bool {
         }
     }
     true
+}
+
+// Opposite flags at junctions can exhaust a single local search, particularly
+// around a bend. Split at a surveyed curb, never at a coach centreline. Both
+// halves must pass the normal full-width router before publishing the join.
+pub(crate) fn between(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    let (r, k) = nearby(a)?;
+    if r.stops[k].p != a || r.stops[r.next(k)].p != b {
+        return None;
+    }
+    let link = |p, q| {
+        world::urban::accessible_walk(p, q).or_else(|| {
+            let mut path = world::urban::accessible_walk(q, p)?;
+            path.reverse();
+            Some(path)
+        })
+    };
+    for fraction in [0.5, 0.25, 0.75] {
+        let (m, yaw) = r.curb(k, r.distance(k) * fraction);
+        for side in [0., -15.2] {
+            let q = offset(m, yaw, side, 0.);
+            let q = ground(q.x, q.z);
+            if let Some(mut first) = link(a, q)
+                && let Some(second) = link(q, b)
+            {
+                first.extend(second.into_iter().skip(1));
+                return Some(first);
+            }
+        }
+    }
+    // The eastbound Observatory bend can leave the local grid on a
+    // pinch point. Try the opposite flags, but only when both crossings
+    // and the entire walk between them are independently traversable.
+    let count = r.stops.len();
+    if !r.circular && !r.turning(k) && !r.turning((k + count - 1) % count) {
+        let x = r.stops[(count - k) % count].p;
+        let y = r.stops[(count - r.next(k)) % count].p;
+        if let Some(mut path) = link(a, x)
+            && let Some(middle) = link(x, y)
+            && let Some(tail) = link(y, b)
+        {
+            path.extend(middle.into_iter().skip(1));
+            path.extend(tail.into_iter().skip(1));
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[test]
@@ -150,6 +197,18 @@ fn town_spacing_along_walked_curbs() {
                 metres += prev.dist(q);
                 prev = q;
             }
+            // An obstructed curb chord is not an unreachable bay. Try the
+            // public walking network (including marked crossings) in both
+            // directions before classifying the distance as unknown.
+            if urban
+                && blocked.is_some()
+                && let Some(path) = world::urban::accessible_walk(stop.p, end)
+                    .or_else(|| world::urban::accessible_walk(end, stop.p))
+                    .or_else(|| between(stop.p, end))
+            {
+                metres = path.windows(2).map(|w| w[0].dist(w[1])).sum();
+                blocked = None;
+            }
             if urban {
                 let bin = if blocked.is_some() {
                     3
@@ -172,5 +231,6 @@ fn town_spacing_along_walked_curbs() {
     }
     eprintln!("F01 town <250 / 250–450 / >450 / incomplete: {town:?}");
     assert_eq!(total, 46);
-    assert!(town[..3].iter().sum::<usize>() > 0);
+    assert_eq!(town.iter().sum::<usize>(), 24);
+    assert_eq!(town[3], 0, "incomplete town links: {town:?}");
 }
