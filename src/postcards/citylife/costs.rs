@@ -14,7 +14,7 @@ use std::{
 // Cargo's feature cfgs nor the machine architecture identify these uniquely.
 fn contract() -> String {
     format!(
-        "v1 {} {} native={} debug={} host={:?} build={:?} fresh first-person no HUD",
+        "v2 {} {} native={} debug={} host={:?} build={:?} fresh first-person no HUD",
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(feature = "native"),
@@ -178,6 +178,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     let mut diff = vec![];
     let mut delivery = vec![];
     let mut mesh = vec![];
+    let mut survey = vec![];
     let mut bytes = 0;
     let mut worst = (Duration::ZERO, g.tick, 0.);
     let mut tile = (g.players[0].pos.x / 40.).floor();
@@ -203,6 +204,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
             .unwrap();
         let backend = now.elapsed() - elapsed;
         mesh.push(crate::render::take_mesh_time());
+        survey.push(crate::render::take_survey_time());
         let data = terminal.writer_mut();
         if live {
             let mut stdout = io::stdout().lock();
@@ -257,6 +259,8 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     record("authority", sim);
     record("near terrain mesh cold", vec![mesh.remove(0)]);
     record("near terrain mesh steady", mesh);
+    record("horizon mesh cold", vec![survey.remove(0)]);
+    record("horizon mesh steady", survey);
     record("scene blocks", scene);
     record("draw including scene and terrain", draw);
     record("BMUX diff/encode to memory", diff);

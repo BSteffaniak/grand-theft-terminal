@@ -344,6 +344,7 @@ pub(crate) fn calibration(
         &view,
         glyph,
         Weather::new(157500, 1., 0xb8a0ff, false, false),
+        None,
     );
 }
 

@@ -50,6 +50,10 @@ thread_local! {static MESH_TIME: std::cell::Cell<std::time::Duration> = const {s
 pub(crate) fn take_mesh_time() -> std::time::Duration {
     MESH_TIME.take()
 }
+#[cfg(test)]
+pub(crate) fn take_survey_time() -> std::time::Duration {
+    horizon::SURVEY_TIME.take()
+}
 fn ground(x: i32, z: i32) -> Mesh {
     #[cfg(test)]
     let start = std::time::Instant::now();
@@ -89,6 +93,7 @@ struct Pass {
     wheel: Mesh,
     glow: Mesh,
     horizon: horizon::Horizon,
+    last_pose: Option<(u64, Pos)>,
     tiles: BTreeMap<(i32, i32), Rc<Mesh>>,
     bands: Vec<u8>,
     hold: ColorHold,
@@ -110,6 +115,7 @@ impl Default for Pass {
             cube,
             wheel: pose::wheel(),
             horizon: horizon::Horizon::default(),
+            last_pose: None,
             tiles: BTreeMap::new(),
             bands: Vec::new(),
             hold: ColorHold::new(4),
@@ -147,6 +153,43 @@ fn district_light(p: Pos) -> u32 {
         "South Circuit" => 0xf483ba,
         _ => 0xb8a0ff,
     }
+}
+
+// Predict only the first edge crossed, never the distant end of a fast
+// train's two-second displacement. No camera or simulation state depends
+// on the prediction. On foot and in vehicles use recent observed motion.
+fn next_tile(tick: u64, p: &Player, last: Option<(u64, Pos)>) -> Option<(i32, i32)> {
+    let (dx, dz) = if let Some(id) = p.train.filter(|&id| id < crate::transit::TRAIN_COUNT) {
+        let now = crate::transit::train_pos(tick, id);
+        let ahead = crate::transit::train_pos(tick.saturating_add(60), id);
+        (ahead.x - now.x, ahead.z - now.z)
+    } else {
+        let (t, pos) = last?;
+        let elapsed = tick.checked_sub(t)?;
+        if !(1..=10).contains(&elapsed) || p.pos.dist(pos) > 20. {
+            return None;
+        }
+        let scale = 30. / elapsed as f32;
+        ((p.pos.x - pos.x) * scale, (p.pos.z - pos.z) * scale)
+    };
+    let edge = |v: f32, d: f32| {
+        let tile = (v / 40.).floor() as i32;
+        let fraction = if d == 0. {
+            f32::INFINITY
+        } else {
+            (((tile + i32::from(d > 0.)) * 40) as f32 - v) / d
+        };
+        (tile, fraction)
+    };
+    let (x, fx) = edge(p.pos.x, dx);
+    let (z, fz) = edge(p.pos.z, dz);
+    let first = fx.min(fz);
+    (first <= 1.).then(|| {
+        (
+            x + if first == fx { dx.signum() as i32 } else { 0 },
+            z + if first == fz { dz.signum() as i32 } else { 0 },
+        )
+    })
 }
 
 #[allow(dead_code)]
@@ -283,18 +326,16 @@ pub fn draw_look(
                 );
             }
         }
-        // Rail speed can bring nine new tiles and all four horizon panels
-        // into view on one frame. Warm at most one mesh per preceding draw.
-        if let Some(id) = p.train.filter(|&id| id < crate::transit::TRAIN_COUNT) {
-            let now = crate::transit::train_pos(game.tick, id);
-            let ahead = crate::transit::train_pos(game.tick.saturating_add(60), id);
-            let nx = ((p.pos.x + (ahead.x - now.x)) / 40.).floor() as i32;
-            let nz = ((p.pos.z + (ahead.z - now.z)) / 40.).floor() as i32;
-            if (nx, nz) != (tx, tz)
-                && (nx - tx).abs() <= 1
-                && (nz - tz).abs() <= 1
-                && !pass.horizon.prepare((nx, nz))
-            {
+        // Consume the prepared survey before looking ahead again. At speed the
+        // next boundary may already fall inside the prediction window.
+        let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
+        pass.horizon.select((tx, tz), peers(), false);
+        pass.horizon
+            .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
+        let last = pass.last_pose.replace((game.tick, p.pos));
+        if let Some((nx, nz)) = next_tile(game.tick, p, last) {
+            pass.horizon.select((nx, nz), peers(), true);
+            if !pass.horizon.prepare() {
                 'warm: for x in nx - 4..=nx + 4 {
                     for z in nz - 4..=nz + 4 {
                         if ((x - tx).abs() > 4 || (z - tz).abs() > 4)
@@ -308,13 +349,6 @@ pub fn draw_look(
                 }
             }
         }
-        pass.horizon.draw(
-            (tx, tz),
-            &mut pass.raster,
-            &mut pass.frame,
-            &view,
-            &environment,
-        );
         lighting::collect(
             &mut pass.lights,
             &blocks,
@@ -354,7 +388,8 @@ pub fn draw_look(
         pass.raster.finish(&mut pass.frame, &environment);
         #[cfg(test)]
         let start = std::time::Instant::now();
-        pass.paint(cx, area, &view, glyph, weather);
+        let wet_sun = (rain && !indoor && sun < 0.5).then_some(sun);
+        pass.paint(cx, area, &view, glyph, weather, wet_sun);
         #[cfg(test)]
         {
             pass.conversion = start.elapsed();
@@ -511,6 +546,7 @@ impl Pass {
         view: &View,
         glyph: bool,
         weather: Weather,
+        wet_sun: Option<f32>,
     ) {
         let w = usize::from(area.width);
         if glyph {
@@ -524,11 +560,18 @@ impl Pass {
                 let pixel = |py: u16| {
                     if let Some(depth) = self.frame.depth(x, py) {
                         let c = self.frame.pixel(x, py).unwrap();
-                        if depth <= 12. {
+                        if depth <= 12. && wet_sun.is_none() {
                             return c;
                         }
-                        let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                        rgb(weather.haze(color, depth as f32)).rgb().unwrap()
+                        let mut color =
+                            (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        if let Some(sun) = wet_sun {
+                            color = lighting::wet_shadows(color, sun);
+                        }
+                        if depth > 12. {
+                            color = weather.haze(color, depth as f32);
+                        }
+                        rgb(color).rgb().unwrap()
                     } else {
                         let ray = lens
                             .basis
@@ -593,6 +636,19 @@ mod tests {
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
 
     #[test]
+    fn warm_first_edge_before_fast_or_diagonal_crossings() {
+        let mut g = crate::fresh(1);
+        let p = &mut g.players[0];
+        p.pos = Pos::new(39., 0., -2.);
+        let last = Some((10, Pos::new(36., 0., -1.)));
+        assert_eq!(next_tile(11, p, last), Some((1, -1)));
+        assert_eq!(next_tile(10, p, last), None);
+        assert_eq!(next_tile(100, p, last), None);
+        p.pos = Pos::new(36., 0., -1.);
+        assert_eq!(next_tile(11, p, last), None);
+    }
+
+    #[test]
     fn split_views_reuse_ground_on_cold_draw() {
         let mut game = crate::fresh(2);
         game.players[1] = game.players[0].clone();
@@ -602,7 +658,9 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             let mut frame = Frame::new(&mut buffer);
             let mut cx = PaintCx::new(&mut frame);
+            take_survey_time();
             draw(&mut cx, area, &game, seat, false, true);
+            assert_eq!(take_survey_time().is_zero(), seat == 1);
         }
         PASSES.with_borrow(|passes| {
             let tiles = &passes[1].tiles;
@@ -639,6 +697,7 @@ mod tests {
                     &view,
                     glyph,
                     make_sky(),
+                    None,
                 );
                 (0..area.width)
                     .map(|x| buffer.get(Point::new(x, 10)).unwrap().style)
