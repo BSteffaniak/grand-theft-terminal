@@ -79,6 +79,7 @@ fn fair_delays_collection_until_cleanup_and_empties() {
 fn regional_frontage_ledger() {
     use world::urban::{self, Use};
     let mut fronts = Vec::new();
+    let mut skyline = std::collections::BTreeMap::new();
     let mut blocks = std::collections::BTreeMap::new();
     let block = |p: Pos| ((p.x / 80.).floor() as i32, (p.z / 80.).floor() as i32);
     world::buildings(-5000., -4000., 5000., 4000., |p, floors, name| {
@@ -87,6 +88,12 @@ fn regional_frontage_ledger() {
         row[1] += usize::from(floors >= 12);
         let floor = world::AtlasFloor::at(p).expect("missing ground floor");
         let door = floor.entry();
+        if floors >= 12 {
+            skyline
+                .entry(block(p))
+                .or_insert_with(BTreeSet::new)
+                .insert(floors);
+        }
         fronts.push((door, floor.yaw, name));
     });
     assert!(!fronts.is_empty());
@@ -124,6 +131,7 @@ fn regional_frontage_ledger() {
         if !connected {
             row[2] += 1;
             eprintln!("{district}: check approach {door:?} {name}");
+            turns::verify(door);
         }
         // Three consecutive same-use doors along a frontage, not merely
         // three tenants anywhere in the same district.
@@ -208,7 +216,9 @@ fn regional_frontage_ledger() {
             row[3] += usize::from(doors == 0 && samples != 0);
             if tall >= 3 {
                 row[4] += 1;
-                eprintln!("{owner}: {tall} tall buildings near {p:?}");
+                let heights = &skyline[&(x, z)];
+                eprintln!("{owner}: {tall} tall buildings near {p:?}: {heights:?} storeys");
+                assert_eq!(heights.len(), tall, "repeated tower height near {p:?}");
             }
         }
     }

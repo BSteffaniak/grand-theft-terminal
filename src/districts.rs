@@ -12,6 +12,7 @@ mod errands;
 mod life;
 #[cfg(test)]
 mod tests;
+mod turns;
 mod view;
 mod walks;
 use Kind::*;
@@ -260,6 +261,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     };
     let eye = player.pos;
     approaches::country(eye, out);
+    turns::draw(eye, out);
     walks::draw(g, seat, out);
     for &site in SITES.iter() {
         let distance = site.distance(eye);
