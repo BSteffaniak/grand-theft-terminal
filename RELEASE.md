@@ -8,7 +8,7 @@ From a clean GTT Git checkout with a clean `../bmux` Git checkout, Python ≥3.1
 
 ```sh
 unset CARGO_BUILD_TARGET
-export CARGO_TARGET_DIR=/Users/braden/GitHub/gtt/target/lane-package
+export CARGO_TARGET_DIR="$PWD/target/package"
 python3 scripts/package.py
 python3 scripts/check-release.py "$CARGO_TARGET_DIR/dist/gtt.tar.gz"
 ```

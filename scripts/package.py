@@ -41,7 +41,9 @@ def main():
         raise SystemExit('Unset CARGO_BUILD_TARGET for a host release')
     files = {'BUILD.txt': provenance(), 'bin/gtt': build(target),
              'bin/gtt-server': build(target, '--no-default-features')}
-    for name in ('README.md', 'NET.md', 'RELEASE.md'):
+    for name in ('README.md', 'NET.md', 'RELEASE.md', 'ARCHITECTURE.md', 'JOBS.md',
+                 'LANES.md', 'NATIVE.md', 'PLACES.md', 'PLAN.md', 'RAIL.md', 'TERRAIN.md',
+                 'src/client/CONTROLS.md', 'src/client/MOUSE.md'):
         files[name] = Path(name).read_bytes()
     if files['BUILD.txt'] != provenance():
         raise SystemExit('Sources or toolchain changed during build')

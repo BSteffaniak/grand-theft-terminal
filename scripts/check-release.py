@@ -32,11 +32,17 @@ def install(archive):
     digest = hashlib.sha256(data).hexdigest()
     check(Path(str(archive) + '.sha256').read_text() == f'{digest}  {archive.name}\n',
           'archive checksum mismatch')
-    expected = [CLIENT, SERVER, 'gtt/BUILD.txt', 'gtt/README.md', 'gtt/NET.md', 'gtt/RELEASE.md']
+    expected = [CLIENT, SERVER, 'gtt/BUILD.txt', 'gtt/README.md', 'gtt/NET.md', 'gtt/RELEASE.md',
+                'gtt/ARCHITECTURE.md', 'gtt/JOBS.md', 'gtt/LANES.md', 'gtt/NATIVE.md',
+                'gtt/PLACES.md', 'gtt/PLAN.md', 'gtt/RAIL.md', 'gtt/TERRAIN.md',
+                'gtt/src/client/CONTROLS.md', 'gtt/src/client/MOUSE.md']
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         check(sorted(tar.getnames()) == sorted(expected) and all(m.isfile() for m in tar),
               'unexpected package contents')
         tar.extractall(filter='data')
+    for link in re.findall(r'\]\(([^)#]+)', Path('gtt/README.md').read_text()):
+        if '://' not in link:
+            check(f'gtt/{link}' in expected, f'missing packaged guide: {link}')
     print('Installed', digest, Path('gtt/BUILD.txt').read_text(), sep='\n')
 
 
