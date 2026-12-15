@@ -26,6 +26,13 @@ fn crossings(suburban: bool) -> Vec<[Point; 2]> {
         .into_iter()
         .filter_map(|(route, mut i, step)| {
             let node = route[i];
+            // Keep the Basalt Pass saddle unmarked. Set all four arms
+            // (including both Belts) back onto the separate approaches.
+            let setback = if (node.x, node.z) == (-1185., 1515.) {
+                45.
+            } else {
+                9.
+            };
             loop {
                 let a = route[i];
                 i = i.checked_add_signed(step)?;
@@ -33,10 +40,10 @@ fn crossings(suburban: bool) -> Vec<[Point; 2]> {
                 let x = (a.x + b.x) * 0.5;
                 let z = (a.z + b.z) * 0.5;
                 let run = (node.x - x).hypot(node.z - z);
-                if run > 32. {
+                if run > setback + 23. {
                     return None;
                 }
-                if run < 9. || a.dist(b) < 0.01 {
+                if run < setback || a.dist(b) < 0.01 {
                     continue;
                 }
                 let (dx, dz) = ((b.z - a.z) / a.dist(b), (a.x - b.x) / a.dist(b));
