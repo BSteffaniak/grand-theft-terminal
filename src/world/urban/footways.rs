@@ -28,7 +28,7 @@ fn crossings(suburban: bool) -> Vec<[Point; 2]> {
             let node = route[i];
             // Keep the Basalt Pass saddle unmarked. Set all four arms
             // (including both Belts) back onto the separate approaches.
-            let setback = if (node.x, node.z) == (-1185., 1515.) {
+            let setback: f32 = if (node.x, node.z) == (-1185., 1515.) {
                 45.
             } else {
                 // Start just beyond the 7.7 m pedestrian line. The landing
@@ -42,7 +42,8 @@ fn crossings(suburban: bool) -> Vec<[Point; 2]> {
                 let x = (a.x + b.x) * 0.5;
                 let z = (a.z + b.z) * 0.5;
                 let run = (node.x - x).hypot(node.z - z);
-                if run > setback + 23. {
+                // Keep the full 32 m approach available at acute forks.
+                if run > (setback + 23.).max(32.) {
                     return None;
                 }
                 if run < setback || a.dist(b) < 0.01 {

@@ -556,16 +556,22 @@ mod destinations {
             let mut path = line(a, b).unwrap_or_else(|| panic!("fork {a:?} -> {b:?}"));
             // Moving the same traverse 4 m along the road must not
             // authorise walking through the unpainted lane next to it.
-            let (dx, dz) = ((v - z) * 4. / 14., (x - u) * 4. / 14.);
-            let p = surface_point(x + dx, z + dz);
-            let q = surface_point(u + dx, v + dz);
-            if supported(p)
-                && supported(q)
-                && ground((x + u) * 0.5 + dx, (z + v) * 0.5 + dz).usage == Use::Road
-            {
-                assert!(line(p, q).is_none());
-                rejected += 1;
+            // A fork can have clear shoulders on only one approach. Check
+            // both offsets, counting at most one negative control per arm.
+            let mut checked = false;
+            for offset in [-4., 4.] {
+                let (dx, dz) = ((v - z) * offset / 14., (x - u) * offset / 14.);
+                let p = surface_point(x + dx, z + dz);
+                let q = surface_point(u + dx, v + dz);
+                if supported(p)
+                    && supported(q)
+                    && ground((x + u) * 0.5 + dx, (z + v) * 0.5 + dz).usage == Use::Road
+                {
+                    assert!(line(p, q).is_none() && line(q, p).is_none());
+                    checked = true;
+                }
             }
+            rejected += usize::from(checked);
             assert!(legal(&path));
             path.reverse();
             assert!(legal(&path));
