@@ -382,7 +382,20 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         // The central sliding doors always have a pocket on either side.
         // Enclosed rooms have long returns; public halls spill out to the
         // stair aisle, and the workshops have a short sound baffle instead.
+        // Keep the three freight offices stacked above their street trades.
+        // Each has a different route from dispatch to the records room.
+        let records = if s > 0. && !h.modern() && name == OFFICE.0 {
+            match (h.c.x as i32, h.c.z as i32) {
+                (-936, 27) => Some(Records::Quay),
+                (-2856, 27) => Some(Records::Rail),
+                (984, -933) => Some(Records::Link),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (west, east, paint) = match room {
+            Stacks if records.is_some() => (7., 7., 0x81938c),
             // The stair gallery wraps round the ticket island. At the arcade
             // a transverse lane runs between the stalls all the way to the lift.
             Waiting if name == "Brine Hall" => (0., 7., 0x547375),
@@ -474,6 +487,10 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                     part(10.4, 5.7, 0.7, 1.6, 1., WOOD, Plain);
                 }
             }
+        }
+        if let Some(records) = records {
+            records.furnish(paint, &mut part);
+            continue;
         }
         if !h.modern() && h.c.z == 27. && historic_bay(h.c.x as i32, f, s > 0., room, &mut part) {
             continue;
@@ -687,6 +704,60 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                     part(x, 3.25, 0.55, 0.55, STOREY, 0xe3ae46, Plain);
                 }
                 part(4.25, 5., 0.7, 1.5, 1.5, IRON, Motor);
+            }
+        }
+    }
+}
+
+enum Records {
+    Quay,
+    Rail,
+    Link,
+}
+
+impl Records {
+    fn furnish(self, paint: u32, mut part: impl FnMut(f32, f32, f32, f32, f32, u32, Finish)) {
+        match self {
+            Self::Quay => {
+                // Manifest counter on arrival. Turn past its end into the
+                // sorting room; a second opening leads to the bound ledgers.
+                part(-2.7, 3.12, 2.1, 0.76, 0.92, WOOD, Monitor);
+                part(3.05, 3.12, 3., 0.76, 0.92, WOOD, Books);
+                part(-2.55, 4.7, 2.9, 0.16, STOREY, paint, Plain);
+                part(3.05, 4.7, 3.9, 0.16, STOREY, paint, Plain);
+                part(1.1, 5.6, 0.16, 1.64, STOREY, paint, Plain);
+                part(1.1, 8.58, 0.16, 0.84, STOREY, paint, Plain);
+                part(3.18, 6.5, 2.42, 0.62, 1.12, WOOD, Books);
+                part(3.18, 8.32, 2.42, 0.62, 1.12, WOOD, Books);
+                part(-2.56, 6.88, 1.95, 1., 0.76, WOOD, Lamp);
+                part(-2.56, 7.78, 0.5, 0.5, 0.45, TILE, Plain);
+            }
+            Self::Rail => {
+                // A through passage serves two independent clerks' rooms.
+                // The near door opens west for waybills, the far one east
+                // for collection, beyond the long run of pigeonholes.
+                part(-1.2, 2.36, 0.16, 0.72, STOREY, paint, Plain);
+                part(-1.2, 6.68, 0.16, 4.64, STOREY, paint, Plain);
+                part(1.3, 4.4, 0.16, 4.8, STOREY, paint, Plain);
+                part(1.3, 8.7, 0.16, 0.6, STOREY, paint, Plain);
+                part(-2.62, 5.36, 2.15, 0.8, 0.76, WOOD, Monitor);
+                part(-2.62, 6.22, 0.5, 0.5, 0.45, TILE, Plain);
+                part(-2.62, 8.28, 2.15, 0.58, 1.22, WOOD, Books);
+                for z in [2.68, 4.58, 6.48] {
+                    part(3.62, z, 2.16, 0.58, 1.32, IRON, Books);
+                }
+            }
+            Self::Link => {
+                // Open reference library around a walk-through copying
+                // booth. Enter from the lobby side or the window aisle.
+                part(-1.24, 5.48, 0.16, 3.12, STOREY, paint, Plain);
+                part(-3.46, 3.92, 1.08, 0.16, STOREY, paint, Plain);
+                part(-1.72, 7.04, 0.96, 0.16, STOREY, paint, Plain);
+                part(-3.42, 5.28, 0.82, 1.32, 0.86, IRON, Motor);
+                part(3.08, 4.16, 2.6, 0.82, 0.76, TILE, Monitor);
+                part(3.08, 3.24, 0.5, 0.5, 0.45, WOOD, Plain);
+                part(3.08, 6.5, 2.6, 0.64, 1.15, WOOD, Books);
+                part(3.08, 8.38, 2.6, 0.64, 1.15, WOOD, Books);
             }
         }
     }

@@ -4,12 +4,42 @@
 use super::*;
 use crate::model::Shape;
 
+#[cfg(test)]
+mod access;
+mod institutions;
+mod quarters;
 mod rooms;
 #[cfg(test)]
 mod walks;
 
+pub(super) fn at_counter(h: House, x: f32, z: f32) -> bool {
+    let mut served = false;
+    visit(h, 0, |item| {
+        if item.usage == Some(Usage::Counter) {
+            let Rect(u, v, w, d) = item.rect;
+            let gap = (v - z).abs() - d * 0.5;
+            if (u - x).abs() <= w * 0.5 && (R..=1.05).contains(&gap) {
+                let reach = Rect(x, z + (v - z).signum() * gap * 0.5, 0.05, gap);
+                served = true;
+                visit(h, 0, |other| {
+                    let Rect(a, b, c, d) = other.rect;
+                    if other.solid
+                        && other.rect != item.rect
+                        && (a - x).abs() < (c + reach.2) * 0.5
+                        && (b - reach.1).abs() < (d + gap) * 0.5
+                    {
+                        served = false;
+                    }
+                });
+            }
+        }
+    });
+    served
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Fixture {
+    pub usage: Option<Usage>,
     pub rect: Rect,
     pub base: f32,
     pub height: f32,
@@ -18,8 +48,21 @@ pub(super) struct Fixture {
     pub solid: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Usage {
+    Seat,
+    Bed,
+    Basin,
+    Stove,
+    Fridge,
+    Table,
+    Counter,
+    Shelf,
+    Exam,
+}
+
 // A tenancy can change upstairs without moving either vertical core.
-fn use_on_floor(family: Family, purpose: &str, f: i32) -> Family {
+pub(super) fn use_on_floor(family: Family, purpose: &str, f: i32) -> Family {
     use Family::*;
     if f == 0 && matches!(family, Home | Clinic | Hall) {
         return family;
@@ -123,6 +166,9 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
             }
             continue;
         }
+        if wing.institution(family, purpose, variant) {
+            continue;
+        }
         match family {
             Family::Home
                 if h.floors == 1
@@ -137,9 +183,9 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                 }
             }
             Family::Home => wing.house((d * 0.57 + 0.23 * variant as f32).min(d - 4.83)),
-            Family::Flats => wing.suites(false),
+            Family::Flats => wing.quarters(false, variant),
             Family::Hotel if f == 0 && sign > 0. => wing.shop(true, false, true, false),
-            Family::Hotel => wing.suites(true),
+            Family::Hotel => wing.quarters(true, variant),
             Family::Hall if matches!(purpose, "Printing museum" | "Alpine museum") => {
                 wing.gallery(false)
             }
@@ -221,7 +267,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         let x = self.w - 2.05;
         self.partition(true, x, (z, z + 2.3), z + 1.4, 1.06);
         self.wall(Rect(x + 1.025, z + 2.3, 2.05, 0.14));
-        self.sink(x + 0.59, z + 0.51);
+        self.sink(x + 0.59, z + 0.44);
         self.part(
             Rect(x + 1.54, z + 0.6, 0.53, 0.69),
             0.,
@@ -346,6 +392,8 @@ impl<F: FnMut(Fixture)> Wing<F> {
             let door = if divided && end >= 5.8 {
                 self.sales_rooms(food, end);
                 1.47
+            } else if food {
+                1.57
             } else {
                 w - 1.39
             };
@@ -372,7 +420,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
             let mut z = 1.67;
             while z + 1.42 < end {
                 if food {
-                    self.dining(x, z);
+                    // Preserve a continuous cross aisle behind the first
+                    // row of chairs before the private dining screen.
+                    self.dining(x, if z < 2. { 1.49 } else { z });
                 } else {
                     self.shelf(x, z, books);
                 }
@@ -510,14 +560,14 @@ impl<F: FnMut(Fixture)> Wing<F> {
             }
             return;
         }
-        if self.sign > 0. && w >= 6.2 && d - start >= 8. {
+        if self.sign > 0. && w >= 6.8 && d - start >= 8. {
             // Walk all the way round an enclosed meeting island.
             let z = start + 1.84;
             let x = w * 0.5;
-            self.partition(true, x - 1.49, (z, z + 4.4), z + 2.2, 1.72);
-            self.wall(Rect(x + 1.49, z + 2.2, 0.14, 4.4));
+            self.partition(true, x - 1.88, (z, z + 4.4), z + 2.2, 1.72);
+            self.wall(Rect(x + 1.88, z + 2.2, 0.14, 4.4));
             for edge in [z, z + 4.4] {
-                self.wall(Rect(x, edge, 2.98, 0.14));
+                self.wall(Rect(x, edge, 3.76, 0.14));
             }
             self.table(x, z + 2.2, 1.82);
             for dx in [-0.47, 0.47] {
@@ -667,17 +717,35 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
     }
 
-    fn part(&mut self, mut rect: Rect, base: f32, height: f32, color: u32, shape: Shape) {
-        rect.0 = self.origin.0 + self.sign * rect.0;
-        rect.1 += self.origin.1;
-        (self.emit)(Fixture {
+    fn part(&mut self, rect: Rect, base: f32, height: f32, color: u32, shape: Shape) {
+        self.place(Fixture {
             rect,
             base,
             height,
             color,
             shape,
             solid: base == 0.,
+            usage: None,
         });
+    }
+
+    fn fitting(&mut self, usage: Usage, rect: Rect, height: f32, color: u32, shape: Shape) {
+        self.place(Fixture {
+            rect,
+            base: 0.,
+            height,
+            color,
+            shape,
+            solid: true,
+            usage: Some(usage),
+        });
+    }
+
+    fn place(&mut self, mut fixture: Fixture) {
+        let rect = &mut fixture.rect;
+        rect.0 = self.origin.0 + self.sign * rect.0;
+        rect.1 += self.origin.1;
+        (self.emit)(fixture);
     }
 
     fn block(&mut self, rect: Rect, height: f32, color: u32) {
@@ -816,9 +884,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn seat(&mut self, x: f32, z: f32, width: f32, back: f32) {
-        self.part(
+        self.fitting(
+            Usage::Seat,
             Rect(x, z, width, 0.6),
-            0.,
             0.45,
             self.style.accent,
             Shape::Bevel,
@@ -842,7 +910,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         let s = self.style;
         let r = Rect(x, z, width, 0.8);
         // The low foot retains the entire collision and interaction footprint.
-        self.part(r, 0., 0.16, s.wood, Shape::Bevel);
+        self.fitting(Usage::Table, r, 0.16, s.wood, Shape::Bevel);
         let (offset, w, d, shape) = match s.idiom {
             Marble => (0., 0.46, 0.46, Shape::Column),
             Terracotta => (0., 0.53, 0.53, Shape::Drum),
@@ -889,7 +957,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn bed(&mut self, x: f32, z: f32, width: f32) {
-        self.block(Rect(x, z, width, 2.), 0.31, self.style.wood);
+        self.fitting(
+            Usage::Bed,
+            Rect(x, z, width, 2.),
+            0.31,
+            self.style.wood,
+            Shape::Box,
+        );
         self.backrest(x, z + 0.92, width, 0.31, 0.92);
         self.part(
             Rect(x, z - 0.08, width, 1.84),
@@ -915,7 +989,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn sink(&mut self, x: f32, z: f32) {
-        self.block(Rect(x, z, 0.7, 0.62), 0.82, self.style.wood);
+        self.fitting(
+            Usage::Basin,
+            Rect(x, z, 0.7, 0.62),
+            0.82,
+            self.style.wood,
+            Shape::Box,
+        );
         self.part(Rect(x, z, 0.68, 0.6), 0.82, 0.09, LINEN, Shape::Bevel);
         self.part(
             Rect(x, z - 0.05, 0.48, 0.34),
@@ -931,7 +1011,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         use Idiom::*;
         let s = self.style;
         self.sink(x - 0.88, z);
-        self.block(Rect(x, z, 1., 0.62), 0.9, SLATE);
+        self.fitting(Usage::Stove, Rect(x, z, 1., 0.62), 0.9, SLATE, Shape::Box);
         self.part(
             Rect(x, z - back * 0.316, 0.79, 0.02),
             0.18,
@@ -959,7 +1039,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
             s.trim,
             Shape::Box,
         );
-        self.block(Rect(x + 0.9, z, 0.74, 0.68), 1.89, LINEN);
+        self.fitting(
+            Usage::Fridge,
+            Rect(x + 0.9, z, 0.74, 0.68),
+            1.89,
+            LINEN,
+            Shape::Box,
+        );
         self.part(Rect(x + 0.9, z, 0.76, 0.7), 1.32, 0.05, STEEL, Shape::Box);
         self.part(
             Rect(x + 0.64, z - back * 0.36, 0.06, 0.05),
@@ -971,7 +1057,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
     }
 
     fn counter(&mut self, x: f32, z: f32) {
-        self.block(Rect(x, z, 2.3, 0.74), 0.82, self.style.wood);
+        self.fitting(
+            Usage::Counter,
+            Rect(x, z, 2.3, 0.74),
+            0.82,
+            self.style.wood,
+            Shape::Box,
+        );
         self.part(Rect(x, z, 2.3, 0.74), 0.82, 0.08, LINEN, self.edge());
         self.part(
             Rect(x + 0.68, z, 0.44, 0.37),
@@ -986,7 +1078,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         use Idiom::*;
         let s = self.style;
         let board = Rect(x, z, 0.52, 1.64);
-        self.block(board, 0.18, s.wood);
+        self.fitting(Usage::Shelf, board, 0.18, s.wood, Shape::Box);
         // Open racks, enclosed bookcases and offset display shelves share
         // a footprint. Keep a bounded number of stock groups per tier.
         let (tiers, pitch, support, depth) = match s.idiom {

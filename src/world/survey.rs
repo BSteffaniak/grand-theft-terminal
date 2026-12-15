@@ -607,3 +607,51 @@ fn tea_delivery_from_yard_through_court_to_prep() {
         assert!(contact(h.point(0., h.y(1), z), 0).is_none());
     }
 }
+
+#[test]
+#[ignore = "Generate target/ordinary.csv for postcards::replay_sites"]
+fn ordinary_views() {
+    use Family::*;
+    let mut csv = String::from("sheet,index,site,tick,x,y,z,yaw,pitch\n");
+    for (i, family) in [Flats, Hotel, Clinic, Industrial, Campus, Hall]
+        .into_iter()
+        .enumerate()
+    {
+        let h = addresses()
+            .find(|h| {
+                h.modern()
+                    && h.landmark().is_none()
+                    && fitout::use_on_floor(h.layout().family, h.purpose(0), 0) == family
+                    && h.w() > 24.
+                    && h.d() >= 13.
+            })
+            .unwrap();
+        let entry = h.layout().entry;
+        for (j, (distance, angle, pitch)) in [(-15., 0., 0.31), (2., 0.65, -0.09), (6., 1.32, -0.1)]
+            .into_iter()
+            .enumerate()
+        {
+            let (distance, angle) = if j == 2 {
+                match family {
+                    Campus => (h.d() - 1.69, 1.9),
+                    Clinic => (5.1, 1.5),
+                    Flats => (5.3, 1.45),
+                    _ => (distance, angle),
+                }
+            } else {
+                (distance, angle)
+            };
+            let p = h.point(entry, h.c.y, distance - h.d() / 2.);
+            csv += &format!(
+                "ordinary,{},{family:?},157500,{},{},{},{},{pitch}\n",
+                i * 3 + j,
+                p.x,
+                p.y,
+                p.z,
+                h.yaw + angle
+            );
+        }
+    }
+    std::fs::create_dir_all("target").unwrap();
+    std::fs::write("target/ordinary.csv", csv).unwrap();
+}

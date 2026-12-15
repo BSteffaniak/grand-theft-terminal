@@ -148,7 +148,14 @@ pub(super) fn action_at(h: House, p: Pos, t: u64) -> Option<Action> {
             });
         }
     }
-    if f == 0 && (x - layout.service.0).hypot(z - layout.service.1) < 1.45 {
+    // Keep the advertised foyer stop; also serve customers at the physical
+    // till. Reach a broad face, never diagonally around a return or over a wall.
+    if f == 0
+        && ((x - layout.service.0).hypot(z - layout.service.1) < 1.45
+            || (h.landmark().is_none()
+                && matches!(layout.family, Family::Clinic | Family::Shop | Family::Hotel)
+                && fitout::at_counter(h, x, z)))
+    {
         return Some(match h.landmark() {
             Some(Landmark::Court) => Action::Counter("Jasmine tea", 4, 18),
             Some(Landmark::Hotel) => Action::Counter("Valley supper", 8, 40),

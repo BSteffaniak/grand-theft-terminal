@@ -6,6 +6,10 @@ use crate::model::Shape::{self, Bevel, Hip, Vault};
 
 use Idiom::*;
 
+#[cfg(test)]
+mod bay_tests;
+mod bays;
+
 const SIDES: [f32; 2] = [-1., 1.];
 
 struct Street<'a> {
@@ -383,7 +387,7 @@ impl Street<'_> {
                     if i % 2 == 0 { accent } else { ceiling },
                     Shape::Box,
                 )
-                .pitch = -0.42_f32.atan2(projection);
+                .pitch = 0.42_f32.atan2(projection);
             }
         } else {
             self.slab([x, base, center], [width, 0.19, projection], trim);
@@ -417,7 +421,7 @@ impl Street<'_> {
                             accent,
                             Shape::Box,
                         )
-                        .pitch = -fall.atan2(run);
+                        .pitch = fall.atan2(run);
                         if self.range < 42. {
                             self.slab([u, base - fall, z - run], [length, 0.18, 0.1], wood);
                         }
@@ -439,6 +443,10 @@ impl Street<'_> {
             [width + 0.09, fascia, 0.14],
             if cloth { accent } else { wood },
         );
+        // Keep the public opening between runs. Shops already shade each display.
+        if self.family != Shop {
+            self.bays(-1., 0, Some((entry, 2.4)));
+        }
         let arcaded =
             matches!(idiom, Marble | Academic | Terracotta) || matches!(self.family, Hall | Campus);
         // Deep reveals carried back to the jambs. Keep the whole 2.4 m
@@ -484,18 +492,6 @@ impl Street<'_> {
                     continue;
                 }
                 let mid = u + s * bay * 0.5;
-                if arcaded && !matches!(idiom, Marble) && (mid - x).abs() + bay * 0.5 <= width * 0.5
-                {
-                    for hand in SIDES {
-                        self.slab_slope(
-                            [mid + hand * bay * 0.5, base - 0.62],
-                            [mid + hand * bay * 0.19, base - 0.02],
-                            z - 0.46,
-                            0.94,
-                            ceiling,
-                        );
-                    }
-                }
                 if self.range < 30. {
                     let sill = if matches!(self.family, Home | Flats | Hotel) {
                         0.83
@@ -596,21 +592,6 @@ impl Street<'_> {
                 );
             }
         }
-        if matches!(self.family, Industrial | Hotel | Office | Clinic) {
-            for side in SIDES {
-                let span = w * 0.5 - side * entry - 1.2;
-                let (_, bay, pier) = self.grid(span);
-                let runs = ((width * 0.38 - 1.2 - pier * 0.5) / bay).floor().max(0.);
-                let u = entry + side * (1.2 + 0.5 * pier + runs * bay);
-                self.piece(
-                    [u, base + 0.52, z - projection * 0.45],
-                    [0.085, 0.085, (projection * 0.9).hypot(0.8)],
-                    self.style.trim,
-                    Shape::Box,
-                )
-                .pitch = -0.8_f32.atan2(projection * 0.9);
-            }
-        }
     }
 
     fn elevation(&mut self, s: f32, eye_y: f32) {
@@ -622,7 +603,12 @@ impl Street<'_> {
         let (n, bay, pier) = self.grid(w);
         let start = -w * 0.5 + pier * 0.5;
         let front = s < 0.;
-        let bottom = if front { h.y(1) } else { h.y(0) };
+        let gate = if front { None } else { h.rear_gate() };
+        let bottom = if front || gate.is_some() {
+            h.y(1)
+        } else {
+            h.y(0)
+        };
         let domestic = matches!(self.family, Home | Flats | Hotel);
         let vertical = matches!(self.family, Office | Industrial | Campus | Hall);
         let Style {
@@ -659,12 +645,6 @@ impl Street<'_> {
                     continue;
                 }
                 let x = start + i as f32 * bay;
-                if !front
-                    && h.rear_gate()
-                        .is_some_and(|(u, width)| (u - x).abs() < (width + pier) / 2.)
-                {
-                    continue;
-                }
                 let depth = if vertical {
                     projection + 0.18
                 } else {
@@ -677,7 +657,9 @@ impl Street<'_> {
                 );
             }
         }
-        let group = (1 + (self.key % 3) as i32).min(n);
+        if !front && self.range <= 82. {
+            self.bays(s, 0, gate);
+        }
         for f in 1..h.floors {
             let y = h.y(f);
             let close = self.range < 39. && (eye_y - y).abs() < 15.;
@@ -702,7 +684,7 @@ impl Street<'_> {
                                 for side in SIDES {
                                     self.slab(
                                         [
-                                            x + side * (bay * 0.5 - pier * 0.27),
+                                            x + side * (bay * 0.5 - pier * 0.24),
                                             sill,
                                             z - projection - 0.04,
                                         ],
@@ -734,46 +716,9 @@ impl Street<'_> {
                     }
                 }
             }
-            if domestic
-                && (front || matches!(self.style.idiom, Alpine | Garden) || self.key & 4 != 0)
-            {
-                let shift = if self.key & 8 == 0 { 0 } else { f / 2 };
-                let first = (shift + (self.key >> 8) as i32) % (n - group + 1);
-                let x = start + (first as f32 + group as f32 * 0.5) * bay;
-                let width = group as f32 * bay + 0.24;
-                let depth = if self.family == Hotel { 1.7 } else { 1.16 };
-                let face = z + s * depth;
-                self.slab(
-                    [x, y - 0.18, z + s * depth * 0.5],
-                    [width, 0.2, depth],
-                    self.style.ceiling,
-                );
-                self.slab([x, y, face], [width, 0.61, 0.13], trim);
-                if close {
-                    for side in SIDES {
-                        self.slab(
-                            [x + side * (width - 0.11) * 0.5, y, z + s * depth * 0.5],
-                            [0.11, 1.04, depth],
-                            self.style.wall,
-                        );
-                    }
-                    self.slab([x, y + 0.99, face], [width, 0.08, 0.12], self.style.trim);
-                    for i in 1..group {
-                        self.slab(
-                            [x - width * 0.5 + 0.12 + i as f32 * bay, y + 0.6, face],
-                            [0.06, 0.4, 0.06],
-                            self.style.trim,
-                        );
-                    }
-                    if (f as u32)
-                        .wrapping_add(self.key.rotate_right(5))
-                        .is_multiple_of(3)
-                    {
-                        self.slab([x, y + 0.61, face], [1.41, 0.19, 0.31], self.style.wood);
-                        self.piece([x, y + 0.8, face], [1.38, 0.39, 0.39], 0x4b7549, Bevel);
-                    }
-                }
-            } else if !vertical || close || f % 3 == 0 {
+            if domestic || close {
+                self.bays(s, f, None);
+            } else if !vertical || f % 3 == 0 {
                 let depth = if self.family == Clinic { 0.93 } else { 0.44 };
                 self.slab(
                     [0., y - 0.19, z + s * depth * 0.5],

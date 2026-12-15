@@ -70,6 +70,7 @@ impl<F: FnMut(Fixture)> Room<F> {
 
     fn piece(&mut self, rect: Rect, base: f32, height: f32, color: u32, shape: Shape) {
         (self.emit)(Fixture {
+            usage: None,
             rect,
             base,
             height,
@@ -237,6 +238,7 @@ impl<F: FnMut(Fixture)> Room<F> {
                 // Paint is not an obstacle; pallets and their loads are.
                 for dx in [-5., 5.] {
                     (self.emit)(Fixture {
+                        usage: None,
                         rect: Rect(x + dx, s * 13., 0.14, 12.),
                         base: 0.01,
                         height: 0.012,

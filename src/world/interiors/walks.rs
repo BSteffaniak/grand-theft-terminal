@@ -87,6 +87,41 @@ fn opening_flat_is_self_contained_and_next_door_has_its_own_entry() {
 }
 
 #[test]
+fn dispatch_archives_have_distinct_return_routes() {
+    let quay = row(-936.);
+    let rail = row(-2856.);
+    let link = nearby(Pos::new(984., 0., -933.)).unwrap();
+    for h in [quay, rail, link] {
+        assert_eq!(h.purpose(1), OFFICE.0);
+        for f in 1..h.floors {
+            assert!(super::super::verify_plan(h, f), "{h:?} floor {f}");
+        }
+    }
+    visit(quay, 1, &[(0., 0.), (0., 7.4), (3., 7.4)]);
+    partition(quay, 1, 3., 4.7);
+    partition(quay, 1, 1.1, 5.6);
+    visit(rail, 1, &[(0., 0.), (0., 3.5), (-2.6, 3.5)]);
+    visit(rail, 1, &[(0., 0.), (0., 7.6), (3., 7.6)]);
+    partition(rail, 1, -1.2, 5.6);
+    partition(rail, 1, 1.3, 3.5);
+    visit(
+        link,
+        1,
+        &[
+            (0., 0.),
+            (0., 3.),
+            (-2.1, 3.),
+            (-2.1, 6.46),
+            (-3., 6.46),
+            (-3., 8.),
+            (0., 8.),
+        ],
+    );
+    partition(link, 1, -1.24, 5.5);
+    partition(link, 1, -1.8, 7.04);
+}
+
+#[test]
 fn bread_is_on_a_counter_not_in_the_walkway() {
     let h = row(24.);
     visit(
