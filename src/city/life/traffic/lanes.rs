@@ -312,18 +312,33 @@ impl Graph {
 
 // The pocket entrance is a fixed cross-street staging point. Return the
 // receiving survey and its fragment bounds so departures cannot cross rail cuts.
-type ServiceTurn = (usize, usize, usize, f32, f32, &'static [Pos]);
+pub(in crate::city::life) struct ServiceTurn {
+    pub survey: (usize, usize, usize),
+    pub at: f32,
+    pub sign: f32,
+    pub path: &'static [Pos],
+    pub inbound: (usize, usize),
+    pub next: Option<((usize, usize), f32)>,
+}
 pub(in crate::city::life) fn service_turns() -> impl Iterator<Item = ServiceTurn> {
     let map = graph();
-    map.nodes.iter().flat_map(move |j| {
-        j.arms.iter().flat_map(move |a| {
+    map.nodes.iter().enumerate().flat_map(move |(node, j)| {
+        j.arms.iter().enumerate().flat_map(move |(arm, a)| {
             a.exits
                 .iter()
                 .filter(|m| m.class != Turn::Through)
                 .map(move |m| {
                     let exit = &j.arms[m.to];
-                    let (road, first, last) = map.fragments[exit.road];
-                    (road, first, last, exit.at, exit.sign, m.path.as_slice())
+                    ServiceTurn {
+                        survey: map.fragments[exit.road],
+                        at: exit.at,
+                        sign: exit.sign,
+                        path: &m.path[..24],
+                        inbound: (node, arm),
+                        next: exit
+                            .next
+                            .map(|(n, i)| ((n, i), (map.nodes[n].arms[i].at - exit.at).abs())),
+                    }
                 })
         })
     })

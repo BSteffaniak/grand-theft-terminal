@@ -101,6 +101,9 @@ impl Round {
         let eligible = STOPS.iter().copied().enumerate().filter(|&(k, s)| {
             self.accepts(s, m)
                 && (!matches!(self, Parcel | Recycle | Maintain) || ACCESS[k])
+                // One shelf per loading bench. Claiming its kit reopens
+                // demand; do not pile up crates at an unattended address.
+                && (self != Parcel || get(g, &activity::supplies(s)) == 0)
                 && (!matches!(self, Recycle | Maintain) || !serviced(s))
         });
         let total: u32 = eligible.clone().map(|(_, s)| weight(s)).sum();
@@ -584,6 +587,30 @@ mod tests {
         }
         assert_eq!(get(&g, &stock), 0);
         assert_eq!(get(&g, Parcel.keys()[3]), 1);
+    }
+
+    #[test]
+    fn full_shelves_hold_dispatch_until_a_kit_is_collected() {
+        let mut g = Game::default();
+        let target = Parcel.destination(&g, 0).unwrap();
+        for &s in STOPS.iter().filter(|s| s.kind == 1) {
+            set(&mut g, &activity::supplies(s), 1);
+        }
+        assert_eq!(Parcel.destination(&g, 0), None);
+        let s = STOPS[target];
+        g.players.push(crate::model::Player {
+            pos: s.point(9.65, 1.),
+            ..Default::default()
+        });
+        super::super::use_site(&mut g, 0);
+        g.players.clear();
+        assert_eq!(Parcel.destination(&g, 0), Some(target));
+        for _ in 0..=FINISH {
+            Parcel.advance(&mut g);
+            g.tick += 1;
+        }
+        assert_eq!(get(&g, &activity::supplies(s)), 1);
+        assert_eq!(Parcel.destination(&g, 1800), None);
     }
 
     #[test]

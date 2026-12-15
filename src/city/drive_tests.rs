@@ -162,6 +162,83 @@ fn offroad_driver_crosses_verge_and_reenters() {
     assert!(g.cars[0].pos.z < pos.z);
 }
 #[test]
+fn rolling_arc_catches_short_lip_in_both_directions() {
+    let s = spec(0);
+    for dir in [-1., 1.] {
+        let cross = |speed: f32, rise: f32| {
+            let mut c = Car {
+                speed: dir * speed,
+                ..Default::default()
+            };
+            // 10 cm lip between successive centres at 24 m/s. Only the
+            // left wheel should strike it, never the axle travelling away.
+            let height = |p: Pos| {
+                if p.x < 0. && (dir * p.z - s.axle - 0.12).abs() < 0.05 {
+                    rise
+                } else {
+                    0.
+                }
+            };
+            let sample = |p| Patch {
+                y: height(p),
+                mu: 1.,
+                drag: 0.14,
+            };
+            assert!(supports(&c, s, sample).iter().all(|q| q.y == 0.));
+            let w = rolling_supports(&c, s, sample, height);
+            integrate(&mut c, s, gas(0.), w, H);
+            c
+        };
+        let fast = cross(24., 0.12);
+        let slow = cross(0.3, 0.12);
+        let low = cross(24., 0.04);
+        let wheel = if dir > 0. { 0 } else { 2 };
+        assert!(fast.suspension[wheel] > 0.10 && fast.suspension[wheel + 1] == 0.);
+        assert!(fast.vertical > slow.vertical + 0.02 && fast.vertical > low.vertical + 0.015);
+        assert!(fast.roll < -0.002 && fast.speed * dir > 23.8);
+        for control in [cross(24., 0.), cross(24., 4.), cross(-24., 0.12)] {
+            assert!(control.vertical.abs() < 1e-5 && control.roll.abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn drooped_axle_does_not_pull_car_over_edge() {
+    for y in [-5., f32::NAN] {
+        let mut w = flat(1.);
+        w[0].y = y;
+        w[1].y = y;
+        let mut c = Car::default();
+        integrate(&mut c, spec(0), gas(0.), w, H);
+        assert!(c.vertical < -0.03 && c.pitch < 0.);
+        assert_eq!(c.speed, 0.);
+    }
+}
+
+#[test]
+fn driven_and_braked_slip_track_grip_in_both_directions() {
+    for dir in [-1., 1.] {
+        let run = |pedal: f32, mu: f32| {
+            let mut c = Car {
+                speed: dir * 6.,
+                ..Default::default()
+            };
+            integrate(&mut c, spec(0), gas(dir * pedal), flat(mu), H);
+            let tread = (dir * c.spin).rem_euclid(TAU) * R / H;
+            (dir * c.speed, tread)
+        };
+        let dry = run(1., 1.);
+        let loose = run(1., 0.3);
+        let stop = run(-1., 0.3);
+        let coast = run(0., 1.);
+        assert!(dry.0 > loose.0 + 0.01 && loose.0 > 6.);
+        assert!(loose.1 > dry.1 + 0.2 && dry.1 > 6.);
+        assert!(stop.0 < 6. && (5.1..5.5).contains(&stop.1));
+        assert!((5.8..6.).contains(&coast.1));
+    }
+}
+
+#[test]
 fn in_air_then_landing() {
     let mut c = Car {
         pos: Pos::new(0., 2., 0.),

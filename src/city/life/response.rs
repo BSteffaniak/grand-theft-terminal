@@ -317,14 +317,35 @@ fn route(g: &Game, p: Pos) -> Option<Run> {
         }
         run.post = post;
         run.travel = delta - 14 * delta.signum();
-        if accessible(run, p, &cuts) {
+        if launchable(g, run, p) && accessible(run, p, &cuts) {
             return Some(run);
         }
     }
     if road.layered {
         return None;
     }
-    junction::route(handle, site, p, &cuts)
+    junction::route(g, handle, site, p, &cuts)
+}
+
+// An occupied post cannot launch. A crew farther back may still take
+// the lane once traffic moves; recheck every step, including on return.
+fn launchable(g: &Game, run: Run, p: Pos) -> bool {
+    run.car(p, 1)
+        .is_some_and(|c| !busy(g, c.pos) && !regional_units(g).any(|other| near(c.pos, other.pos)))
+}
+
+fn busy(g: &Game, pos: Pos) -> bool {
+    let occupied = |q: Pos| near(q, pos);
+    g.cars.iter().any(|b| occupied(b.pos))
+        || g.players.iter().any(|u| occupied(u.pos))
+        || traffic::vehicles(g)
+            .iter()
+            .flatten()
+            .any(|(b, _)| occupied(b.pos))
+        || curb::dispatch::round_bodies(g)
+            .iter()
+            .flatten()
+            .any(|(b, _)| occupied(b.pos))
 }
 
 fn accessible(run: Run, p: Pos, cuts: &[Pos]) -> bool {
@@ -388,23 +409,13 @@ fn advance_units(g: &mut Game) {
         let Some(c) = run.car(p, next) else {
             continue;
         };
-        let occupied = |q: Pos| near(q, c.pos);
         if !clear(c.pos)
-            || g.cars.iter().any(|b| occupied(b.pos))
-            || g.players.iter().any(|u| occupied(u.pos))
-            || closures(g).any(occupied)
-            || traffic::vehicles(g)
-                .iter()
-                .flatten()
-                .any(|(b, _)| occupied(b.pos))
-            || curb::dispatch::round_bodies(g)
-                .iter()
-                .flatten()
-                .any(|(b, _)| occupied(b.pos))
+            || busy(g, c.pos)
+            || closures(g).any(|cut| near(cut, c.pos))
             || calls.iter().any(|&(other, _)| {
                 p != other
                     && other.dist(c.pos) < 150.
-                    && crew(g, other).is_some_and(|b| occupied(b.pos))
+                    && crew(g, other).is_some_and(|b| near(b.pos, c.pos))
             })
         {
             continue;
@@ -592,6 +603,81 @@ mod tests {
         let key = crew_key(site);
         g.changes.retain(|k, _| !k.starts_with(UNIT) || k == &key);
         (g, site)
+    }
+
+    fn library_relief() -> (Game, Pos) {
+        let mut g = Game::default();
+        let site = ground(2.2, 100.);
+        // Two old cordons cut the Meridian posts. A third closes west Jade;
+        // a live car occupies east Jade's pocket, not the Library Hill post.
+        for p in [ground(0., 60.), ground(0., 130.), ground(-24., 80.)] {
+            incident(&mut g.changes, 0, p);
+        }
+        g.changes.retain(|k, _| !k.starts_with(UNIT));
+        incident(&mut g.changes, 0, site);
+        g.cars.push(Car {
+            pos: ground(32., 82.2),
+            ..Default::default()
+        });
+        (g, site)
+    }
+
+    #[test]
+    fn library_jade_meridian_reloads_between_turns_and_returns() {
+        let (mut g, site) = library_relief();
+        advance_calls(&mut g, 1);
+        let key = crew_key(site);
+        let run = Run::load(&g, &key).unwrap();
+        assert!((200..=246).contains(&run.travel));
+        let first = crew(&g, site).unwrap();
+        assert!(first.pos.dist(ground(84., 112.)) < 9. && first.yaw.cos() < -0.9);
+        g.cars.clear();
+        let mut prev = first.pos;
+        for tick in 2..=run.travel {
+            advance_calls(&mut g, 1);
+            let c = crew(&g, site).unwrap();
+            assert!((0.3..0.7).contains(&prev.dist(c.pos)), "tick {tick}");
+            assert!(world::road_distance(c.pos.x, c.pos.z) < 5.5);
+            if tick == 130 {
+                assert!(c.pos.dist(ground(43., 82.2)) < 8. && c.yaw.sin() < -0.95);
+                assert_eq!(g.changes.keys().filter(|k| k.starts_with(UNIT)).count(), 4);
+                g = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+                assert_eq!(crew(&g, site).unwrap().pos, c.pos);
+                assert_eq!(Run::load(&g, &key).unwrap().post, run.post);
+            }
+            prev = c.pos;
+        }
+        assert!((6.5..7.5).contains(&prev.dist(site)));
+        assert!(crew(&g, site).unwrap().yaw.cos() > 0.95);
+        advance_calls(&mut g, TREATMENT - 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 0);
+        advance_calls(&mut g, 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        advance_calls(&mut g, run.travel - 1);
+        assert_eq!(crew(&g, site).unwrap().pos, first.pos);
+        advance_calls(&mut g, LIFETIME);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        assert!(!g.changes.keys().any(|k| k.starts_with(UNIT)));
+        assert!(closures(&g).next().is_none());
+    }
+
+    #[test]
+    fn library_relief_rejects_warning_on_connecting_lane() {
+        let (mut g, site) = library_relief();
+        assert!(route(&g, site).is_some());
+        let cut = ground(55., 82.2);
+        incident(&mut g.changes, 0, cut);
+        g.changes.remove(&crew_key(cut));
+        assert_eq!(closures(&g).count(), 5);
+        assert_eq!(cordons(&g).count(), 0);
+        assert!(route(&g, site).is_none());
+        advance_calls(&mut g, WARNING);
+        assert_eq!(get(&g, &crew_key(site)), PENDING);
+        assert_eq!(cordons(&g).count(), 5);
+        advance_calls(&mut g, CLOSED);
+        assert_eq!(get(&g, REGIONAL_DONE), 0);
+        assert!(closures(&g).next().is_none());
+        assert!(!g.changes.keys().any(|k| k.starts_with(UNIT)));
     }
 
     #[test]

@@ -211,6 +211,16 @@ fn address(s: Site) -> String {
     format!("service/bench/{:.0}/{:.0}", s.kiosk.x, s.kiosk.z)
 }
 
+// A stove opens with a full pot, including stands built in older saves.
+// Count portions served so refilling removes the snapshot entry.
+const PORTIONS: i32 = 3;
+fn served(s: Site) -> String {
+    format!("{}/served", address(s))
+}
+fn empty(g: &Game, s: Site) -> bool {
+    get(g, &served(s)) >= PORTIONS
+}
+
 pub(super) fn supplies(s: Site) -> String {
     format!("{}/supplies", address(s))
 }
@@ -263,7 +273,13 @@ pub(super) fn prompt(s: Site, g: &Game, i: usize) -> String {
             0 => "E raise frame · bring shift kit",
             1 => "E fit roof · bring shift kit",
             2 => "E install stove · bring shift kit",
-            _ => "E hot meal · once daily",
+            _ if empty(g, s) => "E refill pot · bring stand kit",
+            _ => {
+                return format!(
+                    "E hot meal · once daily · {} left",
+                    PORTIONS - get(g, &served(s))
+                );
+            }
         }
         .into();
     }
@@ -286,15 +302,25 @@ pub(super) fn work(g: &mut Game, i: usize, s: Site) {
     let today = crate::places::day(g.tick) + 1;
     let state = get(g, &key);
     let text = if s.kind == 0 {
-        // Permanent shared progress. A finished stand serves each visitor once
-        // per city day; eating never consumes a kit or advances another site.
-        if state >= 3 {
+        // Refill and service are distinct actions. The kit goes into the
+        // shared pot; the daily meal entitlement stays with each visitor.
+        if state >= 3 && empty(g, s) {
+            if get(g, &kit) > 0 {
+                set(g, &kit, 0);
+                set(g, &served(s), 0);
+                "Pot refilled · three hot meals"
+            } else {
+                "Sold out · bring kit from delivery or bench shift"
+            }
+        } else if state >= 3 {
             let meal = format!("jobs:{i}:meal");
             if get(g, &meal) >= today {
                 "Already ate at a co-op today"
             } else if g.players[i].hp >= 100 {
                 "Stand open · free daily meal when hurt"
             } else {
+                let used = get(g, &served(s)) + 1;
+                set(g, &served(s), used);
                 set(g, &meal, today);
                 g.players[i].hp = (g.players[i].hp + 20).min(100);
                 "Hot lunch · refreshed"
@@ -331,7 +357,7 @@ pub(super) fn work(g: &mut Game, i: usize, s: Site) {
         let target = SITES
             .values()
             .flatten()
-            .filter(|t| t.kind == 0 && get(g, &address(**t)) < 3)
+            .filter(|t| t.kind == 0 && (get(g, &address(**t)) < 3 || empty(g, **t)))
             .map(|t| t.kiosk)
             .min_by(|a, b| s.kiosk.dist(*a).total_cmp(&s.kiosk.dist(*b)));
         if let Some(q) = target {
@@ -397,7 +423,9 @@ pub(super) fn draw(g: &Game, s: Site, out: &mut Vec<Block>) {
     }
     if state >= 3 {
         part(0.79, 1.6, 0.5, 0.52, 0.94, 0x294b53);
-        part(1.15, 1.6, 0.34, 0.2, 0.38, 0xffd76a);
+        if !empty(g, s) {
+            part(1.15, 1.6, 0.34, 0.2, 0.38, 0xffd76a);
+        }
     }
 }
 
@@ -440,6 +468,38 @@ mod tests {
         assert_eq!(get(&g, &supplies(s)), 0);
         assert_eq!(get(&g, "jobs:0:stand-kit"), 1);
         assert_eq!(get(&g, "jobs:1:stand-kit"), 0);
+    }
+
+    #[test]
+    fn last_portion_and_delivery_refill_survive_reload() {
+        let mut g = crate::fresh(2);
+        let stand = *SITES.values().flatten().find(|s| s.kind == 0).unwrap();
+        let dock = *SITES.values().flatten().find(|s| s.kind == 1).unwrap();
+        set(&mut g, &address(stand), 3);
+        set(&mut g, &supplies(dock), 1);
+        for p in &mut g.players {
+            p.hp = 30;
+        }
+        for _ in 0..PORTIONS {
+            g.tick += DAY;
+            press(&mut g, 0, stand);
+            press(&mut g, 0, stand);
+        }
+        assert_eq!(g.players[0].hp, 90);
+        assert!(empty(&g, stand));
+        let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        press(&mut g, 1, stand);
+        assert_eq!(g.players[1].hp, 30);
+        assert_eq!(get(&g, "jobs:1:meal"), 0);
+        press(&mut g, 0, dock);
+        press(&mut g, 0, stand);
+        assert_eq!(get(&g, &supplies(dock)), 0);
+        assert_eq!(get(&g, "jobs:0:stand-kit"), 0);
+        press(&mut g, 0, stand);
+        assert_eq!(get(&g, &served(stand)), 0);
+        press(&mut g, 1, stand);
+        assert_eq!(g.players[1].hp, 50);
+        assert_eq!(get(&g, &served(stand)), 1);
     }
 
     #[test]

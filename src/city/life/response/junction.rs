@@ -8,36 +8,86 @@ struct Approach {
     sign: f32,
     merge: f32,
     room: f32,
-    path: &'static [Pos],
+    path: Vec<Pos>,
     metres: Vec<f32>,
 }
 
+fn distances(path: &[Pos]) -> Vec<f32> {
+    let mut metres = vec![0.];
+    for w in path.windows(2) {
+        metres.push(metres.last().unwrap() + w[0].dist(w[1]));
+    }
+    metres
+}
+
 static APPROACHES: LazyLock<Vec<Approach>> = LazyLock::new(|| {
-    traffic::service_turns()
-        .map(|(id, first, last, at, sign, path)| {
+    let movements: Vec<_> = traffic::service_turns().collect();
+    let mut turns: Vec<_> = movements
+        .iter()
+        .map(|m| {
+            let (id, first, last) = m.survey;
+            let (at, sign) = (m.at, m.sign);
             let road = &roads(false)[id];
-            // Movement::build finishes its cubic ten metres past the box
-            // centre. Drop the straight exit samples; use the survey there.
-            let path = &path[..24];
+            let path = m.path.to_vec();
             let merge = road.metres[first] + at + sign * 10.;
             let limit = road.metres[if sign > 0. { last } else { first }];
-            let mut metres = vec![0.];
-            for w in path.windows(2) {
-                metres.push(metres.last().unwrap() + w[0].dist(w[1]));
-            }
             Approach {
                 handle: -(2 * id as i32 + 1),
+                metres: distances(&path),
                 sign,
                 merge,
                 room: (limit - merge) * sign,
                 path,
-                metres,
             }
         })
-        .collect()
+        .collect();
+
+    // Preserve all one-turn post indices. Compile only one extra block,
+    // independent of current cuts and occupancy, in fleet survey order.
+    let mut pairs = Vec::new();
+    for (last, dest) in turns.iter().zip(&movements) {
+        for (first, source) in turns.iter().zip(&movements) {
+            // Join only adjacent, directed arms in the fleet graph. The
+            // first turn ends 10 m past its box; the next starts 32 m out.
+            let Some((edge, distance)) = source.next else {
+                continue;
+            };
+            if edge != dest.inbound {
+                continue;
+            }
+            let gap = distance - 42.;
+            if gap < 0. || gap + 32. > first.room || first.length() + gap + last.length() > 123. {
+                continue;
+            }
+            let mut path = first.path.clone();
+            for m in 1..gap.ceil() as usize {
+                path.push(
+                    first
+                        .road()
+                        .lane(first.merge + first.sign * m as f32, first.sign)
+                        .pos,
+                );
+            }
+            path.extend_from_slice(&last.path);
+            pairs.push(Approach {
+                handle: last.handle,
+                metres: distances(&path),
+                sign: last.sign,
+                merge: last.merge,
+                room: last.room,
+                path,
+            });
+        }
+    }
+    turns.extend(pairs);
+    turns
 });
 
 impl Approach {
+    fn road(&self) -> &'static Road {
+        &roads(false)[(-self.handle / 2) as usize]
+    }
+
     fn length(&self) -> f32 {
         *self.metres.last().unwrap()
     }
@@ -78,7 +128,7 @@ pub(super) fn car(run: Run, step: i32) -> Option<Car> {
     })
 }
 
-pub(super) fn route(handle: i32, site: f32, p: Pos, cuts: &[Pos]) -> Option<Run> {
+pub(super) fn route(g: &Game, handle: i32, site: f32, p: Pos, cuts: &[Pos]) -> Option<Run> {
     let mut candidates = Vec::new();
     for (i, a) in APPROACHES.iter().enumerate() {
         let distance = (site - a.merge) * a.sign;
@@ -95,5 +145,7 @@ pub(super) fn route(handle: i32, site: f32, p: Pos, cuts: &[Pos]) -> Option<Run>
         }
     }
     candidates.sort_by_key(|r| r.travel);
-    candidates.into_iter().find(|&r| accessible(r, p, cuts))
+    candidates
+        .into_iter()
+        .find(|&r| launchable(g, r, p) && accessible(r, p, cuts))
 }

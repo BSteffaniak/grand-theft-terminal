@@ -95,6 +95,41 @@ fn supports(c: &Car, s: Spec, sample: impl Fn(Pos) -> Patch) -> [Patch; 4] {
         sample(point(c, x, 0., z))
     })
 }
+// Sweep the leading arc of a rolling tyre along its actual path (including
+// sideslip and yaw). The outer probe reaches the 24 cm substep travel bound;
+// a narrow lip between wheel centres can therefore load the spring. Keep the
+// layer hint at the wheel, and never climb a wall or bridge above the axle.
+fn rolling_supports(
+    c: &Car,
+    s: Spec,
+    sample: impl Fn(Pos) -> Patch,
+    height: impl Fn(Pos) -> f32,
+) -> [Patch; 4] {
+    let (sn, cs) = c.yaw.sin_cos();
+    std::array::from_fn(|i| {
+        let (x, z) = s.arm(i);
+        let p = point(c, x, 0., z);
+        let mut q = sample(p);
+        let right = c.lateral + c.yaw_rate * z;
+        let forward = c.speed - c.yaw_rate * x;
+        let speed = right.hypot(forward);
+        if speed < 0.05 || !q.y.is_finite() {
+            return q;
+        }
+        let dx = (right * cs + forward * sn) / speed;
+        let dz = (forward * cs - right * sn) / speed;
+        for d in [0.08, 0.16, 0.24] {
+            let at = Pos::new(p.x + dx * d, p.y, p.z + dz * d);
+            let y = height(at);
+            let support = y - (R - (R * R - d * d).sqrt());
+            if y <= p.y + R && support > q.y {
+                q = sample(at);
+                q.y = support;
+            }
+        }
+        q
+    })
+}
 fn slopes(w: &[Patch; 4], s: Spec) -> (f32, f32) {
     let [a, b, c, d] = w.map(|q| q.y);
     (
@@ -119,6 +154,20 @@ pub(super) fn settle(c: &mut Car, id: usize) {
             c.suspension[i] = (q.y - point(c, x, 0., z).y).clamp(-0.19, 0.19);
         }
     }
+}
+
+// Quasi-static longitudinal tyre curve. Invert the elastic region to find
+// the slip required by the applied torque, then saturate at the friction
+// circle. ABS limits braking slip; excess drive torque spins the rubber
+// past peak grip. Return force/mass and signed tread speed (m/s).
+fn traction(along: f32, request: f32, available: f32, powered: bool) -> (f32, f32) {
+    const PEAK: f32 = 0.12;
+    let slip = (PEAK * request / available.max(0.001)).clamp(-0.8, 0.8);
+    let elastic = slip.clamp(-PEAK, PEAK);
+    let excess = if powered { slip - elastic } else { 0. };
+    let thrust = request.clamp(-available, available) * (1. - 0.18 * excess.abs());
+    let tread = along + elastic * along.abs() + excess * along.abs().max(2.);
+    (thrust, tread)
 }
 
 // Solve in acceleration units (forces divided by total mass). Spring preload
@@ -161,7 +210,12 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         let gap = if q.y.is_finite() { q.y - y } else { -1. };
         bottom = bottom.max(gap - 0.24);
         let stroke = gap.clamp(-0.19, 0.19);
-        let rate = ((stroke - c.suspension[i]) / dt).clamp(-2., 2.);
+        // A stepped height sample must not deliver a full-speed damper hit
+        // when crawling over a kerb. Bound closing rate by wheel approach
+        // plus body descent, so a vertical landing still uses full damping.
+        let speed = (c.speed - c.yaw_rate * x).hypot(c.lateral + c.yaw_rate * z);
+        let closing = (speed + (-c.vertical).max(0.)).clamp(0.25, 2.);
+        let rate = ((stroke - c.suspension[i]) / dt).clamp(-2., closing);
         c.suspension[i] = stroke;
         if gap > -0.19 {
             loads[i] = (G * 0.25 + 40. * stroke + 2.45 * rate + 105. * (stroke - 0.13).max(0.))
@@ -177,7 +231,13 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         }
     }
     let load = loads.iter().sum::<f32>();
-    let (grade, bank) = if w.iter().all(|q| q.y.is_finite()) {
+    // A drop below full extension is not a ramp. A dangling axle must
+    // not contribute a fictitious downhill thrust from the valley floor.
+    let (grade, bank) = if w
+        .iter()
+        .enumerate()
+        .all(|(i, q)| q.y.is_finite() && c.suspension[i] > -0.19)
+    {
         slopes(&w, s)
     } else {
         (c.pitch, c.roll)
@@ -229,7 +289,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
             corner * if rear { 0.96 } else { 0.82 }
         };
         let available = (budget * budget - reserve * reserve).max(0.).sqrt();
-        let thrust = longitudinal.clamp(-available, available);
+        let (thrust, tread) = traction(along, longitudinal, available, demand != 0.);
         let remaining = (budget * budget - thrust * thrust).max(0.).sqrt();
         // Cap low-speed correction at the impulse that removes slip. This
         // matters for the coarser traffic step as well as parking manoeuvres.
@@ -241,12 +301,7 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         fz += forward;
         torque += right * z - forward * x;
         if !skid && normal > 0. {
-            spin += along
-                + if demand != 0. {
-                    (longitudinal - thrust) * 1.4
-                } else {
-                    0.
-                };
+            spin += tread;
         }
     }
     // Implicit rotational damping: balance suspension and tyre moments at the
@@ -796,7 +851,12 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
         }
         for _ in 0..steps {
             let old = car.clone();
-            let w = supports(&car, s, |p| patch(p, g.tick));
+            let sample = |p| patch(p, g.tick);
+            let w = if near || parked {
+                rolling_supports(&car, s, sample, |p| world::drive_height(p.x, p.z, p.y))
+            } else {
+                supports(&car, s, sample)
+            };
             integrate(&mut car, s, input, w, dt);
             if stopping && car.speed == 0. {
                 input.forward = 0.;

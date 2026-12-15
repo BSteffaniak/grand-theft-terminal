@@ -10,6 +10,30 @@ static KEYS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
+static GOALS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (0..KEYS.len())
+        .map(|id| format!("service/street/goal/{id}"))
+        .collect()
+});
+const ARRIVALS: &str = "service/street/regional-arrivals";
+
+// The same households return home. On weekends replace the work peak
+// with midday market calls, not a second Monday morning rush.
+fn destination(tick: u64, id: usize) -> Pos {
+    let minute = env::minutes(tick);
+    let weekday = crate::places::day(tick) % 7 < 5;
+    let area = match (weekday, minute) {
+        (true, 420..=569) => ["Exchange", "University", "Docklands"][(id / 3) % 3],
+        (true, 570..=959) | (false, 600..=959) => ["Chinatown", "Old Town"][id % 2],
+        _ => ["Garden Belt", "Old Town"][id % 2],
+    };
+    let &(_, x, z) = world::neighborhood_centers()
+        .iter()
+        .find(|c| c.0 == area)
+        .unwrap();
+    Pos::new(x, 0., z)
+}
+
 pub(super) fn choice(g: &Game, id: usize) -> i32 {
     KEYS.get(id).map_or(0, |key| get(g, key))
 }
@@ -56,6 +80,10 @@ impl Graph {
     // district. State includes arrival arm: returning by an immediate U-turn
     // is not a legal connection even if it is the shortest geometric route.
     fn towards(&self, start: Edge, goal: Pos, cuts: &[Edge]) -> Option<usize> {
+        self.route_to(start, goal, cuts).map(|(exit, _)| exit)
+    }
+
+    fn route_to(&self, start: Edge, goal: Pos, cuts: &[Edge]) -> Option<(usize, usize)> {
         let mut costs = vec![[u32::MAX; 4]; self.nodes.len()];
         let mut queue = BinaryHeap::new();
         costs[start.0][start.1] = 0;
@@ -67,7 +95,7 @@ impl Graph {
             }
             let j = &self.nodes[node];
             if let Some(exit) = first {
-                let score = (j.center.dist(goal).round() as u32, cost, exit);
+                let score = (j.center.dist(goal).round() as u32, cost, exit, node);
                 best = Some(best.map_or(score, |old| score.min(old)));
             }
             for m in &j.arms[from].exits {
@@ -86,7 +114,7 @@ impl Graph {
                 }
             }
         }
-        best.map(|(_, _, exit)| exit)
+        best.map(|(_, _, exit, node)| (exit, node))
     }
 
     fn approach(&self, c: &Car) -> Option<Edge> {
@@ -124,14 +152,31 @@ pub(in crate::city::life::traffic) fn plan(g: &mut Game) {
     }
     let map = graph();
     let cuts = map.cuts(response::closures(g));
-    let minute = env::minutes(g.tick);
     for (id, key) in KEYS.iter().enumerate().take(g.cars.len()) {
+        let goal_key = &GOALS[id];
+        let saved = get(g, goal_key);
         let c = &g.cars[id];
         let old = get(g, key);
         if !c.traffic || g.players.iter().any(|p| p.car == Some(id)) {
+            if saved != 0 {
+                set(g, goal_key, 0);
+            }
             if old != 0 {
                 set(g, key, 0);
             }
+            continue;
+        }
+        let goal = (saved as usize)
+            .checked_sub(1)
+            .and_then(|n| map.nodes.get(n));
+        // A planned turn, red-light queue or bridge overhead isn't an
+        // arrival. Only a car inside its destination box consumes the trip.
+        if let Some(j) = goal
+            && c.pos.dist(j.center) < 9.5
+            && (c.pos.y - j.center.y).abs() < 1.
+        {
+            set(g, goal_key, 0);
+            increment(g, ARRIVALS);
             continue;
         }
         let prior = old.unsigned_abs().checked_sub(1).map(|n| n as usize / 16);
@@ -161,28 +206,29 @@ pub(in crate::city::life::traffic) fn plan(g: &mut Game) {
         }
         let ordinary_route = j.route(from, id);
         let ordinary = ordinary_route.to;
-        // Inbound morning demand, dispersed evening returns and midday
-        // calls. Stable handles select different destinations within a shift.
-        let target = if id < 27 {
+        let exit = if id < 27 {
             if !cuts.contains(&(node, ordinary)) {
                 set(g, key, 0);
                 continue;
             }
-            j.arms[ordinary].next.map_or_else(
+            let target = j.arms[ordinary].next.map_or_else(
                 || *ordinary_route.path.last().unwrap(),
                 |(n, _)| map.nodes[n].center,
-            )
-        } else if (360..570).contains(&minute) && id % 3 != 0 {
-            Pos::new(0., 0., 80.)
+            );
+            map.towards((node, from), target, &cuts)
         } else {
-            let slot = if (960..1440).contains(&minute) || minute < 360 {
-                0
-            } else {
-                1
-            };
-            map.nodes[(id * 73 + slot * 31) % map.nodes.len()].center
+            // Choose a reachable gateway on departure. A later cut can
+            // change the path, but not the promised destination or credit.
+            let target = goal.map_or_else(|| destination(g.tick, id), |j| j.center);
+            let route = map.route_to((node, from), target, &cuts);
+            if goal.is_none()
+                && let Some((_, end)) = route
+            {
+                set(g, goal_key, end as i32 + 1);
+            }
+            route.map(|(exit, _)| exit)
         };
-        let exit = map.towards((node, from), target, &cuts).or_else(|| {
+        let exit = exit.or_else(|| {
             j.arms[from]
                 .exits
                 .iter()
@@ -299,6 +345,96 @@ mod tests {
             assert_eq!((served, worst), (960, 366));
             assert!(signals > 0 && holds >= served);
         }
+    }
+
+    #[test]
+    fn district_requests_follow_calendar_and_actual_arrivals() {
+        let map = graph();
+        let morning = (480 - 350) * 450;
+        let evening = (1020 - 350) * 450;
+        let saturday = 5 * DAY + morning;
+        let mut changed = 0;
+        let mut remote = 0;
+        for (n, j) in map.nodes.iter().enumerate() {
+            for from in 0..j.arms.len() {
+                let route = |tick| map.route_to((n, from), destination(tick, 27), &[]);
+                assert_eq!(route(evening), route(saturday));
+                if route(morning) != route(saturday) {
+                    changed += 1;
+                    remote += usize::from(j.center.dist(Pos::default()) > 500.);
+                }
+            }
+        }
+        eprintln!("{changed} changed weekday approaches ({remote} beyond 500 m)");
+        assert!(changed > 10 && remote > 0);
+
+        // Use a real scheduled one-link trip. Run the fleet and pocket
+        // controllers, with the rest of the handles parked out of the way.
+        let id = 27;
+        let (start, end) = map
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(n, j)| {
+                j.arms.iter().enumerate().find_map(|(from, arm)| {
+                    let (exit, end) = map.route_to((n, from), destination(morning, id), &[])?;
+                    let m = arm.exits.iter().find(|m| m.to == exit)?;
+                    (m.class == Turn::Through
+                        && j.arms[exit].next?.0 == end
+                        && j.center.dist(map.nodes[end].center) < 160.)
+                        .then_some((&m.path, end))
+                })
+            })
+            .unwrap();
+        let mut g = Game {
+            tick: morning,
+            cars: vec![Car::default(); id + 1],
+            ..Default::default()
+        };
+        for (i, c) in g.cars[..id].iter_mut().enumerate() {
+            c.pos = ground(3200. + 9. * i as f32, 2000.);
+        }
+        g.cars[id] = Car {
+            traffic: true,
+            pos: start[1],
+            speed: 6.,
+            yaw: (start[2].x - start[1].x).atan2(start[2].z - start[1].z),
+            ..Default::default()
+        };
+        drive::settle(&mut g.cars[id], id);
+        plan(&mut g);
+        assert_eq!(get(&g, &GOALS[id]), end as i32 + 1);
+        let dest = map.nodes[end].center;
+        let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        g.cars[id].pos = Pos {
+            y: dest.y + 6.,
+            ..dest
+        };
+        plan(&mut g);
+        assert_eq!(get(&g, ARRIVALS), 0);
+        g.cars[id].traffic = false;
+        g.cars[id].pos = dest;
+        plan(&mut g);
+        assert_eq!(get(&g, &GOALS[id]), 0);
+        assert_eq!(get(&g, ARRIVALS), 0);
+        loaded.tick = evening;
+        for _ in 0..1800 {
+            plan(&mut loaded);
+            if get(&loaded, ARRIVALS) > 0 {
+                break;
+            }
+            assert_eq!(get(&loaded, &GOALS[id]), end as i32 + 1);
+            drive::step(&mut loaded, &[], &[]);
+            loaded.tick += 1;
+        }
+        assert!(
+            loaded.cars[id].pos.dist(dest) < 9.5,
+            "{:?} -> {dest:?}",
+            loaded.cars[id]
+        );
+        plan(&mut loaded);
+        assert_eq!(get(&loaded, ARRIVALS), 1);
+        assert_eq!(get(&loaded, &GOALS[id]), 0);
     }
 
     #[test]

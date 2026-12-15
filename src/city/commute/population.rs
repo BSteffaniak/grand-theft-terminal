@@ -3,6 +3,7 @@
 //! observer's row; neither expansion nor room occlusion changes occupancy.
 use super::{Block, Pos, WALK_TICKS, Walker, ground, trip};
 use crate::{env, places};
+use std::cell::Cell;
 use std::f32::consts::PI;
 
 const MINUTE: u32 = 450;
@@ -123,36 +124,47 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
     }
 }
 
-fn region(tick: u64) -> impl Iterator<Item = (i32, Group)> {
-    let now = env::minutes(tick) * MINUTE + (tick % 450) as u32;
+fn wave(tick: u64, index: i32) -> [Group; 3] {
+    let now = env::minutes(tick) * MINUTE + (tick % u64::from(MINUTE)) as u32;
+    let local = now.saturating_sub(index as u32 * 2 * MINUTE);
     let weekend = places::day(tick) % 7 >= 5;
-    (0..3).flat_map(move |wave| {
-        let local = now.saturating_sub(wave as u32 * 2 * MINUTE);
-        [Students, Staff, Cleaners].map(|pair| (wave, schedule(pair, local, weekend)))
-    })
+    [Students, Staff, Cleaners].map(|pair| schedule(pair, local, weekend))
 }
 
-fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool)) {
-    // settlement::compile preserves a north frontage at each of these rows.
-    let row = (eye.x / 480.).round() as i32;
+#[cfg(test)]
+fn region(tick: u64) -> impl Iterator<Item = (i32, Group)> {
+    (0..3).flat_map(move |i| wave(tick, i).map(|group| (i, group)))
+}
+
+#[derive(Clone, Copy)]
+struct Promotion {
+    ids: [u32; 2],
+    activity: Activity,
+    transfer: bool,
+    poses: [(Walker, Pos); 2],
+}
+
+// Both split seats render on the same thread. Share only clock-derived poses,
+// never a previous viewer's detail, room occlusion or open door. Each row
+// retains at most one tick, including empty results; rewinds are cache misses.
+type Row = [Option<Promotion>; 3];
+thread_local! {
+    static ROWS: [Cell<Option<(u64, Row)>>; 21] = const { [const { Cell::new(None) }; 21] };
+    #[cfg(test)]
+    static EXPANSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn promote(tick: u64, row: i32) -> Row {
     let x = row as f32 * 480.;
-    if !(-10..=10).contains(&row) || (eye.x - x).abs() > 116. {
-        return;
-    }
-    for (wave, group) in region(tick) {
-        if wave != row.rem_euclid(3) {
-            continue;
-        }
-        let Some((progress, back)) = group.street else {
-            continue;
-        };
+    wave(tick, row.rem_euclid(3)).map(|group| {
+        let (progress, back) = group.street?;
+        #[cfg(test)]
+        EXPANSIONS.set(EXPANSIONS.get() + 1);
         // Match people::street::household::transfers on both sides of the
         // corner. A change of route owner must not change the viewer's LOD.
         let transfer =
             matches!((row, group.pair), (1, Students) | (-1, Staff)) && places::day(tick) % 7 < 5;
-        let (range, detail) = if transfer { (60., 22.) } else { (90., 38.) };
-        for (slot, id) in group.ids(row).into_iter().enumerate() {
-            let side = if slot == 0 { -0.55 } else { 0.55 };
+        let poses = [-0.55, 0.55].map(|side| {
             let door = x + 24. + side;
             let lane = 10. - side;
             let path = [(door, 20.), (door, lane), (x + 8., lane)];
@@ -164,10 +176,44 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, 
             } else if back {
                 w.yaw += PI;
             }
-            let p = ground(w.x, w.z);
+            (w, ground(w.x, w.z))
+        });
+        Some(Promotion {
+            ids: group.ids(row),
+            activity: group.activity,
+            transfer,
+            poses,
+        })
+    })
+}
+
+fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool)) {
+    // settlement::compile preserves a north frontage at each of these rows.
+    let row = (eye.x / 480.).round() as i32;
+    if !(-10..=10).contains(&row) || (eye.x - row as f32 * 480.).abs() > 116. {
+        return;
+    }
+    let groups = ROWS.with(|rows| {
+        let entry = &rows[(row + 10) as usize];
+        if let Some((at, groups)) = entry.get() {
+            if at == tick {
+                return groups;
+            }
+        }
+        let groups = promote(tick, row);
+        entry.set(Some((tick, groups)));
+        groups
+    });
+    for group in groups.into_iter().flatten() {
+        let (range, detail) = if group.transfer {
+            (60., 22.)
+        } else {
+            (90., 38.)
+        };
+        for (id, (w, p)) in group.ids.into_iter().zip(group.poses) {
             let distance = eye.dist(p);
             let height = (eye.y - p.y).abs();
-            if distance <= range && (height < 12. || (transfer && height == 12.)) {
+            if distance <= range && (height < 12. || (group.transfer && height == 12.)) {
                 visit(id, group.activity, w, p, distance < detail);
             }
         }
@@ -253,8 +299,8 @@ mod tests {
 
     #[test]
     fn split_crossings_conserve_each_tick_of_release_lunch_and_night() {
-        // Swap split observers every second, including across each
-        // materialization/despawn tick of the three waves.
+        // Compare cold single-seat promotion to two overlapping seats and a
+        // culled observer, reversing who requests detail first every second.
         let eyes = (-10..=10)
             .map(|row| ground(row as f32 * 480. + 20., 14.))
             .collect::<Vec<_>>();
@@ -275,21 +321,30 @@ mod tests {
                     }
                 }
                 let snapshot = |split: bool| {
+                    ROWS.with(|rows| rows.iter().for_each(|entry| entry.set(None)));
+                    EXPANSIONS.set(0);
                     let mut bodies = BTreeMap::new();
+                    let mut visits = 0;
                     for (row, &eye) in eyes.iter().enumerate() {
-                        let far = Pos::new(eye.x - 120., eye.y, eye.z);
-                        let mut views = [eye, far];
+                        let medium = Pos::new(eye.x, eye.y, eye.z - 46.);
+                        let far = Pos::new(eye.x, eye.y, eye.z - 100.);
+                        let mut views = [eye, medium, far];
                         if split && (tick / 30 + row as u64) % 2 == 1 {
                             views.reverse();
                         }
-                        for view in views {
-                            local(tick, view, |id, activity, w, p, _| {
-                                assert_eq!(view, eye);
+                        for &view in &views[..if split { 3 } else { 1 }] {
+                            local(tick, view, |id, activity, w, p, near| {
+                                assert_ne!(view, far);
+                                assert_eq!(near, view == eye);
+                                visits += 1;
                                 let pose = [p.x, p.y, p.z, w.yaw].map(f32::to_bits);
-                                assert!(bodies.insert(id, (activity, pose, w.walking)).is_none());
+                                let state = (activity, pose, w.walking);
+                                assert_eq!(*bodies.entry(id).or_insert(state), state);
                             });
                         }
                     }
+                    assert_eq!(visits, expected.len() * if split { 2 } else { 1 });
+                    assert_eq!(EXPANSIONS.get() * 2, expected.len());
                     let mut hash = DefaultHasher::new();
                     tick.hash(&mut hash);
                     bodies.hash(&mut hash);
@@ -396,6 +451,58 @@ mod tests {
         assert_eq!(census(saturday + at(465)).0, 0);
         assert_eq!(census(saturday + at(850)).0, 42);
         assert_eq!(census(at(850)).0, 0);
+    }
+
+    #[test]
+    fn overlapping_views_share_promotions_not_doors_detail_or_stale_ticks() {
+        use crate::model::{Game, Shape};
+
+        let mut g = Game::default();
+        let mut out = Vec::new();
+        let mut sample = |tick, eye| {
+            g.tick = tick;
+            out.clear();
+            super::super::blocks(&g, eye, &mut out);
+            let roots = out
+                .iter()
+                // The bakery clerk stays at z=21 behind the lobby.
+                .filter(|b| {
+                    b.shape == Shape::Trousers && (8.0..26.).contains(&b.pos.x) && b.pos.z <= 20.
+                })
+                .map(|b| (b.pos, b.color, b.size))
+                .collect::<Vec<_>>();
+            let meals = out.iter().filter(|b| b.color == 0xf5b852).count();
+            (roots, meals)
+        };
+        let near = ground(20., 14.);
+        let medium = ground(70., 10.);
+        let far = ground(115., 10.);
+        let leave = at(465);
+        let lunch = at(700);
+        ROWS.with(|rows| rows[10].set(None));
+        EXPANSIONS.set(0);
+        // Sealed proxy hides the lobby, not the pair in the other view.
+        assert!(sample(leave, medium).0.is_empty());
+        assert_eq!(sample(leave, near).0.len(), 2);
+        assert_eq!(EXPANSIONS.get(), 1);
+        let (roots, meals) = sample(lunch, medium);
+        assert_eq!((roots.len(), meals), (2, 0));
+        for _ in 0..25 {
+            for eye in [near, medium, far, medium] {
+                let (visible, meals) = sample(lunch, eye);
+                if eye == far {
+                    assert!(visible.is_empty());
+                } else {
+                    assert_eq!(visible, roots);
+                }
+                assert_eq!(meals, if eye == near { 2 } else { 0 });
+            }
+        }
+        assert_eq!(EXPANSIONS.get(), 2);
+        // A loaded weekend at the same minute must not replay weekday lunch.
+        assert!(sample(lunch + 5 * super::super::DAY, near).0.is_empty());
+        assert_eq!(sample(lunch, near), (roots, 2));
+        assert_eq!(EXPANSIONS.get(), 3);
     }
 
     #[test]

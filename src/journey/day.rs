@@ -93,6 +93,8 @@ struct Ledger {
     // Completion ticks, not offers or retries. Comparing the ledgers catches
     // observer-dependent timing even when both days end at the same totals.
     parking_exits: [Vec<u64>; 3],
+    service_exits: [Vec<u64>; 4],
+    stocked_benches: Vec<String>,
     spawned: usize,
     boarded: usize,
     alighted: usize,
@@ -334,11 +336,20 @@ fn replay(near: bool) -> Ledger {
             }
         }
         crate::city::tick(&mut g, &[]);
-        for (exits, key) in log.parking_exits.iter_mut().zip([
-            "service/street/completed",
-            "service/street/court-done",
-            "service/copper/done",
-        ]) {
+        for (exits, key) in log
+            .parking_exits
+            .iter_mut()
+            .chain(&mut log.service_exits)
+            .zip([
+                "service/street/completed",
+                "service/street/court-done",
+                "service/copper/done",
+                "service/street/parcel-done",
+                "service/street/recycle-done",
+                "service/street/maintain-done",
+                "service/street/sweep-done",
+            ])
+        {
             let total = g.changes.get(key).copied().unwrap_or_default();
             if total != exits.len() as i32 {
                 assert_eq!(total, exits.len() as i32 + 1, "{key} at {t}");
@@ -373,6 +384,20 @@ fn replay(near: bool) -> Ledger {
         .map(|ticks| ticks.partition_point(|&t| t < DAY));
     eprintln!("near={near} first service day exits [Meridian, courts, Copper]={exits:?}");
     assert!(exits.into_iter().all(|n| n > 0));
+    // Nobody unpacks freight in this replay. A blocked return can leave
+    // a delivered kit without a completed round, never the reverse.
+    for (key, &count) in &g.changes {
+        if key.starts_with("service/bench/") && key.ends_with("/supplies") {
+            assert_eq!(count, 1, "duplicate consignment at {key}");
+            log.stocked_benches.push(key.clone());
+        }
+    }
+    let rounds = log.service_exits.each_ref().map(Vec::len);
+    eprintln!(
+        "near={near} exits [parcel, recycling, maintenance, sweep]={rounds:?} stocked={}",
+        log.stocked_benches.len()
+    );
+    assert!(rounds[0] > 0 && log.stocked_benches.len() >= rounds[0]);
     assert_eq!(alarms.samples, log.road_ticks * fleet as u64);
     eprintln!(
         "near={near} car_ticks={} close_pairs={} solid_centres={} layer_jumps={} relocations={} queue_ticks={} cleared={:?} resumed={:?}",
