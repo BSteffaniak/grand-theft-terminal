@@ -24,12 +24,23 @@ static DOORS: LazyLock<Vec<Place>> = LazyLock::new(|| {
         }
     });
     doors.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    let start = doors.partition_point(|(_, p)| p.x < 24.);
+    doors.rotate_left(start);
+    // Preserve existing Ridge shortcuts, then expose every surveyed landing.
+    let ridge = doors.len();
+    for (_, p) in urban::door_inventory() {
+        if !doors[..ridge].iter().any(|&(_, q)| p == q) {
+            doors.push((
+                world::purpose(p).unwrap_or_else(|| world::neighborhood(p)),
+                p,
+            ));
+        }
+    }
     doors
 });
 
 pub(super) fn door(n: usize) -> Option<Place> {
-    let start = DOORS.partition_point(|(_, p)| p.x < 24.);
-    (n > 0 && n <= DOORS.len()).then(|| DOORS[(start + n - 1) % DOORS.len()])
+    DOORS.get(n.checked_sub(1)?).copied()
 }
 
 pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
@@ -150,6 +161,7 @@ fn switchback_exit(p: Pos) -> Option<Vec<Pos>> {
 fn onward(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     let lead = |p| {
         urban::street_exit(p)
+            .or_else(|| world::platform_walk::street_exit(p))
             .or_else(|| switchback_exit(p))
             .unwrap_or_else(|| vec![p])
     };
@@ -672,6 +684,14 @@ mod tests {
             }
         }
         assert_eq!(trips, 8);
+    }
+
+    #[test]
+    fn all_surveyed_doors_are_selectable() {
+        assert_eq!(DOORS.len(), 1601);
+        for (_, p) in urban::door_inventory() {
+            assert!(DOORS.iter().any(|&(_, q)| q == p));
+        }
     }
 
     #[test]

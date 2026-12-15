@@ -257,6 +257,47 @@ fn missed_westbound_ridge_then_switchback_tea_jade_home() {
     finish(t, initial);
 }
 
+// The same passenger stays aboard through all five intermediate stops.
+fn ridge_six_stops(t: &mut Trip, destination: &str) {
+    let slot = t.game.tick.div_ceil(transit::LEG) * transit::LEG;
+    t.idle(slot - t.game.tick);
+    t.interact();
+    let train = t.game.players[0].train.expect("Ridge boarding");
+    for leg in 1..=6 {
+        t.idle(slot + leg * transit::LEG - t.game.tick);
+        assert_eq!(t.game.players[0].train, Some(train));
+    }
+    t.interact();
+    let p = &t.game.players[0];
+    assert_eq!(p.train, None);
+    assert_eq!(transit::station(p.pos.x), destination);
+}
+
+#[test]
+fn first_rise_to_boxcar_row_and_home() {
+    // Leave the apartment at 07:34. The 07:38 westbound reaches Tideworks
+    // at 08:02, after receiving opens and the local shower passes.
+    let mut initial = fresh(2);
+    initial.tick = 26 * transit::LEG;
+    let mut t = descend(initial.clone());
+    t.walk_to(24., 21.);
+    t.idle(90);
+    let baker = &t.game.players[0];
+    assert!(baker.visited.iter().any(|v| v == "First Rise Bakery"));
+    assert_eq!(baker.cash, initial.players[0].cash + 15);
+    t.walk_to(24., 15.);
+    t.walk_to(0., 15.);
+    t.walk_to(0., -6.);
+    ridge_six_stops(&mut t, "Tideworks");
+    super::frontages::boxcar_receiving(&mut t);
+    ridge_six_stops(&mut t, "Salt Exchange");
+    t.walk_to(0., 15.);
+    t.walk_to(24., 15.);
+    upstairs(&mut t);
+    assert_eq!(t.game.players[0].cash, initial.players[0].cash + 19);
+    t.replay(initial);
+}
+
 fn finish(mut t: Trip, initial: Game) {
     upstairs(&mut t);
     let returns = usize::from(t.game.players[0].pos.dist(world::spawn()) < 0.05);

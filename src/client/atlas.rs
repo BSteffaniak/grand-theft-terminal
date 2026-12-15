@@ -1226,7 +1226,7 @@ pub(super) fn journey(
             Guide::Rail => rail_board(g, id, v.stop),
             Guide::Ferry => ferry_board(g, id, v.stop),
             Guide::Walk if let Some((name, q)) = regional::walk_target(g, v.stop) => {
-                (Some(q), format!("{name} · Ridge X{:+.0}", q.x))
+                (Some(q), format!("{name} · X{:+.0} Z{:+.0}", q.x, q.z))
             }
             Guide::Walk => (
                 site.map(|s| s.1),
@@ -1292,7 +1292,8 @@ pub(super) fn journey(
         } else {
             path = live_route(g, p, q, !v.stairs, &closed);
             if path.is_empty()
-                && let Some(exit) = urban::street_exit(p)
+                && let Some(exit) =
+                    urban::street_exit(p).or_else(|| world::platform_walk::street_exit(p))
                 && !closed.iter().any(|&c| regional::blocked(&exit, c))
             {
                 path = exit;

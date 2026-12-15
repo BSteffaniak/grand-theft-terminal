@@ -169,8 +169,9 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         .map(|p| (x - p.x).powi(2) + (z - p.z).powi(2))
         .fold(f32::INFINITY, f32::min);
     let along = (radial - d * d).max(0.).sqrt();
-    let cross = urban && (8.0..10.5).contains(&along);
-    let cut = urban && ((7.0..11.5).contains(&along) || street == Market);
+    let footway = d <= 7. && footways::contains(x, z);
+    let cross = footway || urban && (8.0..10.5).contains(&along);
+    let cut = footway || urban && ((7.0..11.5).contains(&along) || street == Market);
     let g = Ground::new;
     let lanes = if cross {
         g(Crossing, if street == Local { Patch } else { Asphalt })
@@ -242,9 +243,9 @@ pub(super) fn section(x: f32, z: f32, d: f32) -> Section {
         lanes,
         strips,
         #[cfg(feature = "client")]
-        stop: urban && (11.0..12.5).contains(&along),
+        stop: !footway && urban && (11.0..12.5).contains(&along),
         #[cfg(feature = "client")]
-        center: along >= 12.5 && street != Market,
+        center: !footway && along >= 12.5 && street != Market,
     }
 }
 

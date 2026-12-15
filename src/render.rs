@@ -16,7 +16,7 @@ use bmux_tui_components::{
     },
     world::Vec3,
 };
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 // The racer convention: reflect world Z into BMUX so screen right is +X.
 fn point(p: Pos) -> Vec3 {
@@ -89,7 +89,7 @@ struct Pass {
     wheel: Mesh,
     glow: Mesh,
     horizon: horizon::Horizon,
-    tiles: BTreeMap<(i32, i32), Mesh>,
+    tiles: BTreeMap<(i32, i32), Rc<Mesh>>,
     bands: Vec<u8>,
     hold: ColorHold,
     lights: Vec<PointLight>,
@@ -239,7 +239,17 @@ pub fn draw_look(
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
         }
-        let pass = &mut passes[seat];
+        // Ground depends only on tile coordinates. Reuse overlapping seats' meshes
+        // on misses, keeping eviction, camera and temporal state seat-local.
+        let (before, rest) = passes.split_at_mut(seat);
+        let (pass, after) = rest.split_first_mut().unwrap();
+        let tile = |x, z| {
+            before
+                .iter()
+                .chain(after.iter())
+                .find_map(|other| other.tiles.get(&(x, z)).cloned())
+                .unwrap_or_else(|| Rc::new(ground(x, z)))
+        };
         if pass.frame.cells() != area.size() || !glyph {
             pass.bands.clear();
         }
@@ -257,7 +267,7 @@ pub fn draw_look(
                 if !view.sphere_visible(center, 36.) {
                     continue;
                 }
-                let mesh = pass.tiles.entry((x, z)).or_insert_with(|| ground(x, z));
+                let mesh = pass.tiles.entry((x, z)).or_insert_with(|| tile(x, z));
                 // Use the exact cached height range to reject tiles above or below the lens.
                 if let Some((min, max)) = mesh.bounds()
                     && !view.box_visible(min, max)
@@ -291,7 +301,7 @@ pub fn draw_look(
                             && let std::collections::btree_map::Entry::Vacant(slot) =
                                 pass.tiles.entry((x, z))
                         {
-                            slot.insert(ground(x, z));
+                            slot.insert(tile(x, z));
                             break 'warm;
                         }
                     }
@@ -581,6 +591,27 @@ impl Pass {
 mod tests {
     use super::*;
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+
+    #[test]
+    fn split_views_reuse_ground_on_cold_draw() {
+        let mut game = crate::fresh(2);
+        game.players[1] = game.players[0].clone();
+        let area = Rect::new(0, 0, 60, 40);
+        PASSES.with_borrow_mut(Vec::clear);
+        for seat in [0, 1] {
+            let mut buffer = Buffer::empty(area);
+            let mut frame = Frame::new(&mut buffer);
+            let mut cx = PaintCx::new(&mut frame);
+            draw(&mut cx, area, &game, seat, false, true);
+        }
+        PASSES.with_borrow(|passes| {
+            let tiles = &passes[1].tiles;
+            assert!(!tiles.is_empty());
+            for (key, mesh) in tiles {
+                assert!(Rc::ptr_eq(mesh, &passes[0].tiles[key]));
+            }
+        });
+    }
 
     #[test]
     fn sunset_clouds_are_stable_in_both_cell_styles() {

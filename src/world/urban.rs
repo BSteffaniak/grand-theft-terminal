@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 mod audit;
 mod faces;
 pub(crate) use furniture::{plaza_prompt, plaza_use};
+pub(super) mod footways;
 pub(super) mod furniture;
 mod links;
 pub(crate) mod streets;
@@ -371,7 +372,7 @@ static LAND: LazyLock<Parcels> = LazyLock::new(|| {
     land
 });
 
-#[cfg(test)]
+#[cfg(any(test, feature = "client"))]
 pub(crate) fn door_inventory() -> impl Iterator<Item = (u32, Pos)> {
     LAND.plots.iter().map(|p| {
         let h = p.house;
@@ -380,6 +381,21 @@ pub(crate) fn door_inventory() -> impl Iterator<Item = (u32, Pos)> {
 }
 
 pub(crate) fn hinterland(x: f32, z: f32, d: f32) -> Ground {
+    let g = parcel(x, z, d);
+    if g.owner.is_none()
+        && matches!(
+            g.usage,
+            Use::Field | Use::Park | Use::Campus | Use::Service | Use::Vacant | Use::Works
+        )
+        && footways::contains(x, z)
+    {
+        Ground::new(Use::Passage, Finish::Gravel)
+    } else {
+        g
+    }
+}
+
+fn parcel(x: f32, z: f32, d: f32) -> Ground {
     use Finish::*;
     use Use::*;
     if terrain::park(x, z) {
@@ -467,10 +483,11 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     // Carry the same widened landing across the drainage strip on a
     // culvert. Do not change the carriageway, curb, or cycle reservation.
     let (_, margin) = &mut section.strips[4];
-    if margin.usage == Use::Cycle && links::path(x, z) {
+    let landing = links::path(x, z) || footways::contains(x, z);
+    if margin.usage == Use::Cycle && landing {
         *margin = Ground::new(Use::Crossing, Finish::Tactile);
     }
-    if matches!(margin.usage, Use::Ditch | Use::TreePit | Use::Service) && links::path(x, z) {
+    if matches!(margin.usage, Use::Ditch | Use::TreePit | Use::Service) && landing {
         *margin = Ground::new(Use::Passage, Finish::Stone);
     }
 

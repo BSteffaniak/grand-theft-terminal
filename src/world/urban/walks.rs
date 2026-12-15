@@ -264,10 +264,38 @@ fn shoulder(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     None
 }
 
-// A tangent that clears the doorstep can end against a bend or the
-// opposite edge of the walk. Try the two kerb turns and shallow offsets
-// around the chord before spending the local lattice search budget.
+// Nearby landings propose a surveyed path, never a snap. Validate both
+// connecting legs as well as every segment of the cut-through.
+fn cut_through(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    for path in footways::PATHS {
+        let near = |p: Pos, (x, z): (f32, f32)| (p.x - x).hypot(p.z - z) < 7.;
+        let start = path[0];
+        let end = *path.last()?;
+        let reverse = near(a, end) && near(b, start);
+        if !(reverse || near(a, start) && near(b, end)) {
+            continue;
+        }
+        let mut out = vec![a];
+        for i in 0..=path.len() {
+            let to = if i == path.len() {
+                b
+            } else {
+                let (x, z) = path[if reverse { path.len() - 1 - i } else { i }];
+                surface_point(x, z)
+            };
+            if *out.last()? != to {
+                out.extend(line(*out.last()?, to)?.into_iter().skip(1));
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 fn link(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    if let Some(path) = cut_through(a, b) {
+        return Some(path);
+    }
     if let Some(path) = line(a, b) {
         return Some(path);
     }
@@ -506,6 +534,17 @@ mod destinations {
     }
 
     #[test]
+    #[ignore = "full regional centre-line sweep"]
+    fn surveyed_footways_are_walkable() {
+        for (i, path) in footways::PATHS.iter().enumerate() {
+            for w in path.windows(2) {
+                let at = |(x, z)| surface_point(x, z);
+                assert!(line(at(w[0]), at(w[1])).is_some(), "footway {i} {w:?}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "regional door pairs; run serially with --nocapture"]
     fn regional_legal_destinations() {
         let exits: Vec<_> = LAND
@@ -531,7 +570,7 @@ mod destinations {
             let mut nearby: Vec<_> = exits
                 .iter()
                 .enumerate()
-                .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 240.)
+                .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 520.)
                 .collect();
             nearby.sort_by(|(_, x), (_, y)| a.dist(x.1).total_cmp(&a.dist(y.1)));
             candidates += usize::from(!nearby.is_empty());
@@ -568,6 +607,6 @@ mod destinations {
             unresolved.len(),
             &unresolved[..unresolved.len().min(12)]
         );
-        assert!(reached >= 1174 && reached + unresolved.len() == exits.len());
+        assert!(reached == 1601 && reached + unresolved.len() == exits.len());
     }
 }

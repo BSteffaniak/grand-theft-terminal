@@ -151,6 +151,27 @@ fn garden_market_delivery() {
     );
 }
 
+// Walk from the westbound platform to the public apron, not through the
+// work face. Return to the opposite platform on the same save.
+pub(super) fn boxcar_receiving(t: &mut Trip) {
+    t.walk_to(-2880., 12.);
+    t.walk_to(-2860.85, 12.);
+    t.walk_to(-2860.85, 15.75);
+    assert!(!world::inside(t.game.players[0].pos));
+    let cue = |t: &Trip| crate::people::prompt(&t.game, 0).unwrap_or_default();
+    assert_eq!(cue(t), "E unload fence panels · $4");
+    let cash = t.game.players[0].cash;
+    t.interact();
+    assert_eq!(t.game.players[0].cash, cash + 4);
+    t.game = round_trip(&t.game);
+    assert_eq!(cue(t), "Boxcar Row · delivery received");
+    t.interact();
+    assert_eq!(t.game.players[0].cash, cash + 4);
+    t.walk_to(-2860.85, 12.);
+    t.walk_to(-2880., 12.);
+    t.walk_to(-2880., 6.);
+}
+
 #[test]
 fn campus_weekend_game_and_return() {
     let mut initial = fresh(2);

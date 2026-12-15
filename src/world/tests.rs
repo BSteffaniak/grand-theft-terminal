@@ -550,6 +550,71 @@ fn k02_rail_platforms_to_frontage() {
 }
 
 #[test]
+fn k02_rail_platform_exit_replay_census() {
+    use urban::Use::{Shoulder, Sidewalk};
+
+    let mut survey = CartSurvey::default();
+    let mut missed = Vec::new();
+    let mut metres = 0.;
+    for (station, name) in crate::transit::stations() {
+        for side in [-6., 6.] {
+            // Independent reconstruction of transit::ride's alighting point.
+            let (x, z) = if station.z == 0. || station.z == -960. {
+                (station.x, station.z + side)
+            } else {
+                (station.x - side, station.z)
+            };
+            let feet = Pos::new(x, height(x, z), z);
+            assert!(
+                platform_walk::street_exit(Pos {
+                    y: feet.y + STOREY,
+                    ..feet
+                })
+                .is_none()
+            );
+            assert!(
+                platform_walk::street_exit(Pos {
+                    x: x + 0.25,
+                    ..feet
+                })
+                .is_none()
+            );
+            let Some(path) = platform_walk::street_exit(feet) else {
+                missed.push((name, x, z));
+                continue;
+            };
+            assert_eq!(path[0], feet);
+            let tail = &path[path.len() - 13..];
+            assert!(tail[0].dist(tail[12]) >= 2.998);
+            assert!(tail.iter().all(|p| p.dist(feet) > 8.5
+                && matches!(urban::ground(p.x, p.z).usage, Sidewalk | Shoulder)));
+            // Use the fixed-probe sweep, including turns and both directions,
+            // rather than asking the planner to validate its own result.
+            survey.record(&path, true);
+            metres += path.windows(2).map(|w| w[0].dist(w[1])).sum::<f32>();
+            // Replay actual returned feet, never assigning the next waypoint
+            // or silently correcting Y. Walk all the way out and back.
+            let mut actual = feet;
+            for &goal in path.iter().skip(1).chain(path.iter().rev().skip(1)) {
+                actual = walk(actual, goal.x - actual.x, goal.z - actual.z, 0);
+                assert!(
+                    actual.dist(goal) <= 0.002 && (actual.y - goal.y).abs() <= 0.002,
+                    "{name} {side}: {actual:?} != {goal:?}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "K02 rail sides: {}/72 returned, {metres:.1} m one way; unresolved={missed:?}",
+        survey.count
+    );
+    assert_eq!(survey.count + missed.len(), 36 * 2);
+    survey.report("rail exit replays", survey.count);
+    assert_eq!(survey.joined, survey.count);
+    assert!(survey.joined >= 56);
+}
+
+#[test]
 fn k02_water_boundary_quarter_metre_clearance() {
     // Independent survey of the four dredged reaches (4 m shelf inset).
     // Probe 12.5 cm either side, including returns and pier corners. At

@@ -12,6 +12,7 @@ use style::*;
 pub fn quarter_centers() -> impl Iterator<Item = &'static (&'static str, f32, f32)> {
     neighborhood_centers().iter().chain(style::QUARTERS.iter())
 }
+pub(crate) mod platform_walk;
 pub(crate) mod urban;
 #[cfg(feature = "client")]
 pub use urban::finish;
