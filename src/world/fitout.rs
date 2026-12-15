@@ -130,7 +130,11 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                     && (purpose == "Farmhouse" || variant != 0)
                     && ((sign > 0. && w >= 8.4) || (sign < 0. && w >= 4.65)) =>
             {
-                wing.garden_house(variant & 1 != 0);
+                if sign < 0. && h.rear_gate().is_some() {
+                    wing.garage();
+                } else {
+                    wing.garden_house(variant & 1 != 0);
+                }
             }
             Family::Home => wing.house((d * 0.57 + 0.23 * variant as f32).min(d - 4.83)),
             Family::Flats => wing.suites(false),

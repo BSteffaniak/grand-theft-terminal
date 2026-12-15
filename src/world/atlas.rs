@@ -129,8 +129,16 @@ impl AtlasFloor {
         if let Some(r @ Rect(cx, cz, w, d)) = l.court {
             emit(r, if f > 0 { Void } else { Court });
             if f == 0 {
-                emit(Rect(cx, cz + d / 2., w, 0.2), Wall);
+                if h.landmark() != Some(Landmark::Court) {
+                    emit(Rect(cx, cz + d / 2., w, 0.2), Wall);
+                }
                 for sign in [-1., 1.] {
+                    if h.landmark() == Some(Landmark::Court) {
+                        emit(
+                            Rect(cx + sign * (w / 4. + 0.6), cz + d / 2., w / 2. - 1.2, 0.2),
+                            Wall,
+                        );
+                    }
                     emit(Rect(cx + sign * w / 2., cz, 0.2, d), Wall);
                     emit(
                         Rect(cx + sign * (w / 4. + 0.6), cz - d / 2., w / 2. - 1.2, 0.2),
@@ -183,6 +191,9 @@ impl AtlasFloor {
                 Feature::Exit,
             );
             if self.modern() {
+                if let Some((gate, width)) = self.h.rear_gate() {
+                    emit(gate, z + d / 2., width, 0., Feature::Exit);
+                }
                 let (x, z) = self.h.layout().service;
                 emit(x, z, 0., 0., Feature::Service);
             }

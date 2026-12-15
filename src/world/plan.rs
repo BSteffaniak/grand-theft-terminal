@@ -113,6 +113,22 @@ impl House {
         };
         Rect(0., 0., w, d)
     }
+    // Secondary doors face the rear yard (+Z). Keep the public entrance,
+    // service point and street reservation independent of the loading route.
+    pub(super) fn rear_gate(self) -> Option<(f32, f32)> {
+        if self.landmark() == Some(Landmark::Court) {
+            Some((0., 2.4))
+        } else if self.floors == 1
+            && self.w() > 18.
+            && self.d() > 14.
+            && self.purpose(0) == "Farmhouse"
+        {
+            // Centre a single car bay between the west wall and utility hall.
+            Some((-self.w() / 2. + 2.18, 3.2))
+        } else {
+            None
+        }
+    }
     pub(super) fn layout(self) -> Layout {
         let family = self.family();
         let site = self.landmark();

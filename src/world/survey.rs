@@ -497,3 +497,113 @@ fn archive_balustrade_overlooks_the_assembly_room() {
     assert!(crosses(h.y(2) - 0.05));
     assert!(crosses(h.y(0) - 0.05));
 }
+
+// Use the live rotated plots, including the terrain seam outside each gate.
+fn rear_walk(h: House, path: &[(f32, f32)]) {
+    let (x, width) = h.rear_gate().unwrap();
+    let rear = h.d() / 2.;
+    let at = |u, z| h.point(u, h.c.y, z);
+    let outside = |u| {
+        let mut p = at(u, rear + 1.25);
+        p.y = height(p.x, p.z);
+        p
+    };
+    let mut t = 0;
+    let mut p = outside(x);
+    assert!(!inside(p));
+    for &(u, z) in path {
+        p = go(p, at(u, z), &mut t);
+    }
+    for &(u, z) in path.iter().rev().skip(1) {
+        p = go(p, at(u, z), &mut t);
+    }
+    go(p, outside(x), &mut t);
+    let blocks = scene(at(x, rear - 1.), t);
+    for s in [-1., 1.] {
+        let u = x + s * (width / 2. - R - 0.06);
+        let q = go(outside(u), at(u, rear - 1.), &mut t);
+        go(q, outside(u), &mut t);
+        for dz in [-0.18, -0.02] {
+            check_column(&blocks, at(u, rear + dz), 0.03);
+        }
+        let wrong = x + s * (width / 2. + 0.12);
+        assert!(contact(at(wrong, rear), t).is_none());
+        let a = outside(wrong);
+        let b = at(wrong, rear - 1.);
+        for (from, to) in [(a, b), (b, a)] {
+            let stop = walk(from, to.x - from.x, to.z - from.z, t);
+            assert!(
+                (h.metric(stop).1 - rear) * (h.metric(from).1 - rear) > 0.,
+                "escaped {h:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn garden_garages_connect_through_laundry() {
+    let mut count = 0;
+    for h in addresses().filter(|h| h.modern() && h.floors == 1 && h.rear_gate().is_some()) {
+        let x = -h.w() / 2. + 2.18;
+        let turn = -h.d() / 2. + 3.36 + 2.85;
+        rear_walk(
+            h,
+            &[
+                (x, h.d() / 2. - 1.),
+                (x, turn),
+                (h.layout().entry, turn),
+                (h.layout().entry, -h.d() / 2. + 2.5),
+            ],
+        );
+        assert!(contact(h.point(x + 1., h.c.y, h.d() / 2. - 6.14), 0).is_none());
+        // Neither the opposite elevation nor the roof inherits the cut.
+        let front = -h.d() / 2.;
+        let p = h.point(x, h.c.y, front + 1.);
+        let q = h.point(x, h.c.y, front - 1.);
+        assert!(h.metric(walk(p, q.x - p.x, q.z - p.z, 0)).1 > front);
+        assert!(contact(h.point(x, h.y(1), -front), 0).is_none());
+        check_column(
+            &scene(h.point(x, h.c.y, turn), 0),
+            h.point(x, h.c.y, h.d() / 2. - 6.14),
+            0.03,
+        );
+        count += 1;
+    }
+    assert_eq!(count, 25);
+}
+
+#[test]
+fn tea_delivery_from_yard_through_court_to_prep() {
+    let h = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Court))
+        .unwrap();
+    rear_walk(
+        h,
+        &[
+            (0., 28.),
+            (0., 15.),
+            (0., 0.),
+            (0., -14.),
+            (2.3, -14.),
+            (2.3, -22.2),
+            (4., -22.2),
+        ],
+    );
+    let blocks = scene(h.point(0., h.c.y, 15.), 0);
+    for x in [-0.81, 0.81] {
+        check_column(&blocks, h.point(x, h.c.y, 14.5), 0.03);
+    }
+    // The other courtyard building has a closed back, not a delivery route.
+    let guild = *sites()
+        .iter()
+        .find(|h| h.landmark() == Some(Landmark::Guild))
+        .unwrap();
+    for z in [11.5, 22.] {
+        assert!(contact(guild.point(0., guild.c.y, z), 0).is_none());
+    }
+    for z in [14.5, 30.] {
+        assert!(contact(h.point(1.4, h.c.y, z), 0).is_none());
+        assert!(contact(h.point(0., h.y(1), z), 0).is_none());
+    }
+}

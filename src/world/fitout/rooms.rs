@@ -3,6 +3,44 @@
 use super::*;
 
 impl<F: FnMut(Fixture)> Wing<F> {
+    // A 5.8 m clear parking run opens through a fire separation into
+    // the laundry. Turn at the sink for the hall, not through the bedroom.
+    pub(super) fn garage(&mut self) {
+        let (w, d) = (self.w, self.d);
+        let split = d - 5.8;
+        self.partition(false, 0., (0., w), 1.49, 1.1);
+        self.partition(true, 0., (0., split), 2.85, 1.1);
+        self.wall(Rect(0., split + 2.9, 0.14, 5.8));
+        self.wall(Rect(w, d / 2., 0.14, d));
+        self.partition(false, split, (0., w), w - 1.84, 1.2);
+        self.sink(2.73, 0.55);
+        self.block(Rect(w - 0.52, 1.3, 0.72, 2.), 2.05, self.style.wood);
+        self.block(Rect(0.58, split + 1.58, 0.89, 2.65), 0.86, STEEL);
+        self.part(
+            Rect(0.58, split + 1.58, 0.94, 2.7),
+            0.86,
+            0.07,
+            OAK,
+            Shape::Box,
+        );
+        for s in [-1., 1.] {
+            self.part(
+                Rect(w - 1.84 + s * 1.46, split + 3., 0.09, 5.6),
+                0.02,
+                0.008,
+                LINEN,
+                Shape::Box,
+            );
+            self.part(
+                Rect(w - 1.84 + s * 1.55, split + 4.4, 0.08, 2.8),
+                2.35,
+                0.1,
+                STEEL,
+                Shape::Box,
+            );
+        }
+    }
+
     pub(super) fn garden_house(&mut self, ensuite: bool) {
         let (w, d) = (self.w, self.d);
         if self.sign < 0. {

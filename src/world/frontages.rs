@@ -659,6 +659,12 @@ impl Street<'_> {
                     continue;
                 }
                 let x = start + i as f32 * bay;
+                if !front
+                    && h.rear_gate()
+                        .is_some_and(|(u, width)| (u - x).abs() < (width + pier) / 2.)
+                {
+                    continue;
+                }
                 let depth = if vertical {
                     projection + 0.18
                 } else {
