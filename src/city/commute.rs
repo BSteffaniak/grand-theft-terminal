@@ -43,6 +43,10 @@ impl Shift {
     fn station(self, back: bool) -> f32 {
         (self.home + i32::from(back)) as f32 * 480.
     }
+    fn approach_ticks(self, now: u64) -> Option<u64> {
+        let left = (self.board(false) + DAY - now) % DAY;
+        (1..29 * WALK_TICKS).contains(&left).then_some(left)
+    }
     fn location(self, t: u64) -> Location {
         let now = t % DAY;
         let start = self.board(false);
@@ -72,8 +76,7 @@ impl Shift {
         };
         // The first wave boards at tick zero. Its approach belongs to the
         // previous service day; never materialize a pair straight in the car.
-        let until_board = (start + DAY - now) % DAY;
-        if (1..29 * WALK_TICKS).contains(&until_board) {
+        if let Some(until_board) = self.approach_ticks(now) {
             return walk(
                 &[(home + dx, 6.), (home + dx, 8.), (home + 27. + dx, 8.)],
                 until_board,
@@ -242,7 +245,9 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             g.tick,
             matches!(loc, Location::Street(_)) && p.z.abs() < 18.,
         );
-        if s.slot == 1 && g.tick % DAY < s.board(false) + LEG + TO_SHOP {
+        let now = g.tick % DAY;
+        if s.slot == 1 && (s.approach_ticks(now).is_some() || now < s.board(false) + LEG + TO_SHOP)
+        {
             out.push(Block::new(
                 Pos::new(p.x + 0.39, p.y + 0.85, p.z),
                 0.44,
@@ -306,6 +311,33 @@ mod tests {
             assert!(matches!(s.location(at + LEG), Location::Street(_)));
         }
     }
+    #[test]
+    fn courier_keeps_one_parcel_across_first_call_rollover() {
+        let courier = Shift { home: 0, slot: 1 };
+        let mut g = Game::default();
+        for tick in [
+            DAY - 28 * WALK_TICKS,
+            DAY - 1,
+            DAY,
+            DAY + LEG - 1,
+            DAY + LEG,
+        ] {
+            g.tick = tick;
+            let p = match courier.location(tick) {
+                Location::Street(w) => ground(w.x, w.z),
+                Location::Carriage(id) => passenger(tick, id, 2.6, 0.92),
+                Location::Away => panic!("lost courier at {tick}"),
+            };
+            let mut out = Vec::new();
+            blocks(&g, p, &mut out);
+            let parcels = out
+                .iter()
+                .filter(|b| b.color == 0xc78440 && b.pos.dist(p) < 1.);
+            assert_eq!(parcels.count(), 1, "at {tick}");
+        }
+        assert!(g.changes.is_empty());
+    }
+
     #[test]
     fn reservations_match_actual_boardings_both_ways() {
         for day in [0, DAY, 2 * DAY] {

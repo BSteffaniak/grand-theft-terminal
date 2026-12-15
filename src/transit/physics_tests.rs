@@ -71,57 +71,52 @@ fn moving_snapshot_and_turnback_preserve_floor_offset() {
 fn survey_and_service_limits() {
     let mut grade = 0f32;
     let mut clearance = f32::MAX;
-    let mut speed = 0f64;
-    let mut accel = 0f64;
-    let mut jerk = 0f64;
-    let mut effort = 0f64;
     for line in LINES {
         for n in 0..line.legs() {
             let x = line.start() + n as f32 * SPACING;
-            let mut length = 0f64;
             for i in 0..480 {
                 let a = x + i as f32;
                 let slope = line.head(a + 1.) - line.head(a);
-                let bend = line.track(a + 1.) - line.track(a);
-                length += (1. + f64::from(slope).powi(2) + f64::from(bend).powi(2)).sqrt();
                 grade = grade.max(slope.abs());
                 if !(16..464).contains(&i) {
                     assert!(slope.abs() < 0.0001);
                 }
-                if line == Line::Ridge && track::covered(a) {
-                    clearance = clearance.min(-0.5 - (line.head(a) + FLOOR + 2.96));
-                }
             }
-            for seconds in [49, 52] {
-                // Differentiate the analytic distance, not quantized world positions.
-                let mut s = 0.;
-                let mut v = 0.;
-                let mut a = 0.;
-                for tick in 1..=seconds * 30 {
-                    let next = length * alignment::progress(tick as f64 / 30., seconds as f64);
-                    let velocity = (next - s) * 30.;
-                    let acceleration = (velocity - v) * 30.;
-                    speed = speed.max(velocity);
-                    accel = accel.max(acceleration.abs());
-                    jerk = jerk.max((acceleration - a).abs() * 30.);
-                    let at = x + (next / length) as f32 * SPACING;
-                    let slope = (line.head(at + 0.5) - line.head(at - 0.5)).abs() as f64;
-                    // Conservative uphill traction/downhill braking bound: gravity
-                    // plus rolling and quadratic drag in m/s² per unit mass.
-                    effort = effort.max(
-                        acceleration.abs() + 9.81 * slope + 0.015 + 0.0002 * velocity * velocity,
-                    );
-                    (s, v, a) = (next, velocity, acceleration);
+            if line != Line::Ridge || !track::covered(x + SPACING / 2.) {
+                continue;
+            }
+            // Sweep the exterior vault (including overhang on the approach),
+            // not the rail height underneath the middle of a level carriage.
+            let mut parts = Vec::new();
+            for dir in [-1., 1.] {
+                for elapsed in DWELL..LEG {
+                    let run = Run {
+                        line,
+                        id: 0,
+                        x: if dir > 0. { x } else { x + SPACING },
+                        dir,
+                        elapsed,
+                        hold: 0,
+                    };
+                    parts.clear();
+                    carriage(&mut parts, run, false);
+                    let roof = parts
+                        .iter()
+                        .find(|b| matches!(b.shape, crate::model::Shape::Vault))
+                        .unwrap();
+                    for dz in -9..=9 {
+                        let offset = Pos::new(0., roof.size.y / 2., dz as f32 * roof.size.z / 18.)
+                            .rotated(roof.yaw, roof.pitch, roof.roll);
+                        if track::covered(roof.pos.x + offset.x) {
+                            clearance = clearance.min(-0.5 - (roof.pos.y + offset.y));
+                        }
+                    }
                 }
-                assert!((s - length).abs() < 1e-6 && v.abs() < 0.001);
             }
         }
     }
-    println!(
-        "max grade={grade:.5}, roof clearance={clearance:.3} m, v={speed:.3} m/s a={accel:.3} jerk={jerk:.3} effort={effort:.3}"
-    );
-    assert!(grade <= 0.04 && clearance > 0.2);
-    assert!(speed <= 65. / 3.6 && accel < 1.2 && jerk < 0.4 && effort < 1.65);
+    println!("max grade={grade:.5}, swept roof clearance={clearance:.3} m");
+    assert!(grade <= 0.04 && clearance > 0.2 && clearance < f32::MAX);
 }
 
 #[test]

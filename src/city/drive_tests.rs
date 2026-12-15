@@ -48,6 +48,49 @@ fn braking_matrix_and_reverse() {
     assert!(c.speed < -0.5);
 }
 #[test]
+fn brake_before_reverse_on_authority_ticks() {
+    let mut g = Game {
+        players: vec![Player {
+            car: Some(0),
+            ..Default::default()
+        }],
+        cars: vec![Car {
+            pos: ground(40., 2.),
+            speed: 0.025,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    step(&mut g, &[gas(-1.)], &[]);
+    assert_eq!(g.cars[0].speed, 0.);
+    step(&mut g, &[gas(-1.)], &[]);
+    assert!(g.cars[0].speed < -0.05);
+}
+
+#[test]
+fn side_scrape_transfers_spin_without_a_normal_lever() {
+    let mut a = Car {
+        speed: 12.,
+        lateral: 3.,
+        ..Default::default()
+    };
+    let mut b = Car {
+        pos: Pos::new(1.85, 0., 0.),
+        ..Default::default()
+    };
+    let s = spec(0);
+    let hit = contact(&a, s, &b, s).unwrap();
+    collide(&mut a, s, &mut b, s, hit);
+    assert!(a.speed > 11. && b.speed > 0.);
+    assert!((a.speed + b.speed - 12.).abs() < 1e-5);
+    assert!(a.yaw_rate > 0.1 && b.yaw_rate > 0.1);
+    eprintln!(
+        "side scrape: retained {:.3} m/s, spin {:.3} rad/s",
+        a.speed, a.yaw_rate
+    );
+}
+
+#[test]
 fn steering_slip_and_recovery() {
     let mut c = Car::default();
     let turn = Input {
@@ -176,6 +219,82 @@ fn graded_wheels_and_inverse_pose() {
         }
     }
 }
+#[test]
+fn rack_centres_and_grade_release() {
+    for id in 0..3 {
+        let s = spec(id);
+        for steer in [-s.lock, s.lock] {
+            let c = Car {
+                steer,
+                ..Default::default()
+            };
+            let mut blocks = vec![];
+            vehicle(&mut blocks, &c, id, true);
+            let mut tyres = blocks.iter().filter(|b| b.wheel && b.size.x > 0.2);
+            for _ in 0..2 {
+                let wheel = tyres.next().unwrap();
+                let centre = wheel.pos.x + 2. * s.axle / wheel.yaw.tan();
+                assert!((centre - 2. * s.axle / steer.tan()).abs() < 0.001);
+            }
+        }
+    }
+    for (mu, release) in [(1., true), (0.02, false)] {
+        let mut c = Car {
+            pitch: (-0.08_f32).atan(),
+            ..Default::default()
+        };
+        for i in 0..360 {
+            let w = supports(&c, spec(0), |p| Patch {
+                y: -0.08 * p.z,
+                mu,
+                drag: 0.14,
+            });
+            integrate(
+                &mut c,
+                spec(0),
+                Input {
+                    handbrake: i < 120 || !release,
+                    ..Default::default()
+                },
+                w,
+                H,
+            );
+            if i == 119 && release {
+                assert_eq!(c.pos.z, 0.);
+            }
+        }
+        eprintln!("8% descent mu={mu} release={release}: {:.3} m", c.pos.z);
+        assert!(c.pos.z > 0.75);
+    }
+}
+
+#[test]
+fn verge_transition_and_surface_stops() {
+    use crate::world::urban::Finish::{Asphalt, Grass, Gravel, Soil};
+    let stops = [Asphalt, Gravel, Soil, Grass, Grass];
+    let mut distances = [0.; 5];
+    for (i, finish) in stops.into_iter().enumerate() {
+        let (mu, drag) = finish.contact(if i == 4 { 1. } else { 0. });
+        let mut c = Car {
+            speed: 18.,
+            ..Default::default()
+        };
+        let w = [Patch { y: 0., mu, drag }; 4];
+        integrate(&mut c, spec(0), gas(0.), w, H);
+        assert!(c.speed > 17.9 && c.speed < 18.);
+        for _ in 0..1200 {
+            integrate(&mut c, spec(0), gas(-1.), w, H);
+            if c.speed == 0. {
+                break;
+            }
+        }
+        assert_eq!(c.speed, 0.);
+        distances[i] = c.pos.z;
+    }
+    eprintln!("18 m/s asphalt/gravel/soil/grass/wet grass: {distances:.2?} m");
+    assert!(distances.windows(2).all(|d| d[0] < d[1]));
+}
+
 #[test]
 fn downhill_coasts_faster() {
     let mut distance = [0.; 2];

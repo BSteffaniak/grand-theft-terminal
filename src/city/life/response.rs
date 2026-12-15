@@ -208,6 +208,8 @@ fn nearest(p: Pos, layered: bool) -> Option<(i32, f32)> {
     best
 }
 
+mod junction;
+
 #[derive(Clone, Copy)]
 struct Run {
     handle: i32,
@@ -238,6 +240,9 @@ impl Run {
                     post,
                     travel,
                 };
+                if post < 0 {
+                    return junction::valid(run).then_some(run);
+                }
                 let end = *run.road()?.metres.last()?;
                 ((1..=246).contains(&travel.unsigned_abs())
                     && [post, post.saturating_add(travel)]
@@ -271,9 +276,12 @@ impl Run {
             });
         }
         let sign = self.travel.signum();
-        let mut car = self
-            .road()?
-            .lane((self.post + sign * step) as f32 * 0.5, sign as f32);
+        let mut car = if self.post < 0 {
+            junction::car(self, step)?
+        } else {
+            self.road()?
+                .lane((self.post + sign * step) as f32 * 0.5, sign as f32)
+        };
         car.spin = step as f32 / 0.68;
         Some(car)
     }
@@ -309,20 +317,30 @@ fn route(g: &Game, p: Pos) -> Option<Run> {
         }
         run.post = post;
         run.travel = delta - 14 * delta.signum();
-        let mut prev = p;
-        if (1..=run.travel.abs()).rev().all(|n| {
-            let q = run.car(p, n).unwrap().pos;
-            let valid = (q.y - prev.y).abs() < 1.5
-                && (n != run.travel.abs() || q.dist(p) < 12.)
-                && clear(q)
-                && !cuts.iter().any(|&cut| near(q, cut));
-            prev = q;
-            valid
-        }) {
+        if accessible(run, p, &cuts) {
             return Some(run);
         }
     }
-    None
+    if road.layered {
+        return None;
+    }
+    junction::route(handle, site, p, &cuts)
+}
+
+fn accessible(run: Run, p: Pos, cuts: &[Pos]) -> bool {
+    let mut prev = p;
+    (1..=run.travel.abs()).rev().all(|n| {
+        let Some(c) = run.car(p, n) else {
+            return false;
+        };
+        let q = c.pos;
+        let valid = (q.y - prev.y).abs() < 1.5
+            && (n != run.travel.abs() || q.dist(p) < 12.)
+            && clear(q)
+            && !cuts.iter().any(|&cut| near(q, cut));
+        prev = q;
+        valid
+    })
 }
 
 fn crew_key(p: Pos) -> String {
@@ -558,6 +576,70 @@ mod tests {
             }
             dispatch(g);
         }
+    }
+
+    fn cut_meridian() -> (Game, Pos) {
+        let mut g = Game::default();
+        let site = ground(2.2, 108.);
+        incident(&mut g.changes, 0, site);
+        assert!(route(&g, site).unwrap().post >= 0);
+        // Existing closure-only saves have no pending crews. Cut off the
+        // ordinary posts at z=40 and 140 without blocking the Jade turn.
+        for z in [60., 130.] {
+            incident(&mut g.changes, 0, ground(0., z));
+        }
+        let site = closures(&g).find(|q| q.dist(site) < 0.1).unwrap();
+        let key = crew_key(site);
+        g.changes.retain(|k, _| !k.starts_with(UNIT) || k == &key);
+        (g, site)
+    }
+
+    #[test]
+    fn jade_relief_turn_waits_reloads_and_returns_once() {
+        let (mut g, site) = cut_meridian();
+        let run = route(&g, site).unwrap();
+        assert!(run.post < -1);
+        advance_calls(&mut g, 1);
+        let first = crew(&g, site).unwrap();
+        assert!(first.pos.x.abs() > 30. && first.yaw.sin().abs() > 0.95);
+        advance_calls(&mut g, 55);
+        let held = crew(&g, site).unwrap();
+        g.cars.push(held.clone());
+        advance_calls(&mut g, 12);
+        assert_eq!(crew(&g, site).unwrap().pos, held.pos);
+        let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        g.cars.clear();
+        let mut prev = held.pos;
+        for _ in 56..run.travel {
+            advance_calls(&mut g, 1);
+            let q = crew(&g, site).unwrap().pos;
+            assert!((0.3..0.7).contains(&prev.dist(q)));
+            assert!(world::road_distance(q.x, q.z) < 5.5);
+            prev = q;
+        }
+        assert!((6.5..7.5).contains(&site.dist(prev)));
+        assert!(crew(&g, site).unwrap().yaw.cos() > 0.95);
+        advance_calls(&mut g, TREATMENT - 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 0);
+        advance_calls(&mut g, 1);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        advance_calls(&mut g, run.travel - 1);
+        assert_eq!(crew(&g, site).unwrap().pos, first.pos);
+        advance_calls(&mut g, LIFETIME);
+        assert_eq!(get(&g, REGIONAL_DONE), 1);
+        assert!(!g.changes.keys().any(|k| k.starts_with(UNIT)));
+        assert!(closures(&g).next().is_none());
+    }
+
+    #[test]
+    fn jade_relief_rejects_cut_merge_before_cordon() {
+        let (mut g, site) = cut_meridian();
+        assert!(route(&g, site).is_some());
+        incident(&mut g.changes, 0, ground(2.2, 92.));
+        assert!(cordons(&g).next().is_none());
+        assert!(route(&g, site).is_none());
+        advance_calls(&mut g, 1);
+        assert_eq!(get(&g, &crew_key(site)), PENDING);
     }
 
     #[test]

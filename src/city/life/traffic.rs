@@ -4,6 +4,7 @@ use crate::city::drive_streets::Crossing;
 use std::collections::BTreeMap;
 
 mod lanes;
+pub(super) use lanes::service_turns;
 
 pub(super) const INCIDENT: &str = "service/street/incident";
 pub(super) const SITE: &str = "service/street/site";
