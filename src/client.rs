@@ -815,6 +815,10 @@ fn draw(
     v: View,
     focused: bool,
 ) {
+    // Declare even an empty scene on transitions to glyph, calm or panels.
+    if local == 0 && cx.picture_capabilities().draws_pictures() {
+        cx.declare_images();
+    }
     let (w, h) = (area.width, area.height);
     if w < 24 || h < 8 {
         text(cx, 0, 0, "Enlarge terminal", GOLD, INK);
@@ -908,10 +912,16 @@ fn draw(
             } else {
                 crate::render::draw_look(cx, scene, g, id, v.glyph || v.contrast, v.first, v.look);
                 if w >= 44 && h >= 15 {
+                    let inset = Rect::new(1, h - 10, if floor.is_some() { 19 } else { 15 }, 7);
+                    // Picture presenters composite images above cells. Leave the
+                    // seat's map in cell space like the header and footers.
+                    if cx.picture_capabilities().draws_pictures() && !(v.glyph || v.contrast) {
+                        cx.occlude_images(LocalRect::terminal(inset));
+                    }
                     if let Some(f) = floor {
-                        floor_plan(cx, Rect::new(1, h - 10, 19, 7), g, id, f, cue);
+                        floor_plan(cx, inset, g, id, f, cue);
                     } else {
-                        atlas::draw(cx, Rect::new(1, h - 10, 15, 7), g, id, local, 10, site);
+                        atlas::draw(cx, inset, g, id, local, 10, site);
                     }
                 }
             }
@@ -1462,6 +1472,73 @@ mod tests {
             assert!(output.contains(s), "missing {s}");
         }
     }
+    #[test]
+    fn street_pictures_respect_split_hud_and_glyphs() {
+        use bmux_tui::{
+            buffer::Buffer,
+            frame::Frame,
+            image::{ImageContribution, ImagePayload},
+            native_picture::PictureCapabilities,
+        };
+        let game = crate::fresh(2);
+        let area = Rect::new(0, 0, 121, 40);
+        for (pixels, glyph, count) in [(true, false, 2), (true, true, 1), (false, false, 0)] {
+            let mut buf = Buffer::empty(area);
+            let mut frame = Frame::new(&mut buf);
+            frame.set_picture_capabilities(
+                PictureCapabilities::CELLS_ONLY.with_pixel_fallback(pixels),
+            );
+            let mut cx = PaintCx::new(&mut frame);
+            for local in 0..2 {
+                let r = viewport(area, 2, local);
+                cx.with_child(
+                    r.x.into(),
+                    r.y.into(),
+                    LocalRect::new(0, 0, r.width, r.height),
+                    |cx| {
+                        draw(
+                            cx,
+                            Rect::new(0, 0, r.width, r.height),
+                            &game,
+                            1 - local,
+                            local,
+                            View {
+                                glyph: glyph && local == 1,
+                                ..Default::default()
+                            },
+                            true,
+                        );
+                    },
+                );
+            }
+            assert_eq!(frame.images_declared(), pixels);
+            assert_eq!(frame.images().len(), count);
+            assert_eq!(frame.occlusions().len(), count);
+            for (local, image) in frame.images().iter().enumerate() {
+                let r = viewport(area, 2, local);
+                let ImageContribution::Present(p) = image else {
+                    panic!()
+                };
+                assert_eq!(p.key.as_str(), format!("port-meridian/view/{}", 1 - local));
+                assert_eq!(p.destination, Rect::new(r.x, 1, r.width, 37));
+                assert_eq!(p.clip, p.destination);
+                let (_, map) = frame.occlusions()[local];
+                assert_eq!((map.x, map.y, map.height), (r.x + 1, 30, 7));
+                let ImagePayload::Pixels {
+                    width,
+                    height,
+                    bytes,
+                    ..
+                } = &p.payload
+                else {
+                    panic!()
+                };
+                assert_eq!((*width, *height), (u32::from(r.width) * 5, 370));
+                assert!(bytes.chunks_exact(15).any(|cell| cell[0..3] != cell[3..6]));
+            }
+        }
+    }
+
     #[test]
     fn split_terminal_and_panels() {
         let (tx, rx) = mpsc::channel();

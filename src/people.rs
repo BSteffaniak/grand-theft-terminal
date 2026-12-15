@@ -59,10 +59,7 @@ pub(crate) fn avatar(out: &mut Vec<Block>, p: &Player, seat: usize, near: bool) 
 
 // Phase zero is mid-stance. In contact, cancel root travel exactly. During
 // recovery a cubic matches that velocity at both ends, lifting the heel early.
-fn step(t: f32, gait: Gait) -> (f32, f32, f32) {
-    let (weight, run) = gait.blend();
-    let length = gait.cycle();
-    let stance = 0.52 - 0.28 * run;
+fn step(t: f32, length: f32, stance: f32, weight: f32, run: f32) -> (f32, f32, f32) {
     let half = stance * 0.5;
     let u = ((t - half) / (1. - stance)).clamp(0., 1.);
     let reach = length * (u * u * (3. - 2. * u) - t);
@@ -101,23 +98,48 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
     let build = 0.93 + ((bits >> 26) & 7) as f32 * 0.026;
     let v = Pos::new;
     let scaled = |p: Pos| v(p.x * scale, p.y * scale, p.z * scale);
-    let mut part = |shape, color, center, size, pitch| {
+    let (weight, run) = gait.blend();
+    let (sin, cos) = phase.sin_cos();
+    let (stride, swing) = (weight * sin, weight * cos);
+    // Transfer weight onto the planted side. Turn the chest opposite the
+    // leading leg, keeping the head facing travel and both feet on their paths.
+    let sway = -0.036 * swing;
+    let twist = (0.17 + 0.11 * run) * stride;
+    let (s, c) = twist.sin_cos();
+    let chest = |x: f32, y: f32, z: f32| v(sway + c * x + s * z, y, c * z - s * x);
+    let mut emit = |shape, color, center, size, pitch, turn| {
         let size = scaled(size);
         let mut b = Block::part(feet, scaled(center), size, color, yaw, 0., 0.).shaped(shape);
+        b.yaw += turn;
         b.pitch = pitch;
         out.push(b);
     };
-    let (weight, run) = gait.blend();
-    let (stride, swing) = (weight * phase.sin(), weight * phase.cos());
-    let mut hip = 0.95 - 0.046 * stride * stride;
+    let mut part = |shape, color, center, size, pitch| emit(shape, color, center, size, pitch, 0.);
+    let mut hip = 0.95 - 0.062 * stride * stride;
     let lean = weight * (0.038 + 0.125 * run);
     let mut targets = [(0., 0., 0.); 2];
+    // Scheduled commuters cover a metre in 22 ticks, one cycle in 30.
+    // Cancel body scale so shorter walkers don't slide during contact.
+    let length = if player {
+        gait.cycle()
+    } else {
+        30. / (22. * scale)
+    };
     if player {
         // Walk vaults over the support leg; running compresses it then rebounds.
-        let bob = phase.sin().powi(2);
+        let bob = sin * sin;
         hip = 0.95 + weight * (-0.1 * bob + run * (0.195 * bob - 0.12));
+    }
+    if weight > 0. || gait.airborne {
+        let stance = if player { 0.52 - 0.28 * run } else { 0.5 };
         for (i, target) in targets.iter_mut().enumerate() {
-            *target = step((phase / TAU + i as f32 * 0.5).fract(), gait);
+            *target = step(
+                (phase / TAU + i as f32 * 0.5).rem_euclid(1.),
+                length,
+                stance,
+                weight,
+                run,
+            );
             if gait.airborne {
                 *target = if i == 0 {
                     (0.30, 0.34, 0.2)
@@ -137,8 +159,18 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
         v(0.36 * build, 0.205, 0.255),
         0.,
     );
+    let mut torso = |shape, color, center: Pos, size, pitch| {
+        emit(
+            shape,
+            color,
+            chest(center.x, center.y, center.z),
+            size,
+            pitch,
+            twist,
+        );
+    };
     if coat {
-        part(
+        torso(
             Coat,
             top,
             v(0., hip + 0.18, lean * 0.5),
@@ -146,7 +178,7 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
             -lean,
         );
     } else {
-        part(
+        torso(
             Jacket,
             top,
             v(0., hip + 0.27, lean * 0.5),
@@ -154,6 +186,59 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
             -lean,
         );
     }
+    // The pack and its pocket ride on the same rotating frame as the jacket.
+    let pack = lean * 0.5;
+    if bag {
+        torso(
+            Satchel,
+            0x253044,
+            v(0., hip + 0.282, pack - 0.178),
+            v(0.298, 0.395, 0.192),
+            -lean,
+        );
+        if near {
+            torso(
+                Satchel,
+                top,
+                v(0., hip + 0.215, pack - 0.268),
+                v(0.23, 0.186, 0.084),
+                -lean,
+            );
+            torso(
+                Sole,
+                trim,
+                v(0., hip + 0.23, pack - 0.308),
+                v(0.18, 0.036, 0.015),
+                -lean,
+            );
+        }
+    }
+    if near {
+        if coat {
+            torso(
+                Sole,
+                jeans,
+                v(0., hip + 0.2, lean * 0.5),
+                v(width * 0.85, 0.044, 0.28),
+                -lean,
+            );
+        }
+        if bag {
+            for side in [-1., 1.] {
+                torso(
+                    Forearm,
+                    0x253044,
+                    v(side * width * 0.285, hip + 0.375, lean * 0.65 + 0.11),
+                    v(0.055, 0.312, 0.053),
+                    0.21 - lean,
+                );
+            }
+        }
+    }
+    let mut part = |shape, color, mut center: Pos, size, pitch| {
+        center.x += sway;
+        emit(shape, color, center, size, pitch, 0.);
+    };
     let neck = hip + 0.565;
     part(
         DistantLimb,
@@ -205,32 +290,6 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
         }
         _ => (),
     }
-    let pack = if player { lean * 0.5 } else { lean };
-    if bag {
-        part(
-            Satchel,
-            0x253044,
-            v(0., hip + 0.282, pack - 0.178),
-            v(0.298, 0.395, 0.192),
-            -lean,
-        );
-        if near {
-            part(
-                Satchel,
-                top,
-                v(0., hip + 0.215, pack - 0.268),
-                v(0.212, 0.171, 0.084),
-                -lean,
-            );
-            part(
-                Sole,
-                trim,
-                v(0., hip + 0.23, pack - 0.308),
-                v(0.143, 0.018, 0.015),
-                0.,
-            );
-        }
-    }
     if near {
         part(
             Knuckle,
@@ -253,15 +312,6 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
             v(0.047, 0.009, 0.009),
             0.,
         );
-        if coat {
-            part(
-                Sole,
-                jeans,
-                v(0., hip + 0.2, lean * 0.5),
-                v(width * 0.85, 0.044, 0.28),
-                -lean,
-            );
-        }
     }
     for side in [-1., 1.] {
         if near {
@@ -286,29 +336,13 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
                 v(0.039, 0.009, 0.012),
                 0.,
             );
-            if bag {
-                part(
-                    Forearm,
-                    0x253044,
-                    v(side * width * 0.285, hip + 0.375, lean + 0.093),
-                    v(0.046, 0.312, 0.053),
-                    0.21,
-                );
-            }
         }
-        // Solve two equal leg links to the ankle; use the simpler sinusoidal
-        // walk for pedestrians, whose phase comes from their route schedule.
+    }
+    let mut part = |shape, color, center, size, pitch| emit(shape, color, center, size, pitch, 0.);
+    for side in [-1., 1.] {
+        // Solve two equal leg links to the ankle.
         let x = side * 0.093 * build;
-        let lift = (side * swing).max(0.).powi(2);
-        let (reach, height, pitch) = if player {
-            targets[usize::from(side > 0.)]
-        } else {
-            (
-                0.265 * stride * side,
-                0.134 * lift,
-                lift * (0.42 * side * stride - 0.18),
-            )
-        };
+        let (reach, height, pitch) = targets[usize::from(side > 0.)];
         let ankle = v(x, 0.08 + height, reach);
         let drop = hip - ankle.y;
         let bend = (drop.hypot(ankle.z) / 0.88).min(1.).acos();
@@ -350,11 +384,7 @@ fn draw(out: &mut Vec<Block>, feet: Pos, yaw: f32, id: u32, phase: f32, gait: Ga
             );
         }
         // Contralateral arm swing, with a flexed elbow and relaxed wrist.
-        let shoulder = v(
-            side * (width * 0.48 + 0.016),
-            hip + 0.466,
-            lean * if player { 0.82 } else { 1. } - (0.038 + run * 0.026) * side * stride,
-        );
+        let shoulder = chest(side * (width * 0.48 + 0.024), hip + 0.466, lean * 0.82);
         let pump = run * weight;
         let arm = if gait.airborne {
             -0.4 + side * 0.97
@@ -492,6 +522,49 @@ mod tests {
             assert!(limb(Shape::Forearm).pitch - limb(Shape::Sleeve).pitch > 1.);
             assert!(limb(Shape::Hand).pos.z * side < -0.12);
             assert!(limb(Shape::Sneaker).pos.z * side > 0.4);
+        }
+    }
+
+    #[test]
+    fn commuter_plant_survives_scale_and_lod() {
+        for id in [2, 4] {
+            for near in [true, false] {
+                let mut planted = None;
+                for tick in -7..=7 {
+                    let mut parts = Vec::new();
+                    let t = tick as f32;
+                    person(
+                        &mut parts,
+                        Pos::new(0., 0., t / 22.),
+                        0.,
+                        id,
+                        TAU * t / 30.,
+                        true,
+                        near,
+                    );
+                    let shoe = parts
+                        .iter()
+                        .find(|b| b.shape == Shape::Sneaker && b.pos.x < 0.)
+                        .unwrap();
+                    assert!(shoe.pitch.abs() < 1e-5);
+                    let anchor: Pos = *planted.get_or_insert(shoe.pos);
+                    assert!(shoe.pos.dist(anchor) < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_follows_chest_but_gaze_stays_forward() {
+        for (stride, sign) in [(16384, 1.), (49152, -1.)] {
+            let parts = player_pose(stride, Gait::STEPS);
+            let find = |shape| parts.iter().find(|b| b.shape == shape).unwrap();
+            let jacket = find(Shape::Jacket);
+            let pack = find(Shape::Satchel);
+            assert!(jacket.yaw * sign > 0.2);
+            assert_eq!(pack.yaw, jacket.yaw);
+            assert!((pack.pos.x - jacket.pos.x) * sign < -0.03);
+            assert_eq!(find(Shape::Face).yaw, 0.);
         }
     }
 

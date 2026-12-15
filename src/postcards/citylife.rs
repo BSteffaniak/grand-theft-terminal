@@ -10,6 +10,7 @@ use std::{
     fs,
 };
 
+mod comparison;
 mod costs;
 
 // Train zero is eastbound out of Salt at this phase. Repeat its 40-leg
@@ -318,6 +319,7 @@ fn register_keeps_camera_and_changes_foreground() {
 
 // Test binary only. Count Rust allocation requests on the drawing thread,
 // including the full requested size of reallocs, not net growth or peak RSS.
+// Excludes the parallel cold horizon workers; use process RSS for those runs.
 // Keep the allocator path allocation-free, non-panicking and destructor-free.
 struct DrawAllocator;
 #[global_allocator]

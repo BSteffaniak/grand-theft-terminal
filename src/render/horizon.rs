@@ -100,6 +100,48 @@ impl Horizon {
         }
     }
 
+    // On a cold start, overlap the four independent ring meshes with the
+    // street pass. Only coordinates cross to workers; commit in side order.
+    // A partially staged crossing stays on the incremental path below.
+    pub(super) fn alongside_ground(&self, ground: impl FnOnce()) {
+        let survey = self.current.as_ref().unwrap();
+        if self.next.is_some() || survey.sides.iter().any(|s| s.get().is_some()) {
+            ground();
+            return;
+        }
+        let (x, z) = survey.center;
+        std::thread::scope(|scope| {
+            let jobs = [0, 1, 2, 3].map(|side| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    #[cfg(test)]
+                    let start = std::time::Instant::now();
+                    let mesh = side_mesh(x, z, side);
+                    #[cfg(test)]
+                    return (mesh, start.elapsed());
+                    #[cfg(not(test))]
+                    mesh
+                })
+            });
+            ground();
+            for (slot, job) in survey.sides.iter().zip(jobs) {
+                // Thread creation can fail on constrained hosts. draw() fills
+                // any missing sides synchronously, as for a cold pan.
+                if let Ok(job) = job {
+                    let result = job.join().unwrap();
+                    // Mesh timing is cumulative worker time, not draw latency.
+                    #[cfg(test)]
+                    let mesh = {
+                        SURVEY_TIME.set(SURVEY_TIME.get() + result.1);
+                        result.0
+                    };
+                    #[cfg(not(test))]
+                    let mesh = result;
+                    slot.get_or_init(|| mesh);
+                }
+            }
+        });
+    }
+
     // Only one miss per approach draw. Even a cold pan must use exact geometry.
     pub(super) fn prepare(&self) -> bool {
         let Some(next) = &self.next else { return false };

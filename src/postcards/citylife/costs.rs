@@ -12,7 +12,7 @@ use std::{
 // is a path list of those roots. The operator supplies the host identity and
 // build recipe (toolchain, profile, flags, lock and BMUX revision); neither
 // Cargo's feature cfgs nor the machine architecture identify these uniquely.
-fn contract() -> String {
+pub(super) fn contract() -> String {
     format!(
         "v2 {} {} native={} debug={} host={:?} build={:?} fresh first-person no HUD",
         std::env::consts::OS,
@@ -259,6 +259,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     record("authority", sim);
     record("near terrain mesh cold", vec![mesh.remove(0)]);
     record("near terrain mesh steady", mesh);
+    // Cumulative side build time; cold workers overlap one another and near terrain.
     record("horizon mesh cold", vec![survey.remove(0)]);
     record("horizon mesh steady", survey);
     record("scene blocks", scene);

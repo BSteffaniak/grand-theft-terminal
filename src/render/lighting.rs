@@ -28,6 +28,8 @@ pub(super) fn luminous(color: u32) -> bool {
                 | 0x6ed3a6
                 | 0x42ff87
                 | 0x43ff95
+                | 0x62ffad
+                | 0xe64d34
                 | 0xffbd27
                 | 0xff2924
                 | 0xffefb6
@@ -61,9 +63,9 @@ pub(super) fn rain_ambient(sun: f32) -> f64 {
     0.23 + 0.38 * f64::from(sun) + 0.085 * wet_night(sun)
 }
 
-// Rainy outdoor geometry only, before haze. Keep black anchored and taper
+// Outdoor geometry only, before haze. Keep black anchored and taper
 // by the brightest channel so saturated lights and paint stay untouched.
-pub(super) fn wet_shadows(color: u32, sun: f32) -> u32 {
+pub(super) fn night_shadows(color: u32, sun: f32) -> u32 {
     #[cfg(test)]
     if PRE_LIFT.get() {
         return color;
@@ -141,7 +143,11 @@ pub(super) fn collect(
     } else {
         0.
     };
-    let spread = f64::from(wet * smooth(1. - 2. * sun));
+    let night = smooth(1. - 2. * sun);
+    let spread = f64::from(wet * night);
+    // Give dry curbs another band of light. At 5 m high and 18 m apart,
+    // street lamps still fall short of the midpoint. Rain has its own spread.
+    let curb = 0.7 * f64::from((1. - wet) * night);
     for b in blocks {
         if !fixture(b.color) || (b.pos.y - eye.y).abs() > 6. || b.pos.dist(eye) >= 36. {
             continue;
@@ -153,13 +159,31 @@ pub(super) fn collect(
             match b.color {
                 0xffcb6a => (0xff993f, 4.2, 0.24 * dark),
                 0xffedbb => (0xffedcc, 8., 0.49 * dark),
-                _ => (mix(0xffd689, district_light(b.pos), 0.35), 9.5, 0.54 * dark),
+                // Low rail lanterns share the street lamp palette, not its throw.
+                0xffde91 if b.size.x < 0.3 && b.size.z < 0.3 => (0xffd689, 4.6, 0.30 * dark),
+                color => {
+                    let reach = if matches!(color, 0xffde91 | 0xffe3a0) {
+                        9.5 + curb
+                    } else {
+                        9.5
+                    };
+                    (
+                        mix(0xffd689, district_light(b.pos), 0.35),
+                        reach,
+                        0.54 * dark,
+                    )
+                }
             }
         };
         let radius = radius * (1. + 0.30 * spread);
-        let light = PointLight::new(pos, rgb(color).rgb().unwrap(), radius)
+        let mut light = PointLight::new(pos, rgb(color).rgb().unwrap(), radius)
             .intensity(power * (1. - 0.16 * spread))
             .bands(16);
+        // The depth-only light pass cannot occlude the recessed lamps with
+        // the bridge slab. Keep their broad pools below the deck.
+        if !indoor && b.color == 0xffea95 {
+            light = light.spot(point(Pos::new(0., -1., 0.)), 0.85, 1.4);
+        }
         // Keep neighbouring fixtures outside the frustum; their pools can still
         // enter it. A distant station canopy must not crowd out the nearest lamp.
         if lights.len() < BUDGET {
@@ -228,6 +252,58 @@ mod tests {
         );
         collect(&mut lights, &blocks, eye, false, daylight(1.), None);
         assert!(lights.is_empty());
+    }
+
+    #[test]
+    fn meridian_recesses_light_the_road_not_the_deck() {
+        let mut g = crate::fresh(1);
+        let eye = Pos::new(-8., 5., 120.);
+        g.players[0].pos = eye;
+        for tick in [433_000, 1_801_000] {
+            g.tick = tick;
+            let blocks = crate::scene::blocks(&g, 0);
+            let mut lights = Vec::new();
+            collect(&mut lights, &blocks, eye, false, 0., None);
+            let mut recessed = 0;
+            let mut rail = 0;
+            for light in lights {
+                let b = blocks
+                    .iter()
+                    .find(|b| fixture(b.color) && point(b.pos) == light.position)
+                    .unwrap();
+                if b.color == 0xffea95 {
+                    let cone = light.spot.unwrap();
+                    assert_eq!(cone.direction, point(Pos::new(0., -1., 0.)));
+                    assert!(cone.outer > 0. && cone.inner < 0.8);
+                    recessed += 1;
+                } else if b.color == 0xffde91 && b.pos.y > eye.y && b.size.x == 0.2 {
+                    assert!(light.radius < 6. && light.intensity <= 0.30);
+                    rail += 1;
+                }
+            }
+            assert_eq!(recessed, 4);
+            assert!(rail >= 2);
+        }
+    }
+
+    #[test]
+    fn dry_street_keeps_a_dark_gap_and_walk_signals_cast_no_pool() {
+        let eye = Pos::new(0., 0., 9.);
+        let lamp = |z| Block::new(Pos::new(0., 5., z), 0.85, 0.15, 0.34, 0xffe3a0);
+        let mut blocks = vec![lamp(0.), lamp(18.)];
+        for color in [0x62ffad, 0xe64d34] {
+            assert!(luminous(color));
+            blocks.push(Block::new(eye, 0.28, 0.35, 0.26, color));
+        }
+        let mut lights = Vec::new();
+        collect(&mut lights, &blocks, eye, false, 0., None);
+        assert_eq!(lights.len(), 2);
+        for light in &lights {
+            assert!(light.radius > 9.5);
+            assert!(light.radius < (light.position - point(eye)).length());
+        }
+        collect(&mut lights, &blocks, eye, false, 0.5, None);
+        assert!(lights.iter().all(|l| l.radius == 9.5));
     }
 
     #[test]
@@ -358,13 +434,13 @@ mod tests {
     }
 
     #[test]
-    fn wet_shadows_keep_black_highlights_and_daylight() {
+    fn night_shadows_keep_black_highlights_and_daylight() {
         for color in [0, 0x600000, 0x006000, 0x000060, 0xffedbb, 0xffffff] {
-            assert_eq!(wet_shadows(color, 0.), color);
+            assert_eq!(night_shadows(color, 0.), color);
         }
-        assert_eq!(wet_shadows(0x101820, 0.), 0x1c242c);
-        assert_eq!(wet_shadows(0x101820, 0.25), 0x161e26);
-        assert_eq!(wet_shadows(0x101820, 0.5), 0x101820);
+        assert_eq!(night_shadows(0x101820, 0.), 0x1c242c);
+        assert_eq!(night_shadows(0x101820, 0.25), 0x161e26);
+        assert_eq!(night_shadows(0x101820, 0.5), 0x101820);
     }
 
     #[test]

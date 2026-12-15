@@ -96,6 +96,7 @@ struct Pass {
     last_pose: Option<(u64, Pos)>,
     tiles: BTreeMap<(i32, i32), Rc<Mesh>>,
     bands: Vec<u8>,
+    image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
     lights: Vec<PointLight>,
     #[cfg(test)]
@@ -118,6 +119,7 @@ impl Default for Pass {
             last_pose: None,
             tiles: BTreeMap::new(),
             bands: Vec::new(),
+            image_key: None,
             hold: ColorHold::new(4),
             lights: Vec::new(),
             #[cfg(test)]
@@ -230,7 +232,18 @@ pub fn draw_look(
         p.car.and_then(|id| game.cars.get(id)),
     );
     let camera = camera.clip(camera.near, horizon::FAR);
-    let Some(view) = View::new(&camera, area.size(), 2.) else {
+    // Same lens and visibility pass. Only a picture presenter pays for
+    // extra samples; cap the pixel budget on large windows.
+    let scale = if !glyph && cx.picture_capabilities().draws_pictures() {
+        let cells = u32::from(area.width) * u32::from(area.height);
+        (2..=5u16)
+            .rev()
+            .find(|&d| cells <= 320_000 / u32::from(d).pow(2))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let Some(view) = View::with_density(&camera, area.size(), 2., [scale, 2 * scale]) else {
         return;
     };
     if at_eye {
@@ -296,40 +309,42 @@ pub fn draw_look(
         if pass.frame.cells() != area.size() || !glyph {
             pass.bands.clear();
         }
-        pass.frame.resize(area.size());
+        pass.frame.resize_pixels(view.pixels());
         pass.raster.begin(&mut pass.frame, &view, &environment);
         let tx = (p.pos.x / 40.).floor() as i32;
         let tz = (p.pos.z / 40.).floor() as i32;
-        pass.tiles
-            .retain(|&(x, z), _| (tx - x).abs() <= 5 && (tz - z).abs() <= 5);
-        for x in tx - 4..=tx + 4 {
-            for z in tz - 4..=tz + 4 {
-                let a = (x * 40 + 20) as f32;
-                let b = (z * 40 + 20) as f32;
-                let center = point(Pos::new(a, world::height(a, b), b));
-                if !view.sphere_visible(center, 36.) {
-                    continue;
-                }
-                let mesh = pass.tiles.entry((x, z)).or_insert_with(|| tile(x, z));
-                // Use the exact cached height range to reject tiles above or below the lens.
-                if let Some((min, max)) = mesh.bounds()
-                    && !view.box_visible(min, max)
-                {
-                    continue;
-                }
-                pass.raster.draw(
-                    &mut pass.frame,
-                    &view,
-                    &environment,
-                    mesh,
-                    &Instance::IDENTITY,
-                );
-            }
-        }
-        // Consume the prepared survey before looking ahead again. At speed the
-        // next boundary may already fall inside the prediction window.
         let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
         pass.horizon.select((tx, tz), peers(), false);
+        pass.horizon.alongside_ground(|| {
+            pass.tiles
+                .retain(|&(x, z), _| (tx - x).abs() <= 5 && (tz - z).abs() <= 5);
+            for x in tx - 4..=tx + 4 {
+                for z in tz - 4..=tz + 4 {
+                    let a = (x * 40 + 20) as f32;
+                    let b = (z * 40 + 20) as f32;
+                    let center = point(Pos::new(a, world::height(a, b), b));
+                    if !view.sphere_visible(center, 36.) {
+                        continue;
+                    }
+                    let mesh = pass.tiles.entry((x, z)).or_insert_with(|| tile(x, z));
+                    // Use the exact cached height range to reject tiles above or below the lens.
+                    if let Some((min, max)) = mesh.bounds()
+                        && !view.box_visible(min, max)
+                    {
+                        continue;
+                    }
+                    pass.raster.draw(
+                        &mut pass.frame,
+                        &view,
+                        &environment,
+                        mesh,
+                        &Instance::IDENTITY,
+                    );
+                }
+            }
+        });
+        // Consume the prepared survey before looking ahead again. At speed the
+        // next boundary may already fall inside the prediction window.
         pass.horizon
             .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
         let last = pass.last_pose.replace((game.tick, p.pos));
@@ -388,8 +403,13 @@ pub fn draw_look(
         pass.raster.finish(&mut pass.frame, &environment);
         #[cfg(test)]
         let start = std::time::Instant::now();
-        let wet_sun = (rain && !indoor && sun < 0.5).then_some(sun);
-        pass.paint(cx, area, &view, glyph, weather, wet_sun);
+        let night_sun = (!indoor && sun < 0.5).then_some(sun);
+        if scale > 1 {
+            pass.image_key.get_or_insert_with(|| {
+                bmux_tui::image::ImageKey::new(format!("port-meridian/view/{seat}"))
+            });
+        }
+        pass.paint(cx, area, &view, glyph, weather, night_sun);
         #[cfg(test)]
         {
             pass.conversion = start.elapsed();
@@ -546,7 +566,7 @@ impl Pass {
         view: &View,
         glyph: bool,
         weather: Weather,
-        wet_sun: Option<f32>,
+        night_sun: Option<f32>,
     ) {
         let w = usize::from(area.width);
         if glyph {
@@ -554,42 +574,74 @@ impl Pass {
         }
         self.hold.resize(area.size());
         let lens = view.lens();
+        let scale = view.pixels().width / area.width;
+        let frame = &self.frame;
+        let pixel = |x: u16, py: u16| {
+            if let Some(depth) = frame.depth(x, py) {
+                let c = frame.pixel(x, py).unwrap();
+                if depth <= 12. && night_sun.is_none() {
+                    return c;
+                }
+                let mut color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                if let Some(sun) = night_sun {
+                    color = lighting::night_shadows(color, sun);
+                }
+                if depth > 12. {
+                    color = weather.haze(color, depth as f32);
+                }
+                rgb(color).rgb().unwrap()
+            } else {
+                let ray = lens
+                    .basis
+                    .forward
+                    .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
+                    .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy);
+                rgb(weather.sky(ray)).rgb().unwrap()
+            }
+        };
+        let drop_at = |x: u16, row: u16| {
+            // A sparse field advected diagonally in screen space, independent of refresh rate.
+            let t = (weather.tick / 2) as u32;
+            let seed = u32::from(x).wrapping_add(t / 3).wrapping_mul(0x9e3779b9)
+                ^ u32::from(row).wrapping_sub(t).wrapping_mul(0x85ebca6b);
+
+            weather.rain
+                && seed >> 26 == 0
+                && frame
+                    .depth(x * scale + scale / 2, 2 * row * scale + scale / 2)
+                    .unwrap_or(160.)
+                    > 1.
+        };
+        if scale > 1 {
+            // Use the unquantized lit pixels, not an enlarged half-block grid.
+            let payload = frame.image_payload_shaded(|x, y, _| {
+                let c = pixel(x, y);
+                if weather.rain && drop_at(x / scale, y / (2 * scale)) {
+                    let step = y % (2 * scale);
+                    let streak = scale / 2 + 1 - step / 4;
+                    if x % scale == streak.min(scale - 1) {
+                        let base = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        return rgb(mix(base, 0xbcd6f2, if step < scale { 0.33 } else { 0.56 }))
+                            .rgb()
+                            .unwrap();
+                    }
+                }
+                c
+            });
+            cx.push_image(FrameBuffer::image(
+                self.image_key.clone().unwrap(),
+                payload,
+                area,
+            ));
+        }
         for row in 0..area.height {
             let y = 2 * row;
             for x in 0..area.width {
-                let pixel = |py: u16| {
-                    if let Some(depth) = self.frame.depth(x, py) {
-                        let c = self.frame.pixel(x, py).unwrap();
-                        if depth <= 12. && wet_sun.is_none() {
-                            return c;
-                        }
-                        let mut color =
-                            (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                        if let Some(sun) = wet_sun {
-                            color = lighting::wet_shadows(color, sun);
-                        }
-                        if depth > 12. {
-                            color = weather.haze(color, depth as f32);
-                        }
-                        rgb(color).rgb().unwrap()
-                    } else {
-                        let ray = lens
-                            .basis
-                            .forward
-                            .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
-                            .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy);
-                        rgb(weather.sky(ray)).rgb().unwrap()
-                    }
-                };
-                let [upper, lower] = self.hold.hold(x, row, [pixel(y), pixel(y + 1)]);
+                let sample = |py| pixel(x * scale + scale / 2, py * scale + scale / 2);
+                let [upper, lower] = self.hold.hold(x, row, [sample(y), sample(y + 1)]);
                 let [mut a, mut b] = [upper, lower]
                     .map(|c| (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b));
-                // A sparse field advected diagonally in screen space, independent of refresh rate.
-                let t = (weather.tick / 2) as u32;
-                let seed = u32::from(x).wrapping_add(t / 3).wrapping_mul(0x9e3779b9)
-                    ^ u32::from(row).wrapping_sub(t).wrapping_mul(0x85ebca6b);
-                let drop =
-                    weather.rain && seed >> 26 == 0 && self.frame.depth(x, y).unwrap_or(160.) > 1.;
+                let drop = drop_at(x, row);
                 let (ch, style) = if glyph {
                     let band = &mut self.bands[usize::from(row) * w + usize::from(x)];
                     let line = edge(&self.frame, x, y);

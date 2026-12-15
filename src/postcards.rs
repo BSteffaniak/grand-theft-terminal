@@ -91,6 +91,10 @@ fn sheet(
             }
         }
     }
+    save_sheet(name, out);
+}
+
+fn save_sheet(name: &str, out: Vec<u8>) {
     std::fs::create_dir_all("target").unwrap();
     let path = format!("target/{name}.ppm");
     std::fs::write(&path, out).unwrap();
@@ -126,6 +130,58 @@ fn draw(cx: &mut PaintCx<'_, '_>, g: &Game, first: bool, pitch: f32) {
             ..Look::default()
         },
     );
+}
+
+#[test]
+#[ignore = "inspect BMUX picture contributions before presenter composition"]
+fn picture_street() {
+    use bmux_tui::{
+        image::{ImageContribution, ImagePayload, ImagePixelFormat},
+        native_picture::PictureCapabilities,
+    };
+    let area = Rect::new(0, 0, 120, 40);
+    let mut game = crate::fresh(2);
+    for (name, tick) in [("day", DAY), ("night", 433000), ("rain", 1801000)] {
+        game.tick = tick;
+        for (i, p) in game.players.iter_mut().enumerate() {
+            let z = 108. + 3. * i as f32;
+            p.pos = Pos::new(0., world::height(0., z), z);
+            p.yaw = i as f32 * std::f32::consts::FRAC_PI_2;
+            p.moving = i == 1;
+            p.gait.weight = Gait::STEPS;
+            p.stride = 8192;
+        }
+        let mut buf = Buffer::empty(area);
+        let mut frame = Frame::new(&mut buf);
+        frame.set_picture_capabilities(PictureCapabilities::CELLS_ONLY.with_pixel_fallback(true));
+        render::draw_look(
+            &mut PaintCx::new(&mut frame),
+            area,
+            &game,
+            0,
+            false,
+            true,
+            Look {
+                pitch: -0.15,
+                ..Look::default()
+            },
+        );
+        let [ImageContribution::Present(image)] = frame.images() else {
+            panic!()
+        };
+        let ImagePayload::Pixels {
+            bytes,
+            width,
+            height,
+            format: ImagePixelFormat::Rgb8,
+        } = &image.payload
+        else {
+            panic!()
+        };
+        let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+        out.extend_from_slice(bytes);
+        save_sheet(&format!("picture-{name}"), out);
+    }
 }
 
 #[test]
