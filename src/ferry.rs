@@ -68,11 +68,24 @@ pub fn landing() -> Pos {
     Steps.gate()
 }
 
+// The low steps take a cross-current on the flood. Divert while the
+// deck is over 13 cm and still rising by more than 1 mm per leg. Slack
+// high water is safe again. Sample at the booked call, never mid-sailing.
+fn flood(slot: u64) -> bool {
+    let t = (slot % (TIDE / LEG)) * LEG;
+    let h = deck(t);
+    h > 0.13 && deck(t + LEG) - h > 0.001
+}
+
+fn diverted(slot: u64) -> bool {
+    slot % 8 == 7 || flood(slot)
+}
+
 // A scheduled maintenance window every eighth call. Publish the change
 // on departure, not at arrival: no teleport when the berth closes/reopens.
 fn call(id: usize, slot: u64) -> Stop {
     match (slot + id as u64) % 3 {
-        0 if slot % 8 == 7 => Relief,
+        0 if diverted(slot) => Relief,
         0 => Steps,
         1 => Works,
         _ => Mouth,
@@ -297,8 +310,11 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
             (LEG - elapsed).div_ceil(30),
             onward(g)
         ),
-        Steps if next % 8 == 7 => format!("Closed · {}", next_sailing(stop, g.tick)),
-        Relief if next % 8 != 7 => format!("Relief only · {}", next_sailing(stop, g.tick)),
+        Steps if diverted(next) => {
+            let cause = if flood(next) { " · flood tide" } else { "" };
+            format!("Closed{cause} · {}", next_sailing(stop, g.tick))
+        }
+        Relief if !diverted(next) => format!("Relief only · {}", next_sailing(stop, g.tick)),
         _ => next_sailing(stop, g.tick),
     })
 }

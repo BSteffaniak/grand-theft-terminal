@@ -36,11 +36,11 @@ pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> V
         }
     };
 
-    // A given launch repeats after 3 × 8 slots. Allow one cycle to board
-    // (even at West Pier) and one to reach every exit. A later launch can
-    // get to the diverted berth first, so scan in *arrival* order.
+    // Maintenance guarantees West Pier once per 24 slots per launch.
+    // Allow a whole flood window on either side of boarding for Steps.
+    // Scan in arrival order: a later launch can reach the spare pier first.
     let mut edges = Vec::new();
-    for slot in ready / LEG..=ready / LEG + 2 * 24 {
+    for slot in ready / LEG..=ready / LEG + 2 * (24 + TIDE / LEG / 4) {
         let Some(t) = slot.checked_mul(LEG) else {
             break;
         };

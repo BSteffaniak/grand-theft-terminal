@@ -203,6 +203,45 @@ fn excursion_and_return() {
 }
 
 #[test]
+fn rising_tide_diverts_then_slack_reopens_steps() {
+    let mut g = game(Steps, 1);
+    // Neither is a maintenance call. On the ebb the same height is safe.
+    let slot = 36;
+    let ebb = TIDE / (2 * LEG) - slot;
+    assert!((deck(slot * LEG) - deck(ebb * LEG)).abs() < 0.0001);
+    assert!(flood(slot) && !flood(ebb));
+    g.tick = slot * LEG;
+    let text = prompt(&g, 0).unwrap();
+    assert!(
+        text.contains("flood tide") && text.contains("West Pier"),
+        "{text}"
+    );
+    assert!(!ride(&mut g, 0, e()));
+    assert_eq!(ticket(&g, 0), None);
+    let mut scene = Vec::new();
+    blocks(&g, 0, &mut scene);
+    assert!(
+        !scene
+            .iter()
+            .any(|b| b.color == 0xefbd65 && b.pos.x == landing().x)
+    );
+    let reopen = (slot..67).find(|&s| !diverted(s)).unwrap();
+    #[cfg(feature = "client")]
+    {
+        let rides = planner::rides(&g, 0, Some(0), g.tick + 1);
+        assert_eq!(
+            rides.iter().find(|r| r.end == 1).unwrap().board,
+            reopen * LEG
+        );
+    }
+    g.players[0].pos = Relief.gate();
+    sail(&mut g, Works);
+    g.players[0].pos = landing();
+    g.tick = reopen * LEG;
+    assert!(ride(&mut g, 0, e()));
+}
+
+#[test]
 fn incoming_launch_diverts_at_both_tides() {
     for slot in [70, 198] {
         let mut g = game(Mouth, 1);
