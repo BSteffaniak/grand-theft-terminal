@@ -1762,7 +1762,13 @@ mod tests {
                     panic!()
                 };
                 assert_eq!((*width, *height), (u32::from(r.width) * 5, 370));
-                assert!(bytes.chunks_exact(15).any(|cell| cell[0..3] != cell[3..6]));
+                assert!(
+                    bytes
+                        .as_chunks::<15>()
+                        .0
+                        .iter()
+                        .any(|cell| cell[0..3] != cell[3..6])
+                );
             }
         }
     }

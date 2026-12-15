@@ -65,8 +65,8 @@ static APPROACHES: LazyLock<Vec<Approach>> = LazyLock::new(|| {
     let mut queue = std::collections::VecDeque::new();
     let mut legacy = Vec::new();
     let mut extra = Vec::new();
-    for i in 0..posts {
-        queue.push_back((i, turns[i].clone(), true));
+    for (i, turn) in turns.iter().take(posts).enumerate() {
+        queue.push_back((i, turn.clone(), true));
     }
     while let Some((head, last, old)) = queue.pop_front() {
         if let Some(edges) = incoming.get(&movements[head].inbound) {

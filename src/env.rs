@@ -80,6 +80,7 @@ pub fn covered(p: crate::model::Pos) -> bool {
     crate::world::inside(p) || crate::world::drive_height(p.x, p.z, p.y + 100.) > p.y + 1.6
 }
 
+#[cfg(any(feature = "client", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Front {
     pub cloud: f32,
@@ -89,6 +90,7 @@ pub struct Front {
     pub visibility: f32, // metres
 }
 
+#[cfg(any(feature = "client", test))]
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -97,6 +99,7 @@ fn smooth(t: f32) -> f32 {
 // A fixed world seed makes the field identical on remote clients without
 // replicating RNG state. Interpolate four independent channels on the moving
 // grid (900 ticks along the front normal, 320 metres across it).
+#[cfg(any(feature = "client", test))]
 fn field(seed: u64, phase: i64, cross: f32) -> [f32; 4] {
     let i = phase.div_euclid(900);
     let j = cross.floor() as i64;
@@ -122,6 +125,7 @@ fn field(seed: u64, phase: i64, cross: f32) -> [f32; 4] {
     })
 }
 
+#[cfg(any(feature = "client", test))]
 pub fn front(tick: u64, x: f32, z: f32) -> Front {
     let along = phase(tick, x, z);
     let [cloud, moisture, east, south] = field(0x706f7274_6d657269, along, (z - 0.35 * x) / 320.);

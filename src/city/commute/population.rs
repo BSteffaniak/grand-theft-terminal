@@ -195,10 +195,10 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, 
     }
     let groups = ROWS.with(|rows| {
         let entry = &rows[(row + 10) as usize];
-        if let Some((at, groups)) = entry.get() {
-            if at == tick {
-                return groups;
-            }
+        if let Some((at, groups)) = entry.get()
+            && at == tick
+        {
+            return groups;
         }
         let groups = promote(tick, row);
         entry.set(Some((tick, groups)));
