@@ -11,7 +11,7 @@ cargo run --release --locked -- play
 cargo run --release --locked -- play --split
 ```
 
-Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape releases the mouse, closes an open panel, then quits on successive presses. Let the program exit normally to save your most recent position.
+Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape cancels seat one's current action, panel or pointer capture; Delete does the same for seat two. Use Ctrl+C to exit either layout. See [controls and remapping](src/client/CONTROLS.md). Let the program exit normally to save your most recent position.
 
 | Action | Player 1 | Player 2 |
 |---|---|---|
@@ -29,7 +29,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
-In solo local play, C simulates an hour of waiting. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+In solo terminal play, open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
 
 ### City services
 
@@ -83,14 +83,14 @@ See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets
 
 ### Your first ride
 
-- Follow the bottom cue through the room door to the east lift. Board with **E** when it stops. This is a shuttle: wait for F1, then **E** again. Or press **3** and take the west stairs. Go through the ground floor to the front entrance at X24 Z18.
+- Follow the bottom cue through the room door to the east lift. Call the lift with **E**, board when the doors open, then use **L** to cycle floors and **E** to confirm F1. Press **E** to leave when the doors open. Without calls it runs as a shuttle. Or press **3** and take the west stairs. Go through the ground floor to the front entrance at X24 Z18.
 - Stand at X24 Z21 for three seconds to work at the bakery. If you're hurt, **F** with no active job buys breakfast for $5 while stock lasts. The morning delivery and other customers affect availability.
 - Walk to X0 Z6. Read the next departure, wait for **E board**, and ride one stop east. Missing the doors doesn't end the trip. You can walk in the carriage. Step off at High Lantern and go to X504 Z18. Take the lift to the highest floor, then the final stairs to the open roof. The counter is at X504 Z21.
 - Explore [all three rail lines](RAIL.md), [the ten-stop stamp tour](PLACES.md), [jobs, pursuits and crew play](JOBS.md), or [host a private server](NET.md).
 
 ## Saves and self-hosting
 
-**Checkpoint v6 · network protocol v8.** Upgrade client and host together. Back up before upgrading: v1–v5 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v6).
+**Checkpoint v6 · network protocol v9.** Upgrade client and host together. Back up before upgrading: v1–v5 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v6).
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 
@@ -123,4 +123,4 @@ The three explicit benchmarks are opt-in. The loopback test creates hundreds of 
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Modern interiors vary by use, but repeat layouts and share stair and lift designs. Ambient occupants follow short local routines. It doesn't yet have the planned hand-sculpted estuary, large bespoke districts, fully simulated households, call-dispatched lifts or dynamic tidal closures. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP snapshots rather than prediction and delta replication. Long-haul capacity, separate device support, public-server moderation, cross-platform packaging and the intended hours of exploration have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Modern interiors vary by use, but repeat layouts and share stair and lift designs. Households and businesses follow scheduled routines rather than a full economic simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, independent device support and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
