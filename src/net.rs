@@ -564,6 +564,77 @@ fn publication_stride(connections: usize) -> u32 {
     }
 }
 
+// Only compare state E can commit. The full changes map also contains live
+// wheel poses, traffic timers and job clocks that advance even on a miss.
+fn interaction_state(game: &Game) -> impl Iterator<Item = (&str, i32)> {
+    game.changes.iter().filter_map(|(key, &value)| {
+        let key = key.as_str();
+        let tracked = if let Some(service) = key.strip_prefix("service/") {
+            matches!(
+                service.split('/').next(),
+                Some("ferry" | "lift" | "quay" | "bench")
+            ) || service.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+                || matches!(service, "street/hail" | "lookout/rider")
+                || service.starts_with("street/rider/")
+                || service.starts_with("street/plaza/")
+                || service.starts_with("lookout/select/")
+        } else if key.starts_with("places:") {
+            key.ends_with(":jade")
+                || key.contains(":errand:")
+                || key.ends_with(":bus:queue")
+                || key.ends_with(":bus:bell")
+        } else if key.starts_with("jobs:") {
+            matches!(
+                key.rsplit(':').next(),
+                Some("cast" | "catch" | "water" | "stand-kit" | "meal")
+            )
+        } else {
+            key.starts_with("light/") || key.starts_with("lift/panel/")
+        };
+        tracked.then_some((key, value))
+    })
+}
+
+fn advance_host(game: &mut Game, inputs: &[Input]) -> bool {
+    let before: Vec<_> = game
+        .players
+        .iter()
+        .map(|p| (p.cash, p.car, p.train, p.hp, p.pos))
+        .collect();
+    const WALK: &str = "service/street/walk";
+    let interactions = inputs.iter().any(|cmd| cmd.action == 'e').then(|| {
+        let state = interaction_state(game)
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect::<Vec<_>>();
+        (game.changes.get(WALK).copied(), state)
+    });
+    crate::advance(game, inputs);
+    for (i, (cash, car, train, hp, pos)) in before.into_iter().enumerate() {
+        let p = &game.players[i];
+        if p.cash != cash {
+            return true;
+        }
+        if inputs.get(i).is_some_and(|cmd| cmd.action == 'e') {
+            // Lift and utility doors relocate on foot without changing a key.
+            // Normal running covers at most 0.2 m per tick.
+            if (p.car, p.train) != (car, train)
+                || p.hp > hp
+                || (car.is_none()
+                    && train.is_none()
+                    && pos.dist(p.pos) > 0.5
+                    && (crate::world::inside(pos) || crate::world::inside(p.pos)))
+            {
+                return true;
+            }
+        }
+    }
+    interactions.is_some_and(|(walk, old)| {
+        // A request starts a crossing countdown; ticking down isn't a request.
+        game.changes.get(WALK).copied() > walk
+            || interaction_state(game).ne(old.iter().map(|(k, v)| (k.as_str(), *v)))
+    })
+}
+
 fn host_loop(
     listener: TcpListener,
     dir: &Path,
@@ -662,18 +733,14 @@ fn host_loop(
             next = Instant::now();
             continue;
         }
-        let balances: Vec<_> = game.players.iter().map(|p| p.cash).collect();
         #[cfg(test)]
         let sim = Instant::now();
-        crate::advance(&mut game, &inputs);
+        dirty |= advance_host(&mut game, &inputs);
         #[cfg(test)]
         let simulation = sim.elapsed();
         #[cfg(test)]
         let mut checkpoint = None;
-        // Match local play: boarding, disembarking and room interactions must
-        // survive a restart even if they leave every cash balance unchanged.
-        dirty |= inputs.iter().any(|input| input.action == 'e');
-        dirty |= game.players.iter().map(|p| p.cash).ne(balances);
+        // Commit before any peer can observe the mutation.
         if dirty || saved.elapsed() >= Duration::from_secs(5) {
             #[cfg(test)]
             let saving = Instant::now();
@@ -1704,6 +1771,62 @@ mod tests {
     };
 
     #[test]
+    fn missed_interactions_do_not_checkpoint_motion_or_feedback() {
+        let mut game = crate::fresh(1);
+        game.cars.clear();
+        game.changes.insert("service/street/walk".into(), 2);
+        game.players[0].pos = Pos::new(160., crate::world::height(160., 0.), 0.);
+        let miss = Input {
+            action: 'e',
+            forward: 1.,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            assert!(!advance_host(&mut game, &[miss]));
+            assert_eq!(game.players[0].msg, "Move closer to a car");
+        }
+        assert!(game.players[0].moving);
+    }
+
+    #[test]
+    fn checkpoint_ferry_ticket_changes_but_not_rejected_exit() {
+        let mut game = crate::fresh(1);
+        game.players[0].pos = crate::ferry::landing();
+        let board = Input {
+            action: 'e',
+            ..Default::default()
+        };
+        assert!(advance_host(&mut game, &[board]));
+        assert!(game.changes.contains_key("service/ferry/0"));
+        assert!(advance_host(&mut game, &[board]));
+        assert!(!game.changes.contains_key("service/ferry/0"));
+        assert!(advance_host(&mut game, &[board]));
+        game.tick = 330;
+        assert!(!advance_host(&mut game, &[board]));
+        assert!(game.changes.contains_key("service/ferry/0"));
+    }
+
+    #[test]
+    fn checkpoint_room_toggle_and_lift_without_cash_change() {
+        let mut game = crate::fresh(1);
+        let press = Input {
+            action: 'e',
+            ..Default::default()
+        };
+        for expected in [1, 0] {
+            assert!(advance_host(&mut game, &[press]));
+            assert!(
+                game.changes
+                    .iter()
+                    .any(|(k, &v)| k.starts_with("light/") && v == expected)
+            );
+        }
+        game.players[0].pos = Pos::new(33., 0., 23.);
+        assert!(advance_host(&mut game, &[press]));
+        assert!(game.players[0].pos.z > 24.);
+    }
+
+    #[test]
     fn public_gait_matches_owner() -> io::Result<()> {
         let mut game = crate::fresh(2);
         crate::advance(
@@ -2569,6 +2692,28 @@ mod tests {
                         break;
                     }
                     assert!(purchase.elapsed() < Duration::from_secs(3));
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Seat 1 is still in the spawn room. Its no-cost light toggle
+                // must already be durable on the first reply showing it.
+                split.step(vec![
+                    Input::default(),
+                    Input {
+                        action: 'e',
+                        ..Default::default()
+                    },
+                ])?;
+                let toggle = Instant::now();
+                loop {
+                    if let Some(frame) = split.step(vec![Input::default(); 2])?
+                        && let Some((key, value)) =
+                            frame.changes.iter().find(|(k, _)| k.starts_with("light/"))
+                    {
+                        let saved = crate::store::load(&root)?.unwrap();
+                        assert_eq!(saved.changes.get(key), Some(value));
+                        break;
+                    }
+                    assert!(toggle.elapsed() < Duration::from_secs(3));
                     thread::sleep(Duration::from_millis(10));
                 }
                 let start = Instant::now();
