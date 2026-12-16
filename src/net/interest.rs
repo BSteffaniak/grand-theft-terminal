@@ -53,6 +53,16 @@ impl Interest {
                 continue;
             };
             view.players[seat] = true;
+            // Crew markers follow a mutually accepted link, not an invitation.
+            // Expose only the partner pose (and occupied car), never use their
+            // position as a new center for unrelated bystanders or rooms.
+            if let Some(&other) = game.changes.get(&format!("jobs:{seat}:partner"))
+                && let Ok(other) = usize::try_from(other)
+                && other < game.players.len()
+                && game.changes.get(&format!("jobs:{other}:partner")) == Some(&(seat as i32))
+            {
+                view.players[other] = true;
+            }
             view.centers.push(p.pos);
             view.centers.extend(p.goal);
             view.centers.extend(p.home);

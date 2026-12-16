@@ -334,6 +334,8 @@ struct Public {
     tick: u64,
     pvp: bool,
     poses: Vec<Pose>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    perched: Vec<usize>,
     world: BTreeMap<String, i32>,
 }
 struct Observation {
@@ -403,6 +405,14 @@ fn encode_public(game: &Game, visible: Option<&interest::Mask>) -> io::Result<Ar
                 }
             })
             .collect(),
+        perched: game
+            .players
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.perched && visible.is_none_or(|mask| mask.player(i))).then_some(i)
+            })
+            .collect(),
         world: game
             .changes
             .iter()
@@ -441,6 +451,9 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
     let mut changes = BTreeMap::new();
     for &i in seats {
         players.push((i, &game.players[i]));
+        if let Some((key, value)) = game.changes.get_key_value(&format!("lift/panel/{i}")) {
+            changes.insert(key, value);
+        }
         for scope in ["jobs", "places"] {
             let prefix = format!("{scope}:{i}:");
             for (k, v) in game
@@ -820,6 +833,9 @@ mod client {
                 })
                 .collect(),
         };
+        for i in public.perched {
+            game.players.get_mut(i).ok_or_else(invalid)?.perched = true;
+        }
         game.changes.extend(changes);
         let mut seats = Vec::new();
         for (i, p) in owners {
@@ -1667,6 +1683,47 @@ mod tests {
             assert_eq!(view.players[0].pos, game.players[0].pos);
             assert_eq!(view.changes["service/bus/0/load"], 1);
             assert_eq!(view.changes.contains_key("places:0:jade"), seat == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_panel_choices_and_remote_crew_follow_visibility() -> io::Result<()> {
+        let mut game = crate::fresh(4);
+        for i in 0..4 {
+            game.changes.insert(format!("lift/panel/{i}"), i as i32);
+        }
+        for p in &mut game.players[2..] {
+            p.pos.x = 6000.;
+            p.perched = true;
+        }
+        game.changes.insert("jobs:1:partner".into(), 2);
+        game.changes.insert("light/6000/0/1/1".into(), 1);
+        for paired in [false, true, false] {
+            if paired {
+                game.changes.insert("jobs:2:partner".into(), 1);
+            } else {
+                game.changes.remove("jobs:2:partner");
+            }
+            let mask = interest::Interest::new(&game, &[0, 1]).mask(&game);
+            let frame = observation(&game, &[0, 1], encode_public(&game, Some(&mask))?)?;
+            let mut wire = Vec::new();
+            send(
+                &mut wire,
+                &delta::encode(None, &frame.public)?,
+                SNAPSHOT + 1,
+            )?;
+            send(&mut wire, &frame.private, SNAPSHOT)?;
+            let (view, _) = client::snapshot(&mut io::Cursor::new(wire), &mut None)?;
+            assert_eq!(view.changes["lift/panel/0"], 0);
+            assert_eq!(view.changes["lift/panel/1"], 1);
+            assert!(!view.changes.contains_key("lift/panel/2"));
+            assert!(!view.changes.contains_key("jobs:2:partner"));
+            assert!(!view.changes.contains_key("light/6000/0/1/1"));
+            assert_eq!(view.players[2].pos != HIDDEN, paired);
+            assert_eq!(view.players[2].perched, paired);
+            assert_eq!(view.players[3].pos, HIDDEN);
+            assert!(!view.players[3].perched);
         }
         Ok(())
     }
