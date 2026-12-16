@@ -195,7 +195,30 @@ impl Car {
             })
     }
 }
-pub(super) fn pending(h: House, t: u64, changes: &Changes, f: i32) -> bool {
+pub(super) fn hall_prompt(g: &Game, h: House, p: Pos) -> String {
+    let f = h.floor(p.y);
+    let local = current(h, p);
+    let id = dispatch(h, g.tick, &g.changes, f, local).unwrap_or(local);
+    let (y, _) = id.pose(h, g.tick, &g.changes);
+    let call = if id.pending(h, g.tick, &g.changes, f) {
+        "Called"
+    } else {
+        "E Call"
+    };
+    let label = if h.layout().second.is_some() {
+        format!("Lift {id:?}")
+    } else {
+        "Lift".into()
+    };
+    format!(
+        "{call} F{} • {label} F{} of {}",
+        f + 1,
+        h.floor(y) + 1,
+        h.floors
+    )
+}
+#[cfg(test)]
+fn pending(h: House, t: u64, changes: &Changes, f: i32) -> bool {
     h.floors > 1
         && [Car::A, Car::B]
             .iter()
@@ -336,6 +359,10 @@ mod tests {
         assert!(interact(&mut g, 1));
         assert!(Car::B.pending(h, 0, &g.changes, 48));
         assert!(!Car::A.pending(h, 0, &g.changes, 48));
+        assert_eq!(
+            prompt(&g, 1).as_deref(),
+            Some("Called F49 • Lift B F56 of 56")
+        );
         let accepted = g.changes.clone();
         g.players[1].pos = door(b, 48);
         assert!(interact(&mut g, 1));

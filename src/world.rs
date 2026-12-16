@@ -560,15 +560,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         Action::Lift(_, true) => lifts::panel(g, i, h, true),
         Action::Lift(..) => format!("E Board lift • F{level}"),
         Action::Wait(true) => lifts::panel(g, i, h, false),
-        Action::Wait(false) => {
-            let (y, _) = lifts::cabin(h, g.tick, &g.changes);
-            let call = if lifts::pending(h, g.tick, &g.changes, level - 1) {
-                "Called"
-            } else {
-                "E Call"
-            };
-            format!("{call} F{level} • Lift F{} of {}", h.floor(y) + 1, h.floors)
-        }
+        Action::Wait(false) => lifts::hall_prompt(g, h, p),
         Action::Unlock(_) => "E Unlock utility room".into(),
         Action::Cross(_) => "E Pass through utility door".into(),
         Action::Lock(_) => "E Lock utility room • free exit".into(),
