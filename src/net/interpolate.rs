@@ -44,7 +44,13 @@ pub(super) fn blend(view: &mut Game, previous: &Game, seats: &[usize], alpha: f3
             }
         }
     }
-    for ((car, old), frozen) in view.cars.iter_mut().zip(&previous.cars).zip(&mut snap) {
+    for (id, ((car, old), frozen)) in view
+        .cars
+        .iter_mut()
+        .zip(&previous.cars)
+        .zip(&mut snap)
+        .enumerate()
+    {
         if *frozen
             || hidden(old.pos)
             || hidden(car.pos)
@@ -59,6 +65,23 @@ pub(super) fn blend(view: &mut Game, previous: &Game, seats: &[usize], alpha: f3
         car.pos = position(old.pos, car.pos);
         car.yaw = angle(old.yaw, car.yaw);
         car.spin = angle(old.spin, car.spin);
+        // The four relative phases wrap independently at one byte per turn.
+        // Missing offsets on a newly moving car mean zero, as in drive_state.
+        let key = format!("service/wheels/{id}");
+        if let Some(bits) = view.changes.get_mut(&key) {
+            let prior = previous
+                .changes
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .to_le_bytes();
+            let mut offsets = bits.to_le_bytes();
+            for (byte, from) in offsets.iter_mut().zip(prior) {
+                let delta = byte.wrapping_sub(from) as i8;
+                *byte = from.wrapping_add_signed((delta as f32 * t).round() as i8);
+            }
+            *bits = i32::from_le_bytes(offsets);
+        }
         car.pitch = lerp(old.pitch, car.pitch);
         car.roll = lerp(old.roll, car.roll);
         car.steer = lerp(old.steer, car.steer);
@@ -159,9 +182,17 @@ mod tests {
         for i in 0..2 {
             old.players[i].car = Some(i);
         }
+        old.changes.insert(
+            "service/wheels/1".into(),
+            i32::from_le_bytes([252, 4, 20, 60]),
+        );
         let mut latest = old.clone();
         latest.tick += 3;
         for i in 0..2 {
+            latest.changes.insert(
+                format!("service/wheels/{i}"),
+                i32::from_le_bytes([4, 252, 40, 50]),
+            );
             latest.cars[i].pos.z = 4.;
             latest.cars[i].yaw = 1.;
             latest.players[i].pos.z = 4.;
@@ -173,8 +204,20 @@ mod tests {
         assert_eq!(view.cars[1].pos.z, 2.);
         assert_eq!(view.players[1].pos, view.cars[1].pos);
         assert_eq!(view.players[1].yaw, view.cars[1].yaw);
+        assert_eq!(
+            view.changes["service/wheels/0"],
+            latest.changes["service/wheels/0"]
+        );
+        assert_eq!(
+            view.changes["service/wheels/1"].to_le_bytes(),
+            [0, 0, 30, 55]
+        );
         latest.players[1].car = None;
         blend(&mut latest, &old, &[0], 0.5);
+        assert_eq!(
+            latest.changes["service/wheels/1"].to_le_bytes(),
+            [4, 252, 40, 50]
+        );
         assert_eq!(latest.cars[1].pos.z, 4.);
         assert_eq!(latest.players[1].pos.z, 4.);
     }

@@ -243,12 +243,19 @@ mod tests {
         game.players[2].msg = "owner message".into();
         game.changes.insert("jobs:2:hidden".into(), 42);
         let mut base = None;
+        game.changes.insert("service/wheels/8".into(), 99);
         for x in [24., 1500., 25.] {
             game.tick += 1;
+            let phase = game.tick as i32;
+            game.changes.insert("service/wheels/6".into(), phase);
             game.players[2].pos.x = x;
             game.cars[6].pos = game.players[2].pos;
             let mask = Interest::new(&game, &[0, 1]).mask(&game);
             let frame = observation(&game, &[0, 1], encode_public(&game, Some(&mask))?)?;
+            if x == 1500. {
+                game.changes.insert("service/wheels/6".into(), -1);
+                assert_eq!(frame.public, encode_public(&game, Some(&mask))?);
+            }
             let public = delta::encode(base.as_deref(), &frame.public)?;
             if base.is_some() {
                 assert_eq!(public[0], delta::DELTA);
@@ -265,6 +272,11 @@ mod tests {
             };
             assert_eq!(view.players[2].pos, expected);
             assert_eq!(view.cars[6].pos, expected);
+            assert_eq!(
+                view.changes.get("service/wheels/6").copied(),
+                (x != 1500.).then_some(phase)
+            );
+            assert!(!view.changes.contains_key("service/wheels/8"));
             assert_eq!(view.players[2].car, (x != 1500.).then_some(6));
             assert!(view.players[2].msg.is_empty());
             assert!(!view.changes.contains_key("jobs:2:hidden"));

@@ -1159,6 +1159,51 @@ mod tests {
     }
 
     #[test]
+    fn restored_turn_continues_with_the_same_tyre_and_body_momentum() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut live = crate::fresh(1);
+        live.cars.truncate(1);
+        live.players[0].car = Some(0);
+        live.players[0].pos = live.cars[0].pos;
+        live.cars[0].speed = 9.;
+        let input = [crate::model::Input {
+            forward: 0.8,
+            turn: 0.6,
+            ..Default::default()
+        }];
+        for _ in 0..12 {
+            crate::advance(&mut live, &input);
+        }
+        let keys = [
+            "drive/body/0",
+            "drive/0/0",
+            "drive/1/0",
+            "drive/fraction/0",
+            "service/wheels/0",
+        ];
+        assert_ne!(live.changes["drive/0/0"], 0);
+        assert_ne!(live.changes["drive/fraction/0"], 0);
+        save(dir, &live)?;
+        let slot = dir.join("turn.gtt");
+        backup(dir, &slot)?;
+        let target = dir.join("restart");
+        restore(&target, &slot)?;
+        let mut resumed = load(&target)?.unwrap();
+        for _ in 0..8 {
+            assert_eq!(
+                serde_json::to_vec(&live.cars)?,
+                serde_json::to_vec(&resumed.cars)?
+            );
+            for key in keys {
+                assert_eq!(live.changes[key], resumed.changes[key], "{key}");
+            }
+            crate::advance(&mut live, &input);
+            crate::advance(&mut resumed, &input);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v6_retains_rider_offset_and_dynamics() {
         let mut game = sold();
         game.cars[0] = Car {

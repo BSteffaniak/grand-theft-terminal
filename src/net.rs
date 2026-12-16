@@ -431,6 +431,12 @@ fn encode_public(game: &Game, visible: Option<&interest::Mask>) -> io::Result<Ar
             .changes
             .iter()
             .filter(|(k, _)| {
+                // Wheel offsets describe a specific fleet record, not a global service.
+                if let Some(id) = k.strip_prefix("service/wheels/") {
+                    return id
+                        .parse::<usize>()
+                        .is_ok_and(|i| i < game.cars.len() && visible.is_none_or(|m| m.car(i)));
+                }
                 (k.starts_with("light/") && visible.is_none_or(|m| m.lights.contains(k.as_str())))
                     || k.starts_with("service/")
                     || k.as_str() == "city/first-rise/stock"

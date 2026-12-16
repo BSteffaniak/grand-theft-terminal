@@ -397,6 +397,140 @@ fn v9_separated_split_interest_over_tls() -> io::Result<()> {
 }
 
 #[test]
+fn restored_split_delivers_ice_and_sells_iced_trays_over_tls() -> io::Result<()> {
+    use crate::{jobs, store, world};
+    let root = env::temp_dir().join(format!("gtt-ice-split-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let traders = [21; 32];
+    let riders = [22; 32];
+    let mut game = crate::fresh(0);
+    for id in [traders, riders] {
+        assign(&mut game, &digest(&id), 2, 4).unwrap();
+    }
+    // Prepare real contracts, then checkpoint at the two delivery points.
+    game.players[0].pos = Pos::new(0., world::height(0., 0.), 0.);
+    jobs::act(&mut game, 0, 'j');
+    jobs::act(&mut game, 0, 'f');
+    assert_eq!(game.players[0].job, "Cold drop");
+    game.players[0].pos = game.players[0].goal.unwrap();
+    for _ in 0..32 {
+        jobs::act(&mut game, 1, 'j');
+        if game.players[1].job == "Market setup" {
+            break;
+        }
+    }
+    jobs::act(&mut game, 1, 'k');
+    game.players[1].pos = crate::buses::lantern();
+    jobs::act(&mut game, 1, 'f');
+    jobs::act(&mut game, 1, 'f');
+    assert_eq!(game.players[1].job, "Cart: 2 trays");
+    game.players[1].pos = places::bakery();
+
+    // Crown A lobby and F49 hall station, on the same side of the shared bank.
+    let (s, c) = (-0.20011_f32).sin_cos();
+    let landing = |y| Pos::new(432. + 18.3 * c - 2.75 * s, y, -55.6 - 18.3 * s - 2.75 * c);
+    game.players[2].pos = landing(0.);
+    game.players[3].pos = landing(8. + 47. * 4.3);
+    assert!(world::interact(&mut game, 2));
+    for _ in 0..3 {
+        assert!(world::select_floor(&mut game, 2));
+    }
+    assert!(world::interact(&mut game, 2));
+    assert!(world::interact(&mut game, 3));
+    assert_eq!(
+        world::prompt(&game, 3).as_deref(),
+        Some("Called F49 • Lift B F56 of 56")
+    );
+    assert!(world::select_floor(&mut game, 2));
+    game.players[3].car = Some(0);
+    game.players[3].pos = game.cars[0].pos;
+    crate::advance(&mut game, &[]);
+    let check_routes = |g: &Game| {
+        let bank = "service/lift/fff00000";
+        assert_eq!(g.changes[&format!("{bank}/0")], 2);
+        assert_eq!(g.changes[&format!("{bank}/b/0")], 48);
+        for (key, value) in game.changes.iter().filter(|(k, _)| k.starts_with(bank)) {
+            assert_eq!(g.changes.get(key), Some(value), "{key}");
+        }
+    };
+    let slot = root.join("delivery.gtt");
+    store::save(&root, &game)?;
+    store::backup(&root, &slot)?;
+    let dir = root.join("restored");
+    store::restore(&dir, &slot)?;
+    let restored = store::load(&dir)?.unwrap();
+    server_config(&dir)?;
+    let pin = fs::read(dir.join("server.der"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let path = dir.clone();
+    let host = thread::spawn(move || run(listener, &path, restored, "test".into(), 4));
+    let result = std::panic::catch_unwind(|| -> io::Result<()> {
+        let join = |id| client::Remote::join(&addr, 2, "test".into(), pin.clone(), id);
+        let (mut sellers, before, seats) = join(traders)?;
+        assert_eq!(seats, [0, 1]);
+        assert_eq!(before.changes["jobs:0:ice:cases"], 1);
+        assert_eq!(before.changes["jobs:1:cart"], 1);
+        check_routes(&before);
+        assert!(!before.changes.contains_key("lift/panel/2"));
+        let (mut other, witness, seats) = join(riders)?;
+        assert_eq!(seats, [2, 3]);
+        let check = |g: &Game| {
+            assert_eq!(g.changes["lift/panel/2"], 0);
+            assert!(g.changes.contains_key("service/wheels/0"));
+            check_routes(g);
+            assert!(!g.changes.keys().any(|k| k.starts_with("drive/")
+                || k.starts_with("jobs:0:")
+                || k.starts_with("jobs:1:")));
+            assert_eq!(g.players[1].cash, 0);
+            assert!(g.players[0].job.is_empty());
+        };
+        check(&witness);
+        // Ordered split inputs: the second seat consumes the first seat's delivery.
+        sellers.step(vec![
+            Input {
+                action: 'f',
+                ..Default::default()
+            };
+            2
+        ])?;
+        let deadline = Instant::now() + TIMEOUT;
+        for (remote, owner) in [(&mut sellers, true), (&mut other, false)] {
+            loop {
+                if let Some(g) = remote.step(vec![Input::default(); 2])?
+                    && g.changes.get(places::STOCK) == Some(&2)
+                {
+                    assert_eq!(g.changes["service/ice/market/Switchback"], 0);
+                    assert_eq!(g.changes["service/ice/works/Switchback"], 5);
+                    assert!(!g.changes.contains_key("jobs:0:ice:cases"));
+                    if owner {
+                        assert_eq!(g.players[1].cash, 350 - 240 - 30 + 110 + 15);
+                        assert_eq!(g.changes["jobs:1:cart"], 1);
+                        assert!(!g.changes.contains_key("lift/panel/2"));
+                    } else {
+                        check(&g);
+                    }
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(TICK);
+            }
+        }
+        Ok(())
+    });
+    fs::write(dir.join("STOP"), [])?;
+    host.join().unwrap()?;
+    let saved = store::load(&dir)?.unwrap();
+    fs::remove_dir_all(root)?;
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    assert_eq!(saved.changes[places::STOCK], 2);
+    check_routes(&saved);
+    assert_eq!(saved.players[1].cash, 205);
+    assert!(saved.changes.contains_key("drive/body/0"));
+    Ok(())
+}
+
+#[test]
 fn stale_public_base_repairs_same_tick_without_duplicate_input() -> io::Result<()> {
     let mut game = crate::fresh(2);
     let old = public_frame(&game)?;
