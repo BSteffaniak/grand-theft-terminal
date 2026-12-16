@@ -1,5 +1,6 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
 use super::{Pos, cell, nearby, street};
+mod divides;
 mod garage;
 mod hillside;
 mod layers;
@@ -150,8 +151,26 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
         let rise = relief(x, z, MOUNTAINS);
         let cut = smooth((d - 50.) / 335.);
         let rock = smooth((rail - 66.) / 310.);
-        let folds = 11. * (0.012 * x + 0.007 * z).sin() * (0.019 * z - 0.003 * x).sin()
-            + 4. * (0.041 * x - 0.027 * z).cos();
+        // Retain the exact bench and back plots. Beyond them the small
+        // ripples die away into authored rock and drainage, not a periodic
+        // wave across every valley floor. Reclaimed banks keep their datum.
+        let inland = if x > 4400. {
+            1. - smooth((x - 4400.) / 60.) * smooth((560. - z) / 60.) * smooth(z / 100.)
+        } else {
+            1.
+        };
+        let blend = smooth((d - 80.) / 115.) * inland;
+        let residual = if blend < 1. {
+            11. * (0.012 * x + 0.007 * z).sin() * (0.019 * z - 0.003 * x).sin()
+                + 4. * (0.041 * x - 0.027 * z).cos()
+        } else {
+            0.
+        };
+        let folds = if blend > 0. {
+            residual + (divides::relief(x, z) - residual) * blend
+        } else {
+            residual
+        };
         y += rock * cut * (rise + folds) * apron;
         // Short headwalls on the downhill side of four high road benches.
         // Taper down-valley and along strike, leaving a level approach.

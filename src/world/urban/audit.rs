@@ -613,3 +613,46 @@ fn regional_land_overlay() {
     assert_eq!(goals, stations * 14);
     assert_eq!((overlaps, blocked), (0, 0));
 }
+
+#[test]
+fn deep_arrival_square_respects_the_door_and_rear_garden() {
+    let mut h = LAND
+        .plots
+        .iter()
+        .find(|p| p.house.c.x == 24. && p.house.c.z == 27.)
+        .unwrap()
+        .house;
+    h.yaw = 0.73;
+    let mut plot = Plot::new(h);
+    plot.entry = -2.;
+    plot.run = 32.;
+    plot.bypass.set(None).unwrap();
+    let sample = |plot: &Plot, u, front: f32| {
+        let p = h.point(u, h.c.y, -h.d() * 0.5 - front);
+        plot.sample(p.x, p.z)
+            .map(|(rank, _, g)| (rank, g.usage, g.material))
+    };
+    let side = 4.;
+    assert_eq!(
+        sample(&plot, plot.entry, 24.),
+        Some((1, Use::Approach, Finish::Walk))
+    );
+    assert_eq!(
+        sample(&plot, plot.entry + side, 24.),
+        Some((4, Use::Forecourt, Finish::Square))
+    );
+    assert_eq!(sample(&plot, plot.entry + side, 19.), None);
+    assert_eq!(sample(&plot, plot.entry + side, 33.), None);
+    plot.developed = false;
+    assert_eq!(sample(&plot, plot.entry + side, 24.), None);
+    for (u, depth, finish) in [
+        (0., 4., Finish::Gravel),
+        (3., 4., Finish::Soil),
+        (3., 7., Finish::Grass),
+    ] {
+        assert_eq!(
+            sample(&plot, u, -h.d() - depth),
+            Some((4, Use::Garden, finish))
+        );
+    }
+}

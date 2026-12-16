@@ -287,6 +287,38 @@ const COUNTER: Fixture = Fixture {
     h: 1.05,
     color: 0x965c43,
 };
+const WAREHOUSE: Fixture = Fixture {
+    x: 4730.,
+    z: 164.,
+    w: 38.,
+    d: 24.,
+    h: 9.,
+    color: 0x866252,
+};
+const PUMP: Fixture = Fixture {
+    x: 4784.,
+    z: 170.,
+    w: 12.,
+    d: 14.,
+    h: 5.,
+    color: 0x546978,
+};
+const WEST_CRANE: Fixture = Fixture {
+    x: 4730.,
+    z: 190.,
+    w: 3.,
+    d: 3.,
+    h: 15.,
+    color: 0xd39542,
+};
+const EAST_CRANE: Fixture = Fixture {
+    x: 4760.,
+    z: 190.,
+    w: 3.,
+    d: 3.,
+    h: 15.,
+    color: 0xd39542,
+};
 const QUAY: [Fixture; 10] = [
     // Closed customs fence. Public circulation passes south of the cranes
     // or along the separate 4772 ferry walk, never across the gantry rails.
@@ -294,38 +326,10 @@ const QUAY: [Fixture; 10] = [
     Fixture::fence(4766., 165., 0.4, 58.),
     Fixture::fence(4733.5, 194., 65., 0.4),
     Fixture::fence(4733.5, 136., 65., 0.4),
-    Fixture {
-        x: 4730.,
-        z: 164.,
-        w: 38.,
-        d: 24.,
-        h: 9.,
-        color: 0x866252,
-    },
-    Fixture {
-        x: 4784.,
-        z: 170.,
-        w: 12.,
-        d: 14.,
-        h: 5.,
-        color: 0x546978,
-    },
-    Fixture {
-        x: 4730.,
-        z: 190.,
-        w: 3.,
-        d: 3.,
-        h: 15.,
-        color: 0xd39542,
-    },
-    Fixture {
-        x: 4760.,
-        z: 190.,
-        w: 3.,
-        d: 3.,
-        h: 15.,
-        color: 0xd39542,
-    },
+    WAREHOUSE,
+    PUMP,
+    WEST_CRANE,
+    EAST_CRANE,
     Fixture {
         x: 4710.,
         z: 140.,
@@ -705,6 +709,9 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
             d,
             0xa37a53,
         ));
+        if eye.dist(Pos::new(x, 0., bank)) < 90. {
+            bank::pier_detail(x, bank, w, d, sea, out);
+        }
         // Paint the exposed edges on the deck, above the waterline.
         out.push(Block::new(
             Pos::new(x, 0.01, bank - d + 0.1),
@@ -732,22 +739,29 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<Block>) {
             }
         }
     }
-    if (eye.x - 4720.).hypot(eye.z - 150.) > 600. {
+    let distance = eye.dist(Pos::new(4720., 0., 150.));
+    if distance > 1200. {
         return;
     }
-    draw_roads(eye, out);
-    bank::yard(out);
+    // Keep the tall working shore legible from the approaches. Only the
+    // nearby view needs the customs perimeter and the transfer apron.
+    let near = distance <= 600.;
+    if near {
+        draw_roads(eye, out);
+        bank::yard(out);
+    }
     for f in QUAY.iter().chain([&COUNTER]) {
-        out.push(Block::new(
-            Pos::new(f.x, f.h * 0.5, f.z),
-            f.w,
-            f.h,
-            f.d,
-            f.color,
-        ));
-        if f.h == 15. {
-            out.push(Block::new(Pos::new(f.x, 15., 201.), 1.6, 1.4, 34., f.color));
-            out.push(Block::new(Pos::new(f.x, 13., 184.), 3.2, 4., 6., 0x344656));
+        if near || f.h >= PUMP.h {
+            out.push(Block::new(
+                Pos::new(f.x, f.h * 0.5, f.z),
+                f.w,
+                f.h,
+                f.d,
+                f.color,
+            ));
         }
+    }
+    for mast in [WEST_CRANE, EAST_CRANE] {
+        bank::crane(&mast, distance < 240., out);
     }
 }

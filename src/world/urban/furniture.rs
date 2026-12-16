@@ -7,6 +7,9 @@ enum Kind {
     Tree,
     BinBox,
     Post,
+    Hydrant,
+    Cabinet,
+    Fountain,
     Flowers,
     FruitCrate,
     LunchLocker,
@@ -23,6 +26,7 @@ struct Fixture {
     foot: Pos,
     kind: Kind,
     yaw: f32,
+    lateral: Option<f32>,
 }
 impl Fixture {
     // Full local dimensions of the solid base. Crowns and lamp arms overhang above head height.
@@ -30,9 +34,9 @@ impl Fixture {
         match self.kind {
             Tree => (0.42, 3.6, 0.42),
             // Vendors reuse the planter and bin envelopes, including jump tops.
-            BinBox | LunchLocker => (0.74, 0.86, 0.74),
-            Post => (0.34, 0.96, 0.34),
-            Flowers | FruitCrate => (0.8, 0.76, 0.8),
+            BinBox | LunchLocker | Cabinet => (0.74, 0.86, 0.74),
+            Post | Hydrant => (0.34, 0.96, 0.34),
+            Flowers | FruitCrate | Fountain => (0.8, 0.76, 0.8),
             Seat => (2.4, 0.46, 0.84),
             Lantern => (0.32, 3.5, 0.32),
             CraneGuard => (1.8, 0.94, 0.44),
@@ -95,6 +99,7 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
             foot: Pos::new(x, height(x, z), z),
             kind,
             yaw: 0.,
+            lateral: None,
         });
     }
     // Use the same degree-three nodes as the crossing survey, not every bend.
@@ -185,10 +190,27 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
                     }) {
                         continue;
                     }
+                    let yaw = (-side * dz).atan2(side * dx);
+                    // Only trade a slot for an equal-sized utility if the
+                    // service cover can sit flush on the street side.
+                    let service = match (kind, side > 0.) {
+                        (Post, true) => Some(Hydrant),
+                        (BinBox, true) => Some(Cabinet),
+                        (Flowers, false) => Some(Fountain),
+                        _ => None,
+                    };
+                    let (kind, lateral) = if let Some(use_as) = service
+                        && let Some(grade) = service_grade(p, yaw)
+                    {
+                        (use_as, Some(grade))
+                    } else {
+                        (kind, None)
+                    };
                     strip.entry(bin(x, z)).or_default().push(Fixture {
                         foot: p,
                         kind,
-                        yaw: (-side * dz).atan2(side * dx),
+                        yaw,
+                        lateral,
                     });
                 }
             }
@@ -224,7 +246,8 @@ const CLEANING: &str = "service/street/plaza/cleaning";
 
 fn counter(p: Pos) -> Option<&'static Fixture> {
     if !(8.0..9.4).contains(&p.x) || !(31.0..58.0).contains(&p.z) {
-        return local(p, 2.).find(|f| matches!(f.kind, FruitCrate | LunchLocker) && f.serves(p));
+        return local(p, 2.)
+            .find(|f| matches!(f.kind, FruitCrate | LunchLocker | Fountain) && f.serves(p));
     }
     local(p, 2.5).find(|f| {
         matches!(f.kind, Washroom | TokenBooth | RingCourt)
@@ -245,6 +268,9 @@ fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> 
         FruitCrate if g.players[i].cash < 3 => Err("Market oranges · need $3"),
         LunchLocker if g.players[i].cash < 8 => Err("Shift lunch · need $8"),
         FruitCrate | LunchLocker => Ok(f.kind),
+        // A free recovery stop, not a substitute for a meal.
+        Fountain if g.players[i].hp >= 60 => Err("Drinking fountain · already refreshed"),
+        Fountain => Ok(Fountain),
         Washroom
             if g.changes
                 .get(CLEANING)
@@ -266,6 +292,7 @@ pub(crate) fn plaza_prompt(g: &Game, i: usize) -> Option<String> {
     let text = match plaza_offer(g, i)?.0 {
         Ok(FruitCrate) => "E market oranges $3 · +12 HP",
         Ok(LunchLocker) => "E shift lunch $8 · +40 HP",
+        Ok(Fountain) => "E drink water · recover to 60 HP",
         Ok(Washroom) => "E use public toilet · wash up",
         Ok(TokenBooth) => "E fair kiosk · one ring $1",
         Ok(RingCourt) => "E toss · line up with the green light",
@@ -292,6 +319,10 @@ pub(crate) fn plaza_use(g: &mut Game, i: usize) -> bool {
             p.cash -= 8;
             p.hp = (p.hp + 40).min(100);
             "Copper Quay · shift lunch"
+        }
+        Ok(Fountain) => {
+            p.hp = 60;
+            "Refreshed at the drinking fountain"
         }
         Ok(Washroom) => {
             g.changes.insert(CLEANING.into(), (g.tick / 30) as i32 + 10);
@@ -352,11 +383,62 @@ fn newsstand_serves_only_the_street_face() {
     }));
 }
 
+// A short reinstated trench from the base to its street-side access lid.
+// Follow the local grade, including across the lid; leave steep or broken
+// ground bare rather than projecting a flat cover out over a drop.
+fn service_grade(foot: Pos, yaw: f32) -> Option<f32> {
+    let reach = 1.6;
+    let (s, c) = yaw.sin_cos();
+    let level = |x: f32, z: f32| height(foot.x + x * c + z * s, foot.z + z * c - x * s);
+    let rise = level(0., reach) - foot.y;
+    if rise.abs() > 0.12 {
+        return None;
+    }
+    let grade = rise / reach;
+    for z in [0., 0.55, 1.1, reach] {
+        for x in [-0.25, 0.25] {
+            if (level(x, z) - foot.y - grade * z).abs() > 0.022 {
+                return None;
+            }
+        }
+    }
+    Some(grade)
+}
+
+fn service_lateral(f: &Fixture, grade: f32, out: &mut Vec<Block>) {
+    let scale = grade.hypot(1.);
+    let mut strip = |z, width, length, color| {
+        out.push(Block::part(
+            f.foot,
+            Pos::new(0., -0.012, z * scale),
+            Pos::new(width, 0.054, length * scale),
+            color,
+            f.yaw,
+            grade.atan(),
+            0.,
+        ));
+    };
+    strip(0.55, 0.26, 1.1, 0x847e75);
+    strip(
+        1.35,
+        0.50,
+        0.50,
+        if f.kind == Cabinet {
+            0x475255
+        } else {
+            0x365859
+        },
+    );
+}
+
 pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
     const IRON: u32 = 0x34444a;
     const GOLD: u32 = 0xffbf52;
     for f in local(eye, 110.) {
         let near = f.foot.dist(eye) < 45.;
+        if near && let Some(grade) = f.lateral {
+            service_lateral(f, grade, out);
+        }
         let (w, h, d) = f.size();
         let mut add = |x, y, z, w, h, d, color| {
             out.push(Block::part(
@@ -499,6 +581,28 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                 for z in [-0.75, 0., 0.75] {
                     add(0., 0.88, z, 0.09, 0.4, 0.09, GOLD);
                     add(0., 1.1, z, 0.16, 0.1, 0.16, 0xffefcd);
+                }
+            }
+            Fountain => {
+                add(0., 0.30, 0., 0.54, 0.60, 0.54, 0x537476);
+                add(0., 0.66, 0., w, 0.12, d, 0xbabbb1);
+                add(0., 0.73, 0.04, 0.59, 0.02, 0.48, 0x459dac);
+                add(0., 0.74, -0.29, 0.13, 0.04, 0.14, IRON);
+            }
+            Hydrant => {
+                add(0., 0.43, 0., 0.24, 0.86, 0.24, 0xb34232);
+                add(0., 0.91, 0., w, 0.10, d, GOLD);
+                add(0., 0.56, 0., w, 0.16, 0.18, IRON);
+                add(0., 0.06, 0., w, 0.12, d, IRON);
+            }
+            Cabinet => {
+                add(0., 0.40, 0., w, 0.80, d, 0x637976);
+                add(0., 0.83, 0., w, 0.06, d, IRON);
+                if near {
+                    add(0., 0.41, 0.37, 0.02, 0.76, 0.01, IRON);
+                    for y in [0.18, 0.24, 0.30] {
+                        add(-0.18, y, 0.37, 0.24, 0.024, 0.01, IRON);
+                    }
                 }
             }
             Post | BinBox => {
@@ -852,5 +956,69 @@ fn curb_lantern_shelter_and_jade_rack_clearance() {
             assert!(end.dist(Pos::new(x + dx, 0., z + dz)) < 0.002, "{end:?}");
             assert!(walk(end, -dx, -dz, 0).dist(start) < 0.002);
         }
+    }
+}
+
+#[test]
+fn service_covers_follow_grade_and_keep_the_old_solid_envelopes() {
+    for (kind, former) in [(Hydrant, Post), (Cabinet, BinBox), (Fountain, Flowers)] {
+        let mut checked = 0;
+        for f in STRIP.values().flatten().filter(|f| f.kind == kind) {
+            let original = Fixture { kind: former, ..*f };
+            assert_eq!(f.size(), original.size());
+            let Some(grade) = f.lateral else { continue };
+            let mut parts = Vec::new();
+            service_lateral(f, grade, &mut parts);
+            assert_eq!(parts.len(), 2);
+            let end = |b: Block, side: f32| {
+                let step = Pos::new(0., 0., side * b.size.z / 2.).rotated(b.yaw, b.pitch, 0.);
+                Pos::new(b.pos.x + step.x, b.pos.y + step.y, b.pos.z + step.z)
+            };
+            let a = end(parts[0], 1.);
+            let b = end(parts[1], -1.);
+            assert!(a.dist(b) < 0.002 && (a.y - b.y).abs() < 0.002);
+            let lid = end(parts[1], 1.);
+            assert!((lid.y - height(lid.x, lid.z)).abs() < 0.04);
+            assert!(top(lid).is_none());
+            checked += 1;
+        }
+        assert!(checked > 0, "missing {kind:?} service");
+    }
+}
+
+#[test]
+fn public_fountain_serves_the_walk_without_charging_or_overhealing() {
+    let f = STRIP
+        .values()
+        .flatten()
+        .find(|f| f.kind == Fountain && f.lateral.is_some())
+        .unwrap();
+    let at = |z| {
+        let d = Pos::new(0., 0., z).rotated(f.yaw, 0., 0.);
+        walks::surface_point(f.foot.x + d.x, f.foot.z + d.z)
+    };
+    let mut g = Game::default();
+    g.players.push(crate::model::Player {
+        pos: at(1.1),
+        hp: 53,
+        cash: 0,
+        ..Default::default()
+    });
+    assert!(plaza_prompt(&g, 0).unwrap().contains("drink water"));
+    assert!(plaza_use(&mut g, 0));
+    assert_eq!((g.players[0].cash, g.players[0].hp), (0, 60));
+    assert!(plaza_prompt(&g, 0).unwrap().contains("already refreshed"));
+    g.players[0].hp = 90;
+    assert!(plaza_use(&mut g, 0));
+    assert_eq!(g.players[0].hp, 90);
+    for p in [
+        at(-1.1),
+        Pos {
+            y: f.foot.y + 3.,
+            ..at(1.1)
+        },
+    ] {
+        g.players[0].pos = p;
+        assert!(!plaza_use(&mut g, 0));
     }
 }

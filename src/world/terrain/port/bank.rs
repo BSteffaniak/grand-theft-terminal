@@ -345,7 +345,206 @@ fn both_banks_recover_deep_spawns_and_exit_slips() {
     }
 }
 
+// Recessed gangway seams, paired rub strips and a tide staff on each
+// seaward pile. The fixed datum band disappears at flood; the dark wet
+// timber grows on ebb. Nothing stands between the gate and the promenade.
+const DATUM: u32 = 0xf3e2b5;
+const WET: u32 = 0x365557;
+pub(super) fn pier_detail(
+    x: f32,
+    bank: f32,
+    width: f32,
+    depth: f32,
+    sea: f32,
+    out: &mut Vec<Block>,
+) {
+    let tip = bank - depth;
+    let mut part = |x, y, z, w, h, d, c| out.push(Block::new(Pos::new(x, y, z), w, h, d, c));
+    for n in 1..depth as usize {
+        part(x, 0., tip + n as f32, width - 0.42, 0.012, 0.045, 0x614836);
+    }
+    for side in [-1., 1.] {
+        let edge = x + side * (width * 0.5 - 0.25);
+        part(edge, -0.18, bank - depth * 0.5, 0.52, 0.15, depth, 0x443836);
+        let high = -0.25;
+        if sea < high - 0.001 {
+            part(
+                edge,
+                (sea + high) * 0.5,
+                tip + 1.,
+                0.41,
+                high - sea,
+                0.41,
+                WET,
+            );
+        }
+        part(edge, LEVEL, tip + 1., 0.44, 0.035, 0.44, DATUM);
+    }
+}
+
+// The stays meet at the masthead. Keep the spreader stowed up against
+// the jib, never hanging down into the launch route or public towpath.
+const STAY: u32 = 0x38485b;
+pub(super) fn crane(mast: &Fixture, detail: bool, out: &mut Vec<Block>) {
+    let (x, y, z) = (mast.x, mast.h, mast.z);
+    out.push(Block::new(
+        Pos::new(x, y, z + 11.),
+        1.6,
+        1.4,
+        34.,
+        mast.color,
+    ));
+    out.push(Block::new(
+        Pos::new(x, y - 2., z - 6.),
+        3.2,
+        4.,
+        6.,
+        0x344656,
+    ));
+    out.push(Block::new(Pos::new(x, y + 4., z), 1.2, 8., 1.2, mast.color));
+    for run in [-6.0_f32, 16., 28.] {
+        let pitch = (-8.0_f32).atan2(run);
+        out.push(Block::part(
+            Pos::new(x, y + 4., z + run * 0.5),
+            Pos::new(0., 0., 0.),
+            Pos::new(0.22, 0.22, run.hypot(8.)),
+            STAY,
+            0.,
+            pitch,
+            0.,
+        ));
+    }
+    if detail {
+        let mut part = |y, z, w, h, d, c| out.push(Block::new(Pos::new(x, y, z), w, h, d, c));
+        part(y + 8., z, 1.3, 0.5, 1.3, 0xf5e5d7);
+        part(y - 1., z + 22., 2.4, 0.7, 2., STAY);
+        for dz in [21.3, 22.7] {
+            part(y - 2.3, z + dz, 0.12, 2., 0.12, STAY);
+        }
+        part(y - 3.3, z + 22., 5., 0.45, 2., mast.color);
+        // Wheeled plinth bridges the two running rails inside customs.
+        part(0.55, z, 4., 0.85, 4.4, STAY);
+    }
+}
+
+// Trace each drain from the building face to the matching flap. Only the
+// trench repair, access plate and grate are exposed on the public side.
+const PATCH: u32 = 0x767b79;
+fn drainage(out: &mut Vec<Block>) {
+    let edge = AXIS - REACHES[2].2;
+    for (x, building, offset) in [
+        (OUTFALLS[0], super::WAREHOUSE, 4.),
+        (OUTFALLS[1], super::PUMP, 0.),
+    ] {
+        let face = building.z + building.d * 0.5;
+        // The shed downpipe runs between shutters, with a buried elbow.
+        out.push(Block::new(
+            Pos::new(x + offset, building.h * 0.5, face),
+            0.22,
+            building.h,
+            0.2,
+            0x394b53,
+        ));
+        if offset > 0. {
+            out.push(Block::new(
+                Pos::new(x + offset * 0.5, 0.009, face + 0.35),
+                offset,
+                0.036,
+                0.7,
+                PATCH,
+            ));
+        }
+        let mut part = |y, z, w, h, d, c| out.push(Block::new(Pos::new(x, y, z), w, h, d, c));
+        part(0.009, (face + edge) * 0.5, 0.7, 0.036, edge - face, PATCH);
+        part(0.025, edge - 3., 1.1, 0.018, 1.1, 0x47505a);
+        part(0.025, edge - 0.65, 1.4, 0.018, 0.78, 0x303e46);
+        for n in -2..=2 {
+            out.push(Block::new(
+                Pos::new(x + n as f32 * 0.25, 0.035, edge - 0.65),
+                0.08,
+                0.01,
+                0.78,
+                PATCH,
+            ));
+        }
+    }
+}
+
+#[test]
+fn tide_staff_tracks_both_extremes_without_a_lip_at_the_gate() {
+    for (tick, ebb) in [(81_000, false), (243_000, true)] {
+        let sea = super::tide(tick);
+        for (x, bank, w, d) in PIERS {
+            let mut parts = Vec::new();
+            pier_detail(x, bank, w, d, sea, &mut parts);
+            assert_eq!(parts.iter().filter(|b| b.color == DATUM).count(), 2);
+            assert_eq!(
+                parts.iter().filter(|b| b.color == WET).count(),
+                if ebb { 2 } else { 0 }
+            );
+            for b in parts {
+                let top = b.pos.y + b.size.y * 0.5;
+                assert!(top < 0.01);
+                if b.color == DATUM {
+                    assert_eq!(b.pos.y > sea, ebb);
+                }
+                if b.color == WET {
+                    assert!((b.pos.y - b.size.y * 0.5 - sea).abs() < 0.001);
+                    assert!((top + 0.25).abs() < 0.001);
+                }
+            }
+            assert_eq!(super::landing(x, bank - d + 1.), Some(0.));
+        }
+    }
+}
+
+#[test]
+fn working_bank_drains_end_at_the_shelf_and_leave_a_clear_walk() {
+    let mut parts = Vec::new();
+    drainage(&mut parts);
+    let edge = AXIS - REACHES[2].2;
+    for x in OUTFALLS {
+        assert!(
+            parts
+                .iter()
+                .any(|b| b.color == PATCH && b.pos.x == x && b.pos.z + b.size.z * 0.5 == edge)
+        );
+        for b in &parts {
+            if b.pos.z + b.size.z * 0.5 > edge - 5. {
+                assert!(b.pos.y + b.size.y * 0.5 <= 0.041);
+                assert!(b.pos.z + b.size.z * 0.5 <= edge);
+            }
+        }
+        for i in -12..=12 {
+            assert!(super::fixture(x + i as f32 * 0.25, edge - 3., crate::world::R).is_none());
+        }
+    }
+}
+
 pub(super) fn yard(out: &mut Vec<Block>) {
+    drainage(out);
+    let shed = super::WAREHOUSE;
+    // Sawtooth roof with clerestory lights above the loading floor.
+    let pitch = 2.0_f32.atan2(8.);
+    for bay in -1..=1 {
+        let z = shed.z + bay as f32 * 8.;
+        out.push(Block::part(
+            Pos::new(shed.x, shed.h + 1., z),
+            Pos::new(0., 0., 0.),
+            Pos::new(shed.w, 0.24, 8.0_f32.hypot(2.)),
+            0x53616b,
+            0.,
+            pitch,
+            0.,
+        ));
+        out.push(Block::new(
+            Pos::new(shed.x, shed.h + 1., z + 4.),
+            shed.w,
+            2.,
+            0.16,
+            0x79a6a7,
+        ));
+    }
     // Crane running rails and warehouse roller shutters face the transfer
     // apron. The weigh deck at the closed gate stays clear of the slips.
     for z in [188., 192.] {

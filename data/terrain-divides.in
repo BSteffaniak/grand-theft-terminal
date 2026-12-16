@@ -1,0 +1,75 @@
+// Surveyed breaklines. Axis, then stations in ascending order:
+// chain coordinate, transverse coordinate, run left/right (toward lower/higher
+// transverse coordinate), signed rise. Metres. Zero at both ends of a spur.
+[
+    // Cloud Road looks over a split cirque. The west face falls quickly;
+    // the hanging valley opens south toward the Slate Gorge farms.
+    (North, &[
+        (1360., -3390., 320., 420., 0.), (1880., -3580., 145., 480., 76.),
+        (2330., -3860., 180., 510., 128.), (2590., -3780., 150., 420., 62.),
+        (2860., -3610., 190., 385., 148.), (3360., -3180., 245., 480., 0.),
+    ]),
+    (North, &[
+        (1260., -3030., 330., 270., 0.), (1940., -3280., 310., 165., -84.),
+        (2470., -3420., 230., 130., -117.), (2910., -3320., 115., 175., 0.),
+    ]),
+    // Serrated divide, framed by the turn out of Lantern Drive. An eroded
+    // saddle over Observatory Ascent separates the two horns.
+    (East, &[
+        (-1120., 2670., 390., 220., 0.), (-660., 2810., 460., 165., 82.),
+        (-350., 3110., 350., 145., 146.), (-110., 3030., 410., 225., 32.),
+        (125., 2870., 265., 170., 112.), (490., 2560., 480., 270., 0.),
+    ]),
+    // Sunrise escarpment: broad dip slope on the reservoir side, short
+    // eastern run above Pine Ferry, a tributary cutting across the foot.
+    (North, &[
+        (1090., 3060., 360., 320., 0.), (1590., 3280., 405., 180., 72.),
+        (2030., 3190., 490., 160., 124.), (2370., 3130., 460., 185., 29.),
+        (2720., 3420., 515., 220., 117.), (3160., 3720., 390., 240., 0.),
+    ]),
+    (East, &[
+        (2350., 1850., 155., 175., 0.), (2820., 1710., 230., 165., -65.),
+        (3090., 1480., 165., 185., -91.), (3570., 1300., 240., 315., 0.),
+    ]),
+    // Lighthouse and the south rim. Two horns with a breach towards
+    // Canal Head rather than a concentric crater or a row of domes.
+    (East, &[
+        (-4830., -2160., 210., 320., 0.), (-4360., -1870., 140., 390., 95.),
+        (-3930., -2020., 180., 435., 53.), (-3500., -1760., 240., 520., 0.),
+    ]),
+    (East, &[
+        (-3200., -2650., 220., 360., 0.), (-2670., -2780., 150., 430., 142.),
+        (-2330., -2460., 175., 480., 76.), (-1850., -2370., 245., 490., 0.),
+    ]),
+    (East, &[
+        (1840., -2540., 380., 195., 0.), (2380., -2930., 380., 160., 109.),
+        (2760., -3070., 420., 165., 55.), (3070., -2930., 490., 180., 154.),
+        (3490., -2560., 470., 205., 74.), (3780., -2180., 330., 195., 0.),
+    ]),
+    (North, &[
+        (-3210., 2700., 210., 250., 0.), (-2760., 2750., 160., 280., -120.),
+        (-2410., 2570., 270., 310., -80.), (-1850., 2640., 340., 315., 0.),
+    ]),
+    // Stonecut's headland steps down to the reclaimed north bank. The two
+    // spits leave a low, sheltered swale between them behind Lookout Lane.
+    (East, &[
+        (3980., 790., 175., 310., 0.), (4330., 855., 155., 230., 51.),
+        (4670., 685., 125., 245., 38.), (4910., 635., 90., 165., 17.),
+        (5200., 660., 145., 190., 0.),
+    ]),
+    (East, &[
+        (4460., 840., 125., 160., 0.), (4710., 944., 140., 195., 21.),
+        (4950., 861., 92., 170., 32.), (5250., 798., 95., 200., 0.),
+    ]),
+    // Long dune ridges continue the Breakwater reserve past Pier Cut.
+    (East, &[
+        (-3050., -490., 160., 215., 0.), (-2640., -590., 105., 180., 18.),
+        (-2180., -515., 105., 170., 26.), (-1870., -650., 65., 145., 12.),
+        (-1450., -610., 100., 160., 0.),
+    ]),
+    // Low spur between the saddle and Fern woods; Salt meadow is left flat.
+    (East, &[
+        (360., 800., 170., 230., 0.), (760., 845., 195., 270., 31.),
+        (1090., 760., 170., 220., 16.), (1390., 875., 210., 300., 0.),
+    ]),
+]

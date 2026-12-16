@@ -5,6 +5,10 @@ use crate::model::{Block, Pos};
 const IRON: u32 = 0x32465a;
 const STONE: u32 = 0xb7a58c;
 const OXIDE: u32 = 0xbc5535;
+const TIE: u32 = 0x884837;
+const DUCT: u32 = 0x628187;
+const SCREEN: u32 = 0x788f96;
+const COPING: u32 = 0xd9c79e;
 
 impl Span {
     fn size(self, length: f32, height: f32, width: f32) -> Pos {
@@ -109,6 +113,21 @@ impl Span {
                 (0.02, 3.6),
                 0x348078,
             );
+        }
+        // Face each voussoir separately: the lower edge follows the same
+        // stepped soffit as clearance, including at the two springings.
+        if detail && !ramp && self.kind == Kind::Arch {
+            for side in [-1., 1.] {
+                let bottom = ya - self.thickness(u);
+                self.beam(
+                    out,
+                    (a + 0.025, bottom + 0.36),
+                    (b - 0.025, bottom + 0.36),
+                    side * self.half_width,
+                    (0.36, 0.08),
+                    COPING,
+                );
+            }
         }
         // Follow the unbroken parapet for the step-free route. Contrast
         // the stair mouths on the other side without adding a raised lip.
@@ -272,10 +291,66 @@ impl Span {
                 }
             }
         }
+        // The outside face carries a continuous service duct between the
+        // abutments, within the deck skin, never below the local soffit.
+        if detail && !self.girders().is_empty() {
+            let y = self.rise - 0.07;
+            for side in [-1., 1.] {
+                let v = side * self.half_width;
+                self.beam(out, (-t, y), (t, y), v, (0.18, 0.16), DUCT);
+                for u in [-t + 0.3, t - 0.3] {
+                    out.push(Block::new(
+                        self.point(u, y - 0.09, v),
+                        0.28,
+                        0.28,
+                        0.28,
+                        IRON,
+                    ));
+                }
+                if self.kind == Kind::Freight {
+                    // Acoustic infill between the parapet posts. Retain
+                    // the existing guard height and road-side face.
+                    for bay in -7..7 {
+                        let a = bay as f32 * 4.;
+                        let h = self.rise + self.guard() - 0.1;
+                        self.beam(
+                            out,
+                            (a + 0.1, h),
+                            (a + 3.9, h),
+                            v + side * 0.1,
+                            (1.1, 0.05),
+                            SCREEN,
+                        );
+                    }
+                }
+            }
+        }
         // Through truss: both chords sit outside the two traffic lanes
         // and cycle strip, with no tower or pier in the shipping envelope.
         if self.kind == Kind::Harbor {
+            // Tie the two trusses together at their high nodes, well above
+            // bus roofs. The end posts take the chord back to the bearings.
+            for i in (1..16).step_by(2) {
+                let u = -t + i as f32 * 8.;
+                out.push(Block::new(
+                    self.point(u, 15.65, 0.),
+                    self.half_width * 2.,
+                    0.5,
+                    0.45,
+                    TIE,
+                ));
+            }
             for side in [-self.half_width, self.half_width] {
+                for u in [-t, t] {
+                    let h = 16. - self.rise;
+                    out.push(Block::new(
+                        self.point(u, self.rise + h * 0.5, side),
+                        0.4,
+                        h,
+                        0.6,
+                        OXIDE,
+                    ));
+                }
                 self.beam(out, (-t, 16.), (t, 16.), side, (0.65, 0.4), OXIDE);
                 for i in 0..16 {
                     let a = -t + i as f32 * 8.;
@@ -332,6 +407,54 @@ fn harbor_both_shores_keep_the_shipping_envelope_open() {
     }
     blocks.push(Block::new(mid, 0.5, 10., 0.5, IRON));
     assert!(!clear(&blocks, mid));
+}
+
+#[test]
+fn bridge_fittings_keep_the_section_clear() {
+    for span in SPANS {
+        let mut blocks = Vec::new();
+        span.draw(&mut blocks, true);
+        let fittings = |color| blocks.iter().filter(move |b| b.color == color);
+        assert_eq!(
+            fittings(DUCT).count(),
+            if span.girders().is_empty() { 0 } else { 2 }
+        );
+        for b in fittings(DUCT) {
+            let (run, offset) = if span.along_x() {
+                (b.size.x, b.pos.z - span.z)
+            } else {
+                (b.size.z, b.pos.x - span.x)
+            };
+            assert_eq!(run, 2. * span.opening);
+            assert_eq!(offset.abs(), span.half_width);
+            assert!(b.pos.y + b.size.y * 0.5 <= span.rise);
+            assert!(b.pos.y - b.size.y * 0.5 >= span.rise - Span::SKIN);
+        }
+        match span.kind {
+            Kind::Arch => {
+                assert_eq!(fittings(COPING).count(), 40);
+                for b in fittings(COPING) {
+                    let soffit = span.rise - span.thickness(b.pos.z - span.z);
+                    assert!((b.pos.y - b.size.y * 0.5 - soffit).abs() < 0.001);
+                }
+            }
+            Kind::Freight => {
+                assert_eq!(fittings(SCREEN).count(), 28);
+                for b in fittings(SCREEN) {
+                    assert!((b.pos.z - span.z).abs() - b.size.z * 0.5 >= span.half_width);
+                    assert!(b.pos.y + b.size.y * 0.5 <= span.rise + span.guard());
+                }
+            }
+            Kind::Harbor => {
+                assert_eq!(fittings(TIE).count(), 8);
+                for b in fittings(TIE) {
+                    assert!(b.pos.y - b.size.y * 0.5 - span.rise > 5.);
+                    assert_eq!(b.size.x, span.half_width * 2.);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]

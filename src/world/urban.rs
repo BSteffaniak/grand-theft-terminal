@@ -174,6 +174,7 @@ struct Plot {
     run: f32,
     bypass: std::sync::OnceLock<Option<(f32, f32)>>,
     district: &'static str,
+    developed: bool,
     sin: f32,
     cos: f32,
 }
@@ -206,6 +207,7 @@ impl Plot {
             run,
             bypass: std::sync::OnceLock::new(),
             district: neighborhood(h.c),
+            developed: terrain::downtown(h.c.x, h.c.z) || h.landmark().is_some(),
             sin,
             cos,
         }
@@ -293,6 +295,18 @@ impl Plot {
         if self.bypass(u, front) {
             return claim(2, Passage, Stone);
         }
+        // Widen the public end of a deep setback into a small arrival square.
+        // Keep a narrow neck next to the door and clip to the surveyed frontage.
+        // Rank behind every existing public strip (including a neighbour's).
+        if self.developed
+            && !works
+            && front > 18.
+            && front <= self.run
+            && side <= 0.
+            && (u - self.entry).abs() <= 1.6 + (front - 18.).min(4.5)
+        {
+            return claim(4, Forecourt, apron);
+        }
         if dist > 18. * 18. {
             return None;
         }
@@ -305,23 +319,35 @@ impl Plot {
                 claim(4, Parking, Gravel)
             };
         }
-        let urban = terrain::downtown(h.c.x, h.c.z) || h.landmark().is_some();
+        let urban = self.developed;
         if front > 0. && side <= 1. && (urban || front <= 2.) {
-            return claim(3, Forecourt, apron);
+            // A transverse arcade along the shops and a stone gutter at the
+            // edge of the trading floor. Both stay part of the open square.
+            let finish = match self.district {
+                "Chinatown" if front > 4. && front <= 5.5 => Stone,
+                "Exchange" if front <= 3. && (u - self.entry).abs() > 3. => Stone,
+                "Old Town" if side > -2. => Brick,
+                "University" if front > 5. => Gravel,
+                _ => apron,
+            };
+            return claim(3, Forecourt, finish);
         }
         if side > 0. && side <= 3. && end <= 3. {
             return claim(3, Passage, if urban { Stone } else { Gravel });
         }
         if !urban || self.district == "University" {
-            return (dist <= 64.).then_some((
-                4,
-                dist,
-                Ground {
-                    usage: Garden,
-                    material: Grass,
-                    owner: Some(h.seed),
-                },
-            ));
+            if dist > 64. {
+                return None;
+            }
+            // Paired cultivation beds behind the house, with a turf headland
+            // and a worn central aisle. Never grant a route through a garden.
+            let rear = v - h.d() * 0.5;
+            let finish = if (2.0..=6.5).contains(&rear) && side < -1.5 {
+                if u.abs() < 1. { Gravel } else { Soil }
+            } else {
+                Grass
+            };
+            return claim(4, Garden, finish);
         }
         if v > 0. && end > 0. && side < 1. {
             return if market && end <= 3. {
@@ -355,10 +381,7 @@ static LAND: LazyLock<Parcels> = LazyLock::new(|| {
         for j in -50..50 {
             for &h in settlement::lots(i, j) {
                 let p = Plot::new(h);
-                let margin = if p.district == "Docklands"
-                    || terrain::downtown(h.c.x, h.c.z)
-                    || h.landmark().is_some()
-                {
+                let margin = if p.district == "Docklands" || p.developed {
                     23.
                 } else {
                     18.
@@ -484,17 +507,20 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
             let plot = &LAND.plots[id];
             let h = plot.house;
             let works = plot.district == "Docklands" || h.landmark() == Some(Landmark::Works);
-            if !works && !terrain::downtown(h.c.x, h.c.z) && h.landmark().is_none() {
+            if !works && !plot.developed {
                 continue;
             }
             let (u, v) = h.metric(Pos::new(x, 0., z));
             let side = (u.abs() - h.w() * 0.5).max(0.);
-            let front = -v - h.d() * 0.5;
-            if front >= -5. && side * side + front * front <= 23. * 23. {
-                if works {
+            // Wrap the same permeable edge around service courts and loading
+            // yards. The outer soil swale drains into the unpaved field.
+            let end = (v.abs() - h.d() * 0.5).max(0.);
+            let distance2 = side * side + end * end;
+            if distance2 <= 23. * 23. {
+                if works && distance2 <= 21. * 21. {
                     return Ground::new(Service, Gravel);
                 }
-                if side <= 6. {
+                if works || side <= 6. || end <= 6. && side <= 10. {
                     return Ground::new(Garden, Soil);
                 }
             }
