@@ -103,9 +103,14 @@ impl Interest {
     }
 
     pub(super) fn mask(self, game: &Game) -> Mask {
+        use std::ops::Bound::{Included, Unbounded};
+        // Seek directly to the light namespace instead of scanning every
+        // seat's private changes for each connection.
         let lights = game
             .changes
-            .keys()
+            .range::<str, _>((Included("light/"), Unbounded))
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with("light/"))
             .filter(|k| self.light(k))
             .cloned()
             .collect();
@@ -126,10 +131,10 @@ impl Interest {
             return false;
         };
         let mut number = || fields.next()?.parse::<i32>().ok();
-        number().is_some()
+        self.near(Pos::new(x, 0., z))
+            && number().is_some()
             && number().is_some()
             && fields.next().is_none()
-            && self.near(Pos::new(x, 0., z))
     }
 }
 
@@ -159,6 +164,29 @@ mod tests {
             pos: Pos::new(x, 0., 0.),
             ..Player::default()
         }
+    }
+
+    #[test]
+    fn light_range_keeps_only_valid_nearby_lights_on_all_floors() {
+        let mut game = Game {
+            players: vec![at(0.)],
+            ..Game::default()
+        };
+        let visible = ["light/-240/0/0/0", "light/0/240/100/1"];
+        for key in visible.into_iter().chain([
+            "jobs:0:light/0/0/0/0",
+            "light/",
+            "light/0/0/1/0/extra",
+            "light/0/0/bad/1",
+            "light/240/1/0/0",
+            "light0/0/0/0/0",
+            "places:0:jade",
+        ]) {
+            game.changes.insert(key.into(), 1);
+        }
+        let mask = Interest::new(&game, &[0]).mask(&game);
+        assert_eq!(mask.lights, visible.map(String::from).into_iter().collect());
+        assert!(Interest::new(&game, &[]).mask(&game).lights.is_empty());
     }
 
     #[test]

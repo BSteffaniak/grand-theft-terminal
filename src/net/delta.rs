@@ -24,14 +24,29 @@ pub(super) fn encode(base: Option<&[u8]>, current: &[u8]) -> io::Result<Vec<u8>>
     let Some(base) = base.filter(|_| current.len() > HEADER) else {
         return Ok(full(current));
     };
-    let mut wire = vec![0; HEADER];
+    // Hidden records often span many complete copy runs.
+    let mut wire = Vec::with_capacity(HEADER + current.len().div_ceil(128));
+    wire.resize(HEADER, 0);
     let mut start = 0;
     while start < current.len() {
         let matches = |i: usize| base.get(i) == Some(&current[i]);
         let copy = matches(start);
+        let limit = current.len().min(start + 128);
         let mut end = start + 1;
-        while end < current.len().min(start + 128) && matches(end) == copy {
-            end += 1;
+        if copy && base.get(start..limit) == Some(&current[start..limit]) {
+            end = limit;
+        } else {
+            while end < limit {
+                if matches(end) == copy {
+                    end += 1;
+                } else if !copy && end + 1 < limit && !matches(end + 1) {
+                    // A lone equal byte between edits costs two extra controls
+                    // if split out, but only one byte inside this literal.
+                    end += 2;
+                } else {
+                    break;
+                }
+            }
         }
         let len = end - start;
         if wire.len() + 1 + if copy { 0 } else { len } > current.len() {
@@ -94,6 +109,39 @@ pub(super) fn decode(base: Option<&[u8]>, wire: &[u8]) -> io::Result<Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v9_accepts_split_runs_and_emits_one_literal_across_an_equal_byte() -> io::Result<()> {
+        let base = [0; 256];
+        let mut current = base;
+        current[128] = 7;
+        current[130] = 9;
+        let old = Some(base.as_slice());
+        let mut wire = vec![DELTA];
+        wire.extend_from_slice(&sha256(&base));
+        wire.extend_from_slice(&256u32.to_be_bytes());
+        wire.extend_from_slice(&[COPY | 127, 0, 7, COPY, 0, 9, COPY | 124]);
+        assert_eq!(decode(old, &wire)?.unwrap(), current);
+        wire.truncate(HEADER);
+        wire.extend_from_slice(&[COPY | 127, 2, 7, 0, 9, COPY | 124]);
+        assert_eq!(encode(old, &current)?, wire);
+        assert_eq!(decode(old, &wire)?.unwrap(), current);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_edits_fit_a_delta_without_overrunning_literal_controls() -> io::Result<()> {
+        let base = [0; 384];
+        let mut current = base;
+        for i in (128..384).step_by(2) {
+            current[i] = 1;
+        }
+        let wire = encode(Some(&base), &current)?;
+        assert_eq!(wire[0], DELTA);
+        assert!(wire.len() <= HEADER + 1 + 2 * 129);
+        assert_eq!(decode(Some(&base), &wire)?.unwrap(), current);
+        Ok(())
+    }
 
     #[test]
     fn lost_update_requires_full_before_deltas_resume() -> io::Result<()> {
