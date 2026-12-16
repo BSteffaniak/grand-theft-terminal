@@ -428,16 +428,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "I01 regional parcel census; run serially with --nocapture"]
     fn parcel_and_water_classes_at_every_zoom() {
         use Use::*;
-        // Independent legend for the street probe, including classes that
-        // retain the base survey rather than acquiring a detail glyph.
+        // Independent street legend. No survey fallback on any level.
         let legend = [
             (RailCut, "rail cut", Some('═')),
             (ChannelBed, "≈ canal", Some('≈')),
             (Quay, "# quay", Some('#')),
-            (Road, "road", None),
+            (Road, "road", Some('▪')),
             (Crossing, "░ crossing", Some('░')),
             (Gutter, "g gutter", Some('g')),
             (Curb, "▴ curb", Some('▴')),
@@ -447,7 +445,7 @@ mod tests {
             (Shoulder, "shoulder", Some('·')),
             (Ditch, "~ ditch", Some('~')),
             (TreePit, "♠ tree pit", Some('♠')),
-            (Building, "building", None),
+            (Building, "building", Some('■')),
             (Threshold, "· paving", Some('·')),
             (Approach, "· paving", Some('·')),
             (Forecourt, "· paving", Some('·')),
@@ -459,8 +457,8 @@ mod tests {
             (Garden, "× private yard", Some('×')),
             (Park, "♣ park", Some('♣')),
             (Campus, "· paving", Some('·')),
-            (Field, "field", None),
-            (Vacant, "vacant lot", None),
+            (Field, "field", Some(' ')),
+            (Vacant, "vacant lot", Some('▫')),
         ];
         let mut sites = std::collections::BTreeMap::new();
         // Start with narrow strips and the two known voids. Fill the rest
@@ -494,7 +492,8 @@ mod tests {
         for (x, z) in fixed.into_iter().chain(blocks).chain(streets) {
             let usage = urban::ground(x, z).usage;
             if sites.contains_key(&usage)
-                || world::drive_height(x, z, f32::MAX) > world::height(x, z) + 0.2
+                || Column::at(x, z).garage
+                || Column::at(x, z).upper.is_some()
             {
                 continue;
             }
@@ -511,19 +510,20 @@ mod tests {
             eprintln!("I01 {usage:?} {p:?} camera rows={}", view.len());
             for scale in zooms() {
                 let text = layer_readout(p, scale);
-                if scale <= 10 {
-                    assert!(text.starts_with(label), "{usage:?} {p:?} {text}");
-                } else {
-                    assert!(text.starts_with("Zoom"));
-                }
-                for layer in [Layer::Ground, Layer::Deck] {
-                    assert_eq!(surface(p.x, p.z, layer).map(|i| i.ch), glyph, "{p:?}");
+                assert!(text.starts_with(label), "{usage:?} {p:?} {text}");
+                for layer in [Layer::Ground, Layer::Deck, Layer::Below] {
+                    let expected = match layer {
+                        Layer::Ground => glyph,
+                        Layer::Below if usage == RailCut => Some('░'),
+                        _ => None,
+                    };
+                    assert_eq!(surface(p.x, p.z, layer).map(|i| i.ch), expected, "{p:?}");
                     check_tile(p, scale, layer);
                 }
             }
         }
         eprintln!(
-            "I01 {} ground classes × {} zooms × two layers",
+            "I01 {} ground classes × {} zooms × three layers",
             sites.len(),
             zooms().count()
         );
@@ -534,27 +534,44 @@ mod tests {
         // In particular a 40 m overview must not inherit a 2 m curb glyph.
         let s = i32::from(scale);
         let (x, y) = project(p, s);
-        let mut plate = Plate::new(x, y, 1, 1, s);
+        let mut plate = Plate::for_layer(x, y, 1, 1, s, layer);
         let at = plate.xy(p);
-        let base = plate.at(at).unwrap().ink;
-        let expected = if scale <= 10 {
-            surface((x * s) as f32, (-y * 2 * s) as f32, layer).unwrap_or(base)
+        assert!(plate.labels.is_empty());
+        let tile = *plate.at(at).unwrap();
+        if tile.fixed && layer == Layer::Below {
+            assert_eq!(tile.ink.ch, '◇');
+        } else if tile.fixed {
+            assert!(world::port_routes().any(|(_, points)| {
+                points
+                    .iter()
+                    .any(|&q| project(q, s) == (x, y) && layer.shows(q))
+            }));
+            assert_eq!(tile.ink.ch == '╬', layer == Layer::Deck);
         } else {
-            base
-        };
-        plate.survey(layer);
-        let actual = plate.at(at).unwrap().ink;
-        assert_eq!(
-            (actual.ch, actual.fg, actual.bg),
-            (expected.ch, expected.fg, expected.bg),
-            "{layer:?} {scale}m {p:?}"
-        );
+            let expected = surface((x * s) as f32, (-y * 2 * s) as f32, layer);
+            assert_eq!(
+                tile.ink.ch,
+                expected.map_or(' ', |i| i.ch),
+                "{layer:?} {scale}m {p:?}"
+            );
+            assert_eq!(tile.ink.bg, expected.map_or(INK, |i| i.bg));
+            assert_eq!(tile.ink.fg, expected.map_or(INK, |i| i.fg));
+        }
     }
 
     #[test]
     fn street_and_deck_feet_distinguish_piers_water_and_underpasses() {
-        for (x, z, glyph) in [(4780., 263., '#'), (4750., 240., '≈')] {
+        for (x, z, glyph) in [
+            (4736., 263., '#'),
+            (4780., 263., '#'),
+            (4940., 265., '#'),
+            (4500., 240., '≈'),
+            (4660., 240., '≈'),
+            (4750., 240., '≈'),
+            (4910., 240., '≈'),
+        ] {
             let p = Pos::new(x, 0., z);
+            let _view = camera(p);
             let feet = world::walk(p, 0., 0., 0);
             assert_eq!(feet.dist(p) < 0.01 && feet.y.abs() < 0.01, glyph == '#');
             assert_eq!(surface(x, z, Layer::Ground).unwrap().ch, glyph);
@@ -572,7 +589,13 @@ mod tests {
                 check_tile(p, scale, Layer::Deck);
             }
         }
-        for (x, z) in [(0., 120.), (4544., 240.)] {
+        for (x, z) in [
+            (0., 120.),
+            (4544., 240.),
+            (4680., 100.),
+            (4880., 240.),
+            (4708., 390.),
+        ] {
             let low = Pos::new(x, world::height(x, z), z);
             let high = Pos::new(x, world::drive_height(x, z, f32::MAX), z);
             assert!(high.y - low.y > 1.8);
@@ -588,8 +611,7 @@ mod tests {
                     (low, Layer::Ground, "Below deck"),
                     (high, Layer::Deck, "On deck"),
                 ] {
-                    let expected = if scale <= 10 { label } else { "Zoom" };
-                    assert!(layer_readout(p, scale).starts_with(expected));
+                    assert!(layer_readout(p, scale).starts_with(label));
                     check_tile(p, scale, layer);
                 }
             }
@@ -597,7 +619,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "I01 rendered mark isolation; run with --include-ignored"]
     fn wrong_level_marks_disappear_when_switching_cached_layers() {
         use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
 
@@ -668,6 +689,176 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "wrong-level marks: {leaks:?}");
+    }
+
+    #[test]
+    fn clipped_goals_use_destination_level_not_edge_height() {
+        use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+        let mut g = crate::fresh(1);
+        let rect = Rect::new(0, 0, 24, 10);
+        let low = Pos::new(4680., 0., 100.);
+        let high = Pos {
+            y: world::drive_height(low.x, low.z, f32::MAX),
+            ..low
+        };
+        assert!(high.y > 5.);
+        for scale in zooms() {
+            g.players[0].pos = Pos::new(0., 0., low.z);
+            for (layer, same, wrong) in [(Layer::Deck, high, low), (Layer::Ground, low, high)] {
+                for (goal, visible) in [(same, true), (wrong, false), (same, true)] {
+                    let mut buffer = Buffer::empty(rect);
+                    let mut frame = Frame::new(&mut buffer);
+                    map(
+                        &mut PaintCx::new(&mut frame),
+                        rect,
+                        &g,
+                        0,
+                        0,
+                        scale,
+                        Some(("Quay", goal)),
+                        layer,
+                        None,
+                    );
+                    let edge = buffer.get(Point::new(23, 5)).unwrap().symbol.as_str();
+                    assert_eq!(edge == "*", visible, "{layer:?} {goal:?} {scale}m");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_guides_keep_three_garage_slabs_and_live_overlays_separate() {
+        use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+        let levels = [(Layer::Below, -4.), (Layer::Ground, 0.), (Layer::Deck, 4.)];
+        let rect = Rect::new(0, 0, 20, 8);
+        let mut g = crate::fresh(2);
+        for (layer, y) in levels {
+            let p = Pos::new(-84., y, -36.);
+            assert_eq!(world::walk(p, 0., 0., 0), p);
+            assert_eq!(world::drive_height(p.x, p.z, y), y);
+            assert!(layer_readout(p, 2).starts_with("Garage"));
+            for scale in zooms() {
+                for (other, mark_y) in levels {
+                    let marker = Pos { y: mark_y, ..p };
+                    assert_eq!(layer.shows(marker), layer == other);
+                    let guide = Journey {
+                        lines: vec![],
+                        hint: String::new(),
+                        marks: vec![(marker, '?')],
+                        target: None,
+                        path: vec![marker],
+                    };
+                    for seat in 0..2 {
+                        g.players[seat].pos = Pos {
+                            x: p.x - 2. * f32::from(scale),
+                            ..p
+                        };
+                        g.players[seat].home = None;
+                        g.players[seat].goal = None;
+                        let render = |g: &Game, guide: Option<&Journey>| {
+                            let mut buffer = Buffer::empty(rect);
+                            let mut frame = Frame::new(&mut buffer);
+                            map(
+                                &mut PaintCx::new(&mut frame),
+                                rect,
+                                g,
+                                seat,
+                                seat,
+                                scale,
+                                None,
+                                layer,
+                                guide,
+                            );
+                            buffer
+                                .get(Point::new(12, 4))
+                                .unwrap()
+                                .symbol
+                                .as_str()
+                                .to_owned()
+                        };
+                        g.players[1 - seat].pos = g.players[seat].pos;
+                        let empty = Journey {
+                            lines: vec![],
+                            hint: String::new(),
+                            marks: vec![],
+                            target: None,
+                            path: vec![],
+                        };
+                        let base = render(&g, Some(&empty));
+                        let expected = if layer == other { "?" } else { base.as_str() };
+                        assert_eq!(
+                            render(&g, Some(&guide)),
+                            expected,
+                            "guide {seat} {scale}m {layer:?} {marker:?}"
+                        );
+                        g.players[1 - seat].pos = marker;
+                        let expected = if layer == other { "+" } else { base.as_str() };
+                        assert_eq!(
+                            render(&g, Some(&guide)),
+                            expected,
+                            "player {seat} {scale}m {layer:?} {marker:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn underground_rail_uses_real_cabin_height_and_rejects_street_marks() {
+        let q = (0..transit::TRAIN_COUNT)
+            .map(|id| transit::train_pos(1020, id))
+            .find(|p| p.z.abs() < 4. && p.y < -4. && !transit::trench(p.x, p.z))
+            .expect("covered Ridge run");
+        assert!(Layer::Below.shows(q));
+        assert!(!Layer::Ground.shows(q));
+        let street = Pos {
+            y: world::height(q.x, q.z),
+            ..q
+        };
+        assert!(Layer::Ground.shows(street));
+        assert!(!Layer::Below.shows(street));
+        for scale in zooms() {
+            let s = i32::from(scale);
+            let (x, y) = project(q, s);
+            let mut plate = Plate::for_layer(x, y, 1, 1, s, Layer::Below);
+            let at = plate.xy(q);
+            assert_eq!(plate.at(at).unwrap().ink.ch, '◇');
+        }
+    }
+
+    #[test]
+    fn unsupported_and_water_marks_do_not_float_onto_decks() {
+        for p in [
+            ferry::landing(),
+            Pos::new(4880., 0.12, 240.),
+            Pos::new(0., 0., 72.),
+        ] {
+            assert!(Layer::Ground.shows(p));
+            assert!(!Layer::Deck.shows(p));
+            assert!(!Layer::Below.shows(p));
+        }
+        let crossing = Pos::new(2568., 0.8, 0.);
+        assert_eq!(world::walk(crossing, 0., 0., 0), crossing);
+        assert!(Layer::Deck.shows(crossing));
+        assert!(!Layer::Ground.shows(crossing));
+        assert_eq!(
+            surface(crossing.x, crossing.z, Layer::Deck).unwrap().ch,
+            '╬'
+        );
+        for p in [
+            Pos::new(0., 2., 120.),
+            Pos::new(0., 4., 72.),
+            Pos::new(0., -4., 72.),
+            Pos::new(-84., -2., -36.),
+        ] {
+            assert!(Layer::Survey.shows(p));
+            assert!(
+                ![Layer::Ground, Layer::Deck, Layer::Below]
+                    .into_iter()
+                    .any(|layer| layer.shows(p))
+            );
+        }
     }
 
     fn replay(points: &[Pos]) {

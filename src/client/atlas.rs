@@ -1,4 +1,6 @@
 //! North-up survey. Static plates include a panning margin; live marks never enter the cache.
+mod levels;
+use levels::{Column, surface};
 mod planner;
 mod regional;
 use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, style};
@@ -501,9 +503,7 @@ pub(super) fn map(
             .as_ref()
             .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
         {
-            let mut plate = Plate::new(left, top, w, h, s);
-            plate.survey(layer);
-            *entry = Some(plate);
+            *entry = Some(Plate::for_layer(left, top, w, h, s, layer));
         }
         let plate = entry.as_ref().unwrap();
         let (ox, oy) = (left - plate.left, top - plate.top);
@@ -516,7 +516,7 @@ pub(super) fn map(
         }
         // At region scale the rail markers would crowd the labels. At street
         // scale restrict live rolling stock to the existing rail ink.
-        if s <= 10 && w >= 32 {
+        if layer == Layer::Survey && s <= 10 && w >= 32 {
             for train in 0..transit::TRAIN_COUNT {
                 let q = transit::train_pos(g.tick, train);
                 let (u, v) = project(q, s);
@@ -597,19 +597,19 @@ pub(super) fn map(
             }
         }
     });
+    // Test the source column, never the clipped edge or rounded cell centre.
     let mut mark = |q: Pos, ch: char, color: Color| {
-        let (x, y) = project(q, s);
-        if layer != Layer::Survey {
-            let ground = world::height(q.x, q.z);
-            let deck = world::drive_height(q.x, q.z, f32::MAX);
-            if deck > ground + 0.2
-                && (layer == Layer::Deck) != ((q.y - deck).abs() < (q.y - ground).abs())
-            {
-                return;
-            }
+        let (qx, qy) = project(q, s);
+        let (mut i, mut j) = (qx - left, qy - top);
+        if ch == '*' && w >= 2 && h >= 2 && (!(0..w).contains(&i) || !(0..h).contains(&j)) {
+            let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
+            let factor = ((w / 2 - 1) as f32 / dx.abs())
+                .min((h / 2 - 1) as f32 / dy.abs())
+                .min(1.);
+            i = w / 2 + (dx * factor).round() as i32;
+            j = h / 2 + (dy * factor).round() as i32;
         }
-        let (i, j) = (x - left, y - top);
-        if (0..w).contains(&i) && (0..h).contains(&j) {
+        if (0..w).contains(&i) && (0..h).contains(&j) && layer.shows(q) {
             Ink {
                 ch,
                 fg: INK,
@@ -618,6 +618,14 @@ pub(super) fn map(
             .paint(cx, r.x + i as u16, r.y + j as u16);
         }
     };
+    if layer == Layer::Below && s <= 10 {
+        for train in 0..transit::TRAIN_COUNT {
+            let q = transit::train_pos(g.tick, train);
+            if q.y < world::height(q.x, q.z) - 0.3 {
+                mark(q, '◆', RIDGE);
+            }
+        }
+    }
     if let Some(a) = guide {
         for &q in &a.path {
             mark(q, '·', MINT);
@@ -676,24 +684,7 @@ pub(super) fn map(
         .or_else(|| site.map(|(_, q)| q))
         .or(p.goal)
     {
-        let (qx, qy) = project(q, s);
-        let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
-        let factor = ((w / 2 - 1) as f32 / dx.abs())
-            .min((h / 2 - 1) as f32 / dy.abs())
-            .min(1.);
-        if factor < 1. {
-            mark(
-                Pos::new(
-                    (x as f32 + dx * factor) * s as f32,
-                    0.,
-                    -(y as f32 + dy * factor) * (2 * s) as f32,
-                ),
-                '*',
-                GOLD,
-            );
-        } else {
-            mark(q, '*', GOLD);
-        }
+        mark(q, '*', GOLD);
     }
     mark(p.pos, ARROWS[compass(p.yaw)], PAPER);
 }
@@ -704,51 +695,44 @@ pub(super) enum Layer {
     Survey,
     Ground,
     Deck,
+    Below,
 }
 impl Layer {
     pub(super) fn next(self) -> Self {
         match self {
             Self::Survey => Self::Ground,
             Self::Ground => Self::Deck,
-            Self::Deck => Self::Survey,
+            Self::Deck => Self::Below,
+            Self::Below => Self::Survey,
         }
     }
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Survey => "N↑",
+            Self::Survey => "N↑ Transit",
             Self::Ground => "Ground",
-            Self::Deck => "Deck",
+            Self::Deck => "Deck ╬",
+            Self::Below => "Below ◇ rail p garage",
         }
-    }
-}
-
-impl Plate {
-    // Keep the labelled survey unchanged. Detailed plates are rebuilt only on a
-    // layer/scale change or when the player leaves the panning margin.
-    fn survey(&mut self, layer: Layer) {
-        self.layer = layer;
-        if layer == Layer::Survey || self.scale > 10 {
-            return;
-        }
-        for (n, t) in self.tiles.iter_mut().enumerate() {
-            let x = ((self.left + n as i32 % self.w) * self.scale) as f32;
-            let z = (-(self.top + n as i32 / self.w) * 2 * self.scale) as f32;
-            if let Some(ink) = surface(x, z, layer) {
-                t.ink = ink;
-            }
-        }
-        self.labels.retain(|l| l.rank <= 1);
     }
 }
 
 pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
-    if scale > 10 {
-        return "Zoom to 10m/col or closer for layer detail".into();
+    let column = Column::at(p.x, p.z);
+    let ground = column.ground;
+    if column.garage {
+        let low = world::drive_height(p.x, p.z, f32::MIN);
+        let high = world::drive_height(p.x, p.z, f32::MAX);
+        return if low == high {
+            format!("Garage · feet {:+.1}m · aisle {low:+.1}m", p.y)
+        } else {
+            format!(
+                "Garage · feet {:+.1}m · p below {low:+.1}m · ground {ground:+.1}m · ╬ deck {high:+.1}m",
+                p.y
+            )
+        };
     }
-    let ground = world::height(p.x, p.z);
-    let deck = world::drive_height(p.x, p.z, f32::MAX);
-    if deck > ground + 0.2 {
-        let position = if (p.y - deck).abs() < 0.2 {
+    if let Some(deck) = column.upper {
+        let position = if Layer::Deck.shows(p) {
             "On deck"
         } else if p.y < deck {
             "Below deck"
@@ -795,73 +779,11 @@ pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
             | Use::Campus => "· paving",
         };
         format!(
-            "{use_name} · feet {:+.1}m · ground {ground:+.1}m · × yard ♣ park ≈ canal # pier ! works ∩ mouth",
+            "{use_name} · feet {:+.1}m · ground {ground:+.1}m · {scale}m/col · × yard ♣ park ≈ canal # pier ! works ∩ mouth",
             p.y
         )
     }
 }
-
-fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
-    let y = world::height(x, z);
-    let deck = world::drive_height(x, z, f32::MAX);
-    let (ch, fg, bg) = if layer == Layer::Deck && deck > y + 0.2 {
-        ('╬', ROAD, SLATE_DECK)
-    } else {
-        use Use::*;
-        match urban::ground(x, z).usage {
-            ChannelBed => {
-                // Contact on a pier stays at sea level; the dredged bed has
-                // no walking support and a stranded player moves to shore.
-                let p = Pos::new(x, 0., z);
-                let q = world::walk(p, 0., 0., 0);
-                if q.dist(p) < 0.01 && q.y.abs() < 0.01 && y < -0.6 {
-                    ('#', ROAD, INK)
-                } else {
-                    ('≈', RIDGE, Rgb(18, 54, 81))
-                }
-            }
-            RailCut => {
-                // The cut ends where the street covers the track again. Probe
-                // along the line, not across its banks.
-                let vertical = transit::trench(x, z - 6.) || transit::trench(x, z + 6.);
-                let (dx, dz) = if vertical { (0., 4.) } else { (2., 0.) };
-                let mouth = !transit::trench(x - dx, z - dz) || !transit::trench(x + dx, z + dz);
-                (
-                    if mouth {
-                        '∩'
-                    } else if vertical {
-                        '║'
-                    } else {
-                        '═'
-                    },
-                    RIDGE,
-                    INK,
-                )
-            }
-            Quay => ('#', ROAD, INK),
-            Park => ('♣', MINT, Rgb(23, 65, 48)),
-            BackCourt | Garden => ('×', ROOF, Rgb(62, 43, 47)),
-            Works => ('!', GOLD, INK),
-            Sidewalk | Forecourt | Passage | Approach | Threshold | Campus => {
-                ('·', PAPER, Rgb(55, 68, 76))
-            }
-            Crossing => ('░', PAPER, INK),
-            Cycle => ('=', MINT, INK),
-            Curb => ('▴', ROAD, INK),
-            Drop => ('▽', MINT, INK),
-            TreePit => ('♠', MINT, INK),
-            Service => ('s', ROAD, INK),
-            Parking => ('p', ROAD, INK),
-            Ditch => ('~', RIDGE, INK),
-            Gutter => ('g', ROAD, INK),
-            Shoulder => ('·', ROAD, INK),
-            Road if deck > y + 0.2 => ('∩', ROAD, INK),
-            _ => return None,
-        }
-    };
-    Some(Ink { ch, fg, bg })
-}
-const SLATE_DECK: Color = Rgb(77, 55, 33);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) enum Guide {
@@ -1006,20 +928,9 @@ fn incident(g: &Game) -> Option<Pos> {
 // The public street snapshot encodes all three coordinates in decimetres.
 // Avoid warning sites too, not just cordons that are already in place.
 fn closures(g: &Game) -> Vec<Pos> {
-    const PREFIX: &str = "service/street/closure/";
     incident(g)
         .into_iter()
-        .chain(
-            g.changes
-                .range(PREFIX.to_string()..)
-                .take_while(|(k, _)| k.starts_with(PREFIX))
-                .filter_map(|(key, left)| {
-                    let mut fields = key[PREFIX.len()..].split('/');
-                    let mut coordinate = || Some(fields.next()?.parse::<i32>().ok()? as f32 / 10.);
-                    let p = Pos::new(coordinate()?, coordinate()?, coordinate()?);
-                    (fields.next().is_none() && (1..=630).contains(left)).then_some(p)
-                }),
-        )
+        .chain(buses::regional_closures(g).map(|(p, _)| p))
         .collect()
 }
 
@@ -1462,12 +1373,14 @@ mod tests {
         for scale in [2, 5, 10] {
             for layer in [Layer::Ground, Layer::Deck] {
                 for (x, z) in [(0, 80), (4540, 240), (4780, 260), (0, 360)] {
-                    let mut plate = Plate::new(x / scale - 8, -z / (2 * scale) - 4, 16, 8, scale);
-                    plate.survey(layer);
+                    let plate =
+                        Plate::for_layer(x / scale - 8, -z / (2 * scale) - 4, 16, 8, scale, layer);
                     for (n, tile) in plate.tiles.iter().enumerate() {
                         let x = ((plate.left + n as i32 % plate.w) * scale) as f32;
                         let z = (-(plate.top + n as i32 / plate.w) * 2 * scale) as f32;
-                        if let Some(ink) = surface(x, z, layer) {
+                        if tile.fixed {
+                            assert!(matches!(tile.ink.ch, '▪' | '∩' | '╬'));
+                        } else if let Some(ink) = surface(x, z, layer) {
                             assert_eq!(tile.ink.ch, ink.ch, "{layer:?} {scale}m {x},{z}");
                         }
                     }
@@ -1492,7 +1405,7 @@ mod tests {
         assert!(layer_readout(p, 2).starts_with("Below deck"));
         p.y = world::drive_height(p.x, p.z, f32::MAX);
         assert!(layer_readout(p, 2).starts_with("On deck"));
-        assert!(layer_readout(p, 20).starts_with("Zoom"));
+        assert!(layer_readout(p, 240).starts_with("On deck"));
     }
 
     fn interact() -> crate::model::Input {
