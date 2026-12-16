@@ -419,6 +419,19 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
     c.roll = (c.roll + dt * d.roll_rate).clamp(-0.86, 0.86);
     let supported = (load / G).min(1.);
     c.vertical += dt * (load - G);
+    // In linear travel, opposite spring deflections from pitch and roll
+    // cancel. Summing four rounded loads can still excite tiny heave on
+    // level ground. Settle that mode alone, leaving angular rebound live.
+    if c.vertical.abs() < 1e-5
+        && loads.iter().all(|&n| n > 0.)
+        && c.suspension.iter().all(|&stroke| stroke < 0.13)
+    {
+        let equilibrium = w.iter().map(|q| q.y).sum::<f32>() * 0.25;
+        if (c.pos.y - equilibrium).abs() < 1e-6 {
+            c.pos.y = equilibrium;
+            c.vertical = 0.;
+        }
+    }
     // Limit the predicted drop, not the last frame’s compression.
     let rise = c.vertical * dt;
     c.pos.y += rise.max(bottom);
