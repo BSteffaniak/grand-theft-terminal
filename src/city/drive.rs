@@ -328,15 +328,25 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
             } else {
                 s.front_drive
             };
-        let longitudinal = demand - along.signum() * (brake + drag).min(along.abs() / (4. * dt));
+        // Bearing and engine losses cannot drive a free wheel backwards
+        // in flight. Apply brake torque to tread speed, not chassis speed.
+        let longitudinal = if normal == 0. {
+            let inv_dt_mass = s.wheel_inertia / (R * R * s.mass * dt);
+            demand - d.tread[i].signum() * (brake + 0.015).min(d.tread[i].abs() * inv_dt_mass)
+        } else {
+            demand - along.signum() * (brake + drag).min(along.abs() / (4. * dt))
+        };
         // City Racer retains lateral authority even under full power. Here
         // traction control trades thrust for it inside the friction circle;
         // locking the rear wheels explicitly disables that intervention.
         let angle = across.atan2(along.abs().max(1.6));
         let peak = if rear { 0.085 } else { 0.105 };
         let corner = -budget * (angle / peak).clamp(-1., 1.);
+        // Sliding rubber opposes the patch velocity, not just forward
+        // motion. Reserve some lateral force as sideslip builds, so a
+        // sustained handbrake rotates the car without an unrecoverable spin.
         let reserve = if skid {
-            0.
+            -budget * across / along.hypot(across).max(1.)
         } else {
             corner * if rear { 0.96 } else { 0.82 }
         };
@@ -365,7 +375,7 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         // Cap low-speed correction at the impulse that removes slip. This
         // matters for the coarser traffic step as well as parking manoeuvres.
         let limit = remaining.min(across.abs() / (4. * dt));
-        let lateral = corner.clamp(-limit, limit);
+        let lateral = if skid { reserve } else { corner }.clamp(-limit, limit);
         let right = lateral * b + thrust * a;
         let forward = thrust * b - lateral * a;
         fx += right;
@@ -412,7 +422,7 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         u = 0.;
     }
     let damping = if input.handbrake {
-        0.35
+        0.35 + 3. * (c.yaw_rate.abs() - 1.).max(0.)
     } else if turn == 0. {
         4.8
     } else {
@@ -1025,8 +1035,10 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         let s = spec(id);
         let near = driver.is_some() || g.players.iter().any(|p| p.pos.dist(c.pos) < 115.);
         let parked = driver.is_none() && !c.traffic;
+        let mut d = Dynamics::read(g, id);
         // A parked car sleeps only after suspension rebound has settled.
         if parked
+            && d.pitch_rate.abs() + d.roll_rate.abs() < 0.025
             && c.speed.abs() + c.lateral.abs() + c.yaw_rate.abs() + c.vertical.abs() < 0.025
             && (c.pos.y - world::drive_height(c.pos.x, c.pos.z, c.pos.y)).abs() < 0.05
         {
@@ -1045,7 +1057,6 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
         let mut car = c.clone();
-        let mut d = Dynamics::read(g, id);
         // Keep a full authority sample at zero between braking and reverse.
         // Otherwise the sign can change inside one tick, depending on substeps.
         let stopping = input.forward * c.speed < 0.;

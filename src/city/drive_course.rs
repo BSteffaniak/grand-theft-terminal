@@ -7,17 +7,19 @@ use crate::world::urban::Finish;
 fn stake(name: &str, x: f32, z: f32) -> Pos {
     let (_, route) = world::road_routes().find(|(n, _)| *n == name).unwrap();
     let target = Pos::new(x, 0., z);
-    *route
+    let p = *route
         .iter()
         .min_by(|a, b| a.dist(target).total_cmp(&b.dist(target)))
-        .unwrap()
+        .unwrap();
+    ground(p.x, p.z)
 }
 
 #[test]
 fn saddle() {
     let a = stake("Lantern Drive", 535., 600.);
     let b = stake("Fern Junction", 645., 710.);
-    for direction in [1., -1.] {
+    assert!(b.y > a.y + 1.);
+    for (a, b, direction) in [(a, b, 1.), (a, b, -1.), (b, a, 1.), (b, a, -1.)] {
         let yaw = (b.x - a.x).atan2(b.z - a.z) + if direction < 0. { PI } else { 0. };
         let mut g = Game {
             tick: 3500,
@@ -45,6 +47,7 @@ fn saddle() {
         let mut split = false;
         let mut crest = a.y;
         let mut grades = (0f32, 0f32);
+        let mut observed = false;
         let mut last = 0;
         let mut stop = 0;
         for t in 0..1800 {
@@ -94,6 +97,13 @@ fn saddle() {
                 );
                 assert!((prev - c.speed).abs() < 0.6);
                 split |= grass == 2;
+                // A second seat only needs the public mean and phase offsets.
+                // Rendering without any drive/* continuation state must agree.
+                let mut public = g.clone();
+                public.changes.retain(|k, _| k.starts_with("service/"));
+                let phases = state::phases(&public, 0, &public.cars[0]);
+                assert_eq!(phases, state::phases(&g, 0, c));
+                observed |= phases[0] != phases[2];
                 last = grass;
             }
             crest = crest.max(c.pos.y);
@@ -129,7 +139,8 @@ fn saddle() {
             "Lantern {a:?} -> Fern {b:?}: {direction} crest={crest} pitch={grades:?} end={c:?}"
         );
         assert!(
-            split
+            observed
+                && split
                 && stage == 2
                 && c.pos.dist(b) < 2.
                 && world::road_distance(c.pos.x, c.pos.z) < 2.
@@ -138,7 +149,7 @@ fn saddle() {
 }
 
 #[test]
-fn launch_brake_and_corner() {
+fn launch_and_brake() {
     for id in 0..3 {
         let mut last = (f32::INFINITY, 0.);
         for (finish, wet) in [
