@@ -67,9 +67,8 @@ pub(super) fn hit(start: Pos, delta: Pos, b: &Block, clearance: f32) -> f32 {
     enter
 }
 
-// Render-only history. draw_look supplies a borrowed player rather than a seat
-// index. Its address is only an identity hint (never dereferenced); forget it on
-// cuts, mode changes and teleports. Bound storage even across network snapshots.
+// Keep presentation history in the viewport pass, not at a Player address:
+// network snapshots may replace the entire player vector between paints.
 #[derive(Clone, Copy)]
 struct Boom {
     anchor: Pos,
@@ -77,19 +76,135 @@ struct Boom {
     distance: f32,
     zoom: f32,
     hidden: bool,
-}
-thread_local! {
-    static BOOMS: std::cell::RefCell<std::collections::VecDeque<(usize, Boom)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    height: f32,
 }
 
-fn previous(p: &Player) -> Option<Boom> {
-    BOOMS.with_borrow_mut(|list| {
-        let i = list
-            .iter()
-            .position(|(key, _)| *key == std::ptr::from_ref(p) as usize)?;
-        let (_, b) = list.remove(i)?;
-        (p.pos.dist(b.anchor) < 2.5 && (p.pos.y - b.anchor.y).abs() < 1.).then_some(b)
-    })
+#[derive(Clone, Copy)]
+struct Sample {
+    tick: u64,
+    pos: Pos,
+    airborne: bool,
+    speed: f32,
+    seated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Door {
+        foot: Pos,
+        seat: Pos,
+        entering: bool,
+    },
+    Land(f32),
+}
+
+#[derive(Default)]
+pub(super) struct Motion {
+    boom: Option<Boom>,
+    sample: Option<Sample>,
+    action: Option<(u64, Action)>,
+    elapsed: u32,
+}
+
+impl Motion {
+    // Replay only the short transfer between observed poses. The collision
+    // root, ride ownership and first-person eye always use the current tick.
+    pub(super) fn animate(
+        &mut self,
+        tick: u64,
+        p: &Player,
+        seat: usize,
+        blocks: &mut Vec<Block>,
+        start: usize,
+    ) {
+        let now = Sample {
+            tick,
+            pos: p.pos,
+            airborne: p.gait.airborne,
+            speed: p.vertical_speed,
+            seated: p.car.is_some(),
+        };
+        let Some(old) = self.sample.replace(now) else {
+            return;
+        };
+        if !(old.tick..=old.tick.saturating_add(8)).contains(&tick)
+            || old.pos.dist(p.pos) > 4.
+            || (old.pos.y - p.pos.y).abs() > 2.
+        {
+            self.action = None;
+            self.boom = None;
+            return;
+        }
+        self.elapsed = (tick - old.tick) as u32;
+        if now.airborne {
+            self.action = None;
+        } else if now.seated != old.seated {
+            let (foot, seat) = if now.seated {
+                (old.pos, now.pos)
+            } else {
+                (now.pos, old.pos)
+            };
+            self.action = Some((
+                tick,
+                Action::Door {
+                    foot,
+                    seat,
+                    entering: now.seated,
+                },
+            ));
+        } else if old.airborne {
+            self.action = Some((tick, Action::Land((-old.speed / 8.).clamp(0.35, 1.))));
+        }
+        let Some((at, action)) = self.action else {
+            return;
+        };
+        let t = (tick - at) as f32 / 9.;
+        if t >= 1. {
+            self.action = None;
+            return;
+        }
+        let mut body = Player {
+            pos: p.pos,
+            yaw: p.yaw,
+            stride: p.stride,
+            gait: p.gait,
+            perched: p.perched,
+            train: p.train,
+            ..Default::default()
+        };
+        let duck = match action {
+            Action::Land(weight) => weight * (1. - super::smooth(t)),
+            Action::Door {
+                foot,
+                seat,
+                entering,
+            } => {
+                let u = if entering {
+                    super::smooth(t)
+                } else {
+                    1. - super::smooth(t)
+                };
+                let from = if entering { foot } else { p.pos };
+                let to = if entering { p.pos } else { seat };
+                if from.dist(to) > 4. {
+                    self.action = None;
+                    return;
+                }
+                body.pos = Pos::new(
+                    from.x + (to.x - from.x) * u,
+                    from.y + (to.y - from.y + 0.24) * u,
+                    from.z + (to.z - from.z) * u,
+                );
+                let turn = (to.x - from.x).atan2(to.z - from.z) - p.yaw;
+                body.yaw += turn.sin().atan2(turn.cos()) * if entering { 1. - u } else { u };
+                body.stride = body.stride.wrapping_add((u * 42000.) as u16);
+                body.gait.weight = body.gait.weight.max((u * (1. - u) * 20.).round() as u8);
+                super::smooth(u * 1.6)
+            }
+        };
+        blocks.truncate(start);
+        crate::people::avatar_action(blocks, &body, seat, true, duck, tick);
+    }
 }
 
 // Test-only observation of the actual pose returned to draw_look. Recomputing
@@ -97,6 +212,7 @@ fn previous(p: &Player) -> Option<Boom> {
 #[cfg(test)]
 thread_local! { pub(crate) static LAST_POSE: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((0., false)) }; }
 
+#[cfg(test)]
 pub(super) fn camera(
     p: &Player,
     blocks: &[Block],
@@ -105,144 +221,188 @@ pub(super) fn camera(
     look: Look,
     car: Option<&Car>,
 ) -> (Camera, bool) {
-    let driving = car.is_some();
-    let (mut eye, grade) = if let Some(car) = car {
-        // Locate the thin roof panel in body space: the van is taller than
-        // the coupe. Keep the eye clear of the solid cabin and the boom margin.
-        let roof = blocks
-            .iter()
-            .filter(|b| {
-                b.yaw == car.yaw
-                    && b.pitch == car.pitch
-                    && b.roll == car.roll
-                    && b.size.x > 1.
-                    && b.size.z > 1.
-                    && b.size.y < 0.2
-                    && b.pos.dist(car.pos) < 1.
-            })
-            .map(|b| {
+    Motion::default().camera(p, blocks, first, inside, look, car)
+}
+
+impl Motion {
+    pub(super) fn camera(
+        &mut self,
+        p: &Player,
+        blocks: &[Block],
+        first: bool,
+        inside: bool,
+        look: Look,
+        car: Option<&Car>,
+    ) -> (Camera, bool) {
+        let driving = car.is_some();
+        let (mut eye, grade) = if let Some(car) = car {
+            // Locate the thin roof panel in body space: the van is taller than
+            // the coupe. Keep the eye clear of the solid cabin and the boom margin.
+            let roof = blocks
+                .iter()
+                .filter(|b| {
+                    b.yaw == car.yaw
+                        && b.pitch == car.pitch
+                        && b.roll == car.roll
+                        && b.size.x > 1.
+                        && b.size.z > 1.
+                        && b.size.y < 0.2
+                        && b.pos.dist(car.pos) < 1.
+                })
+                .map(|b| {
+                    Pos::new(
+                        b.pos.x - car.pos.x,
+                        b.pos.y - car.pos.y,
+                        b.pos.z - car.pos.z,
+                    )
+                    .unrotated(car.yaw, car.pitch, car.roll)
+                    .y + b.size.y * 0.5
+                })
+                .filter(|y| *y < 2.5)
+                .fold(1.55, f32::max);
+            let socket = Pos::new(0., roof + 0.33, 0.).rotated(car.yaw, car.pitch, car.roll);
+            let local =
+                Pos::new(look.yaw.sin(), 0., look.yaw.cos()).rotated(car.yaw, car.pitch, car.roll);
+            (
                 Pos::new(
-                    b.pos.x - car.pos.x,
-                    b.pos.y - car.pos.y,
-                    b.pos.z - car.pos.z,
-                )
-                .unrotated(car.yaw, car.pitch, car.roll)
-                .y + b.size.y * 0.5
-            })
-            .filter(|y| *y < 2.5)
-            .fold(1.55, f32::max);
-        let socket = Pos::new(0., roof + 0.33, 0.).rotated(car.yaw, car.pitch, car.roll);
-        let local =
-            Pos::new(look.yaw.sin(), 0., look.yaw.cos()).rotated(car.yaw, car.pitch, car.roll);
-        (
-            Pos::new(
-                car.pos.x + socket.x,
-                car.pos.y + socket.y,
-                car.pos.z + socket.z,
-            ),
-            local.y.clamp(-1., 1.).asin(),
-        )
-    } else {
-        (Pos::new(p.pos.x, p.pos.y + 1.63, p.pos.z), 0.)
-    };
-    let yaw = p.yaw + look.yaw;
-    let zoom = look.zoom.clamp(0.35, 3.);
-    let last = previous(p).filter(|b| b.zoom == zoom);
-    let indoor = if inside { 1. } else { 0. };
-    let indoor = last.map_or(indoor, |b| b.indoor + (indoor - b.indoor) * 0.24);
-    let (length, down) = if driving {
-        (8.65, 0.30)
-    } else {
-        (4.55 - indoor * 1.4, 0.255 - indoor * 0.105)
-    };
-    let length = length * zoom;
-    let pitch = (look.pitch + grade - down).clamp(-1.42, 1.42);
-    let mut delta = Pos::new(0., 0., -length).rotated(yaw, pitch, 0.);
-    // Sweep the whole diagonal including the shoulder, not a final lateral
-    // nudge that could put the lens through the jamb. Keep the gaze parallel.
-    if !driving {
-        delta.x += yaw.cos() * 0.56 * indoor;
-        delta.z -= yaw.sin() * 0.56 * indoor;
-    }
-    let mut t = if first { 0f32 } else { 1. };
-    if !first {
-        // Lift a low orbit above the grade instead of collapsing the boom into
-        // the player. Underground trains must not collide with the surface above.
-        if p.train.is_none() {
-            let samples = (length / 0.4).ceil() as usize;
-            for i in 1..=samples {
-                let f = i as f32 / samples as f32;
-                let x = eye.x + delta.x * f;
-                let z = eye.z + delta.z * f;
-                let floor = world::mesh_height(x, z) + 0.28;
-                delta.y = delta.y.max((floor - eye.y) / f);
-            }
-        }
-        for b in blocks {
-            // The local avatar is omitted by the caller; do not ignore nearby walls.
-            let reach = length
-                + if driving { 0. } else { 0.56 }
-                + 0.5 * (b.size.x + b.size.y + b.size.z)
-                + 0.2;
-            if (b.pos.x - eye.x).abs() > reach || (b.pos.z - eye.z).abs() > reach {
-                continue;
-            }
-            t = t.min(hit(eye, delta, b, 0.19));
-        }
-    }
-    let mut at_eye = t * length < 0.85;
-    if !first && !driving {
-        // Retract immediately; damp only recovery, and keep the avatar hidden
-        // until its head is safely out of the near field. A deliberately short
-        // zoom must still be able to recover from a wall.
-        let mut distance = length * t;
-        if let Some(b) = last {
-            if distance > b.distance {
-                distance = (b.distance + (distance - b.distance) * 0.26 + 0.01).min(distance);
-            }
-            at_eye = distance < if b.hidden { length.min(1.18) } else { 0.85 };
-        }
-        BOOMS.with_borrow_mut(|list| {
-            list.truncate(15);
-            list.push_front((
-                std::ptr::from_ref(p) as usize,
-                Boom {
-                    anchor: p.pos,
-                    indoor,
-                    distance,
-                    zoom,
-                    hidden: at_eye,
-                },
-            ));
+                    car.pos.x + socket.x,
+                    car.pos.y + socket.y,
+                    car.pos.z + socket.z,
+                ),
+                local.y.clamp(-1., 1.).asin(),
+            )
+        } else {
+            (Pos::new(p.pos.x, p.pos.y + 1.63, p.pos.z), 0.)
+        };
+        let yaw = p.yaw + look.yaw;
+        let zoom = look.zoom.clamp(0.35, 3.);
+        let last = self.boom.take().filter(|b| {
+            !first
+                && !driving
+                && b.zoom == zoom
+                && p.pos.dist(b.anchor) < 2.5
+                && (p.pos.y - b.anchor.y).abs() < 1.
         });
-        t = distance / length;
-    }
-    let (angle, fov) = if at_eye {
+        let dt = if self.sample.is_some() {
+            self.elapsed as i32
+        } else {
+            1
+        };
+        // Follow each tread softly, but never drag the orbit through a landing
+        // or ceiling. Sweep the compensated pivot before extending the boom.
+        if let Some(b) = last
+            && !p.gait.airborne
+            && p.train.is_none()
+        {
+            let dy = ((b.height - eye.y) * 0.65_f32.powi(dt)).clamp(-0.18, 0.12);
+            if dy.abs() > 0.001 {
+                let lift = Pos::new(0., dy, 0.);
+                if !blocks.iter().any(|b| {
+                    let reach = 0.5 * (b.size.x + b.size.y + b.size.z) + 0.4;
+                    (b.pos.x - eye.x).abs() < reach
+                        && (b.pos.z - eye.z).abs() < reach
+                        && (b.pos.y - eye.y).abs() < reach
+                        && hit(eye, lift, b, 0.19) < 1.
+                }) {
+                    eye.y += dy;
+                }
+            }
+        }
+        let indoor = if inside { 1. } else { 0. };
+        let indoor = last.map_or(indoor, |b| {
+            b.indoor + (indoor - b.indoor) * (1. - 0.76_f32.powi(dt))
+        });
+        let (length, down) = if driving {
+            (8.65, 0.30)
+        } else {
+            (4.55 - indoor * 1.4, 0.255 - indoor * 0.105)
+        };
+        let length = length * zoom;
+        let pitch = (look.pitch + grade - down).clamp(-1.42, 1.42);
+        let mut delta = Pos::new(0., 0., -length).rotated(yaw, pitch, 0.);
+        // Sweep the whole diagonal including the shoulder, not a final lateral
+        // nudge that could put the lens through the jamb. Keep the gaze parallel.
+        if !driving {
+            delta.x += yaw.cos() * 0.56 * indoor;
+            delta.z -= yaw.sin() * 0.56 * indoor;
+        }
+        let mut t = if first { 0f32 } else { 1. };
+        if !first {
+            // Lift a low orbit above the grade instead of collapsing the boom into
+            // the player. Underground trains must not collide with the surface above.
+            if p.train.is_none() {
+                let samples = (length / 0.4).ceil() as usize;
+                for i in 1..=samples {
+                    let f = i as f32 / samples as f32;
+                    let x = eye.x + delta.x * f;
+                    let z = eye.z + delta.z * f;
+                    let floor = world::mesh_height(x, z) + 0.28;
+                    delta.y = delta.y.max((floor - eye.y) / f);
+                }
+            }
+            for b in blocks {
+                // The local avatar is omitted by the caller; do not ignore nearby walls.
+                let reach = length
+                    + if driving { 0. } else { 0.56 }
+                    + 0.5 * (b.size.x + b.size.y + b.size.z)
+                    + 0.2;
+                if (b.pos.x - eye.x).abs() > reach || (b.pos.z - eye.z).abs() > reach {
+                    continue;
+                }
+                t = t.min(hit(eye, delta, b, 0.19));
+            }
+        }
+        let mut at_eye = t * length < 0.85;
+        if !first && !driving {
+            // Retract immediately; damp only recovery, and keep the avatar hidden
+            // until its head is safely out of the near field. A deliberately short
+            // zoom must still be able to recover from a wall.
+            let mut distance = length * t;
+            if let Some(b) = last {
+                if distance > b.distance {
+                    distance = (b.distance
+                        + (distance - b.distance + 0.01 / 0.26) * (1. - 0.74_f32.powi(dt)))
+                    .min(distance);
+                }
+                at_eye = distance < if b.hidden { length.min(1.18) } else { 0.85 };
+            }
+            self.boom = Some(Boom {
+                anchor: p.pos,
+                indoor,
+                distance,
+                zoom,
+                hidden: at_eye,
+                height: eye.y,
+            });
+            t = distance / length;
+        }
+        let (angle, fov) = if at_eye {
+            (
+                (look.pitch + grade - 0.10).clamp(-1.45, 1.45),
+                if first || driving {
+                    (59. * zoom.sqrt()).clamp(32., 90.)
+                } else {
+                    59.
+                },
+            )
+        } else {
+            eye.x += delta.x * t;
+            eye.y += delta.y * t;
+            eye.z += delta.z * t;
+            let angle = (-delta.y).atan2(delta.x.hypot(delta.z));
+            (angle + if driving { 0.065 } else { -0.035 * indoor }, 59.)
+        };
+        let dir = point(Pos::new(0., 0., 1.).rotated(yaw, angle, 0.));
+        #[cfg(test)]
+        LAST_POSE.set((eye.dist(p.pos), at_eye));
+        let eye = point(eye);
         (
-            (look.pitch + grade - 0.10).clamp(-1.45, 1.45),
-            if first || driving {
-                (59. * zoom.sqrt()).clamp(32., 90.)
-            } else {
-                59.
-            },
+            Camera::new(eye, eye.add_scaled(dir, 1.))
+                .fov(f64::from(fov).to_radians())
+                .clip(0.08, 155.),
+            at_eye,
         )
-    } else {
-        eye.x += delta.x * t;
-        eye.y += delta.y * t;
-        eye.z += delta.z * t;
-        let angle = (-delta.y).atan2(delta.x.hypot(delta.z));
-        (angle + if driving { 0.065 } else { -0.035 * indoor }, 59.)
-    };
-    let dir = point(Pos::new(0., 0., 1.).rotated(yaw, angle, 0.));
-    #[cfg(test)]
-    LAST_POSE.set((eye.dist(p.pos), at_eye));
-    let eye = point(eye);
-    (
-        Camera::new(eye, eye.add_scaled(dir, 1.))
-            .fov(f64::from(fov).to_radians())
-            .clip(0.08, 155.),
-        at_eye,
-    )
+    }
 }
 
 // Non-shipping fixture: go through the same BMUX mesh, depth, lighting and
@@ -405,9 +565,65 @@ mod tests {
     }
 
     #[test]
+    fn transfer_and_landing_are_local_bounded_and_tick_driven() {
+        let mut m = Motion::default();
+        let mut p = Player::default();
+        let prefix = Block::new(p.pos, 1., 1., 1., 42);
+        let mut draw = |tick, p: &Player| {
+            let mut v = vec![prefix];
+            if p.car.is_none() {
+                crate::people::avatar(&mut v, p, 0, true);
+            }
+            m.animate(tick, p, 0, &mut v, 1);
+            assert_eq!(v[0].color, 42);
+            v.into_iter()
+                .skip(1)
+                .find(|b| b.shape == crate::model::Shape::Face)
+                .map(|b| b.pos)
+        };
+        let standing = draw(1, &p).unwrap();
+        p.pos.x = 2.;
+        p.car = Some(0);
+        let step = draw(2, &p).unwrap();
+        let mid = draw(6, &p).unwrap();
+        assert!(step.x < mid.x && mid.x < 2.);
+        assert_eq!(Some(mid), draw(6, &p));
+        assert!(draw(11, &p).is_none());
+        p.car = None;
+        p.pos.x = 0.;
+        assert!(draw(12, &p).unwrap().x > 1.5);
+        p.gait.airborne = true;
+        p.vertical_speed = -6.;
+        draw(16, &p);
+        p.gait.airborne = false;
+        p.vertical_speed = 0.;
+        assert!(draw(17, &p).unwrap().y < standing.y);
+        assert_eq!(draw(27, &p), Some(standing));
+    }
+
+    #[test]
+    fn tread_damping_is_seat_local_and_does_not_lag_first_person() {
+        let mut m = Motion::default();
+        let mut p = Player::default();
+        let mut view = |tick, p: &Player, first| {
+            m.animate(tick, p, 0, &mut vec![], 0);
+            m.camera(p, &[], first, true, Look::default(), None).0.eye.y
+        };
+        let base = view(1, &p, false);
+        p.pos.y = 0.2;
+        let step = view(2, &p, false);
+        assert!(step > base && step < base + 0.2);
+        assert_eq!(step, view(2, &p, false));
+        assert!(view(4, &p, false) > step);
+        assert!((view(5, &p, true) - 1.83).abs() < 0.001);
+    }
+
+    #[test]
     fn indoor_boom_sweeps_shoulder_and_recovers_only_with_clearance() {
         let p = Player::default();
-        let view = |blocks: &[Block]| camera(&p, blocks, false, true, Look::default(), None);
+        let mut motion = Motion::default();
+        let mut view =
+            |blocks: &[Block]| motion.camera(&p, blocks, false, true, Look::default(), None);
         let (clear, _) = view(&[]);
         assert!(clear.eye.x > 0.5 && clear.eye.z > 3.);
         let jamb = Block::new(Pos::new(0.44, 2., -2.), 0.12, 4., 0.12, 0);

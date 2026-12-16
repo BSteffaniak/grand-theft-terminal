@@ -1,12 +1,15 @@
 use crate::model::*;
 use crate::{city, env, jobs, transit, world};
 
+mod surfaces;
+
 pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
     with_avatar(g, seat).0
 }
 pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let mut out = Vec::with_capacity(2048);
     world::blocks(g, seat, &mut out);
+    surfaces::landscape(&mut out, g.players[seat].pos, g.tick);
     crate::buses::blocks(g, seat, &mut out);
     crate::ferry::blocks(g, seat, &mut out);
     crate::districts::blocks(g, seat, &mut out);
@@ -27,13 +30,8 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
                 }
                 let wet = env::wet(g.tick, x, z);
                 if wet > 0.05 {
-                    out.push(Block::new(
-                        Pos::new(x, world::height(x, z) + 0.035, z),
-                        1.6 * wet,
-                        0.016,
-                        2.8 * wet,
-                        0x68859a,
-                    ));
+                    let p = Pos::new(x, world::height(x, z) + 0.035, z);
+                    surfaces::puddle(&mut out, p, wet, eye);
                 }
             }
         }
@@ -42,7 +40,7 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
         let p = &g.players[id];
         let d = eye.dist(p.pos);
         if p.car.is_none() && d <= 140. {
-            crate::people::avatar(out, p, id, d < 24.);
+            crate::people::avatar_action(out, p, id, d < 24., 0., g.tick);
         }
     };
     for id in 0..g.players.len() {

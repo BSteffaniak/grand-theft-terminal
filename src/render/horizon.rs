@@ -9,6 +9,22 @@ use std::{cell::OnceCell, rc::Rc};
 
 pub(super) const FAR: f64 = 8500.;
 
+// Mean density along a sight line through the marine layer. Above sea level
+// the profile is 1/(1 + y/H)^2; its integral reduces to this endpoint product.
+// Leave a high-altitude floor for distant mountain ranges.
+pub(super) fn marine_density(eye: f32, target: f32) -> f32 {
+    let scale = |y: f32| 1. + y.max(0.) / 120.;
+    0.24 + 0.76 / (scale(eye) * scale(target))
+}
+
+#[test]
+fn marine_layer_thins_above_the_quay_in_either_direction() {
+    assert_eq!(marine_density(0., 0.), 1.);
+    let climb = marine_density(0., 360.);
+    assert_eq!(climb, marine_density(360., 0.));
+    assert!(climb < 0.5 && climb > marine_density(360., 360.));
+}
+
 /// Broad changes in vegetation and exposed stone, not per-triangle speckle.
 pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     // The detailed mesh ends at a tile boundary, not at the city limit.

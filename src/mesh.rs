@@ -87,14 +87,29 @@ fn cut(profile: &[(f64, f64, f64, f64, f64)]) -> Mesh {
 // front coordinates. BMUX faces -Z. Offsetting sections shapes the instep,
 // calves and shoulders without moving the part's pivot.
 fn contour(profile: &[(f64, f64, f64, f64)]) -> Mesh {
+    section_mesh(profile, 8, 1.)
+}
+
+// Flatter panels between rounded seams for cloth, rather than cylinders.
+// Only the large garment and leg meshes pay for the extra stations.
+fn tailored(profile: &[(f64, f64, f64, f64)]) -> Mesh {
+    section_mesh(profile, 12, 0.73)
+}
+
+fn section_mesh(profile: &[(f64, f64, f64, f64)], sides: usize, exponent: f64) -> Mesh {
+    let curve = |x: f64| x.abs().powf(exponent).copysign(x);
     loft(
         profile
             .iter()
             .map(|&(y, x, back, front)| {
-                (0..8)
+                (0..sides)
                     .map(|i| {
-                        let (s, c) = (TAU * i as f64 / 8.).sin_cos();
-                        Vec3::new(x * s, y, (c * (front - back) - front - back) * 0.5)
+                        let (s, c) = (TAU * i as f64 / sides as f64).sin_cos();
+                        Vec3::new(
+                            x * curve(s),
+                            y,
+                            (curve(c) * (front - back) - front - back) * 0.5,
+                        )
                     })
                     .collect()
             })
@@ -150,15 +165,16 @@ fn build(shape: Shape) -> Mesh {
     };
     match shape {
         Box => unreachable!(),
-        Jacket => contour(&[
+        Jacket => tailored(&[
             (-0.5, 0.42, -0.43, 0.43),
             (-0.4, 0.46, -0.48, 0.46),
             (-0.18, 0.405, -0.41, 0.44),
             (0.22, 0.48, -0.46, 0.5),
             (0.38, 0.5, -0.43, 0.38),
+            (0.435, 0.43, -0.37, 0.31),
             (0.5, 0.24, -0.27, 0.25),
         ]),
-        Coat => contour(&[
+        Coat => tailored(&[
             (-0.5, 0.5, -0.5, 0.49),
             (-0.17, 0.44, -0.45, 0.45),
             (0.03, 0.38, -0.4, 0.41),
@@ -172,15 +188,16 @@ fn build(shape: Shape) -> Mesh {
             (0.18, 0.5, -0.48, 0.5),
             (0.5, 0.44, -0.39, 0.44),
         ]),
-        Thigh => contour(&[
+        Thigh => tailored(&[
             (-0.5, 0.32, -0.28, 0.34),
             (-0.31, 0.37, -0.31, 0.37),
             (0.18, 0.5, -0.46, 0.5),
             (0.41, 0.49, -0.5, 0.44),
             (0.5, 0.36, -0.36, 0.35),
         ]),
-        Shin => contour(&[
+        Shin => tailored(&[
             (-0.5, 0.39, -0.35, 0.38),
+            (-0.435, 0.415, -0.37, 0.415),
             (-0.36, 0.35, -0.34, 0.33),
             (0.14, 0.5, -0.5, 0.4),
             (0.39, 0.44, -0.39, 0.48),
@@ -245,7 +262,7 @@ fn build(shape: Shape) -> Mesh {
             (0.42, 0.38, 0.27, -0.45, 0.18),
             (0.5, 0.24, 0.13, -0.34, 0.13),
         ]),
-        DistantLimb => round(6, &[(-0.5, 0.33), (0.28, 0.5), (0.5, 0.38)]),
+        DistantLimb => round(5, &[(-0.5, 0.37), (0.23, 0.5), (0.5, 0.4)]),
         Bevel => cut(&[(-0.5, 0.5, 0.5, -0.5, 0.13), (0.5, 0.5, 0.5, -0.5, 0.13)]),
         Chassis => cut(&[
             (-0.5, 0.45, 0.47, -0.47, 0.06),
@@ -317,6 +334,36 @@ fn build(shape: Shape) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distant_people_cut_polygon_cost_without_losing_joints() {
+        let cost = |near| {
+            let mut parts = Vec::new();
+            crate::people::person(
+                &mut parts,
+                crate::model::Pos::default(),
+                0.,
+                1_000_000,
+                1.,
+                true,
+                near,
+            );
+            if !near {
+                assert!(
+                    parts
+                        .iter()
+                        .filter(|b| b.shape == Shape::DistantLimb)
+                        .count()
+                        >= 10
+                );
+            }
+            parts
+                .iter()
+                .map(|b| cached(b.shape).triangles().len())
+                .sum::<usize>()
+        };
+        assert!(cost(false) * 3 < cost(true));
+    }
+
     #[test]
     fn person_bounds_through_stride() {
         use crate::{model::Pos, people::person};

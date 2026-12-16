@@ -38,6 +38,7 @@ mod horizon;
 mod lighting;
 mod paving;
 pub(crate) mod pose;
+#[cfg(test)]
 use pose::camera;
 
 fn marks(tile: i32) -> [f32; 21] {
@@ -87,6 +88,7 @@ fn ground(x: i32, z: i32) -> Mesh {
 }
 
 struct Pass {
+    motion: pose::Motion,
     frame: FrameBuffer,
     raster: Rasterizer,
     cube: Mesh,
@@ -110,6 +112,7 @@ impl Default for Pass {
             rgb(0xffffff).rgb().unwrap(),
         );
         Self {
+            motion: pose::Motion::default(),
             frame: FrameBuffer::new(),
             raster: Rasterizer::new(),
             glow: cube.clone().with_material(Material::DEFAULT.emissive(0.83)),
@@ -223,14 +226,21 @@ pub fn draw_look(
     }
     let (mut blocks, avatar_start) = scene::with_avatar(game, seat);
     let indoor = world::inside(p.pos) || p.train.is_some();
-    let (camera, at_eye) = camera(
-        p,
-        &blocks[..avatar_start],
-        first,
-        indoor,
-        look,
-        p.car.and_then(|id| game.cars.get(id)),
-    );
+    let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
+        if passes.len() <= seat {
+            passes.resize_with(seat + 1, Pass::default);
+        }
+        let motion = &mut passes[seat].motion;
+        motion.animate(game.tick, p, seat, &mut blocks, avatar_start);
+        motion.camera(
+            p,
+            &blocks[..avatar_start],
+            first,
+            indoor,
+            look,
+            p.car.and_then(|id| game.cars.get(id)),
+        )
+    });
     let camera = camera.clip(camera.near, horizon::FAR);
     // Same lens and visibility pass. Only a picture presenter pays for
     // extra samples; cap the pixel budget on large windows.
@@ -252,9 +262,6 @@ pub fn draw_look(
     let day = env::light(game.tick);
     let front = env::front(game.tick, p.pos.x, p.pos.z);
     let drops = front.rain > 0. && !sheltered(p, &blocks[..avatar_start]);
-    // The scene places reflection plates at road grade. Filter by the
-    // plate's support, not the observer (including observers on the deck).
-    blocks.retain(|b| b.color != 0x68859a || b.size.y != 0.016 || !env::covered(b.pos));
     world::skyline(p.pos, &mut blocks);
     let accent = district_light(p.pos);
     let weather = Weather::from_front(game.tick, day, accent, front, drops);
@@ -281,9 +288,10 @@ pub fn draw_look(
             color: rgb(if indoor {
                 0xffe5c6
             } else {
-                mix(
-                    mix(mix(0x263762, 0xfff2d7, sun), 0xffab69, weather.twilight),
-                    mix(0x1a2846, 0xc3d0da, sun),
+                lighting::outdoor_key(
+                    sun,
+                    weather.twilight,
+                    weather.sun.y as f32,
                     weather.overcast,
                 )
             })
@@ -294,9 +302,6 @@ pub fn draw_look(
         fog: Fog::None,
     };
     PASSES.with_borrow_mut(|passes| {
-        if passes.len() <= seat {
-            passes.resize_with(seat + 1, Pass::default);
-        }
         // Ground depends only on tile coordinates. Reuse overlapping seats' meshes
         // on misses, keeping eviction, camera and temporal state seat-local.
         let (before, rest) = passes.split_at_mut(seat);
@@ -423,6 +428,9 @@ struct Weather {
     zenith: u32,
     horizon: u32,
     cloud: u32,
+    cloud_base: u32,
+    air: u32,
+    dusk: u32,
     twilight: f32,
     sun: Vec3,
     drift: f32,
@@ -451,7 +459,7 @@ impl Weather {
             .normalized()
             .unwrap();
         let twilight = smooth(1. - (vertical.abs() as f32 / 0.52));
-        let noon = smooth((day - 0.09) / 0.91);
+        let noon = lighting::daylight(day);
         let overcast = smooth((front.cloud - 0.35) / 0.55);
         let dusk = if east > 0. { 0xffbb89 } else { 0xff9366 };
         let zenith = mix(
@@ -460,7 +468,7 @@ impl Weather {
             overcast,
         );
         let horizon = mix(
-            mix(mix(0x14223f, 0xc9e7f3, noon), dusk, twilight),
+            mix(mix(0x14223f, 0xc9e7f3, noon), 0x998eb3, twilight),
             mix(0x263246, 0xacc2ca, noon),
             overcast,
         );
@@ -469,9 +477,13 @@ impl Weather {
             mix(0x1a2437, 0x6a7a89, noon),
             overcast,
         );
+        let horizon = mix(horizon, accent, 0.13 * (1. - day));
         Self {
             zenith,
-            horizon: mix(horizon, accent, 0.13 * (1. - day)),
+            horizon,
+            air: mix(horizon, zenith, 0.36),
+            dusk,
+            cloud_base: mix(zenith, cloud, 0.32),
             cloud,
             sun,
             twilight,
@@ -483,27 +495,48 @@ impl Weather {
         }
     }
 
-    // Two saturating terms preserve contrast even on the farthest ridge.
-    fn haze(&self, color: u32, depth: f32) -> u32 {
-        let d = (depth - 12.).max(0.);
-        let near = (0.22 + 0.36 * self.front.rain + 0.58 * self.front.fog) * d
-            / (d + 135. - 100. * self.front.fog);
-        let far = (0.8 + 0.16 * self.front.fog) * d / (d + self.front.visibility);
-        let air = mix(self.horizon, self.zenith, 0.32);
-        mix(mix(color, air, near), self.horizon, far)
+    // The same directional colour sits behind the ridges and in front of them.
+    fn skyline(&self, ray: Vec3) -> u32 {
+        let strength = self.twilight * (1. - self.overcast);
+        if strength == 0. {
+            return self.horizon;
+        }
+        let toward = smooth(0.5 + 0.5 * ray.dot(self.sun) as f32);
+        mix(self.horizon, self.dusk, strength * toward)
+    }
+
+    // BMUX stores forward depth. Integrate along the actual ray so panning a
+    // ridge from centre to edge doesn't change its optical distance.
+    fn haze(&self, color: u32, depth: f64, ray: Vec3, eye: f64) -> u32 {
+        let length = ray.length();
+        let d = (depth * length - 12.) as f32;
+        if d <= 0. {
+            return color;
+        }
+        let target = eye + depth * ray.y;
+        let marine = horizon::marine_density(eye as f32, target as f32);
+        let low = d * marine;
+        let near = (0.30 + 0.32 * self.front.rain + 0.58 * self.front.fog).min(0.92) * low
+            / (low + 135. - 100. * self.front.fog);
+        // Keep some scattering above the inversion, even in clear weather.
+        let path = 0.55 * d + 0.45 * low;
+        let far = (0.84 + 0.14 * self.front.fog) * path / (path + self.front.visibility);
+        let sky = self.skyline(ray.scale(1. / length));
+        mix(mix(color, self.air, near), sky, far)
     }
 
     // World-space rays keep the sun and broad cloud banks fixed during a pan.
     fn sky(&self, ray: Vec3) -> u32 {
         let ray = ray.scale(1. / ray.length());
         let h = ray.y as f32;
+        let horizon = self.skyline(ray);
         if h <= 0. {
-            return self.horizon;
+            return horizon;
         }
         let facing = ray.dot(self.sun).max(0.) as f32;
         let glow = facing.powi(12) * smooth((self.sun.y as f32 + 0.12) * 8.);
         let elevation = (h * 1.65).min(1.);
-        let mut sky = mix(self.horizon, self.zenith, elevation * (2. - elevation));
+        let mut sky = mix(horizon, self.zenith, elevation * (2. - elevation));
         let direct = 1. - self.overcast;
         sky = mix(sky, 0xffdb9e, glow * (0.15 + 0.59 * self.twilight) * direct);
         sky = mix(sky, 0xfffbe2, smooth((facing - 0.9986) * 1200.) * direct);
@@ -513,10 +546,14 @@ impl Weather {
         let ripple = (z * 13. - x * 9. + h * 15. + self.drift * 2.).sin();
         let bank = (h * 22. + front * 1.8 + ripple * 0.55).sin() + 0.48 * front + 0.2 * ripple;
         let cover = smooth((bank - 0.8 + self.front.cloud * 1.5) * 1.7) * smooth(h * 11.);
-        let rim = mix(self.cloud, 0xfff2d0, glow * 0.7 * direct);
+        // Shaded cores and a thinner sunlit fringe use the same continuous
+        // field as coverage, without extra high-frequency noise in glyphs.
+        let core = smooth((bank + self.front.cloud * 1.5 - 1.15) * 0.9);
+        let body = mix(self.cloud, self.cloud_base, core * 0.85);
+        let rim = mix(body, 0xfff2d0, glow * (1. - core) * 0.8 * direct);
         mix(
-            mix(sky, rim, cover * (0.56 + 0.2 * front)),
-            self.horizon,
+            mix(sky, rim, cover * (0.66 + 0.18 * front)),
+            horizon,
             self.front.fog * 0.75,
         )
     }
@@ -581,27 +618,33 @@ impl Pass {
         let lens = view.lens();
         let scale = view.pixels().width / area.width;
         let frame = &self.frame;
+        // Even a corner ray inside this forward depth travels at most 12 m.
+        let pixels = view.pixels();
+        let dx = lens.cx.max(f64::from(pixels.width) - lens.cx) / lens.fx;
+        let dy = lens.cy.max(f64::from(pixels.height) - lens.cy) / lens.fy;
+        let clear_depth = 12. / (1. + dx * dx + dy * dy).sqrt();
         let pixel = |x: u16, py: u16| {
+            let ray = || {
+                lens.basis
+                    .forward
+                    .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
+                    .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy)
+            };
             if let Some(depth) = frame.depth(x, py) {
                 let c = frame.pixel(x, py).unwrap();
-                if depth <= 12. && night_sun.is_none() {
+                if depth <= clear_depth && night_sun.is_none() {
                     return c;
                 }
                 let mut color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
                 if let Some(sun) = night_sun {
                     color = lighting::night_shadows(color, sun);
                 }
-                if depth > 12. {
-                    color = weather.haze(color, depth as f32);
+                if depth > clear_depth {
+                    color = weather.haze(color, depth, ray(), lens.camera.eye.y);
                 }
                 rgb(color).rgb().unwrap()
             } else {
-                let ray = lens
-                    .basis
-                    .forward
-                    .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
-                    .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy);
-                rgb(weather.sky(ray)).rgb().unwrap()
+                rgb(weather.sky(ray())).rgb().unwrap()
             }
         };
         // Project the same world wind onto each lens. Shear by row, not
@@ -672,7 +715,7 @@ impl Pass {
                     {
                         (
                             " ",
-                            Style::new().bg(banded(mix(0x050b1c, a, 0.58), 0xf8f8f8)),
+                            Style::new().bg(banded(mix(0x050b1c, mix(a, b, 0.5), 0.64), 0xf8f8f8)),
                         )
                     } else {
                         ascii(mix(a, b, 0.5), band, line)
@@ -740,6 +783,43 @@ mod tests {
                 assert!(Rc::ptr_eq(mesh, &passes[0].tiles[key]));
             }
         });
+    }
+
+    #[test]
+    fn equal_sight_lines_keep_their_haze_when_panning() {
+        let sky = Weather::new(0, env::light(0), 0xb8a0ff, false, false);
+        let ray = Vec3::new(1., 0., 0.);
+        let edge = ray.scale(1.25);
+        assert_eq!(sky.haze(0x143556, 9., edge, 0.), 0x143556);
+        assert_eq!(sky.haze(0, 400., ray, 0.), sky.haze(0, 320., edge, 0.));
+        let contrast =
+            |y| (sky.haze(0xffffff, 400., ray, y) & 255) - (sky.haze(0, 400., ray, y) & 255);
+        assert!(contrast(360.) > contrast(0.));
+    }
+
+    #[test]
+    fn dawn_colour_follows_the_sun_until_rain_closes_in() {
+        let east = Vec3::new(1., 0., 0.);
+        let west = east.scale(-1.);
+        let clear = env::Front {
+            cloud: 0.,
+            rain: 0.,
+            fog: 0.,
+            visibility: 2600.,
+            wind: [0.; 2],
+        };
+        let make = |front| Weather::from_front(0, env::light(0), 0xb8a0ff, front, false);
+        let dawn = make(clear);
+        assert!(dawn.sky(east) >> 16 > dawn.sky(west) >> 16);
+        assert!(dawn.haze(0, 3000., east, 0.) >> 16 > dawn.haze(0, 3000., west, 0.) >> 16);
+        let rain = make(env::Front {
+            cloud: 1.,
+            rain: 1.,
+            visibility: 190.,
+            ..clear
+        });
+        assert_eq!(rain.sky(east), rain.sky(west));
+        assert_eq!(rain.haze(0, 3000., east, 0.), rain.haze(0, 3000., west, 0.));
     }
 
     #[test]
@@ -1060,7 +1140,8 @@ mod tests {
         let fog = env::front(tick, 0., 0.);
         assert!(fog.fog >= 0.6 && fog.visibility < 110. && fog.rain == 0.);
         let sky = Weather::from_front(tick, env::light(tick), 0xb8a0ff, fog, false);
-        let contrast = |d| (sky.haze(0xffffff, d) & 255) - (sky.haze(0, d) & 255);
+        let haze = |c, d| sky.haze(c, d, Vec3::new(1., 0., 0.), 0.);
+        let contrast = |d| (haze(0xffffff, d) & 255) - (haze(0, d) & 255);
         assert_eq!(contrast(12.), 255);
         assert!(contrast(160.) < 100);
         let area = Rect::new(0, 0, 60, 20);

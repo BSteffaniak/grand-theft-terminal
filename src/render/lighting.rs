@@ -10,6 +10,24 @@ pub(super) fn daylight(day: f32) -> f32 {
     smooth((day - 0.09) / 0.91)
 }
 
+// Below the horizon, trade warm grazing light for cool fill rather than
+// reflecting a bright orange sun back up into the night sky. A thick cloud
+// deck scatters the key light even when the clock still says noon.
+pub(super) fn outdoor_key(day: f32, twilight: f32, elevation: f32, overcast: f32) -> u32 {
+    let visible = smooth((elevation + 0.09) / 0.18);
+    let clear = mix(mix(0x263762, 0xfff2d7, day), 0xffb16e, twilight * visible);
+    let diffuse = mix(0x1a2846, 0x97afc4, day);
+    mix(clear, diffuse, overcast)
+}
+
+#[test]
+fn grazing_key_loses_warmth_below_horizon_and_under_cloud() {
+    let key = |y, cover| outdoor_key(0.25, 1., y, cover);
+    assert!(key(0.1, 0.) >> 16 > key(-0.1, 0.) >> 16);
+    assert_eq!(key(0.1, 1.), key(-0.1, 1.));
+    assert_eq!(outdoor_key(0., 0., -1., 0.), 0x263762);
+}
+
 fn fixture(color: u32) -> bool {
     matches!(
         color,
