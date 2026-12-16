@@ -22,7 +22,7 @@ pub use view::blocks;
 
 // Same public decimetre snapshot as the atlas. Warnings suspend new
 // boardings too, but never prevent a passenger from getting off.
-pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = Pos> + '_ {
+pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = (Pos, i32)> + '_ {
     use std::ops::Bound::{Included, Unbounded};
     const PREFIX: &str = "service/street/closure/";
     g.changes
@@ -32,7 +32,7 @@ pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = Pos> + '_ {
             let mut fields = key[PREFIX.len()..].split('/');
             let mut coordinate = || Some(fields.next()?.parse::<i32>().ok()? as f32 / 10.);
             let p = Pos::new(coordinate()?, coordinate()?, coordinate()?);
-            (fields.next().is_none() && (1..=630).contains(left)).then_some(p)
+            (fields.next().is_none() && (1..=630).contains(left)).then_some((p, *left))
         })
 }
 
@@ -46,7 +46,7 @@ fn closed(g: &Game, p: Pos) -> bool {
     {
         return true;
     }
-    regional_closures(g).any(near)
+    regional_closures(g).any(|(p, _)| near(p))
 }
 
 pub(crate) fn near_stop(p: Pos) -> bool {

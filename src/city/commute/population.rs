@@ -2,7 +2,7 @@
 //! shares a timetable across seven rows. Only expand a pair into bodies at the
 //! observer's row; neither expansion nor room occlusion changes occupancy.
 use super::{Block, Pos, WALK_TICKS, Walker, ground, trip};
-use crate::{env, places};
+use crate::{env, model::Game, places};
 use std::cell::Cell;
 use std::f32::consts::PI;
 
@@ -37,6 +37,8 @@ struct Group {
     activity: Activity,
     // Route progress in ticks from home, and whether facing homeward.
     street: Option<(u32, bool)>,
+    // Elapsed and remaining ticks at the court, excluding approach walks.
+    dwell: Option<(u32, u32)>,
 }
 
 impl Group {
@@ -51,11 +53,17 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
         pair,
         activity,
         street: None,
+        dwell: None,
     };
     let outside = |activity, at, back| Group {
         pair,
         activity,
         street: Some((at, back)),
+        dwell: None,
+    };
+    let court = |activity, elapsed, left, walk| Group {
+        dwell: Some((elapsed - walk, left - walk)),
+        ..outside(activity, COURT, false)
     };
     // A round trip, including the dwell, occupies [start, end). Reverse the
     // same path so neither the doorway nor the turn loses a simulation tick.
@@ -77,7 +85,7 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
                 outside(Sweep, COURT + phase.min(2 * pass - phase), phase >= pass)
             }
         } else {
-            outside(activity, COURT, false)
+            court(activity, elapsed, left, COURT)
         }
     };
     if pair == Cleaners {
@@ -117,7 +125,7 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
         } else if left <= CORNER - COURT {
             outside(Walk, CORNER - left, false)
         } else {
-            outside(Lunch, COURT, false)
+            court(Lunch, elapsed, left, CORNER - COURT)
         }
     } else {
         inside(destination)
@@ -144,20 +152,69 @@ struct Promotion {
     poses: [(Walker, Pos); 2],
 }
 
-// Both split seats render on the same thread. Share only clock-derived poses,
-// never a previous viewer's detail, room occlusion or open door. Each row
-// retains at most one tick, including empty results; rewinds are cache misses.
+// Walk back from the exposed court to the two lobby places. The roster
+// never schedules overlapping lunches or outings at the same door. Limit
+// the excursion by time to BOTH handoffs so even a late alarm cannot snap
+// someone from the lobby to a corner transfer. No viewer-owned history.
+const RETREAT: u32 = COURT - STEP;
+fn retreat(tick: u64, x: f32, cut: u32, elapsed: u32, left: u32) -> (u32, bool, bool) {
+    let span = u64::from(RETREAT);
+    let edge = tick / span * span;
+    let wet = |t| env::rain_at(t, x + 17., 10.);
+    let before = wet(edge.saturating_sub(span));
+    let after = wet(edge);
+    let offset = (tick - edge) as u32;
+    let amount = |phase: u32, remaining: i32, since: u32, until: u32| {
+        let rain = match (before, after) {
+            (false, false) => 0,
+            (true, true) => RETREAT,
+            (false, true) => phase,
+            (true, false) => RETREAT - phase,
+        };
+        // The warning and cleanup are part of the same 630 tick receipt.
+        let diversion = remaining.min(630 - remaining).max(0) as u32;
+        rain.max(diversion).min(since).min(until)
+    };
+    let now = amount(offset, cut as i32, elapsed, left);
+    let next = amount(offset + 1, cut as i32 - 1, elapsed + 1, left - 1);
+    (COURT - now, next > now, next != now)
+}
+
+// Read the public decimetre receipt emitted by life::response::incident.
+// Unlike the bus's yes/no test, the retreat needs the remaining clock as
+// well as the cut's position. Never combine cuts on different decks.
+fn court_cut(g: &Game, row: i32) -> u32 {
+    let x = row as f32 * 480. + 17.;
+    crate::buses::regional_closures(g)
+        .filter_map(|(p, left)| {
+            if (p.x - x).abs() >= 8. {
+                return None;
+            }
+            let court = ground(x, 10.);
+            (p.dist(court) < 8. && (p.y - court.y).abs() < 1.8).then_some(left)
+        })
+        .max_by_key(|&left| left.min(630 - left))
+        .unwrap_or(0) as u32
+}
+
+// Share poses, never viewer detail or open leaves. Rewinds and a different
+// closure snapshot at the very same tick must both miss the cache.
 type Row = [Option<Promotion>; 3];
+type Cached = Option<(u64, u32, Row)>;
 thread_local! {
-    static ROWS: [Cell<Option<(u64, Row)>>; 21] = const { [const { Cell::new(None) }; 21] };
+    static ROWS: [Cell<Cached>; 21] = const { [const { Cell::new(None) }; 21] };
     #[cfg(test)]
     static EXPANSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn promote(tick: u64, row: i32) -> Row {
+fn promote(tick: u64, row: i32, cut: u32) -> Row {
     let x = row as f32 * 480.;
     wave(tick, row.rem_euclid(3)).map(|group| {
         let (progress, back) = group.street?;
+        let (progress, back, moving) = match group.dwell {
+            Some((elapsed, left)) => retreat(tick, x, cut, elapsed, left),
+            None => (progress, back, true),
+        };
         #[cfg(test)]
         EXPANSIONS.set(EXPANSIONS.get() + 1);
         // Match people::street::household::transfers on both sides of the
@@ -169,10 +226,14 @@ fn promote(tick: u64, row: i32) -> Row {
             let lane = 10. - side;
             let path = [(door, 20.), (door, lane), (x + 8., lane)];
             let mut w = trip(&path, progress as f32 / STEP as f32).unwrap();
-            if matches!(group.activity, Lunch | Leisure) {
+            if !moving {
                 w.walking = false;
                 // At equal progress along the bend, x offsets double.
-                w.yaw = (-2. * side).atan2(side);
+                w.yaw = if progress < 9 * STEP {
+                    -side.signum() * PI / 2.
+                } else {
+                    (-2. * side).atan2(side)
+                };
             } else if back {
                 w.yaw += PI;
             }
@@ -187,21 +248,28 @@ fn promote(tick: u64, row: i32) -> Row {
     })
 }
 
-fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool, bool)) {
+fn local(g: &Game, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, bool, bool)) {
     // settlement::compile preserves a north frontage at each of these rows.
     let row = (eye.x / 480.).round() as i32;
     if !(-10..=10).contains(&row) || (eye.x - row as f32 * 480.).abs() > 116. {
         return;
     }
+    let tick = g.tick;
+    let cut = if g.changes.is_empty() {
+        0
+    } else {
+        court_cut(g, row)
+    };
     let groups = ROWS.with(|rows| {
         let entry = &rows[(row + 10) as usize];
-        if let Some((at, groups)) = entry.get()
+        if let Some((at, closure, groups)) = entry.get()
             && at == tick
+            && closure == cut
         {
             return groups;
         }
-        let groups = promote(tick, row);
-        entry.set(Some((tick, groups)));
+        let groups = promote(tick, row, cut);
+        entry.set(Some((tick, cut, groups)));
         groups
     });
     for group in groups.into_iter().flatten() {
@@ -220,8 +288,9 @@ fn local(tick: u64, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, 
     }
 }
 
-pub(super) fn blocks(tick: u64, eye: Pos, out: &mut Vec<Block>) {
-    local(tick, eye, |id, activity, w, p, near, transfer| {
+pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
+    let tick = g.tick;
+    local(g, eye, |id, activity, w, p, near, transfer| {
         if p.z > 15.5 {
             let door = ground((p.x / 480.).round() * 480. + 24., 18.);
             if !crate::districts::approach(out, eye, door, p) {
@@ -300,6 +369,118 @@ mod tests {
         (street, hash.finish())
     }
 
+    fn lunch_pair(g: &Game) -> [(u32, Pos); 2] {
+        let mut seen = vec![];
+        local(g, ground(20., 14.), |id, activity, _, p, _, _| {
+            assert_eq!(activity, Lunch);
+            seen.push((id, p));
+        });
+        seen.try_into().unwrap()
+    }
+
+    #[test]
+    fn court_alarm_replays_in_both_views_and_expires_without_stale_poses() {
+        let mut g = Game {
+            tick: at(700),
+            ..Default::default()
+        };
+        let original = lunch_pair(&g);
+        let key = "service/street/closure/170/0/40";
+        let mut previous = original;
+        for left in (0..=630).rev() {
+            g.changes.insert(key.into(), left);
+            let pair = lunch_pair(&g);
+            for ((id, p), (last, q)) in pair.into_iter().zip(previous) {
+                assert_eq!(id, last);
+                assert!(p.dist(q) < 0.047);
+            }
+            if left == 315 {
+                assert!(pair.iter().all(|(_, p)| p.z > 17.));
+                // Render the actual city callback, not just the schedule.
+                for x in [20., 70., 20.] {
+                    let mut out = vec![];
+                    super::super::blocks(&g, ground(x, 14.), &mut out);
+                    assert_eq!(
+                        out.iter().filter(|b| b.color == 0xf5b852).count(),
+                        if x == 20. { 2 } else { 0 }
+                    );
+                }
+                let mut alternate = g.clone();
+                alternate.changes.clear();
+                for invalid in [
+                    "service/street/closure/170/80/40",
+                    "service/street/closure/4970/0/40",
+                    "service/street/closure/170/0/40/bad",
+                ] {
+                    alternate.changes.insert(invalid.into(), left);
+                }
+                assert_eq!(lunch_pair(&alternate), original);
+                assert_eq!(lunch_pair(&g), pair);
+            }
+            previous = pair;
+            g.tick += 1;
+        }
+        assert_eq!(previous, original);
+    }
+
+    #[test]
+    fn shower_moves_two_staff_inside_and_back_before_release() {
+        let mut g = Game {
+            tick: at(730),
+            ..Default::default()
+        };
+        let original = lunch_pair(&g);
+        let mut previous = original;
+        let mut sheltered = false;
+        while g.tick < at(744) {
+            let pair = lunch_pair(&g);
+            for ((id, p), (last, q)) in pair.into_iter().zip(previous) {
+                assert_eq!(id, last);
+                assert!(p.dist(q) < 0.047);
+            }
+            if env::rain_at(g.tick, 17., 10.) && pair.iter().all(|(_, p)| p.z >= 19.) {
+                assert!(pair[0].1.dist(pair[1].1) > 1.);
+                assert!(pair.iter().all(|(_, p)| crate::world::inside(*p)));
+                sheltered = true;
+            }
+            previous = pair;
+            g.tick += 1;
+        }
+        assert!(sheltered);
+        assert_eq!(previous, original);
+    }
+
+    #[test]
+    fn weekend_outing_clears_during_an_active_alarm_without_extra_guests() {
+        let mut g = Game::default();
+        let end = 5 * super::super::DAY + at(885);
+        let eye = ground(20., 14.);
+        let mut last: Option<[Pos; 2]> = None;
+        for dt in (0..=629).rev() {
+            g.tick = end - dt;
+            g.changes
+                .insert("service/street/closure/170/0/40".into(), dt as i32 + 1);
+            let mut pair = vec![];
+            local(&g, eye, |id, activity, _, p, _, _| {
+                assert_eq!(id, 321_060 + pair.len() as u32);
+                assert!(matches!(activity, Leisure | Walk));
+                pair.push(p);
+            });
+            if dt == 0 {
+                assert!(pair.is_empty());
+                assert!(last.unwrap().iter().all(|p| p.z > 19.9));
+            } else {
+                let current: [Pos; 2] = pair.try_into().unwrap();
+                if let Some(prev) = last {
+                    for (p, q) in current.into_iter().zip(prev) {
+                        assert!(p.dist(q) < 0.047);
+                    }
+                }
+                last = Some(current);
+            }
+        }
+    }
+
     #[test]
     fn split_crossings_conserve_each_tick_of_release_lunch_and_night() {
         // Compare cold single-seat promotion to two overlapping seats and a
@@ -323,6 +504,10 @@ mod tests {
                         }
                     }
                 }
+                let g = Game {
+                    tick,
+                    ..Default::default()
+                };
                 let snapshot = |split: bool| {
                     ROWS.with(|rows| rows.iter().for_each(|entry| entry.set(None)));
                     EXPANSIONS.set(0);
@@ -336,7 +521,7 @@ mod tests {
                             views.reverse();
                         }
                         for &view in &views[..if split { 3 } else { 1 }] {
-                            local(tick, view, |id, activity, w, p, near, _| {
+                            local(&g, view, |id, activity, w, p, near, _| {
                                 assert_ne!(view, far);
                                 assert_eq!(near, view == eye);
                                 visits += 1;
@@ -427,7 +612,7 @@ mod tests {
                 g.tick = tick;
                 let mut out = Vec::new();
                 crate::people::blocks(&g, 0, &mut out);
-                blocks(tick, eye, &mut out);
+                blocks(&g, eye, &mut out);
                 out.retain(|b| b.pos.dist(eye) < 2.);
                 assert_eq!(out.iter().filter(|b| b.shape == Shape::Trousers).count(), 2);
                 assert_eq!(out.iter().filter(|b| b.size == canopy).count(), umbrellas);
@@ -458,7 +643,7 @@ mod tests {
                         g.players[0].pos = eye;
                         let mut out = Vec::new();
                         crate::people::blocks(&g, 0, &mut out);
-                        blocks(tick, eye, &mut out);
+                        blocks(&g, eye, &mut out);
                         // Trousers are centred on the root at both detail levels.
                         out.retain(|b| b.pos.dist(corner) < 2.);
                         let roots: Vec<_> = out
@@ -512,10 +697,17 @@ mod tests {
             let mut ids = BTreeMap::new();
             for row in -10..=10 {
                 let eye = ground(row as f32 * 480. + 20., 14.);
-                local(tick, eye, |id, state, w, _, _, _| {
-                    assert_eq!(state, activity);
-                    assert!(ids.insert(id, w).is_none());
-                });
+                local(
+                    &Game {
+                        tick,
+                        ..Default::default()
+                    },
+                    eye,
+                    |id, state, w, _, _, _| {
+                        assert_eq!(state, activity);
+                        assert!(ids.insert(id, w).is_none());
+                    },
+                );
             }
             assert_eq!(ids.len(), expected);
             assert_eq!(census(tick), before);
@@ -587,7 +779,14 @@ mod tests {
         let near = ground(17., 10.);
         let sample = |tick, eye| {
             let mut people = vec![];
-            local(tick, eye, |id, _, w, _, _, _| people.push((id, w)));
+            local(
+                &Game {
+                    tick,
+                    ..Default::default()
+                },
+                eye,
+                |id, _, w, _, _, _| people.push((id, w)),
+            );
             people
         };
         let pair = sample(g.tick, near);

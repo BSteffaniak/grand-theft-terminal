@@ -892,7 +892,7 @@ fn through_hint_observes_last_input_tick_and_fifo() {
     g.tick = first.close - 2;
     assert!(works_hint(&g, 0, r, 0).contains("board 1s /"));
     g.changes.insert(field(1, "queue"), bay(r, 0) as i32);
-    let wait = |t| format!("board {}s /", (next - t).div_ceil(30));
+    let wait = |t: u64| format!("board {}s /", (next - t).div_ceil(30));
     assert!(works_hint(&g, 0, r, 0).contains(&wait(g.tick)));
     assert!(works_hint(&g, 1, r, 0).contains("board 1s /"));
     g.tick += 1;

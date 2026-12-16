@@ -26,7 +26,9 @@ struct Shift {
 enum Location {
     Street(Walker),
     Carriage(usize),
-    Away,
+    Home,
+    Work,
+    Waiting(Walker),
 }
 impl Shift {
     // Shift cohorts choose different calls. The same run lookup drives seats,
@@ -45,86 +47,94 @@ impl Shift {
     }
     fn approach_ticks(self, now: u64) -> Option<u64> {
         let left = (self.board(false) + DAY - now) % DAY;
-        (1..29 * WALK_TICKS).contains(&left).then_some(left)
+        (1..TO_SHOP).contains(&left).then_some(left)
+    }
+    fn id(self) -> u32 {
+        320_000 + (self.home + 9) as u32 * 2 + self.slot
+    }
+    // Home and work are the same kind of surveyed station frontage. Both
+    // approaches terminate at the same indoor point, even across midnight.
+    fn approach(self, work: bool, west: bool, ticks: u64, reverse: bool) -> Location {
+        let x = self.station(work) + self.slot as f32 - 0.5;
+        let side = if west { -1. } else { 1. };
+        let path = [
+            (x, 6. * side),
+            (x, 8. * side),
+            (x + 24., 8. * side),
+            (x + 24., 21.),
+        ];
+        let Some(mut w) = trip(&path, ticks as f32 / WALK_TICKS as f32) else {
+            return if work { Location::Work } else { Location::Home };
+        };
+        if reverse {
+            w.yaw += std::f32::consts::PI;
+        }
+        Location::Street(w)
     }
     fn location(self, t: u64) -> Location {
         let now = t % DAY;
         let start = self.board(false);
         let end = self.board(true);
-        // Keep both lanes inside the 3 m opening, including body clearance.
-        // Offset the start too so the scheduled 39 m drop stays exact.
-        let dx = self.slot as f32 - 0.5;
-        let home = self.station(false);
-        let work = self.station(true);
-        let to_home = [(home + dx, -6.), (home + dx, -8.), (home + 27. + dx, -8.)];
-        let to_job = [
-            (work + dx, 6.),
-            (work + dx, 8.),
-            (work + 24. + dx, 8.),
-            (work + 24. + dx, 21.),
-        ];
-        // Walker position is sampled from the same route in reverse on the way back.
-        let walk = |path: &[(f32, f32)], ticks: u64, reverse: bool| {
-            if let Some(mut w) = trip(path, ticks as f32 / WALK_TICKS as f32) {
-                if reverse {
-                    w.yaw += std::f32::consts::PI;
-                }
-                Location::Street(w)
-            } else {
-                Location::Away
-            }
-        };
-        // The first wave boards at tick zero. Its approach belongs to the
-        // previous service day; never materialize a pair straight in the car.
-        if let Some(until_board) = self.approach_ticks(now) {
-            return walk(
-                &[(home + dx, 6.), (home + dx, 8.), (home + 27. + dx, 8.)],
-                until_board,
-                true,
-            );
+        if let Some(left) = self.approach_ticks(now) {
+            return self.approach(false, false, left, true);
         }
         if now < start {
-            return Location::Away;
+            return Location::Home;
         }
-        if now >= end + LEG {
-            return walk(&to_home, now - end - LEG, false);
-        }
-        if now >= start + LEG && now < end {
-            if now <= start + LEG + TO_SHOP && self.service(t - now + start, false).is_none() {
-                return Location::Away;
-            }
-            if now > end - 55 * WALK_TICKS {
-                // Walk around the end of the platform to reach the westbound doors.
-                return walk(
-                    &[
-                        (work + dx, -6.),
-                        (work + dx, -8.),
-                        (work + 24. + dx, -8.),
-                        (work + 24. + dx, 21.),
-                    ],
-                    end - now,
-                    true,
-                );
-            }
-            let arriving = walk(&to_job, now - start - LEG, false);
-            if matches!(arriving, Location::Away) && self.home == -1 && self.slot == 0 {
-                return Location::Street(Walker {
-                    x: work + 24. + dx,
-                    z: 21.,
+        // Resolve the outward leg first. A refused gate cannot create a
+        // worker, a consignment or a return passenger at the next station.
+        for back in [false, true] {
+            let at = self.board(back);
+            let Some(id) = self.service(t - now + at, back) else {
+                return Location::Waiting(Walker {
+                    x: self.station(back) + self.slot as f32 - 0.5,
+                    z: if back { -6. } else { 6. },
                     yaw: 0.,
                     walking: false,
                 });
+            };
+            if now < at + LEG {
+                return Location::Carriage(id);
             }
-            return arriving;
+            if back {
+                if now >= at + LEG + 55 * WALK_TICKS {
+                    return Location::Home;
+                }
+                return self.approach(false, true, now - at - LEG, false);
+            }
+            if now < end {
+                if now > end - 55 * WALK_TICKS {
+                    return self.approach(true, true, end - now, true);
+                }
+                if now >= start + LEG + TO_SHOP {
+                    return Location::Work;
+                }
+                return self.approach(true, false, now - start - LEG, false);
+            }
         }
-        let back = now >= end;
-        let at = t - now + self.board(back);
-        // Only board at the start of an open dwell. Resolve both endpoints via
-        // transit rather than duplicating run IDs, holds or the turnback formula.
-        self.service(at, back)
-            .map_or(Location::Away, Location::Carriage)
+        unreachable!()
     }
+    // The reserved gate is immutable for a call. Share the probe between
+    // the two slots and both cameras, not between service days or directions.
     fn service(self, at: u64, back: bool) -> Option<usize> {
+        use std::cell::Cell;
+        type Call = Option<(u64, Option<usize>)>;
+        thread_local! {
+            static CALLS: [Cell<Call>; 36] = const { [const { Cell::new(None) }; 36] };
+        }
+        CALLS.with(|calls| {
+            let entry = &calls[(self.home + 9) as usize * 2 + usize::from(back)];
+            if let Some((tick, result)) = entry.get()
+                && tick == at
+            {
+                return result;
+            }
+            let result = self.probe(at, back);
+            entry.set(Some((at, result)));
+            result
+        })
+    }
+    fn probe(self, at: u64, back: bool) -> Option<usize> {
         // Use the public boarding gate on an isolated passenger. No observer or
         // player claim can displace these reserved seats. passengers() only reads
         // the run event so the gate can safely call it without recursion.
@@ -180,10 +190,7 @@ pub(super) fn trade(g: &mut Game) {
     const DROP: u64 = 2 * LEG + TO_SHOP;
     let delta = if now == DROP {
         let courier = Shift { home: -1, slot: 1 };
-        if courier
-            .service(g.tick - now + courier.board(false), false)
-            .is_none()
-        {
+        if !matches!(courier.location(g.tick), Location::Work) {
             return;
         }
         8
@@ -205,15 +212,34 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     if eye.z.abs() > 120. {
         return;
     }
-    population::blocks(g.tick, eye, out);
+    population::blocks(g, eye, out);
     for s in roster() {
         if eye.x < s.station(false) - 95. || eye.x > s.station(true) + 125. {
             continue;
         }
         let loc = s.location(g.tick);
         let (p, w) = match loc {
-            Location::Away => continue,
-            Location::Street(w) => (ground(w.x, w.z), w),
+            Location::Home | Location::Work => {
+                let work = matches!(loc, Location::Work);
+                let p = ground(s.station(work) + 23.5 + s.slot as f32, 21.);
+                // Keep the clerk at the counter; other idle occupants only
+                // need bodies for an observer in their own room.
+                if !(work && s.home == -1 && s.slot == 0)
+                    && (eye.dist(p) > 12. || eye.z < 18. || !crate::world::inside(eye))
+                {
+                    continue;
+                }
+                (
+                    p,
+                    Walker {
+                        x: p.x,
+                        z: p.z,
+                        yaw: std::f32::consts::PI,
+                        walking: false,
+                    },
+                )
+            }
+            Location::Waiting(w) | Location::Street(w) => (ground(w.x, w.z), w),
             Location::Carriage(id) => {
                 let p = passenger(g.tick, id, if s.slot == 0 { -2.6 } else { 2.6 }, 0.92);
                 (
@@ -227,26 +253,33 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 )
             }
         };
-        if eye.dist(p) > 90. {
+        if eye.dist(p) > 90. || (eye.y - p.y).abs() > 12. {
             continue;
         }
-        if matches!(loc, Location::Street(_))
+        if !matches!(loc, Location::Carriage(_))
             && p.z > 15.5
-            && !crate::districts::approach(out, eye, ground(s.station(true) + 24., 18.), p)
+            && !crate::districts::approach(
+                out,
+                eye,
+                ground((p.x / 480.).round() * 480. + 24., 18.),
+                p,
+            )
         {
             continue;
         }
-        let id = 320_000 + (s.home + 9) as u32 * 2 + s.slot;
+        let id = s.id();
         pedestrian(
             out,
             p,
             w,
             id,
             g.tick,
-            matches!(loc, Location::Street(_)) && p.z.abs() < 18.,
+            matches!(loc, Location::Street(_) | Location::Waiting(_)) && p.z.abs() < 18.,
         );
         let now = g.tick % DAY;
-        if s.slot == 1 && (s.approach_ticks(now).is_some() || now < s.board(false) + LEG + TO_SHOP)
+        if s.slot == 1
+            && !matches!(loc, Location::Home)
+            && (s.approach_ticks(now).is_some() || now < s.board(false) + LEG + TO_SHOP)
         {
             out.push(Block::new(
                 Pos::new(p.x + 0.39, p.y + 0.85, p.z),
@@ -277,6 +310,56 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clerk_trace_conserves_both_legs_and_four_thresholds_through_next_dawn() {
+        let shift = Shift { home: -1, slot: 0 };
+        let mut crossings = vec![];
+        let mut rides = [0; 2];
+        let mut last: Option<Pos> = None;
+        let mut previous_room = true;
+        for t in 0..=DAY {
+            let p = match shift.location(t) {
+                Location::Home => ground(-456.5, 21.),
+                Location::Work => ground(23.5, 21.),
+                Location::Street(w) => ground(w.x, w.z),
+                Location::Carriage(id) => {
+                    let back = t >= RETURN;
+                    let (start, from, to, arrival) = ridge_event(t, id).unwrap();
+                    assert_eq!(
+                        (start, from, to),
+                        (shift.board(back), shift.station(back), shift.station(!back))
+                    );
+                    assert!(t < arrival);
+                    assert_eq!(passengers(t, id), 2);
+                    rides[usize::from(back)] += 1;
+                    last = None;
+                    continue;
+                }
+                Location::Waiting(_) => panic!("stranded {} at {t}", shift.id()),
+            };
+            if let Some(q) = last {
+                assert!(q.dist(p) < 0.047, "{} jumped at {t}", shift.id());
+                if (p.z >= 18.) != previous_room {
+                    let step = crate::world::walk(q, p.x - q.x, p.z - q.z, t);
+                    assert!(step.dist(p) < 0.001);
+                    crossings.push((p.x, p.z >= 18.));
+                }
+            }
+            previous_room = p.z >= 18.;
+            last = Some(p);
+        }
+        assert_eq!(
+            crossings,
+            [(-456.5, false), (23.5, true), (23.5, false), (-456.5, true)]
+        );
+        assert_eq!(rides, [LEG; 2]);
+        assert!(matches!(shift.location(DAY), Location::Home));
+        // A moving train is not a call, even after rewinding to the open gate.
+        assert!(shift.service(LEG + 480, false).is_none());
+        assert!(shift.service(LEG, false).is_some());
+        assert!(shift.service(LEG + 480, false).is_none());
+    }
+
     #[test]
     fn both_waves_walk_to_their_reserved_run_across_rollover() {
         for s in roster() {
@@ -326,7 +409,7 @@ mod tests {
             let p = match courier.location(tick) {
                 Location::Street(w) => ground(w.x, w.z),
                 Location::Carriage(id) => passenger(tick, id, 2.6, 0.92),
-                Location::Away => panic!("lost courier at {tick}"),
+                other => panic!("lost courier at {tick}: {other:?}"),
             };
             let mut out = Vec::new();
             blocks(&g, p, &mut out);
