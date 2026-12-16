@@ -15,6 +15,43 @@ fn gas(forward: f32) -> Input {
         ..Default::default()
     }
 }
+#[test]
+fn dynamics_checkpoint_and_public_wheels() {
+    let c = Car {
+        speed: 7.,
+        ..Default::default()
+    };
+    let mut g = Game {
+        cars: vec![c.clone(); 13],
+        ..Default::default()
+    };
+    let mut d = Dynamics::new(&c);
+    d.save(&mut g, 12, &c);
+    d.pitch_rate = -0.5;
+    d.roll_rate = 0.25;
+    d.tread = [1., -2., 3., -4.];
+    d.phase = [1., 258., 515., 772.].map(|n| n * (TAU / 65536.));
+    d.save(&mut g, 12, &c);
+    assert_eq!(g.changes.len(), 5);
+    assert_eq!(g.changes["drive/body/12"], 0x0400_f800);
+    assert_eq!(g.changes["drive/0/12"], 0xfe00_0100u32 as i32);
+    assert_eq!(g.changes["drive/1/12"], 0xfc00_0300u32 as i32);
+    assert_eq!(g.changes["drive/fraction/12"], 0x0403_0201);
+    assert_eq!(g.changes["service/wheels/12"], 0x0302_0100);
+    let restored = Dynamics::read(&g, 12);
+    assert_eq!((restored.pitch_rate, restored.roll_rate), (-0.5, 0.25));
+    assert_eq!(restored.tread, d.tread);
+    let public = [0., 1., 2., 3.].map(|n| n * (TAU / 256.));
+    for (i, angle) in public.iter().copied().enumerate() {
+        assert_eq!(restored.phase[i], angle + (i + 1) as f32 * (TAU / 65536.));
+    }
+    g.changes.retain(|k, _| k.starts_with("service/"));
+    assert_eq!(state::phases(&g, 12, &c), public);
+    let fallback = Dynamics::read(&g, 12);
+    assert_eq!(fallback.tread, [c.speed; 4]);
+    assert_eq!(fallback.phase, [c.spin; 4]);
+}
+
 fn braking(id: usize, mu: f32) -> f32 {
     let mut c = Car {
         speed: 18.,

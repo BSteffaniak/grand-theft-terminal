@@ -24,12 +24,53 @@ fn unpack(bits: i32, scale: f32) -> [f32; 2] {
     [bits as i16 as f32 / scale, (bits >> 16) as f32 / scale]
 }
 
+const BODY: &str = "drive/body/";
+const AXLES: [&str; 2] = ["drive/0/", "drive/1/"];
+const FRACTION: &str = "drive/fraction/";
+const WHEELS: &str = "service/wheels/";
+
+// Write the decimal handle once, leaving room to swap prefixes in place.
+const KEY_LEN: usize = WHEELS.len() + usize::MAX.ilog10() as usize + 1;
+struct FleetKey {
+    bytes: [u8; KEY_LEN],
+    suffix: usize,
+}
+impl FleetKey {
+    fn new(mut id: usize) -> Self {
+        let mut bytes = [0; KEY_LEN];
+        let mut suffix = KEY_LEN;
+        loop {
+            suffix -= 1;
+            bytes[suffix] = b'0' + (id % 10) as u8;
+            id /= 10;
+            if id == 0 {
+                return Self { bytes, suffix };
+            }
+        }
+    }
+    fn key(&mut self, prefix: &str) -> &str {
+        let start = self.suffix - prefix.len();
+        self.bytes[start..self.suffix].copy_from_slice(prefix.as_bytes());
+        std::str::from_utf8(&self.bytes[start..]).unwrap()
+    }
+}
+
+#[test]
+fn fleet_key_matches_decimal_handles() {
+    for id in [0, 9, 10, usize::MAX] {
+        let mut handle = FleetKey::new(id);
+        for prefix in [BODY, AXLES[0], AXLES[1], WHEELS, FRACTION] {
+            assert_eq!(handle.key(prefix), format!("{prefix}{id}"));
+        }
+    }
+}
+
 pub(super) fn phases(g: &Game, id: usize, c: &Car) -> [f32; 4] {
-    let offsets = g
-        .changes
-        .get(&format!("service/wheels/{id}"))
-        .copied()
-        .unwrap_or(0);
+    wheel_phases(g, &mut FleetKey::new(id), c)
+}
+
+fn wheel_phases(g: &Game, handle: &mut FleetKey, c: &Car) -> [f32; 4] {
+    let offsets = g.changes.get(handle.key(WHEELS)).copied().unwrap_or(0);
     offsets
         .to_le_bytes()
         .map(|n| (c.spin + n as f32 * (TAU / 256.)).rem_euclid(TAU))
@@ -51,15 +92,16 @@ impl Dynamics {
     pub fn read(g: &Game, id: usize) -> Self {
         let c = &g.cars[id];
         let mut d = Self::new(c);
-        if let Some(&bits) = g.changes.get(&format!("drive/body/{id}")) {
+        let mut handle = FleetKey::new(id);
+        if let Some(&bits) = g.changes.get(handle.key(BODY)) {
             [d.pitch_rate, d.roll_rate] = unpack(bits, 4096.);
-            for axle in 0..2 {
-                if let Some(&bits) = g.changes.get(&format!("drive/{axle}/{id}")) {
+            for (axle, prefix) in AXLES.into_iter().enumerate() {
+                if let Some(&bits) = g.changes.get(handle.key(prefix)) {
                     d.tread[2 * axle..2 * axle + 2].copy_from_slice(&unpack(bits, 256.));
                 }
             }
-            d.phase = phases(g, id, c);
-            if let Some(bits) = g.changes.get(&format!("drive/fraction/{id}")) {
+            d.phase = wheel_phases(g, &mut handle, c);
+            if let Some(bits) = g.changes.get(handle.key(FRACTION)) {
                 for (angle, byte) in d.phase.iter_mut().zip(bits.to_le_bytes()) {
                     *angle += byte as f32 * (TAU / 65536.);
                 }
@@ -68,13 +110,19 @@ impl Dynamics {
         d
     }
     pub fn save(self, g: &mut Game, id: usize, c: &Car) {
-        g.changes.insert(
-            format!("drive/body/{id}"),
-            pair(self.pitch_rate, self.roll_rate, 4096.),
-        );
-        for axle in 0..2 {
-            g.changes.insert(
-                format!("drive/{axle}/{id}"),
+        let mut handle = FleetKey::new(id);
+        let mut put = |prefix: &str, value| {
+            let key = handle.key(prefix);
+            if let Some(slot) = g.changes.get_mut(key) {
+                *slot = value;
+            } else {
+                g.changes.insert(key.to_owned(), value);
+            }
+        };
+        put(BODY, pair(self.pitch_rate, self.roll_rate, 4096.));
+        for (axle, prefix) in AXLES.into_iter().enumerate() {
+            put(
+                prefix,
                 pair(self.tread[2 * axle], self.tread[2 * axle + 1], 256.),
             );
         }
@@ -84,11 +132,7 @@ impl Dynamics {
             .phase
             .map(|a| ((a - c.spin).rem_euclid(TAU) * (65536. / TAU)).round() as u32 as u16);
         let bytes = offsets.map(|a| (a >> 8) as u8);
-        g.changes
-            .insert(format!("service/wheels/{id}"), i32::from_le_bytes(bytes));
-        g.changes.insert(
-            format!("drive/fraction/{id}"),
-            i32::from_le_bytes(offsets.map(|a| a as u8)),
-        );
+        put(WHEELS, i32::from_le_bytes(bytes));
+        put(FRACTION, i32::from_le_bytes(offsets.map(|a| a as u8)));
     }
 }
