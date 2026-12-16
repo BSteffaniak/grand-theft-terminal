@@ -48,7 +48,10 @@ fn visit(name: &str, path: &[Pos], counter: Pos, service: Service) {
     trip.interact();
     let player = &trip.game.players[0];
     let mut cash = initial.players[0].cash;
-    let mut hp = initial.players[0].hp;
+    // Passive recovery is on absolute 30 Hz boundaries, including the E tick.
+    let recovered = |tick: u64| 2 * (tick / 30 - initial.tick / 30) as i32;
+    let mut hp = (initial.players[0].hp + recovered(trip.game.tick)).min(100);
+    let served = trip.game.tick;
     match service {
         Service::Directory(floors) => {
             assert_eq!(prompt, format!("E Directory • {name}"));
@@ -102,7 +105,8 @@ fn visit(name: &str, path: &[Pos], counter: Pos, service: Service) {
         "{name}: {:?}",
         end.pos
     );
-    assert_eq!((end.cash, end.hp), (cash, hp), "{name}");
+    let return_hp = (hp + recovered(trip.game.tick) - recovered(served)).min(100);
+    assert_eq!((end.cash, end.hp), (cash, return_hp), "{name}");
     assert_eq!(trip.game.players[1].pos, initial.players[1].pos);
 
     // Reissue the recorded controls without the indoor save/reload.

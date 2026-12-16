@@ -5,6 +5,10 @@ mod soak;
 
 use super::*;
 
+const FLOUR: &str = "city/first-rise/flour-receipt";
+const COURIER: &str = "city/first-rise/receipt";
+const DROP: u64 = 2 * transit::LEG + 39 * 22;
+
 // Observe the opening script on its uninterrupted replay, including frames
 // inside wait_for, walk_to and ride_lift, not just the named waypoints.
 pub(super) fn replay_commute(trip: Trip) {
@@ -65,9 +69,14 @@ pub(super) fn replay_commute(trip: Trip) {
                 .unwrap();
             assert_eq!(crate::city::passengers(g.tick, incoming), 2);
         }
-        if !delivery && g.changes.contains_key(crate::places::STOCK) {
-            assert_eq!(g.tick, 2 * transit::LEG + 39 * 22);
-            assert_eq!(g.changes[crate::places::STOCK], 8);
+        if g.tick == DROP - 1 {
+            assert_eq!(g.changes[FLOUR], 1);
+            assert_eq!(g.changes[crate::places::STOCK], 4);
+            assert!(!g.changes.contains_key(COURIER));
+        }
+        if g.tick == DROP {
+            assert_eq!(g.changes[COURIER], 0);
+            assert_eq!(g.changes[crate::places::STOCK], 12);
             delivery = true;
         }
         if g.tick.is_multiple_of(30) {

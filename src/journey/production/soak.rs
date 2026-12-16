@@ -1,6 +1,7 @@
 //! Two consecutive service days. No clock edits, subsystem-only ticks, fleet
 //! resets or input history retained by the test. Carry live riders across dawn.
 use super::super::*;
+use super::{COURIER, FLOUR};
 use crate::{places, transit::LEG};
 use std::collections::BTreeMap;
 
@@ -81,6 +82,32 @@ impl Service {
     }
 }
 
+// Exercise the soak observer in the regular suite through the first actual
+// transfer, live checkpoint and morning sales, without skipping any ticks.
+#[test]
+fn opening_service_with_live_reload() {
+    let mut g = fresh(2);
+    let mut service = Service::default();
+    let mut active = BTreeMap::new();
+    let mut saved = false;
+    // Allow the first arrival its full 30-minute completion budget.
+    for tick in 1..=LEG + MAX_AGE {
+        advance(&mut g, &[Input::default(); 2]);
+        assert_eq!(g.tick, tick);
+        service.observe(&g, &mut active);
+        if !saved && active.values().any(|&state| state >= 0) {
+            g = round_trip(&g);
+            saved = true;
+        }
+    }
+    assert!(saved && service.finished > 0, "{service:?}");
+    assert_eq!(service.arrivals, ((LEG + MAX_AGE) / LEG) as usize);
+    assert!(!active.contains_key(&LEG));
+    assert_eq!(g.changes[FLOUR], 1);
+    assert_eq!(g.changes[COURIER], 7);
+    assert_eq!(g.changes[places::STOCK], 5);
+}
+
 #[test]
 #[ignore = "full authority soak; run serially in release"]
 fn consecutive_full_days_with_live_reload() {
@@ -142,8 +169,11 @@ fn consecutive_full_days_with_live_reload() {
         }
         assert_eq!(env::clock(g.tick), "05:50");
         assert_eq!(places::day(g.tick), day as i32 + 1);
-        // No player purchases: one delivery of eight and seven sales each day.
-        assert_eq!(g.changes[places::STOCK], day as i32 + 1);
+        // Van +4 and courier +8 (shelf capacity 16), then seven sales.
+        // Day two starts with five left, so one loaf cannot fit.
+        assert_eq!(g.changes[FLOUR], day as i32 + 1);
+        assert_eq!(g.changes[COURIER], day as i32 * 10 + 7);
+        assert_eq!(g.changes[places::STOCK], [5, 9][day as usize]);
         assert!(saved_aboard && service.boarded > 0 && service.walked > 0);
         assert_eq!(service.arrivals, (DAY / LEG) as usize);
         assert_eq!(service.finished + active.len(), carried + service.arrivals);
