@@ -104,6 +104,35 @@ Keep backups private. They include world state and hosted seat identity verifier
 
 ## Verification
 
+For development use `./verify` (Python 3.11+, POSIX, Git, cached Cargo dependencies and the sibling BMUX checkout). It builds the locked offline release harness in **this checkout's** `target/verify/cargo`, independent of `CARGO_TARGET_DIR`. Never symlink targets across worktrees. Use `cargo fetch --locked` first if the dependency cache is empty.
+
+```sh
+./verify quick                         # 14 smoke tests, not release qualification
+./verify explain changed --base HEAD~1 # preview selection and exclusions
+./verify changed --base HEAD~1         # default base is HEAD, incl. local edits
+./verify driving                       # also architecture, transit, network
+./verify integration -j 4              # journeys, net, store, authority, client
+./verify profile --exact tests::invalid_axes_are_idle
+./verify visual                        # includes ignored capture checks
+./verify endurance                     # all ignored tests for one build
+./verify release                       # fresh default + headless + all features
+./verify status                        # latest result, costs, freshness
+```
+
+Development scopes normally exclude ignored tests; add `--include-ignored` to include selected expensive checks. Unknown paths and empty diffs fall back to the full ordinary inventory. Use `--feature headless` or `--feature native` to select a configuration. Changed mode automatically switches to all features for native-sensitive edits. Review exclusions; the impact map is **not** proof of equivalent coverage. Release never narrows, deduplicates across features or reuses results. Keep the separate lint, world and live presentation gates below.
+
+Each run writes logs and `report.json` under `target/verify/runs/`. Batched timings are completion intervals; `profile` isolates tests. `--resume` on a development run requires matching validated evidence from the last run, including inputs, environment, binary and log digests. Changed environments (including background vs interactive shells) can invalidate results. Interrupted runs aren't trusted. Exclusive groups, including load, capture, persistence and journey checks, always rerun. The lock coordinates `./verify` instances across linked worktrees, not unrelated Cargo jobs. Run long checks in the background on a pinned checkout; avoid competing builds during benchmarks.
+
+Archive `target/citylife` outside the capture directory before regenerating it. Run `python3 scripts/verification/visuals.py BEFORE AFTER NEW_REPORT` to compare matched trees (0 equal, 1 differences, 2 invalid). Inspect the contact sheets; this does not replace human review. To check the verifier itself:
+
+```sh
+python3 -B -m unittest discover -s scripts/verification
+python3 -B -m unittest discover -s scripts
+python3 -B scripts/verify_mutations.py --run  # opt-in, builds disposable local clones
+```
+
+Direct Cargo reference commands:
+
 ```sh
 cargo test --locked --release
 cargo test --locked --no-default-features
