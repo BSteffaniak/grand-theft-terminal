@@ -1,6 +1,7 @@
 //! Product journeys use the same 30 Hz authority entry point as the host.
 mod buildings;
 mod drive;
+mod roam;
 mod soak;
 
 use super::*;
