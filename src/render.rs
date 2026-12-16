@@ -600,6 +600,13 @@ fn ascii(c: u32, band: &mut u8, outline: Option<&'static str>) -> (&'static str,
     )
 }
 
+// Mix both axes before selecting the high byte. Taking it directly from
+// the XOR of two linear sequences produces diagonal chains of drops.
+fn rain_sample(x: u32, row: u32) -> u32 {
+    let seed = x.wrapping_mul(0x9e3779b9) ^ row.wrapping_mul(0x85ebca6b);
+    (seed ^ (seed >> 16)).wrapping_mul(0x7feb352d) >> 24
+}
+
 impl Pass {
     fn paint(
         &mut self,
@@ -658,13 +665,11 @@ impl Pass {
         let drop_at = |x: u16, row: u16| {
             let t = (weather.tick / 2) as u32;
             let drift = (wind * f32::from(row) / 14.).round() as i32;
-            let seed = u32::from(x)
-                .wrapping_sub_signed(drift)
-                .wrapping_mul(0x9e3779b9)
-                ^ u32::from(row).wrapping_sub(t).wrapping_mul(0x85ebca6b);
-
             weather.drops
-                && seed >> 24 < density
+                && rain_sample(
+                    u32::from(x).wrapping_sub_signed(drift),
+                    u32::from(row).wrapping_sub(t),
+                ) < density
                 && frame
                     .depth(x * scale + scale / 2, 2 * row * scale + scale / 2)
                     .unwrap_or(160.)
@@ -1230,6 +1235,25 @@ mod tests {
             }
             assert!(colors.len() > 3);
         }
+    }
+
+    #[test]
+    fn rain_does_not_repeat_along_short_diagonals() {
+        let mut drops = 0;
+        let mut pairs = [0; 9];
+        for row in 0..640 {
+            for x in 4..116 {
+                if rain_sample(x, row) < 6 {
+                    drops += 1;
+                    for (dx, count) in pairs.iter_mut().enumerate() {
+                        *count += i32::from(rain_sample(x - 4 + dx as u32, row + 1) < 6);
+                    }
+                }
+            }
+        }
+        // Full rain covers 6/256 cells; a neighbour should be similarly rare.
+        assert!((1400..1900).contains(&drops));
+        assert!(pairs.iter().all(|n| n * 16 < drops), "{pairs:?}");
     }
 
     #[test]
