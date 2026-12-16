@@ -26,6 +26,8 @@ enum Activity {
     Walk,
     Lunch,
     Leisure,
+    Errand,
+    Carry,
     Sweep,
 }
 use Activity::*;
@@ -35,6 +37,8 @@ use Pair::*;
 struct Group {
     pair: Pair,
     activity: Activity,
+    // Home-based outings never switch to the school/work route owner.
+    outing: bool,
     // Route progress in ticks from home, and whether facing homeward.
     street: Option<(u32, bool)>,
     // Elapsed and remaining ticks at the court, excluding approach walks.
@@ -52,12 +56,14 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
     let inside = |activity| Group {
         pair,
         activity,
+        outing: false,
         street: None,
         dwell: None,
     };
     let outside = |activity, at, back| Group {
         pair,
         activity,
+        outing: false,
         street: Some((at, back)),
         dwell: None,
     };
@@ -73,7 +79,8 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
         if elapsed < COURT {
             outside(Walk, elapsed, false)
         } else if left <= COURT {
-            outside(Walk, left, true)
+            let returning = if activity == Errand { Carry } else { Walk };
+            outside(returning, left, true)
         } else if activity == Sweep {
             // Out and back over six metres; truncate to whole passes so the
             // crew is at the court again when it's time to head home.
@@ -88,21 +95,24 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
             court(activity, elapsed, left, COURT)
         }
     };
-    if pair == Cleaners {
-        return if (1260 * MINUTE..1380 * MINUTE).contains(&now) {
-            outing(1260 * MINUTE, 1380 * MINUTE, Sweep)
-        } else {
-            inside(Home)
+    // Home-based trips never use the corner. Reserve the two court places
+    // separately from lunch, one pair at a time.
+    let (start, end, activity) = match (pair, weekend) {
+        (Cleaners, _) => (1260, 1380, Sweep),
+        (Students, true) => (840, 885, Leisure),
+        (Staff, true) => (1080, 1125, Leisure),
+        (Students, false) => (960, 990, Leisure),
+        (Staff, false) => (1080, 1100, Errand),
+    };
+    let (start, end) = (start * MINUTE, end * MINUTE);
+    if (start..end).contains(&now) {
+        return Group {
+            outing: true,
+            ..outing(start, end, activity)
         };
     }
-    if weekend {
-        let start = if pair == Students { 840 } else { 1080 } * MINUTE;
-        let end = start + 45 * MINUTE;
-        return if (start..end).contains(&now) {
-            outing(start, end, Leisure)
-        } else {
-            inside(Home)
-        };
+    if weekend || pair == Cleaners {
+        return inside(Home);
     }
     let (depart, lunch, release, destination) = match pair {
         Students => (465, 690, 900, Class),
@@ -219,8 +229,7 @@ fn promote(tick: u64, row: i32, cut: u32) -> Row {
         EXPANSIONS.set(EXPANSIONS.get() + 1);
         // Match people::street::household::transfers on both sides of the
         // corner. A change of route owner must not change the viewer's LOD.
-        let transfer =
-            matches!((row, group.pair), (1, Students) | (-1, Staff)) && places::day(tick) % 7 < 5;
+        let transfer = !group.outing && matches!((row, group.pair), (1, Students) | (-1, Staff));
         let poses = [-0.55, 0.55].map(|side| {
             let door = x + 24. + side;
             let lane = 10. - side;
@@ -310,6 +319,15 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 Pos::new(0., 1., 0.35),
                 Pos::new(0.34, 0.12, 0.22),
                 0xf5b852,
+                w.yaw,
+                0.,
+                0.,
+            )),
+            Carry => out.push(Block::part(
+                p,
+                Pos::new(0.33, 0.62, 0.1),
+                Pos::new(0.22, 0.38, 0.3),
+                0xc69963,
                 w.yaw,
                 0.,
                 0.,
@@ -448,6 +466,60 @@ mod tests {
         }
         assert!(sheltered);
         assert_eq!(previous, original);
+    }
+
+    #[test]
+    fn local_outings_keep_the_pair_through_showers_and_both_door_crossings() {
+        // Use the two rows that normally hand these IDs to the onward route.
+        // Each interval includes a shower and enough time to return to court.
+        for (day, row, pair, from, to, stop, homeward) in [
+            (0, 1, Students, 962, 992, Leisure, Walk),
+            (2, -1, Staff, 1084, 1104, Errand, Carry),
+            (5, 1, Students, 842, 887, Leisure, Walk),
+            (6, -1, Staff, 1084, 1129, Leisure, Walk),
+        ] {
+            let start = day * super::super::DAY + at(from);
+            let end = day * super::super::DAY + at(to);
+            let walk = u64::from(COURT);
+            let x = row as f32 * 480.;
+            let door = [-0.55, 0.55].map(|side| ground(x + 24. + side, 20.));
+            let ids = schedule(pair, 0, false).ids(row);
+            let mut previous = door;
+            let mut sheltered = false;
+            let mut resumed = false;
+            for tick in [start - 1, end] {
+                assert!(promote(tick, row, 0).iter().all(Option::is_none));
+            }
+            for tick in start..end {
+                let mut groups = promote(tick, row, 0).into_iter().flatten();
+                let group = groups.next().unwrap();
+                assert!(groups.next().is_none());
+                assert!(!group.transfer);
+                assert_eq!(group.ids, ids);
+                let expected = if tick < start + walk {
+                    Walk
+                } else if tick >= end - walk {
+                    homeward
+                } else {
+                    stop
+                };
+                assert_eq!(group.activity, expected);
+                let current = group.poses.map(|(_, p)| p);
+                for (p, q) in current.into_iter().zip(previous) {
+                    assert!(p.dist(q) < 0.047, "row {row} tick {tick}");
+                }
+                if expected == stop {
+                    sheltered |=
+                        env::rain_at(tick, x + 17., 10.) && current.iter().all(|p| p.z >= 19.);
+                    resumed |= sheltered && current.iter().all(|p| p.z < 11.);
+                }
+                previous = current;
+            }
+            assert!(resumed);
+            for (p, q) in previous.into_iter().zip(door) {
+                assert!(p.dist(q) < 0.047);
+            }
+        }
     }
 
     #[test]
@@ -687,7 +759,11 @@ mod tests {
             (700, 42, Lunch),
             (730, 42, Lunch),
             (902, 14, Walk),
+            (970, 42, Leisure),
+            (1000, 0, Home),
             (1024, 14, Walk),
+            (1090, 42, Errand),
+            (1110, 0, Home),
             (1300, 42, Sweep),
             (1390, 0, Home),
         ] {
