@@ -38,7 +38,7 @@ pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = (Pos, i32)> + 
 
 fn closed(g: &Game, p: Pos) -> bool {
     let near = |c: Pos| p.dist(c) < 4. && (p.y - c.y).abs() < 1.8;
-    if let Some(&(site @ 22..=58)) = g.changes.get("service/street/site")
+    if let Some(&site @ 22..=58) = g.changes.get("service/street/site")
         && g.changes
             .get("service/street/incident")
             .is_some_and(|&t| t > 0)

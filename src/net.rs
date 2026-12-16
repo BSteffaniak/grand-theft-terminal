@@ -1896,7 +1896,7 @@ mod tests {
     fn split_panel_choices_and_remote_crew_follow_visibility() -> io::Result<()> {
         let mut game = crate::fresh(4);
         for i in 0..4 {
-            game.changes.insert(format!("lift/panel/{i}"), i as i32);
+            game.changes.insert(format!("lift/panel/{i}"), i);
         }
         for p in &mut game.players[2..] {
             p.pos.x = 6000.;
