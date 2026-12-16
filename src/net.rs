@@ -1308,6 +1308,104 @@ mod client {
     }
 
     #[cfg(test)]
+    mod virtual_time {
+        use super::*;
+
+        fn remote() -> io::Result<Remote> {
+            // Remote owns a socket, but no worker runs or sends data in these tests.
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let mut base = crate::fresh(2);
+            base.players[1].moving = true;
+            Ok(Remote {
+                bytes: Arc::default(),
+                socket: TcpStream::connect(listener.local_addr()?)?,
+                mailbox: Arc::new(Mutex::new(Mailbox::new(1))),
+                seats: vec![0],
+                base,
+                transition: None,
+                deferred: [0.; 2],
+            })
+        }
+
+        fn poll(remote: &mut Remote, at: Instant) -> io::Result<Option<Game>> {
+            remote.sample(vec![Input::default()], at)
+        }
+
+        #[test]
+        fn jitter_reorder_and_loss_recover_without_extrapolation() -> io::Result<()> {
+            let mut remote = remote()?;
+            let initial = remote.base.clone();
+            let start = Instant::now();
+            let mut elapsed = Duration::ZERO;
+            let mut script = Script::default();
+            // Sample the source on request arrival, then deliver on reply arrival.
+            // Both legs use the same jitter sequence as the impaired TLS exchange.
+            for (arrival_ms, expected) in [
+                (100, Some(1)),
+                (300, None),
+                (430, Some(10)),
+                (600, None),
+                (700, Some(19)),
+            ] {
+                elapsed += script.delay();
+                let ticks = (elapsed.as_nanos() / TICK.as_nanos()) as u64;
+                let mut frame = initial.clone();
+                frame.tick += ticks;
+                frame.players[1].pos.x += ticks as f32 / 16.;
+                elapsed += script.delay();
+                assert_eq!(elapsed, Duration::from_millis(arrival_ms));
+                script.deliver(&mut remote.mailbox.lock().unwrap(), frame)?;
+                let now = start + elapsed;
+                let view = poll(&mut remote, now)?;
+                assert_eq!(view.as_ref().map(|g| g.tick - initial.tick), expected);
+                if let Some(tick) = expected {
+                    let x = initial.players[1].pos.x + tick as f32 / 16.;
+                    // The first interval blends; both nine-tick repairs snap.
+                    let view = view.unwrap();
+                    if tick == 1 {
+                        assert_eq!(view.players[1].pos, initial.players[1].pos);
+                        assert_eq!(poll(&mut remote, now + TICK)?.unwrap().players[1].pos.x, x);
+                    } else {
+                        assert_eq!(view.players[1].pos.x, x);
+                    }
+                }
+                assert!(poll(&mut remote, now + TICK * 2)?.is_none());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn six_tick_blend_expires_exactly_and_seven_tick_gap_cancels_it() -> io::Result<()> {
+            let mut remote = remote()?;
+            let start = Instant::now();
+            let x = remote.base.players[1].pos.x;
+            let mut frame = remote.base.clone();
+            for offset in [0, 8] {
+                let now = start + TICK * offset;
+                let prior = frame.players[1].pos.x;
+                frame.tick += 6;
+                frame.players[1].pos.x += 1.;
+                assert!(remote.mailbox.lock().unwrap().acknowledge(frame.clone()));
+                assert_eq!(poll(&mut remote, now)?.unwrap().players[1].pos.x, prior);
+                let mid = poll(&mut remote, now + TICK * 3)?.unwrap();
+                assert_eq!(mid.players[1].pos.x, prior + 0.5);
+                if offset == 0 {
+                    let end = now + TICK * 6;
+                    assert_eq!(poll(&mut remote, end)?.unwrap().players[1].pos.x, x + 1.);
+                    assert!(poll(&mut remote, end)?.is_none());
+                }
+            }
+            frame.tick += 7;
+            frame.players[1].pos.x += 1.;
+            assert!(remote.mailbox.lock().unwrap().acknowledge(frame));
+            let snap = poll(&mut remote, start + TICK * 12)?.unwrap();
+            assert_eq!(snap.players[1].pos.x, x + 3.);
+            assert!(poll(&mut remote, start + TICK * 13)?.is_none());
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
     #[test]
     fn loss_reorder_and_duplicate_recover_on_full_snapshot() -> io::Result<()> {
         let mut script = Script::default();
