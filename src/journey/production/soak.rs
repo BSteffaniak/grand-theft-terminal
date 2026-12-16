@@ -6,6 +6,8 @@ use crate::{places, transit::LEG};
 use std::collections::BTreeMap;
 
 const DAY: u64 = 1440 * 450;
+const REPLAY_TICKS: u64 = 180;
+const DAWN_CHECKPOINT: u64 = DAY - 90;
 const MAX_AGE: u64 = 30 * 450;
 const RAIL: &str = "service/bus/rail/";
 const SLOT: &str = "service/bus/slot/";
@@ -108,6 +110,22 @@ fn opening_service_with_live_reload() {
     assert_eq!(g.changes[places::STOCK], 5);
 }
 
+fn checkpoint_due(elapsed: u64, aboard: bool, replaying: bool) -> bool {
+    // A rider can carry over while yesterday's dawn replay is still running.
+    // Defer only the opportunistic save; fixed boundaries must never be skipped.
+    (aboard && !replaying) || elapsed == (1440 - 350) * 450 - 1 || elapsed == DAWN_CHECKPOINT
+}
+
+#[test]
+fn carried_rider_waits_for_dawn_replay() {
+    assert!(checkpoint_due(DAWN_CHECKPOINT, false, false));
+    let until = DAWN_CHECKPOINT + REPLAY_TICKS;
+    for tick in DAY + 1..until {
+        assert!(!checkpoint_due(tick - DAY, true, true));
+    }
+    assert!(checkpoint_due(until - DAY, true, false));
+}
+
 #[test]
 #[ignore = "full authority soak; run serially in release"]
 fn consecutive_full_days_with_live_reload() {
@@ -159,11 +177,11 @@ fn consecutive_full_days_with_live_reload() {
                 }
             }
             let aboard = !saved_aboard && active.values().any(|&state| state >= 0);
-            if aboard || tick - start == (1440 - 350) * 450 - 1 || tick - start == DAY - 90 {
+            if checkpoint_due(tick - start, aboard, replay.is_some()) {
                 assert!(replay.is_none());
                 saved_aboard |= aboard;
                 let loaded = round_trip(&g);
-                replay = Some((tick + 180, g));
+                replay = Some((tick + REPLAY_TICKS, g));
                 g = loaded;
             }
         }
