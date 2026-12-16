@@ -301,10 +301,32 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         let (a, b) = s.steering(i, c.steer);
         let vx = c.lateral + c.yaw_rate * z;
         let vz = c.speed - c.yaw_rate * x;
-        let along = vz * b + vx * a;
-        let across = vx * b - vz * a;
+        // Lift the steering direction into the support plane. Construct
+        // its perpendicular there, not on the horizontal map. Each axle's
+        // crossfall and each side's grade can differ over a crown or lip.
+        // Disconnected samples must not tilt the remaining contact patch.
+        let slope = |other: usize, span: f32, fallback: f32| {
+            if normal > 0. && loads[other] > 0. {
+                ((q.y - w[other].y) / span).clamp(-0.85, 0.85)
+            } else {
+                fallback
+            }
+        };
+        let sx = slope(i ^ 1, 2. * x, bank.sin());
+        let sz = slope(i ^ 2, 2. * z, grade.sin());
+        let up = sx * a + sz * b;
+        let inv = (1. + up * up).sqrt().recip();
+        let normal_y = (1. + sx * sx + sz * sz).sqrt().recip();
+        let (tx, tz) = (a * inv, b * inv);
+        let (rx, rz) = (
+            (b + sz * up) * inv * normal_y,
+            -(a + sx * up) * inv * normal_y,
+        );
+        let vy = vx * sx + vz * sz;
+        let along = vx * tx + vz * tz + vy * up * inv;
+        let across = vx * rx + vz * rz + vy * (sx * rx + sz * rz);
         // Loaded tyres supply both the cornering force and yaw damping.
-        let budget = normal * q.mu * s.grip * 1.18;
+        let budget = normal * normal_y * q.mu * s.grip * 1.18;
         grip += budget;
         let budget = if skid { budget * 0.38 } else { budget };
         let brake = if skid {
@@ -339,7 +361,9 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         // City Racer retains lateral authority even under full power. Here
         // traction control trades thrust for it inside the friction circle;
         // locking the rear wheels explicitly disables that intervention.
-        let angle = across.atan2(along.abs().max(1.6));
+        // Camber thrust from body roll relative to the wheel's crossfall.
+        let camber = c.roll - sx.atan();
+        let angle = across.atan2(along.abs().max(1.6)) + 0.07 * camber * (along.abs() / 3.).min(1.);
         let peak = if rear { 0.085 } else { 0.105 };
         let corner = -budget * (angle / peak).clamp(-1., 1.);
         // Sliding rubber opposes the patch velocity, not just forward
@@ -376,8 +400,8 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         // matters for the coarser traffic step as well as parking manoeuvres.
         let limit = remaining.min(across.abs() / (4. * dt));
         let lateral = if skid { reserve } else { corner }.clamp(-limit, limit);
-        let right = lateral * b + thrust * a;
-        let forward = thrust * b - lateral * a;
+        let right = lateral * rx + thrust * tx;
+        let forward = thrust * tz + lateral * rz;
         fx += right;
         fz += forward;
         torque += right * z - forward * x;

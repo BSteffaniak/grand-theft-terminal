@@ -135,9 +135,7 @@ fn saddle() {
             }
         }
         let c = &g.cars[0];
-        eprintln!(
-            "Lantern {a:?} -> Fern {b:?}: {direction} crest={crest} pitch={grades:?} end={c:?}"
-        );
+        eprintln!("Saddle {a:?} -> {b:?}: {direction} crest={crest} pitch={grades:?} end={c:?}");
         assert!(
             observed
                 && split
@@ -204,5 +202,97 @@ fn launch_and_brake() {
             assert!(speed < last.0 && speed > 0. && c.speed == 0. && c.pos.z > last.1);
             last = (speed, c.pos.z);
         }
+    }
+}
+
+#[test]
+fn airborne_coupe_spins_only_driven_pair_and_lands_on_one_corner() {
+    let mut c = Car {
+        pos: Pos::new(0., 1.3, 0.),
+        pitch: 0.06,
+        roll: 0.04,
+        ..Default::default()
+    };
+    let mut d = Dynamics::new(&c);
+    d.pitch_rate = 0.12;
+    d.roll_rate = 0.08;
+    let flat = [Patch {
+        y: 0.,
+        mu: 1.,
+        drag: 0.14,
+    }; 4];
+    for _ in 0..24 {
+        advance(
+            &mut c,
+            &mut d,
+            spec(2),
+            Input {
+                forward: 1.,
+                turn: 1.,
+                ..Default::default()
+            },
+            flat,
+            DT / 4.,
+        );
+        assert_eq!(d.loads, [0.; 4]);
+        assert_eq!((c.speed, c.lateral, c.yaw_rate), (0., 0., 0.));
+    }
+    assert!(c.pitch > 0.08 && c.roll > 0.05);
+    assert_eq!(d.tread[..2], [0., 0.]);
+    assert!(d.tread[2] > 10. && d.tread[3] > 10.);
+    let mut first = None;
+    for _ in 0..600 {
+        advance(
+            &mut c,
+            &mut d,
+            spec(2),
+            Input {
+                handbrake: true,
+                ..Default::default()
+            },
+            flat,
+            DT / 4.,
+        );
+        if first.is_none() && d.loads.iter().any(|n| *n > 0.) {
+            first = Some(d.loads.map(|n| n > 0.));
+        }
+    }
+    assert_eq!(first, Some([false, false, true, false]));
+    assert!(
+        c.vertical.abs() + c.pos.y.abs() + c.pitch.abs() + c.roll.abs() < 0.01,
+        "{c:?}"
+    );
+}
+
+#[test]
+fn class_turning_radii() {
+    for wet in [0., 1.] {
+        let (mu, drag) = Finish::Asphalt.contact(wet);
+        let radii = [0, 1, 2].map(|id| {
+            let mut c = Car {
+                speed: 4.,
+                ..Default::default()
+            };
+            let mut d = Dynamics::new(&c);
+            for _ in 0..240 {
+                let input = Input {
+                    turn: 1.,
+                    forward: (4.2 - c.speed).clamp(0., 1.),
+                    ..Default::default()
+                };
+                advance(
+                    &mut c,
+                    &mut d,
+                    spec(id),
+                    input,
+                    [Patch { y: 0., mu, drag }; 4],
+                    DT / 4.,
+                );
+            }
+            assert!(c.speed > 3. && c.yaw_rate > 0.3);
+            c.speed.hypot(c.lateral) / c.yaw_rate
+        });
+        eprintln!("wet={wet} compact/van/coupe radius m {radii:.2?}");
+        assert!(radii[0] < radii[2] && radii[2] < radii[1]);
     }
 }
