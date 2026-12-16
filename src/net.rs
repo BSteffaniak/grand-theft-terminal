@@ -141,6 +141,7 @@ fn receive_bytes(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
+#[cfg(any(feature = "client", test))]
 fn send(stream: &mut impl Write, body: &[u8], limit: usize) -> io::Result<()> {
     if body.len() > limit {
         return Err(invalid());
@@ -229,7 +230,8 @@ mod interest;
 mod interpolate;
 mod policy;
 
-// A validated command implicitly acknowledges the preceding pair of frames.
+// A validated command advances the sender's baseline in stream order. A
+// pipelined client need not have received that baseline yet.
 // [] requests one repair of that exact observation, never a second simulation step.
 fn reply(
     stream: &mut (impl Read + Write),
@@ -662,6 +664,9 @@ fn host_loop(
         let simulation = sim.elapsed();
         #[cfg(test)]
         let mut checkpoint = None;
+        // Match local play: boarding, disembarking and room interactions must
+        // survive a restart even if they leave every cash balance unchanged.
+        dirty |= inputs.iter().any(|input| input.action == 'e');
         dirty |= game.players.iter().map(|p| p.cash).ne(balances);
         if dirty || saved.elapsed() >= Duration::from_secs(5) {
             #[cfg(test)]
