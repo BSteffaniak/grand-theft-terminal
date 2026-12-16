@@ -13,18 +13,8 @@ impl Street<'_> {
         }
     }
 
-    fn run(&mut self, side: f32, floor: i32, left: f32, right: f32) {
+    pub(super) fn bay_group(&self, n: i32, floor: i32, rear: bool) -> (i32, i32) {
         use Family::*;
-        // The short return beside a garage has no room for a second frame.
-        if right - left < 1.8 {
-            return;
-        }
-        let (n, pitch, pier) = self.grid(right - left);
-        let rear = side > 0.;
-        let ground = floor == 0;
-        // Deep fins stop overhead; leave the walk clear at grade.
-        let toe: f32 = if ground { 2.35 } else { 0. };
-        let detail = self.range < 39. && (ground || self.range < 26.);
         let group = match self.family {
             Home if self.key & 16 == 0 => 1,
             Home | Flats => 2,
@@ -47,6 +37,22 @@ impl Street<'_> {
             Flats => ((self.key >> 9) as i32 + floor / 2) % (n - group + 1),
             _ => (self.key >> 7) as i32 % (n - group + 1),
         };
+        (first, group)
+    }
+
+    fn run(&mut self, side: f32, floor: i32, left: f32, right: f32) {
+        use Family::*;
+        // The short return beside a garage has no room for a second frame.
+        if right - left < 1.8 {
+            return;
+        }
+        let (n, pitch, pier) = self.grid(right - left);
+        let rear = side > 0.;
+        let ground = floor == 0;
+        // Deep fins stop overhead; leave the walk clear at grade.
+        let toe: f32 = if ground { 2.35 } else { 0. };
+        let detail = self.range < 39. && (ground || self.range < 26.);
+        let (first, group) = self.bay_group(n, floor, rear);
         let width = group as f32 * pitch;
         let x = left + pier * 0.5 + first as f32 * pitch + width * 0.5;
         let y = self.h.y(floor);

@@ -81,3 +81,35 @@ fn bay_sections_are_distinct_and_leave_daylight_between_piers() {
         }
     }
 }
+
+#[test]
+fn terracotta_shelves_alternate_but_skip_the_tenant_bonnet() {
+    let h = House {
+        c: Pos::new(105., 0., 362.),
+        floors: 2,
+        ..lot()
+    };
+    for key in [0, 1] {
+        let mut out = Vec::new();
+        let mut street = Street {
+            h,
+            family: Family::Home,
+            style: h.style(),
+            range: 3.,
+            key,
+            out: &mut out,
+        };
+        let (n, pitch, _) = street.grid(h.w());
+        street.elevation(-1., h.y(1));
+        let mut pots = vec![0; n as usize];
+        for b in out.iter().filter(|b| matches!(b.shape, Shape::Drum)) {
+            let (x, _) = h.metric(b.pos);
+            let bay = (x / pitch + n as f32 * 0.5).floor() as usize;
+            pots[bay] += 1;
+        }
+        for (i, count) in pots.into_iter().enumerate() {
+            let dressed = i != 0 && i % 2 == key as usize;
+            assert_eq!(count, if dressed { 2 } else { 0 }, "bay {i}, key {key}");
+        }
+    }
+}

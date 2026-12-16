@@ -9,6 +9,7 @@ use Idiom::*;
 #[cfg(test)]
 mod bay_tests;
 mod bays;
+mod joinery;
 
 const SIDES: [f32; 2] = [-1., 1.];
 
@@ -861,42 +862,17 @@ impl Street<'_> {
                 };
                 self.slab([0., head, z - hood * 0.5], [w, 0.16, hood], frame);
                 if (eye_y - y).abs() < 4. {
-                    for i in 0..n {
-                        let x = start + (i as f32 + 0.5) * bay;
-                        match idiom {
-                            Terracotta | Garden if domestic => {
-                                for side in SIDES {
-                                    self.slab(
-                                        [
-                                            x + side * (bay * 0.5 - pier * 0.24),
-                                            sill,
-                                            z - projection - 0.04,
-                                        ],
-                                        [pier * 0.39, head - sill, 0.09],
-                                        trim,
-                                    );
-                                }
-                            }
-                            Academic | Marble => {
-                                self.piece(
-                                    [x, head, z - 0.24],
-                                    [bay * 0.84, 0.28, 0.52],
-                                    ceiling,
-                                    Hip,
-                                );
-                            }
-                            Heritage | Alpine => self.slab_slope(
-                                [x - bay * 0.45, sill - 0.51],
-                                [x + bay * 0.45, sill - 0.14],
-                                z - 0.11,
-                                0.21,
-                                wood,
-                            ),
-                            Lantern => {
-                                self.slab([x, head + 0.16, z - 0.22], [bay * 0.74, 0.1, 0.47], wood)
-                            }
-                            _ => {}
+                    // Pair dressed and plain lights; keep the stacks aligned upstairs.
+                    let (start_bay, count) = self.bay_group(n, f, false);
+                    let first = (self.key & 1) as i32 % n;
+                    for i in (first..n).step_by(2) {
+                        // Office fins sit on piers. Other tenant assemblies
+                        // already occupy the head or sill of their group.
+                        if self.family != Office && (start_bay..start_bay + count).contains(&i) {
+                            continue;
                         }
+                        let x = start + (i as f32 + 0.5) * bay;
+                        self.joinery(x, bay - pier, sill, head);
                     }
                 }
             }
