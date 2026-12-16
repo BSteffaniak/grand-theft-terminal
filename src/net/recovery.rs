@@ -169,6 +169,128 @@ fn impaired_ridge_late_join_reconnect_and_restart() -> io::Result<()> {
 }
 
 #[test]
+fn split_and_remote_reunite_on_moving_ridge_after_restore() -> io::Result<()> {
+    use crate::store;
+
+    let root = env::temp_dir().join(format!("gtt-ridge-split-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let household = client::identity(&root.join("split.id"))?;
+    let solo = client::identity(&root.join("solo.id"))?;
+    let mut game = crate::fresh(0);
+    assert_eq!(
+        assign(&mut game, &digest(&household), 2, 3),
+        Some(vec![0, 1])
+    );
+    assert_eq!(assign(&mut game, &digest(&solo), 1, 3), Some(vec![2]));
+    game.tick = transit::LEG / 2;
+    let offsets = [(-4., 0.5), (1., -0.75), (5., 0.25)];
+    let balances = [311, 422, 533];
+    for (i, p) in game.players.iter_mut().enumerate() {
+        p.train = Some(0);
+        p.pos = transit::passenger(game.tick, 0, offsets[i].0, offsets[i].1);
+        p.cash = balances[i];
+    }
+    let check = |g: &Game, seats: &[usize]| {
+        assert_eq!(g.players.len(), 3);
+        assert_eq!(transit::ridge_event(g.tick, 0), transit::ridge_event(0, 0));
+        assert!(g.changes.keys().all(|k| !k.starts_with(PREFIX)));
+        for (i, p) in g.players.iter().enumerate() {
+            assert_eq!(p.train, Some(0));
+            let expected = transit::passenger(g.tick, 0, offsets[i].0, offsets[i].1);
+            assert!(
+                p.pos.dist(expected).hypot(p.pos.y - expected.y) < 0.03,
+                "seat {i} at tick {}: {:?} vs {expected:?}",
+                g.tick,
+                p.pos
+            );
+            assert_eq!(p.cash, if seats.contains(&i) { balances[i] } else { 0 });
+        }
+    };
+    let mut yaw = [game.players[0].yaw; 3];
+    let matches_yaw = |g: &Game, angles: [f32; 3]| {
+        g.players
+            .iter()
+            .zip(angles)
+            .all(|(p, a)| (p.yaw - a).abs() < 1e-5)
+    };
+    let restored = root.join("restored");
+    for dir in [&root, &restored] {
+        let start = game.tick;
+        server_config(dir)?;
+        let pin = fs::read(dir.join("server.der"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let path = dir.clone();
+        let host = thread::spawn(move || run(listener, &path, game, "test".into(), 3));
+        let target = [yaw[0] + 0.25, yaw[1] - 0.5, yaw[2] + 0.125];
+        let result = std::panic::catch_unwind(|| -> io::Result<u64> {
+            let join = |id, expected: &[usize], angles| {
+                let (peer, view, seats) =
+                    client::Remote::join(&addr, expected.len(), "test".into(), pin.clone(), id)?;
+                assert_eq!(seats, expected);
+                check(&view, expected);
+                assert!(view.tick > start && matches_yaw(&view, angles));
+                Ok::<_, io::Error>((peer, view))
+            };
+            // Reverse admission after restore: ownership must not follow join order.
+            let split = || join(household, &[0, 1], yaw);
+            let single = || join(solo, &[2], yaw);
+            let ((mut pair, local), (mut other, remote)) = if dir == &root {
+                (split()?, single()?)
+            } else {
+                let first = single()?;
+                (split()?, first)
+            };
+            let turn = |look_yaw| Input {
+                look_yaw,
+                ..Default::default()
+            };
+            pair.step(vec![turn(0.25), turn(-0.5)])?;
+            other.step(vec![turn(0.125)])?;
+            // Each socket must witness the other's turns, not just local prediction.
+            let deadline = Instant::now() + TIMEOUT;
+            let mut confirmed = [None; 2];
+            loop {
+                assert!(Instant::now() < deadline, "confirmed ticks: {confirmed:?}");
+                for (index, peer, seats) in [(0, &mut pair, &[0, 1][..]), (1, &mut other, &[2][..])]
+                {
+                    if let Some(view) = peer.step(vec![Input::default(); seats.len()])? {
+                        check(&view, seats);
+                        if view.tick > local.tick.max(remote.tick)
+                            && matches_yaw(&view, target)
+                            && view.players[0].pos.dist(local.players[0].pos) > 0.1
+                        {
+                            confirmed[index] = Some(view.tick);
+                        }
+                    }
+                }
+                if let [Some(a), Some(b)] = confirmed {
+                    drop(pair);
+                    let (_back, reunited) = join(household, &[0, 1], target)?;
+                    assert!(reunited.tick > a.max(b));
+                    return Ok(reunited.tick);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        fs::write(dir.join("STOP"), [])?;
+        host.join().unwrap()?;
+        let last = result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        if dir == &root {
+            let slot = root.join("ridge.gtt");
+            store::backup(dir, &slot)?;
+            store::restore(&restored, &slot)?;
+            game = store::load(&restored)?.unwrap();
+        } else {
+            game = store::load(dir)?.unwrap();
+        }
+        yaw = target;
+        assert!(game.tick >= last && matches_yaw(&game, yaw));
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn empty_host_live_reconnect() -> io::Result<()> {
     for pause in [true, false] {
         let root = env::temp_dir().join(format!("gtt-empty-{}-{pause}", std::process::id()));
