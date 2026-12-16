@@ -9,6 +9,7 @@ use std::{fs, path::PathBuf, time::SystemTime};
 mod citylife;
 mod day;
 mod delivery;
+mod production;
 mod release;
 
 struct SaveDir(PathBuf);
@@ -251,7 +252,7 @@ fn descend(game: Game) -> Trip {
 
 #[test]
 fn sixth_floor_to_rooftop_market_after_missing_a_train() {
-    let mut trip = downstairs(0);
+    let mut trip = descend(fresh(2));
     let home = fresh(2).players[1].pos;
     trip.walk_to(24., 15.);
     let street = trip.game.players[0].pos;
@@ -289,6 +290,15 @@ fn sixth_floor_to_rooftop_market_after_missing_a_train() {
         trip.game.players[0].pos,
         transit::train_pos(trip.game.tick, id)
     );
+    // Walk three metres along the moving carriage, not along the track.
+    for _ in 0..30 {
+        trip.step(Input {
+            strafe: -1.,
+            ..Input::default()
+        });
+    }
+    let centre = transit::train_pos(trip.game.tick, id);
+    assert!(trip.game.players[0].pos.x > centre.x + 2.5);
     trip.wait_for("E exit");
     trip.interact();
     let rider = &trip.game.players[0];
@@ -341,14 +351,5 @@ fn sixth_floor_to_rooftop_market_after_missing_a_train() {
     assert_eq!(trip.game.players[1].pos, home);
 
     // Replay identical commands, this time sampling both views throughout.
-    let mut observed = fresh(2);
-    for input in trip.script {
-        advance(&mut observed, &[input]);
-        if observed.tick.is_multiple_of(30) {
-            for seat in 0..2 {
-                assert!(!scene::blocks(&observed, seat).is_empty());
-            }
-        }
-    }
-    assert_eq!(crate::hash(&observed), crate::hash(&trip.game));
+    production::replay_commute(trip);
 }
