@@ -72,6 +72,7 @@ impl Building<'_> {
         let holes = [
             if f == 0 { None } else { self.plan.stair },
             if roof { None } else { self.plan.lift },
+            if roof { None } else { self.plan.second },
             if f == 0 { None } else { self.plan.court },
             self.h.overlook(f),
         ];
@@ -234,8 +235,8 @@ impl Building<'_> {
                 style.wall,
             );
         }
-        if let Some(r @ Rect(x, z, _, d)) = self.plan.lift {
-            let (car, docked) = lifts::cabin(h, g.tick, &g.changes);
+        for (id, r @ Rect(x, z, _, d)) in self.plan.shafts() {
+            let (car, docked) = id.pose(h, g.tick, &g.changes);
             let near = distance(r, self.eye) < 14.;
             self.enclosure(r, 2., style.wall);
             self.add(r, car - 0.14, 0.14, style.floor);
@@ -244,12 +245,53 @@ impl Building<'_> {
                 self.cabin(r, car, docked, style);
             }
             let front = Rect(x, z - d / 2., 2., 0.16);
+            // A closed shaft reads as one uninterrupted reveal at distance.
+            // Split only at the actual open stop, never at every slab.
+            if !near {
+                let door = if docked { car } else { top };
+                if door > y {
+                    self.add(front, y, door - y, style.wall);
+                }
+                if door + 2.3 < top {
+                    self.add(front, door + 2.3, top - door - 2.3, style.wall);
+                }
+                continue;
+            }
             for f in 0..h.floors {
                 let y = h.y(f);
+                if !id.serves(h, f) {
+                    self.add(front, y, h.rise(f), style.wall);
+                    continue;
+                }
                 self.add(front, y + 2.3, h.rise(f) - 2.3, style.wall);
                 let open = docked && (car - y).abs() <= 0.1;
-                if near && f == level {
+                if f == level {
                     self.portal(front, y, open, style);
+                    // One lit pip over A, two over B. Brass on call and jade
+                    // on arrival: readable from the other end of the bank.
+                    if self.plan.second.is_some() {
+                        let lamp = if open {
+                            0x60ffd9
+                        } else if id.pending(h, g.tick, &g.changes, f) {
+                            0xffc255
+                        } else {
+                            style.trim
+                        };
+                        let n = if id == Car::A { 1 } else { 2 };
+                        for i in 0..n {
+                            self.add(
+                                Rect(
+                                    x + (i as f32 - (n - 1) as f32 * 0.5) * 0.34,
+                                    front.1 - 0.26,
+                                    0.24,
+                                    0.11,
+                                ),
+                                y + 2.77,
+                                0.18,
+                                lamp,
+                            );
+                        }
+                    }
                 } else if !open {
                     self.add(front, y, 2.3, style.trim);
                 }
@@ -278,7 +320,18 @@ impl Building<'_> {
                     )
                     .pitch = rise.atan2(d);
                 } else {
-                    self.flight(r, y, rise, style, range < 10. && f <= level);
+                    let close = range < 10. && f <= level;
+                    for (part, base, climb) in
+                        stairs::Stair::new(h, self.plan.family, r).sections(y, rise)
+                    {
+                        if climb == 0. {
+                            stairs::landing(part, base, style, close, |r, y, h, c| {
+                                self.add(r, y, h, c);
+                            });
+                        } else {
+                            self.flight(part, base, climb, style, close);
+                        }
+                    }
                 }
             }
         }
@@ -666,6 +719,7 @@ impl Building<'_> {
                     if [
                         self.plan.stair,
                         self.plan.lift,
+                        self.plan.second,
                         self.plan.court,
                         h.overlook(f + 1),
                     ]

@@ -164,13 +164,47 @@ impl Elevation<'_> {
         }
     }
 
-    fn crown(&mut self) {
+    // Multi-storey sites have a real stair to the roof. Carry each roof
+    // section on two exterior webs, above the entire walking plane. The
+    // webs follow the plate and court boundaries, never crossing
+    // the stair. Single-storey sheds spring directly from the wall head.
+    fn canopy(&mut self, color: u32) -> f32 {
+        let Rect(_, _, w, d) = self.h.plate(self.h.floors - 1);
         let r = self.roof;
+        for s in BOTH {
+            self.part([s * (w * 0.5 - 0.17), r + 1.25, 0.], [0.34, 2.5, d], color);
+        }
+        if let Some(Rect(cx, cz, cw, cd)) = self.h.layout().court {
+            // Full-width front and rear, short returns beside the void.
+            // Keep even the cap flashing outside the actual court opening.
+            for s in BOTH {
+                let depth = (d - cd) * 0.5 - s * cz;
+                let width = (w - cw) * 0.5 - s * cx;
+                self.part([0., r + 2.7, s * (d - depth) * 0.5], [w, 0.4, depth], color);
+                self.part(
+                    [s * (w - width) * 0.5, r + 2.7, cz],
+                    [width, 0.4, cd],
+                    color,
+                );
+                self.part(
+                    [cx + s * (cw * 0.5 + 0.17), r + 1.25, cz],
+                    [0.34, 2.5, cd],
+                    color,
+                );
+            }
+        } else {
+            self.part([0., r + 2.7, 0.], [w, 0.4, d], color);
+        }
+        r + 2.9
+    }
+
+    fn crown(&mut self) {
+        let r = self.canopy(TILE);
         // Two offset blades continue past the slab as open-ended lanterns.
         // The shorter copper blade faces the harbour; leave sky between them.
         for s in BOTH {
             let x = 10. * s;
-            let top = r + if s < 0. { 32. } else { 16. };
+            let top = r + if s < 0. { 30. } else { 14. };
             let stone = if s < 0. { STONE } else { 0x9fc6b9 };
             let z = 3.5 * s;
             for t in BOTH {
@@ -197,6 +231,9 @@ impl Elevation<'_> {
                 }
             }
         }
+        // A recessed, low saddle connects the blades without closing the
+        // high notch. Continue the diagonal ends down both tower stages.
+        self.part([0., r + 3., 0.], [9., 6., 9.], 0x699d98).shape = Shape::Vault;
         for (first, end) in [(0, 3), (3, 38), (38, self.h.floors)] {
             let Rect(_, _, w, d) = self.h.plate(first);
             let base = self.h.y(first) - self.h.y(0);
@@ -205,14 +242,18 @@ impl Elevation<'_> {
                 self.part([0., top - 0.24, s * d * 0.5], [w + 1.6, 0.48, 1.6], STONE);
                 self.part([s * w * 0.5, top - 0.24, 0.], [1.6, 0.48, d], STONE);
                 // Return fins grow deeper at diagonally opposite corners.
-                let depth = if first == 0 { 0.48 } else { 1.8 };
+                let depth = match first {
+                    0 => 0.48,
+                    3 => 3.6,
+                    _ => 2.4,
+                };
                 self.part(
                     [
                         s * (w * 0.5 + depth * 0.5 - 0.06),
                         (top + base) * 0.5,
-                        s * (d * 0.5 - 1.),
+                        s * (d * 0.5 - depth),
                     ],
-                    [depth, top - base, 2.],
+                    [depth, top - base, 2. * depth],
                     STONE,
                 );
                 if self.range < 720. {
@@ -268,24 +309,26 @@ impl Elevation<'_> {
         // zinc slope to its gutter; the ridge never changes location at LOD.
         for i in -3..=3 {
             let x = i as f32 * 20.;
-            for (a, b, y, color) in [(-10_f32, 6., 5., 0x62747a), (6., 10., -5., 0x99cdca)] {
+            // The tall transfer aisle breaks the rhythm at dispatch.
+            let rise: f32 = if i == 0 { 9. } else { 5. };
+            for (a, b, y, color) in [(-10_f32, 6., rise, 0x62747a), (6., 10., -rise, 0x99cdca)] {
                 self.part(
-                    [x + (a + b) * 0.5, r + 2.5, 0.],
+                    [x + (a + b) * 0.5, r + rise * 0.5, 0.],
                     [(b - a).hypot(y) + 0.28, 0.48, 76.],
                     color,
                 )
                 .roll = y.atan2(b - a);
             }
             if self.range < 600. {
-                self.part([x + 6., r + 5., 0.], [0.7, 0.55, 76.4], IRON);
+                self.part([x + 6., r + rise, 0.], [0.7, 0.55, 76.4], IRON);
                 for s in BOTH {
                     let z = s * 37.65;
-                    self.beam([x - 10., r, z], [x + 6., r + 5., z], 0.46, BRICK);
-                    self.beam([x + 6., r + 5., z], [x + 10., r, z], 0.46, BRICK);
-                    self.part([x + 6., r + 2.5, z], [0.38, 5., 0.4], IRON);
+                    self.beam([x - 10., r, z], [x + 6., r + rise, z], 0.46, BRICK);
+                    self.beam([x + 6., r + rise, z], [x + 10., r, z], 0.46, BRICK);
+                    self.part([x + 6., r + rise * 0.5, z], [0.38, rise, 0.4], IRON);
                     if self.range < 180. {
-                        self.beam([x - 2., r + 2.5, z], [x + 6., r, z], 0.24, IRON);
-                        self.beam([x - 2., r + 2.5, z], [x - 2., r, z], 0.24, IRON);
+                        self.beam([x - 2., r + rise * 0.5, z], [x + 6., r, z], 0.24, IRON);
+                        self.beam([x - 2., r + rise * 0.5, z], [x - 2., r, z], 0.24, IRON);
                     }
                 }
             }
@@ -323,7 +366,7 @@ impl Elevation<'_> {
     }
 
     fn guild(&mut self) {
-        let r = self.roof;
+        let r = self.canopy(STONE);
         // Separate ridges around the open cloister. The belfry stands over
         // the west end of the loggia, away from the roof stair.
         self.part([0., r + 3., -14.], [66., 6., 16.5], TILE).shape = Shape::Hip;
@@ -333,7 +376,11 @@ impl Elevation<'_> {
             self.part([s * 21., r + 2., 3.], [15., 4., 17.], TILE).shape = Shape::Hip;
         }
         let x = -22.;
-        self.part([x, 26., -16.], [10., 16., 10.], 0xc19464);
+        self.part([x, (r + 34.) * 0.5, -16.], [10., 34. - r, 10.], 0xc19464);
+        // Across the assembly hall, a high copper dormer balances the tower.
+        self.part([7., r + 3., -14.], [18., 6., 15.], BRICK);
+        self.part([7., r + 6., -14.], [19., 5., 16.], VERDIGRIS)
+            .shape = Shape::Vault;
         self.part([x, 34., -16.], [11.5, 1., 11.5], STONE);
         for s in BOTH {
             for t in BOTH {
@@ -362,8 +409,8 @@ impl Elevation<'_> {
                     IRON,
                 );
             }
-            self.part([s * 32.5, r - 0.5, 0.], [1.5, 1., 45.], STONE);
-            self.part([0., r - 0.5, s * 22.], [66., 1., 1.5], STONE);
+            self.part([s * 32.5, self.roof - 0.5, 0.], [1.5, 1., 45.], STONE);
+            self.part([0., self.roof - 0.5, s * 22.], [66., 1., 1.5], STONE);
         }
         if self.range > 420. {
             return;
@@ -401,7 +448,7 @@ impl Elevation<'_> {
     }
 
     fn court(&mut self) {
-        let r = self.roof;
+        let r = self.canopy(BRICK);
         // Stagger the party parapets and ridge heights, keeping the middle
         // of the block completely open to sky.
         for s in BOTH {
@@ -409,10 +456,16 @@ impl Elevation<'_> {
                 .shape = Shape::Hip;
             for i in -5..=5 {
                 let x = i as f32 * 8.;
-                let up = match (i + 6) % 3 {
-                    0 => 1.8,
-                    1 => 3.7,
-                    _ => 2.6,
+                // The tea gate rises above the lane. Opposite ridges are
+                // out of phase, so the two streets do not read as copies.
+                let up = if i == 0 && s < 0. {
+                    7.2
+                } else {
+                    match (i + if s < 0. { 6 } else { 7 }) % 3 {
+                        0 => 1.8,
+                        1 => 3.7,
+                        _ => 2.6,
+                    }
                 };
                 let z = s * 23.;
                 self.part(
@@ -441,7 +494,7 @@ impl Elevation<'_> {
                 }
             }
             if self.range < 440. {
-                for y in [5., 8.6, r] {
+                for y in [5., 8.6, self.roof] {
                     self.part([0., y - 0.17, s * 30.], [92., 0.34, 2.], TILE);
                     self.part([s * 45., y - 0.17, 0.], [2., 0.34, 60.], TILE);
                 }
@@ -462,8 +515,8 @@ impl Elevation<'_> {
         let r = self.roof;
         for (x, width, rise, depth) in [
             (0., 48., 14., 70.),
-            (-39., 26., 6., 58.),
-            (39., 26., 6., 58.),
+            (-39., 26., 5., 62.),
+            (39., 26., 8., 42.),
         ] {
             self.part([x, r + rise * 0.5, 0.], [width, rise, depth], 0x92ceca)
                 .shape = Shape::Vault;
@@ -513,12 +566,14 @@ impl Elevation<'_> {
     }
 
     fn hotel(&mut self) {
-        let r = self.roof;
+        let r = self.canopy(0x603934);
         let entry = self.h.layout().entry;
         // Shingled wings step up towards a split ridge. The rear brow is
         // deeper at each successive level, facing the valley.
         for s in BOTH {
-            for (x, w, up) in [(21., 40., 8.), (55., 28., 4.)] {
+            // Break the 150 m contour into descending roof terraces. Keep
+            // the actual floor plates intact under the open-sided attics.
+            for (x, w, up) in [(17., 30., 10.), (44., 24., 6.), (65.5, 19., 3.)] {
                 self.part(
                     [s * x, r + up * 0.5, 0.],
                     [w, up, 33.],
@@ -538,7 +593,7 @@ impl Elevation<'_> {
                 continue;
             }
             self.beam([x, 3.4, -21.], [x - s * 3.3, 5.8, -21.], 0.43, 0x864837);
-            self.part([s * 75., r * 0.5, 0.], [0.85, r, 2.], STONE);
+            self.part([s * 75., self.roof * 0.5, 0.], [0.85, self.roof, 2.], STONE);
         }
         if self.range > 810. {
             return;
@@ -568,7 +623,11 @@ impl Elevation<'_> {
         if self.range < 350. {
             for i in -7..=7 {
                 let x = i as f32 * 9.94;
-                self.part([x, r * 0.5, 16.2], [0.58, r, 0.58], 0x805141);
+                self.part(
+                    [x, self.roof * 0.5, 16.2],
+                    [0.58, self.roof, 0.58],
+                    0x805141,
+                );
                 if self.nearby(x, 16.) {
                     self.part([x, 2.5, 16.48], [0.76, 5., 0.46], STONE);
                     self.part([x, 4.5, 16.77], [0.22, 0.8, 0.18], GOLD);
@@ -582,6 +641,68 @@ impl Elevation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_sections_survive_distance_and_leave_courts_and_landings_open() {
+        for &h in sites() {
+            let mut near = Vec::new();
+            let mut far = Vec::new();
+            emit(h, h.point(0., h.y(0), -h.d() * 0.5 - 2.), &mut near);
+            emit(h, h.point(0., h.y(0), -h.d() * 0.5 - 3000.), &mut far);
+            let roof = h.y(h.floors);
+            let mut count = 0;
+            for b in far.iter().filter(|b| b.pos.y > roof) {
+                count += 1;
+                assert!(
+                    near.iter().any(|a| a.shape == b.shape
+                        && a.size == b.size
+                        && a.pos == b.pos
+                        && a.roll == b.roll
+                        && a.yaw == b.yaw
+                        && a.pitch == b.pitch),
+                    "{:?}: {b:?}",
+                    h.landmark()
+                );
+            }
+            assert!(count >= 6, "{:?}", h.landmark());
+            let layout = h.layout();
+            let Some(Rect(sx, sz, sw, sd)) = layout.stair else {
+                continue;
+            };
+            for b in &near {
+                // Bound rotated members in parcel coordinates, including the
+                // sloping braces. The top landing continues past the well.
+                let (x, z) = h.metric(b.pos);
+                let mut half = Pos::default();
+                for v in [
+                    Pos::new(b.size.x, 0., 0.),
+                    Pos::new(0., b.size.y, 0.),
+                    Pos::new(0., 0., b.size.z),
+                ] {
+                    let a = v.rotated(b.yaw - h.yaw, b.pitch, b.roll);
+                    half.x += a.x.abs() * 0.5;
+                    half.y += a.y.abs() * 0.5;
+                    half.z += a.z.abs() * 0.5;
+                }
+                if b.pos.y + half.y <= roof + 0.02 {
+                    continue;
+                }
+                if let Some(Rect(cx, cz, cw, cd)) = layout.court {
+                    assert!(
+                        (x - cx).abs() + 0.002 >= cw * 0.5 + half.x
+                            || (z - cz).abs() + 0.002 >= cd * 0.5 + half.z,
+                        "capped court: {b:?}"
+                    );
+                }
+                assert!(
+                    b.pos.y - half.y >= roof + 2.25
+                        || (x - sx).abs() >= sw * 0.5 + half.x
+                        || (z - sz - 0.5).abs() >= sd * 0.5 + 0.5 + half.z,
+                    "blocked roof stair: {b:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn landmark_lods_leave_the_approach_clear_and_bound_skyline_cost() {

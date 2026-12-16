@@ -355,6 +355,9 @@ enum Finish {
     Monitor,
     Books,
     Motor,
+    Anemometer,
+    Parcel,
+    Wheelset,
     Sculpture,
     Lamp,
     TeaSet,
@@ -646,7 +649,19 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
             Workshop => {
                 part(-2.7, 4.4, 2., 1.3, 0.9, IRON, Motor);
                 part(-2.7, 7., 2., 1.3, 0.9, IRON, Motor);
-                part(3., 5.65, 1.6, 4.8, 0.8, 0xb36e37, Motor);
+                part(
+                    3.,
+                    5.65,
+                    1.6,
+                    4.8,
+                    0.8,
+                    0xb36e37,
+                    if name == "Boxcar Row" {
+                        Wheelset
+                    } else {
+                        Motor
+                    },
+                );
             }
             Freight => {
                 for (x, z, y) in [
@@ -656,7 +671,19 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
                     (3., 6.5, 1.9),
                     (1.65, 4., 0.9),
                 ] {
-                    part(x, z, 1.8, 1.7, y, 0xa77b49, Plain);
+                    part(
+                        x,
+                        z,
+                        1.8,
+                        1.7,
+                        y,
+                        0xa77b49,
+                        if matches!(name, "Hook Nine" | "Prism Link") {
+                            Parcel
+                        } else {
+                            Plain
+                        },
+                    );
                 }
             }
             Freezer => {
@@ -687,7 +714,19 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
             }
             Lab => {
                 part(-2.6, 5., 1.6, 4.8, 0.92, TILE, Monitor);
-                part(3., 6.5, 2.6, 2.6, 0.58, IRON, Sculpture);
+                part(
+                    3.,
+                    6.5,
+                    2.6,
+                    2.6,
+                    0.58,
+                    IRON,
+                    if matches!(name, "Gull Rotor" | "Weather station") {
+                        Anemometer
+                    } else {
+                        Sculpture
+                    },
+                );
                 part(3., 3.2, 2.6, 1., 1., LINEN, Monitor);
             }
             Dining => {
@@ -1132,6 +1171,30 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
                         d.min(0.44),
                         c,
                     );
+                }
+            }
+            Anemometer => {
+                top(Drum, 0., 0., 0., 0.74, 0.18, 0.74, IRON);
+                top(Column, 0., 0.18, 0., 0.14, 1.23, 0.14, TILE);
+                top(Shape::Box, 0., 1.41, 0., 1.84, 0.08, 0.08, IRON);
+                top(Shape::Box, 0., 1.49, 0., 0.08, 0.08, 1.84, IRON);
+                for side in [-1., 1.] {
+                    top(Dome, side * 0.92, 1.49, 0., 0.42, 0.26, 0.42, 0xe79e38);
+                    top(Dome, 0., 1.57, side * 0.92, 0.42, 0.26, 0.42, 0xe79e38);
+                }
+            }
+            Parcel => {
+                for side in [-1., 1.] {
+                    top(Shape::Box, side * 0.54, 0., 0., 0.12, 0.045, d, IRON);
+                }
+                top(Bevel, 0., 0., -0.28, 0.56, 0.04, 0.42, LINEN);
+            }
+            Wheelset => {
+                // Pairs of flanged wheels laid flat on the inspection bed.
+                for dz in [-1.32, 0., 1.32] {
+                    top(Drum, 0., 0., dz, 1.23, 0.12, 1.23, 0x303a45);
+                    top(Drum, 0., 0.12, dz, 1.08, 0.24, 1.08, IRON);
+                    top(Drum, 0., 0.36, dz, 0.41, 0.19, 0.41, 0xd09b4a);
                 }
             }
             Motor => {

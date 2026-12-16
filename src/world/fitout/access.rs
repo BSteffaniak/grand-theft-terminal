@@ -36,7 +36,7 @@ fn fixture_approaches() {
                     }
                 }
             };
-            for core in [l.stair, l.lift].into_iter().flatten() {
+            for core in [l.stair, l.lift, l.second].into_iter().flatten() {
                 mark(core, R + 0.1);
             }
             visit(*h, f, |p| {

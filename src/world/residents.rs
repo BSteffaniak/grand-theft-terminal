@@ -296,7 +296,10 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
     let plan = h.layout();
     let plate @ Rect(cx, cz, w, d) = h.plate(f);
     let mut grid = Grid::new(plate);
-    for core in [plan.stair, plan.lift, plan.court].into_iter().flatten() {
+    for core in [plan.stair, plan.lift, plan.second, plan.court]
+        .into_iter()
+        .flatten()
+    {
         grid.exclude(core, 0.85);
     }
     let mut stops = Vec::new();

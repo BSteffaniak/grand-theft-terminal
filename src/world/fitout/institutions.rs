@@ -199,15 +199,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
                         self.part(Rect(x + dx, z, 0.1, 0.92), 1.05, 0.03, SLATE, Shape::Box);
                     }
                 } else {
-                    self.block(Rect(x, z, 2.08, 0.87), 0.82, STEEL);
-                    self.part(Rect(x, z, 2.08, 0.87), 0.82, 0.08, OAK, Shape::Box);
-                    self.part(
-                        Rect(x + 0.68, z, 0.45, 0.62),
-                        0.9,
-                        0.43,
-                        self.style.accent,
-                        Shape::Bevel,
-                    );
+                    self.workbench(purpose, x, z, 0.9);
                 }
                 z += 2.86;
             }

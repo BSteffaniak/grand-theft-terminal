@@ -21,7 +21,7 @@ pub(super) fn visit(h: House, f: i32, emit: impl FnMut(Fixture)) {
         plate: h.plate(f),
         rise: h.rise(f),
         entry: layout.entry,
-        cores: [layout.stair, layout.lift],
+        cores: [layout.stair, layout.lift, layout.second],
         court: layout.court,
         service: layout.service,
         emit,
@@ -41,7 +41,7 @@ struct Room<F> {
     plate: Rect,
     rise: f32,
     entry: f32,
-    cores: [Option<Rect>; 2],
+    cores: [Option<Rect>; 3],
     court: Option<Rect>,
     service: (f32, f32),
     emit: F,
@@ -79,6 +79,54 @@ impl<F: FnMut(Fixture)> Room<F> {
             solid: base < 2.1,
         });
     }
+    // A desktop object belongs to the supporting solid, never to the
+    // resident stop list. No second obstacle at the errand approach.
+    fn detail(&mut self, rect: Rect, base: f32, height: f32, color: u32, shape: Shape) {
+        (self.emit)(Fixture {
+            usage: None,
+            rect,
+            base,
+            height,
+            color,
+            shape,
+            solid: false,
+        });
+    }
+
+    fn folio(&mut self, x: f32, z: f32, base: f32, binding: u32) {
+        self.detail(Rect(x, z, 0.63, 0.42), base, 0.09, binding, Shape::Bevel);
+        for side in SIDES {
+            self.detail(
+                Rect(x + side * 0.15, z, 0.28, 0.36),
+                base + 0.09,
+                0.04,
+                0xffeed0,
+                Shape::Box,
+            );
+        }
+    }
+
+    fn tea_service(&mut self, x: f32, z: f32, base: f32) {
+        self.detail(Rect(x, z, 1.15, 0.59), base, 0.05, RED, Shape::Bevel);
+        self.detail(Rect(x, z, 0.39, 0.39), base + 0.05, 0.24, JADE, Shape::Drum);
+        self.detail(
+            Rect(x, z, 0.36, 0.36),
+            base + 0.29,
+            0.12,
+            BRASS,
+            Shape::Dome,
+        );
+        for side in SIDES {
+            self.detail(
+                Rect(x + side * 0.39, z, 0.18, 0.18),
+                base + 0.05,
+                0.13,
+                STONE,
+                Shape::Drum,
+            );
+        }
+    }
+
     fn block(&mut self, r: Rect, y: f32, h: f32, c: u32) {
         self.piece(r, y, h, c, Shape::Box);
     }
@@ -146,6 +194,7 @@ impl<F: FnMut(Fixture)> Room<F> {
                 }
                 if self.fits(Rect(6. * s, -16., 7., 3.)) {
                     self.desk(6. * s, -17., 6.8, JADE);
+                    self.folio(6. * s + 0.48, -17.12, 0.9, INK);
                     self.bench(6. * s, -15.4, 2.4, 1., INK);
                     self.pendant(6. * s, -17., 3., self.rise, LIGHT);
                 }
@@ -195,6 +244,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                             Shape::Glass,
                         );
                         self.table(x, z, 4.2, OAK);
+                        if f == 3 && side > 0. {
+                            self.folio(x + 1.48, z, 0.74, INK);
+                        }
                         self.block(Rect(x, z, 4., 0.25), self.rise - 0.38, 0.2, LIGHT);
                     } else {
                         for dz in [-1.6, 1.6] {
@@ -294,6 +346,7 @@ impl<F: FnMut(Fixture)> Room<F> {
                 Shape::Glass,
             );
             self.desk(x, -28., 3.5, OAK);
+            self.folio(x + 1., -28., 0.9, BRASS);
             self.bench(x, -29.2, 1., -1., INK);
         }
     }
@@ -348,6 +401,7 @@ impl<F: FnMut(Fixture)> Room<F> {
                 self.block(Rect(8. * s, -8.8, 10., 1.25), 0., 0.48, STONE);
                 self.block(Rect(8. * s, -8.8, 1.25, 0.79), 0.48, 1., OAK);
                 self.block(Rect(8. * s, -8.8, 1.48, 0.98), 1.48, 0.1, BRASS);
+                self.folio(8. * s, -8.8, 1.58, RED);
                 // Box gallery cantilevered from the aisle piers.
                 self.block(Rect(18. * s, 3., 5., 20.), 4.3, 0.5, OAK);
                 for z in [-6., 0., 6., 12.] {
@@ -364,6 +418,7 @@ impl<F: FnMut(Fixture)> Room<F> {
                 for x in [5., 13., 21.] {
                     if s > 0. || x > 15. {
                         self.table(s * x, -14., 5., OAK);
+                        self.folio(s * x, -14., 0.74, RED);
                     }
                 }
                 for z in [-4., 1., 6., 11.] {
@@ -430,13 +485,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                 self.block(Rect(53. * s, z, 0.6, 0.6), 0., 3.6, STONE);
                 self.block(Rect(50. * s, z, 3., 1.2), 0., 0.9, OAK);
                 for k in -1..=1 {
-                    self.piece(
-                        Rect(50. * s + k as f32, z, 0.68, 0.68),
-                        0.9,
-                        0.76,
-                        0x8cb950,
-                        Shape::Dome,
-                    );
+                    let a = 50. * s + k as f32;
+                    self.piece(Rect(a, z, 0.68, 0.68), 0.9, 0.33, 0xad7454, Shape::Drum);
+                    self.detail(Rect(a, z, 0.68, 0.68), 1.23, 0.43, 0x8cb950, Shape::Dome);
                 }
                 self.bench(50. * s, z + 3., 3., 1., OAK);
             }
@@ -487,6 +538,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                             );
                         }
                         self.block(Rect(x - s, z - dir * 3.4, 4., 0.9), 0., 0.9, INK);
+                        if i == 0 && dir > 0. {
+                            self.tea_service(x - s, z - dir * 3.4, 0.9);
+                        }
                     } else if f == 1 {
                         self.table(x, z, 2.8, OAK);
                     } else {
@@ -503,6 +557,9 @@ impl<F: FnMut(Fixture)> Room<F> {
                 self.table(s * 25., z, 3.2, OAK);
                 if f == 0 {
                     self.block(Rect(34. * s, z, 5., 1.3), 0., 0.9, INK);
+                    if z == -9. {
+                        self.tea_service(s * 24.2, z, 0.74);
+                    }
                     for dx in SIDES {
                         self.piece(
                             Rect(34. * s + dx, z, 1., 1.),
@@ -523,6 +580,22 @@ impl<F: FnMut(Fixture)> Room<F> {
         if f == 0 {
             // Keep the valley wall low and the entry sightline uninterrupted.
             self.desk(-10., -9., 8., OAK);
+            // Pigeonholes and a sealed letter on the guest side.
+            for i in 0..3 {
+                let y = 0.9 + i as f32 * 0.24;
+                self.detail(Rect(-12.52, -9., 1.62, 0.56), y, 0.24, OAK, Shape::Box);
+                for x in [-13., -12.52, -12.04] {
+                    self.detail(Rect(x, -9.29, 0.4, 0.03), y + 0.04, 0.16, INK, Shape::Box);
+                }
+            }
+            self.detail(
+                Rect(-10., -9.2, 0.48, 0.27),
+                0.9,
+                0.04,
+                0xffeed0,
+                Shape::Box,
+            );
+            self.detail(Rect(-10., -9.2, 0.09, 0.09), 0.94, 0.03, RED, Shape::Drum);
             self.bench(-10., -7.6, 3., 1., RED);
             for i in -5i32..=5 {
                 let x = i as f32 * 12.;
@@ -566,6 +639,11 @@ impl<F: FnMut(Fixture)> Room<F> {
             self.block(Rect(left + 0.48, 12.8, 0.64, 1.9), 0., 0.74, OAK);
             if f == 5 {
                 self.table(x + 2.4, 12., 2.8, OAK);
+                // Writing mat, lamp and shade; leave the middle for mail.
+                let a = left + 0.48;
+                self.detail(Rect(a, 12.8, 0.53, 0.8), 0.74, 0.025, JADE, Shape::Box);
+                self.detail(Rect(a, 13.4, 0.09, 0.09), 0.74, 0.37, BRASS, Shape::Column);
+                self.detail(Rect(a, 13.4, 0.41, 0.41), 1.11, 0.23, LIGHT, Shape::Dome);
             }
         }
         for i in -5i32..=5 {
@@ -602,7 +680,10 @@ fn occupied_plates_keep_their_approaches() {
                     (x - cx).abs() + w / 2. <= width / 2. && (z - cz).abs() + d / 2. <= depth / 2.,
                     "{label:?}"
                 );
-                for Rect(a, b, c, e) in [plan.stair, plan.lift, plan.court].into_iter().flatten() {
+                for Rect(a, b, c, e) in [plan.stair, plan.lift, plan.second, plan.court]
+                    .into_iter()
+                    .flatten()
+                {
                     assert!(
                         (x - a).abs() >= (w + c) / 2. || (z - b).abs() >= (d + e) / 2.,
                         "{label:?}"
@@ -616,5 +697,45 @@ fn occupied_plates_keep_their_approaches() {
             });
             assert!(furnished, "{:?} level {f}", h.landmark());
         }
+    }
+}
+
+#[test]
+fn errand_joinery_is_supported_without_blocking_approaches() {
+    for (site, f, x, z) in [
+        (Landmark::Crown, 0, 6., -18.2),
+        (Landmark::Works, 0, -15.4, -28.),
+        (Landmark::Guild, 1, 21., -12.),
+        (Landmark::Court, 0, 4., -22.2),
+        (Landmark::Glass, 0, 50., -13.4),
+        (Landmark::Hotel, 5, -38.6, 12.8),
+    ] {
+        let &h = super::plan::sites()
+            .iter()
+            .find(|h| h.landmark() == Some(site))
+            .unwrap();
+        let mut surfaces = Vec::new();
+        let mut dressed = false;
+        visit(h, f, |item| {
+            if item.solid {
+                assert!(!item.rect.hits(x, z), "{site:?}");
+                surfaces.push((item.rect, item.base + item.height));
+            } else {
+                let Rect(u, v, w, d) = item.rect;
+                if item.base < 1.7 && (u - x).hypot(v - z) < 2.2 {
+                    assert!(
+                        surfaces.iter().any(|&(Rect(a, b, r, t), y)| {
+                            (u - a).abs() + w * 0.5 <= r * 0.5 + 0.001
+                                && (v - b).abs() + d * 0.5 <= t * 0.5 + 0.001
+                                && y <= item.base + 0.001
+                        }),
+                        "{site:?} {:?}",
+                        item.rect
+                    );
+                    dressed = true;
+                }
+            }
+        });
+        assert!(dressed, "{site:?}");
     }
 }

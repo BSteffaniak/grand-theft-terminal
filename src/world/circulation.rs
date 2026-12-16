@@ -23,7 +23,7 @@ impl House {
             return Some((x, z, Rect(9., -1., 4., 4.)));
         }
         let (x, z) = self.metric(p);
-        Some((x, z, self.layout().lift?))
+        Some((x, z, self.layout().nearest(x)?.1))
     }
     pub(super) fn carry(self, mut p: Pos, tick: u64, changes: &Changes) -> Pos {
         let Some((x, z, r)) = self.vertical(p) else {
@@ -32,7 +32,7 @@ impl House {
         if !r.encloses(x, z, -0.5) {
             return p;
         }
-        let (y, docked) = lifts::cabin(self, tick, changes);
+        let (y, docked) = lifts::current(self, p).pose(self, tick, changes);
         let edge = r.1 - r.3 / 2.;
         if (!docked || (y - p.y).abs() > 0.15)
             && (z - edge).abs() < R + 0.1
@@ -84,7 +84,7 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64, changes: &Changes) -> Opti
             return None;
         }
     }
-    if let Some(Rect(cx, cz, w, d)) = l.stair {
+    if let Some(well @ Rect(cx, cz, w, d)) = l.stair {
         let u = (x - cx).abs();
         let v = z - cz + d / 2.;
         if u < w / 2. + clearance && (0.0..d).contains(&v) {
@@ -93,10 +93,11 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64, changes: &Changes) -> Opti
             }
             // Only one sloping support per storey. A rise may change between
             // the lobby and the first typical floor; no modulo-storey snapping.
+            let section = stairs::Stair::new(h, l.family, well);
             let mut best = None;
             let mut delta = f32::MAX;
             for k in (f - 1).max(0)..=(f + 1).min(h.floors - 1) {
-                let yy = h.y(k) + h.rise(k) * v / d;
+                let yy = section.height(h.y(k), h.rise(k), z);
                 if (p.y - yy).abs() < delta {
                     best = Some(yy);
                     delta = (p.y - yy).abs();
@@ -108,10 +109,10 @@ pub(super) fn floor_contact(h: House, p: Pos, t: u64, changes: &Changes) -> Opti
     if roof {
         return Some(h.y(h.floors));
     }
-    if let Some(r) = l.lift
+    if let Some((id, r)) = l.nearest(x)
         && r.encloses(x, z, -clearance)
     {
-        let (car, open) = lifts::cabin(h, t, changes);
+        let (car, open) = id.pose(h, t, changes);
         if !r.encloses(x, z, clearance)
             && (!open || (car - y).abs() > 0.1 || (x - r.0).abs() > 1. - R || z > r.1)
         {
@@ -143,11 +144,11 @@ pub(super) fn live_action(h: House, p: Pos, t: u64, changes: &Changes) -> Option
     let (x, z) = h.metric(p);
     let f = h.floor(p.y);
     let layout = h.layout();
-    if let Some(r) = layout.lift {
+    if let Some((id, r)) = layout.nearest(x) {
         let edge = r.1 - r.3 * 0.5;
         let aboard = r.encloses(x, z, 0.);
-        if aboard || (x - r.0).abs() < 1.15 && (edge - 1.8..=edge).contains(&z) {
-            let (y, open) = lifts::cabin(h, t, changes);
+        if aboard || id.serves(h, f) && (x - r.0).abs() < 1.15 && (edge - 1.8..=edge).contains(&z) {
+            let (y, open) = id.pose(h, t, changes);
             return Some(if open && (y - p.y).abs() < 0.15 {
                 Action::Lift(
                     h.point(r.0, y, if aboard { edge - 0.95 } else { r.1 }),

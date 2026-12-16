@@ -83,7 +83,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
         );
     }
 
-    pub(super) fn sales_rooms(&mut self, food: bool, end: f32) {
+    pub(super) fn sales_rooms(&mut self, food: bool, studio: bool, end: f32) {
         // The first display stays on the public side of the till. In a
         // shop, continue behind it into a showroom, then on to stock. In a
         // restaurant the dining room has its own entrance from the spine,
@@ -96,7 +96,13 @@ impl<F: FnMut(Fixture)> Wing<F> {
             self.partition(true, 0., (cut, end), cut + 1.1, 1.64);
         } else {
             self.partition(false, cut, (0., self.w), 2.03, 1.8);
-            self.wall(Rect(0., (end + cut) * 0.5, 0.14, end - cut));
+            if studio {
+                // A client can enter the fitting / throwing room directly
+                // from the spine. Stock remains behind its own door.
+                self.partition(true, 0., (cut, end), cut + 1.27, 1.58);
+            } else {
+                self.wall(Rect(0., (end + cut) * 0.5, 0.14, end - cut));
+            }
         }
     }
 

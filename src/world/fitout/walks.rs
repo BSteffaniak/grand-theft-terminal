@@ -7,7 +7,7 @@ use super::*;
 // service rather than a wall so even an offset entry is sampled exactly.
 fn reaches(h: House, plug: Option<Rect>, goals: &[(f32, f32)]) -> Vec<bool> {
     let plan = h.layout();
-    let mut obstacles: Vec<_> = [plan.stair, plan.lift, plug]
+    let mut obstacles: Vec<_> = [plan.stair, plan.lift, plan.second, plug]
         .into_iter()
         .flatten()
         .collect();
@@ -110,6 +110,25 @@ fn stock_is_beyond_sales_and_dining_has_a_loop_or_separate_doors() {
         let door = Rect(aisle, front, 1.64, 0.14);
         assert_eq!(reaches(h, Some(door), &goals), [seed == 7, true]);
     }
+}
+
+#[test]
+fn fitting_room_remains_open_when_the_showroom_is_closed() {
+    // Same plate and partition choice as the grocer, but the studio
+    // admits appointments directly from the shared spine.
+    let h = business(131);
+    assert_eq!(h.purpose(0), "Tailor");
+    let front = -h.d() * 0.5 + 3.36;
+    let right = h.layout().entry + 1.13;
+    let plug = Rect(right + 2.03, front + 3.26, 1.8, 0.14);
+    assert_eq!(
+        reaches(
+            h,
+            Some(plug),
+            &[(right + 1.5, front + 6.), (right + 1.5, front + 12.)]
+        ),
+        [true, true]
+    );
 }
 
 #[test]

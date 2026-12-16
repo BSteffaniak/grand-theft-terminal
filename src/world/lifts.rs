@@ -14,9 +14,48 @@ fn key(h: House) -> String {
     format!("service/lift/{:08x}", h.seed)
 }
 
+impl Car {
+    fn key(self, h: House) -> String {
+        match self {
+            Self::A => key(h),
+            Self::B => format!("{}/b", key(h)),
+        }
+    }
+    fn travel(self, dy: f32) -> u64 {
+        // Gearless express at 6 m/s; existing cars retain their exact clock.
+        match self {
+            Self::A => (dy.abs() * (LEG - STOP) as f32 / STOREY).ceil() as u64,
+            Self::B => (dy.abs() * 5.).ceil() as u64,
+        }
+    }
+    fn route(self, h: House, t: u64, changes: &Changes) -> Route {
+        if !changes.is_empty()
+            && let Some(route) = Route::load(h, changes, self)
+        {
+            return route;
+        }
+        let top = (h.floors - 1) as u64 * LEG;
+        Route {
+            start: t,
+            // The second car waits at the far terminus until summoned.
+            phase: if self == Self::B {
+                top + t.min(STOP)
+            } else {
+                t % (2 * top)
+            },
+            stops: VecDeque::new(),
+        }
+    }
+    pub(super) fn pose(self, h: House, t: u64, changes: &Changes) -> (f32, bool) {
+        if h.floors <= 1 {
+            return (h.c.y, true);
+        }
+        self.route(h, t, changes).sample(h, t, self)
+    }
+}
 impl Route {
-    fn load(h: House, changes: &Changes) -> Option<Self> {
-        let k = key(h);
+    fn load(h: House, changes: &Changes, id: Car) -> Option<Self> {
+        let k = id.key(h);
         let n = *changes.get(&k)? as usize;
         if !(1..=LIMIT).contains(&n) {
             return None;
@@ -26,7 +65,7 @@ impl Route {
         let phase = get("phase")? as u32 as u64;
         let mut stops = VecDeque::with_capacity(n);
         for i in 0..n {
-            stops.push_back(get(&i.to_string()).filter(|f| (0..h.floors).contains(f))?);
+            stops.push_back(get(&i.to_string()).filter(|&f| id.serves(h, f))?);
         }
         Some(Self {
             start,
@@ -35,8 +74,8 @@ impl Route {
         })
     }
 
-    fn save(self, h: House, changes: &mut Changes) {
-        let k = key(h);
+    fn save(self, h: House, changes: &mut Changes, id: Car) {
+        let k = id.key(h);
         let n = self.stops.len();
         let old = changes.insert(k.clone(), n as i32).unwrap_or(0);
         changes.insert(format!("{k}/hi"), (self.start >> 32) as i32);
@@ -51,7 +90,7 @@ impl Route {
     }
 
     // Compact only at arrivals, never re-interpolate an in-flight leg on append.
-    fn sample(&mut self, h: House, t: u64) -> (f32, bool) {
+    fn sample(&mut self, h: House, t: u64, id: Car) -> (f32, bool) {
         while let Some(&f) = self.stops.front() {
             let (y, open) = h.cabin(self.phase);
             let dwell = STOP.saturating_sub(self.phase % LEG);
@@ -60,7 +99,7 @@ impl Route {
                 return (y, open);
             }
             let dy = h.y(f) - y;
-            let travel = (dy.abs() * (LEG - STOP) as f32 / STOREY).ceil() as u64;
+            let travel = id.travel(dy);
             if elapsed - dwell < travel {
                 return (y + dy * ((elapsed - dwell) as f32 / travel as f32), false);
             }
@@ -68,49 +107,108 @@ impl Route {
             self.phase = f as u64 * LEG;
             self.stops.pop_front();
         }
+        if id == Car::B {
+            // Remain at the last requested landing. A continues to shuttle.
+            self.phase += t
+                .saturating_sub(self.start)
+                .min(STOP.saturating_sub(self.phase % LEG));
+            self.start = t;
+            return h.cabin(self.phase);
+        }
         // The final arrival is also the start of an ordinary shuttle dwell.
         let cycle = 2 * (h.floors - 1) as u64 * LEG;
-        self.phase = (self.phase + (t - self.start) % cycle) % cycle;
+        self.phase = (self.phase + t.saturating_sub(self.start) % cycle) % cycle;
         self.start = t;
         h.cabin(self.phase)
     }
 }
 
 pub(super) fn cabin(h: House, t: u64, changes: &Changes) -> (f32, bool) {
-    if h.floors > 1
-        && !changes.is_empty()
-        && let Some(mut route) = Route::load(h, changes)
-    {
-        return route.sample(h, t);
-    }
-    h.cabin(t)
+    Car::A.pose(h, t, changes)
 }
 
+// A hall station is shared. Prefer an already committed
+// pickup. Otherwise compare arrival times *after* all accepted passenger
+// stops, without modifying either car until a winner has been chosen.
+fn dispatch(h: House, t: u64, changes: &Changes, f: i32, local: Car) -> Option<Car> {
+    let mut best = None;
+    for id in [Car::A, Car::B] {
+        if !id.serves(h, f) {
+            continue;
+        }
+        let mut route = id.route(h, t, changes);
+        let (y, open) = route.sample(h, t, id);
+        if open && y == h.y(f) {
+            // A passenger beside the other door can explicitly summon
+            // the local car even if the express is parked at this floor.
+            if id != local {
+                continue;
+            }
+            return Some(id);
+        }
+        if route.stops.contains(&f) {
+            best = Some((0, id));
+            continue;
+        }
+        if route.stops.len() == LIMIT {
+            continue;
+        }
+        let mut arrival = route
+            .start
+            .saturating_add(STOP.saturating_sub(route.phase % LEG));
+        let mut origin = h.cabin(route.phase).0;
+        for &stop in &route.stops {
+            arrival = arrival.saturating_add(id.travel(h.y(stop) - origin) + STOP);
+            origin = h.y(stop);
+        }
+        arrival = arrival.saturating_add(id.travel(h.y(f) - origin));
+        if best.is_none_or(|(eta, _)| arrival < eta) {
+            best = Some((arrival, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+#[cfg(test)]
 pub(super) fn request(h: House, t: u64, changes: &mut Changes, f: i32) {
-    if h.floors <= 1 || !(0..h.floors).contains(&f) || (h.modern() && h.layout().lift.is_none()) {
+    enqueue(h, t, changes, f, Car::A);
+}
+fn enqueue(h: House, t: u64, changes: &mut Changes, f: i32, id: Car) {
+    if h.floors <= 1 || !id.serves(h, f) || (h.modern() && h.layout().lift.is_none()) {
         return;
     }
-    let mut route = Route::load(h, changes).unwrap_or_else(|| Route {
-        start: t,
-        phase: t % (2 * (h.floors - 1) as u64 * LEG),
-        stops: VecDeque::new(),
-    });
-    let (y, open) = route.sample(h, t);
+    let mut route = id.route(h, t, changes);
+    let (y, open) = route.sample(h, t, id);
     if (open && y == h.y(f)) || route.stops.len() == LIMIT || route.stops.contains(&f) {
         return;
     }
     route.stops.push_back(f);
-    route.save(h, changes);
+    route.save(h, changes, id);
 }
 
-pub(super) fn pending(h: House, t: u64, changes: &Changes, f: i32) -> bool {
-    if h.floors <= 1 || !(0..h.floors).contains(&f) {
-        return false;
+impl Car {
+    pub(super) fn pending(self, h: House, t: u64, changes: &Changes, f: i32) -> bool {
+        self.serves(h, f)
+            && Route::load(h, changes, self).is_some_and(|mut route| {
+                route.sample(h, t, self);
+                route.stops.contains(&f)
+            })
     }
-    Route::load(h, changes).is_some_and(|mut route| {
-        route.sample(h, t);
-        route.stops.contains(&f)
-    })
+}
+pub(super) fn pending(h: House, t: u64, changes: &Changes, f: i32) -> bool {
+    h.floors > 1
+        && [Car::A, Car::B]
+            .iter()
+            .any(|id| id.pending(h, t, changes, f))
+}
+pub(super) fn current(h: House, p: Pos) -> Car {
+    if h.modern()
+        && let Some((id, _)) = h.layout().nearest(h.metric(p).0)
+    {
+        id
+    } else {
+        Car::A
+    }
 }
 
 // L cycles a private, uncommitted choice; E submits it. Walking out
@@ -141,28 +239,36 @@ pub(crate) fn select_floor(g: &mut Game, i: usize) -> bool {
         .copied()
         .filter(|&f| (0..h.floors).contains(&f))
         .map_or(0, |f| f + 1);
-    if f == h.floors {
-        g.changes.remove(&key);
-    } else {
+    let id = current(h, g.players[i].pos);
+    if let Some(f) = (f..h.floors).find(|&f| id.serves(h, f)) {
         g.changes.insert(key, f);
+    } else {
+        g.changes.remove(&key);
     }
-    let text = panel(g, i, h, cabin(h, g.tick, &g.changes).1);
+    let text = panel(g, i, h, id.pose(h, g.tick, &g.changes).1);
     g.players[i].say(g.tick, text);
     true
 }
 pub(super) fn panel(g: &Game, i: usize, h: House, open: bool) -> String {
     let level = h.floor(g.players[i].pos.y) + 1;
+    let name = match (h.landmark(), current(h, g.players[i].pos)) {
+        (Some(Landmark::Crown), Car::B) => "B express • F1/4/39–56",
+        (Some(Landmark::Hotel), Car::B) => "B guest",
+        _ => "Lift",
+    };
     if let Some(&f) = g
         .changes
         .get(&selector(i))
         .filter(|&&f| (0..h.floors).contains(&f))
     {
-        return format!("Lift F{level} • L next • E select F{}", f + 1);
+        return format!("{name} F{level} • L next • E select F{}", f + 1);
     }
-    if open {
+    if open && current(h, g.players[i].pos) == Car::B {
+        format!("E Exit lift • {name} • L floor")
+    } else if open {
         format!("E Exit lift • F{level} • L floor")
     } else {
-        format!("Lift F{level}/{} • moving • L floor", h.floors)
+        format!("{name} F{level}/{} • moving • L floor", h.floors)
     }
 }
 pub(super) fn submit(g: &mut Game, i: usize, hall: bool) -> bool {
@@ -175,21 +281,123 @@ pub(super) fn submit(g: &mut Game, i: usize, hall: bool) -> bool {
     } else {
         return false;
     };
-    request(h, g.tick, &mut g.changes, f);
-    let msg = if pending(h, g.tick, &g.changes, f) {
+    let local = current(h, p);
+    let id = if hall && h.layout().second.is_some() {
+        dispatch(h, g.tick, &g.changes, f, local).unwrap_or(local)
+    } else {
+        local
+    };
+    enqueue(h, g.tick, &mut g.changes, f, id);
+    let msg = if id.pending(h, g.tick, &g.changes, f) {
         "Queued"
-    } else if cabin(h, g.tick, &g.changes) == (h.y(f), true) {
+    } else if id.pose(h, g.tick, &g.changes) == (h.y(f), true) {
         "Already at"
     } else {
         "Queue full • retry"
     };
-    g.players[i].say(g.tick, format!("Lift • {msg} F{}", f.saturating_add(1)));
+    let car = if let Some(other) = h.layout().second {
+        let direction = if id == local {
+            "here"
+        } else if (other.0 > h.layout().lift.unwrap().0) == (id == Car::B) {
+            "right (+X)"
+        } else {
+            "left (−X)"
+        };
+        format!("{id:?} • {direction}")
+    } else {
+        "Lift".into()
+    };
+    g.players[i].say(g.tick, format!("{car} • {msg} F{}", f.saturating_add(1)));
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crown_shares_calls_but_never_redirects_a_passenger() {
+        let h = *sites()
+            .iter()
+            .find(|h| h.landmark() == Some(Landmark::Crown))
+            .unwrap();
+        let l = h.layout();
+        let (a, b) = (l.lift.unwrap(), l.second.unwrap());
+        let door = |r: Rect, f| h.point(r.0, h.y(f), r.1 - r.3 / 2. - 0.95);
+        let mut g = crate::fresh(2);
+        g.players[0].pos = door(a, 0);
+        g.players[1].pos = door(a, 48);
+        assert!(interact(&mut g, 0));
+        for _ in 0..3 {
+            assert!(select_floor(&mut g, 0));
+        }
+        assert!(interact(&mut g, 0));
+        assert!(Car::A.pending(h, 0, &g.changes, 2));
+        assert!(interact(&mut g, 1));
+        assert!(Car::B.pending(h, 0, &g.changes, 48));
+        assert!(!Car::A.pending(h, 0, &g.changes, 48));
+        let accepted = g.changes.clone();
+        g.players[1].pos = door(b, 48);
+        assert!(interact(&mut g, 1));
+        assert_eq!(g.changes, accepted);
+        assert_eq!(dispatch(h, 0, &g.changes, 12, Car::A), Some(Car::A));
+        assert!(matches!(
+            circulation::action_at(h, door(b, 12), 0),
+            Some(Action::Light(_))
+        ));
+        g.tick = STOP + Car::B.travel(h.y(55) - h.y(48));
+        assert!(interact(&mut g, 1));
+        assert_eq!(g.players[1].pos, h.point(b.0, h.y(48), b.1));
+        for f in [0, 3, 38] {
+            assert!(select_floor(&mut g, 1));
+            assert_eq!(g.changes[&selector(1)], f);
+        }
+        assert!(interact(&mut g, 1));
+        g.tick += STOP + 10;
+        let p = walk_live(g.players[1].pos, 0., 0., g.tick, &g.changes);
+        assert!(p.y < h.y(48) && p.y > h.y(38));
+        let saved: Changes =
+            serde_json::from_slice(&serde_json::to_vec(&g.changes).unwrap()).unwrap();
+        assert_eq!(relocate_live(p, g.tick, &saved), p);
+        assert_eq!(p.y, Car::B.pose(h, g.tick, &saved).0);
+        assert_ne!(p.y, cabin(h, g.tick, &saved).0);
+        assert!(matches!(
+            circulation::live_action(h, p, g.tick, &saved),
+            Some(Action::Wait(true))
+        ));
+    }
+
+    #[test]
+    fn bank_landings_have_clear_cross_passages_and_old_saves_stay_on_floor() {
+        let mut banks = 0;
+        for &h in sites() {
+            let l = h.layout();
+            let Some(b) = l.second else { continue };
+            banks += 1;
+            let a = l.lift.unwrap();
+            for f in 0..h.floors {
+                let landing = |r: Rect| h.point(r.0, h.y(f), r.1 - r.3 / 2. - 0.95);
+                let p = landing(a);
+                let q = landing(b);
+                assert!(
+                    walk(p, q.x - p.x, q.z - p.z, 0).dist(q) < 0.05,
+                    "{:?} {f}",
+                    h.landmark()
+                );
+                let old = h.point(b.0, h.y(f), b.1);
+                let expected = if f == h.floors - 1 { old } else { q };
+                assert_eq!(relocate(old, 0), expected);
+                assert_eq!(
+                    matches!(
+                        circulation::action_at(h, q, 0),
+                        Some(Action::Lift(..) | Action::Wait(_))
+                    ),
+                    Car::B.serves(h, f)
+                );
+            }
+        }
+        assert_eq!(banks, 2);
+    }
 
     #[test]
     fn shared_calls_controls_collision_and_moving_checkpoint() {

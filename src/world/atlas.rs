@@ -166,8 +166,8 @@ impl AtlasFloor {
                     );
                 }
             });
-            if let Some(r) = l.lift {
-                emit(r, Lift);
+            for (id, r) in l.shafts() {
+                emit(r, if id.serves(h, f) { Lift } else { Wall });
             }
         }
         if let Some(r) = l.stair {
@@ -387,15 +387,33 @@ impl AtlasFloor {
             }
         }
         if !self.roof
-            && let Some(r) = l.lift
+            && let Some((id, r)) = l
+                .shafts()
+                .find(|(_, r)| r.encloses(x, z, 0.))
+                .or_else(|| {
+                    l.shafts().find(|(id, r)| {
+                        id.serves(h, target)
+                            && id.serves(h, f)
+                            && (id.pending(h, g.tick, &g.changes, f)
+                                || (l.second.is_some()
+                                    && id.pose(h, g.tick, &g.changes) == (h.y(f), true)
+                                    && (x - r.0).abs() < 1.15
+                                    && (z - r.1 + r.3 / 2. + 1.).abs() < 1.))
+                    })
+                })
+                .or_else(|| l.lift.map(|r| (Car::A, r)))
         {
             let edge = r.1 - r.3 / 2.;
-            let (y, open) = lifts::cabin(h, g.tick, &g.changes);
+            let (y, open) = id.pose(h, g.tick, &g.changes);
             let docked = open && (y - p.y).abs() < 0.15;
             if r.encloses(x, z, 0.) {
                 return Some((
                     if docked && (target == f || target == h.floors && f == h.floors - 1) {
                         "E exit lift"
+                    } else if docked && !id.serves(h, target) {
+                        "E exit • transfer to A"
+                    } else if docked && id == Car::B {
+                        "L floor • E select"
                     } else if target == 0 {
                         "Ride to F1"
                     } else {

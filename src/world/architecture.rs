@@ -1493,8 +1493,8 @@ fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
     }
 }
 
-// Two masses per distant address, sharing the close facade materials,
-// orientation and footprint. Extend the footing through coarse terrain.
+// A single footing through coarse terrain. The twelve rail addresses use
+// their authored low-detail sections instead of the generic infill cap.
 #[cfg(feature = "client")]
 pub(super) fn silhouette(h: House, out: &mut Vec<Block>) {
     let s = Style::for_house(h);
@@ -1514,6 +1514,17 @@ pub(super) fn silhouette(h: House, out: &mut Vec<Block>) {
         )
     };
     mass(height * 0.5 - 1., 24., height + 2., 18., s.wall, Shape::Box);
+    if let Some(e) = hero_at(h) {
+        // The protected street is in world metres and faces -Z. Share the
+        // same bays, ridge sections and gaps as the last exterior LOD, but
+        // not the roof plant (the detailed stream's first block).
+        shell(h, f32::INFINITY, s.wall, out).hero(e);
+        return;
+    }
+    // The attraction layer owns the counter's roof and skyline.
+    if attraction(h) {
+        return;
+    }
     if h.floors > 7 {
         mass(height + 1.8, 16., 3.6, 12., s.wing, Bevel);
     } else {
@@ -1980,6 +1991,30 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "client")]
+    #[test]
+    fn protected_street_keeps_its_authored_sections_at_handoff() {
+        for e in HEROES.iter() {
+            let h = parcel(e);
+            assert_eq!((h.sx, h.sz, h.yaw), (1., 1., 0.));
+            let mut street = Vec::new();
+            let mut sky = Vec::new();
+            emit(h, 159., Style::for_house(h).wall, &mut street);
+            silhouette(h, &mut sky);
+            // The body replaces the roof plant as the stream marker.
+            assert_eq!(sky.len(), street.len(), "{:?}", e.id);
+            assert!((2..=32).contains(&sky.len()), "{:?}", e.id);
+            for (a, b) in street[1..].iter().zip(&sky[1..]) {
+                assert_eq!(
+                    (a.pos, a.size, a.shape, a.yaw, a.pitch, a.roll),
+                    (b.pos, b.size, b.shape, b.yaw, b.pitch, b.roll),
+                    "{:?}",
+                    e.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn distinct_hero_elevations_and_lod() {
         let mut shapes = BTreeSet::new();

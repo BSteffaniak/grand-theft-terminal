@@ -2,6 +2,7 @@
 //! cores stay vertically aligned even when the occupied plate steps back.
 use super::*;
 pub(super) mod dispatch;
+pub(super) mod stairs;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Landmark {
     Crown,
@@ -39,10 +40,46 @@ pub(super) enum Family {
 pub(super) struct Layout {
     pub entry: f32,
     pub stair: Option<Rect>,
+    // A retains the old anchor and through service. B is an independent
+    // shaft; skipped floors still need a slab opening and a sealed wall.
     pub lift: Option<Rect>,
+    pub second: Option<Rect>,
     pub court: Option<Rect>,
     pub family: Family,
     pub service: (f32, f32),
+}
+impl Layout {
+    pub(super) fn shafts(self) -> impl Iterator<Item = (Car, Rect)> {
+        [(Car::A, self.lift), (Car::B, self.second)]
+            .into_iter()
+            .filter_map(|(id, r)| Some((id, r?)))
+    }
+    pub(super) fn nearest(self, x: f32) -> Option<(Car, Rect)> {
+        let a = self.lift?;
+        if let Some(b) = self.second
+            && (x - b.0).abs() < (x - a.0).abs()
+        {
+            return Some((Car::B, b));
+        }
+        Some((Car::A, a))
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Car {
+    A,
+    B,
+}
+impl Car {
+    pub(super) fn serves(self, h: House, f: i32) -> bool {
+        (0..h.floors).contains(&f)
+            && (self == Self::A
+                || match h.landmark() {
+                    // Lobby, podium transfer and the upper blade (F39–56).
+                    Some(Landmark::Crown) => matches!(f, 0 | 3 | 38..),
+                    Some(Landmark::Hotel) => true,
+                    _ => false,
+                })
+    }
 }
 impl House {
     pub(super) fn landmark(self) -> Option<Landmark> {
@@ -160,6 +197,12 @@ impl House {
             entry,
             stair,
             lift,
+            // Keep the west cross-passage at x=-69 clear at the hotel.
+            second: lift.and_then(|Rect(_, z, w, d)| match site {
+                Some(Landmark::Crown) => Some(Rect(14.95, z, w, d)),
+                Some(Landmark::Hotel) => Some(Rect(-66.6, z, w, d)),
+                _ => None,
+            }),
             court,
             family,
             service: (entry, -self.d() * 0.5 + 2.5),

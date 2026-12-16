@@ -9,6 +9,8 @@ mod access;
 mod institutions;
 mod quarters;
 mod rooms;
+mod trades;
+use trades::Trade;
 #[cfg(test)]
 mod walks;
 
@@ -138,7 +140,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                     _ => 1.13,
                 };
         let mut w = width * 0.5 + (cx - origin) * sign - 0.34;
-        for Rect(x, _, size, _) in [layout.stair, layout.lift, layout.court]
+        for Rect(x, _, size, _) in [layout.stair, layout.lift, layout.second, layout.court]
             .into_iter()
             .flatten()
         {
@@ -184,7 +186,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
             }
             Family::Home => wing.house((d * 0.57 + 0.23 * variant as f32).min(d - 4.83)),
             Family::Flats => wing.quarters(false, variant),
-            Family::Hotel if f == 0 && sign > 0. => wing.shop(true, false, true, false),
+            Family::Hotel if f == 0 && sign > 0. => wing.shop(Trade::Dining, true, false),
             Family::Hotel => wing.quarters(true, variant),
             Family::Hall if matches!(purpose, "Printing museum" | "Alpine museum") => {
                 wing.gallery(false)
@@ -193,19 +195,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
                 wing.gallery(true)
             }
             Family::Shop => wing.shop(
-                matches!(
-                    purpose,
-                    "Tea room"
-                        | "Canteen"
-                        | "Supper club"
-                        | "Coffee house"
-                        | "Private dining"
-                        | "Summit cafe"
-                        | "Farm kitchen"
-                        | "Bakers' kitchen"
-                        | "Bakery"
-                ),
-                purpose == "Bookshop",
+                Trade::for_shop(purpose),
                 variant >= 2,
                 variant & 1 != 0 || matches!(purpose, "Bookshop" | "Private dining"),
             ),
@@ -233,10 +223,7 @@ pub(super) fn visit(h: House, f: i32, mut emit: impl FnMut(Fixture)) {
             ),
             Family::Hall => wing.assembly(matches!(purpose, "Banquet house" | "Common room")),
             Family::Clinic => wing.practice(),
-            Family::Industrial => wing.works(matches!(
-                purpose,
-                "Dock warehouse" | "Bonded storage" | "Seed loft"
-            )),
+            Family::Industrial => wing.works(purpose),
         }
     }
 }
@@ -381,7 +368,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
     }
 
-    fn shop(&mut self, food: bool, books: bool, deep: bool, divided: bool) {
+    fn shop(&mut self, trade: Trade, deep: bool, divided: bool) {
+        let food = matches!(trade, Trade::Dining | Trade::Bakery | Trade::TeaRoom);
+        let studio = matches!(trade, Trade::Tailor | Trade::Potter);
         let (w, d) = (self.w, self.d);
         // Wrap stock or food preparation round one side of the sales floor;
         // leave the other side open to the rear windows.
@@ -389,8 +378,9 @@ impl<F: FnMut(Fixture)> Wing<F> {
         if self.sign > 0. {
             end = d - if deep { 4.85 } else { 3.45 };
             self.counter(1.19, 0.42);
+            trade.dress_counter(self, 1.19, 0.42);
             let door = if divided && end >= 5.8 {
-                self.sales_rooms(food, end);
+                self.sales_rooms(food, studio, end);
                 1.47
             } else if food {
                 1.57
@@ -403,10 +393,11 @@ impl<F: FnMut(Fixture)> Wing<F> {
             if food {
                 self.kitchen(1.6, d - 0.58, 1.);
             } else {
-                self.shelf(0.5, d - 1.25, books);
+                self.display(trade, 0.5, d - 1.25, true);
             }
             if w > 5.8 {
                 self.table(w - 1.64, d - 0.75, 2.15);
+                self.prep(trade, w - 1.64, d - 0.75);
                 if deep {
                     self.wall(Rect(3.16, end + 1.31, 0.14, 2.62));
                 }
@@ -424,7 +415,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
                     // row of chairs before the private dining screen.
                     self.dining(x, if z < 2. { 1.49 } else { z });
                 } else {
-                    self.shelf(x, z, books);
+                    self.display(trade, x, z, studio && self.sign > 0. && z > 3.26);
                 }
                 z += if food { 3.85 } else { 3.18 };
             }
@@ -617,7 +608,8 @@ impl<F: FnMut(Fixture)> Wing<F> {
         }
     }
 
-    fn works(&mut self, storage: bool) {
+    fn works(&mut self, purpose: &str) {
+        let storage = matches!(purpose, "Dock warehouse" | "Bonded storage" | "Seed loft");
         let (w, d) = (self.w, self.d);
         let mut start = 0.;
         if self.sign > 0. {
@@ -648,15 +640,7 @@ impl<F: FnMut(Fixture)> Wing<F> {
                         self.part(Rect(x + dx, z, 0.1, 0.92), 1.05, 0.03, SLATE, Shape::Box);
                     }
                 } else {
-                    self.block(Rect(x, z, 2.08, 0.87), 0.92, STEEL);
-                    self.part(Rect(x, z, 2.08, 0.87), 0.92, 0.1, OAK, Shape::Box);
-                    self.part(
-                        Rect(x - 0.63, z, 0.46, 0.59),
-                        1.02,
-                        0.36,
-                        self.style.accent,
-                        Shape::Box,
-                    );
+                    self.workbench(purpose, x, z, 1.02);
                 }
                 z += 3.3;
             }
@@ -1252,7 +1236,7 @@ mod tests {
                             && z - b / 2. >= cz - d / 2. + 3.2,
                         "{h:?} {f} {r:?}"
                     );
-                    for core in [l.lift, l.stair].into_iter().flatten() {
+                    for core in [l.lift, l.second, l.stair].into_iter().flatten() {
                         assert!(
                             (x - core.0).abs() - (a + core.2) / 2. >= 1.4,
                             "{h:?} {f} {r:?}"

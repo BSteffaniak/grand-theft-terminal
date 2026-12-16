@@ -29,9 +29,26 @@ pub(crate) fn relocate_live(p: Pos, tick: u64, changes: &Changes) -> Pos {
     if let Some(h) = nearby(p)
         && h.contains(p, 0.)
     {
+        if let Some(q) = stairs::remap(h, p)
+            && supported(q)
+        {
+            return q;
+        }
+        // Before the B shaft was cut, this was occupied floor. Keep old
+        // saves beside that shaft rather than sending them across the plate.
+        let f = h.floor(p.y);
+        if let Some(r) = h.layout().second
+            && !h.on_roof(p)
+            && (p.y - h.y(f)).abs() < 0.001
+        {
+            let (x, z) = h.metric(p);
+            let q = h.point(r.0, p.y, r.1 - r.3 / 2. - 0.95);
+            if r.encloses(x, z, -0.43) && supported(q) {
+                return q;
+            }
+        }
         // A blocked room on a surviving level can still use its front landing.
         // Don't pick a moving lift or infer an upper floor from a removed tower.
-        let f = h.floor(p.y);
         let (x, z) = if h.modern() {
             let Rect(_, z, _, depth) = h.plate(f);
             (h.layout().entry, z - depth * 0.5 + 2.)
