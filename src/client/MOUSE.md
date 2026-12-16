@@ -1,10 +1,14 @@
 # Mouse look
 
-Press **5** (first local seat) or **0** (second) in the street view. The pointer belongs to that seat, even over the other viewport. Press the same key or that seat's back key (**Esc** / **Delete**) to release; press the other seat's key to transfer. Cancel any pending traffic confirmation first. Opening the owner's map/phone, enabling calm view, losing focus, changing terminal size or exiting also releases. Turn calm off before capturing. Release clears accumulated motion and recenters the camera, not the character. See [controls and remapping](CONTROLS.md).
+In the terminal, press **5** (first local seat) or **0** (second) in the street view. The pointer belongs to that seat, even over the other viewport. Press the same key or that seat's back key (**Esc** / **Delete**) to release; press the other seat's key to transfer. Cancel any pending traffic confirmation first. Opening the owner's map/phone, enabling calm view, losing focus, changing terminal size or exiting also releases. Turn calm off before capturing. Release clears accumulated motion and recenters the camera, not the character. See [controls and remapping](CONTROLS.md).
 
 - Move or drag to look. On foot **A/D** strafe and **Q/R** turn; seat two uses left/right to strafe and brackets to turn. The mouse turns your character, not just the picture.
-- In a car the mouse looks around without steering; A/D or left/right steer. Hold **Space** or seat two's **backslash** for handbrake. Terminals without release events use a short hold timeout.
+- In CELL, PIXEL and REL, capture overrides the owner's walking swap (**4** / **9**); release restores that preference. When switching capture, press turn, strafe or look keys again. Held forward/back and jump or handbrake carry through a handoff.
+- On foot, tap **Space** or seat two's **backslash** to jump. Hold forward and jump to pull onto a reachable ledge. Use the keyboard for lift controls too: **L** / **;** selects a floor inside, **E** / **Enter** submits. The wheel only zooms.
+- In a car the mouse looks around without steering; A/D or left/right steer regardless of capture or walking swap. Hold the jump key for handbrake. Terminals without release events use a short hold timeout.
 - Wheel up zooms in, down zooms out. The HUD reports the active mode and reciprocal camera distance scale. **Z** or **-** toggles optional CELL edge turning on foot (outermost terminal columns; move away to stop). It is off by default.
+
+In the [native window](../../NATIVE.md), click to request pointer lock for seat 1 and press **Esc** to release. Terminal negotiation and the **5** / **0** transfer keys don't apply there.
 
 ## Terminal protocol
 

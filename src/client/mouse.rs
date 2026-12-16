@@ -52,6 +52,17 @@ impl Mouse {
         Ok(())
     }
 }
+impl super::Controls {
+    fn change_pointer_mode(&mut self, mode: Mode) {
+        self.view.mouse = mode;
+        // Don't reinterpret held turn/strafe or look keys. Forward, reverse
+        // and jump/brake keep their meaning even during a split-seat handoff.
+        for axis in (2..6).chain(7..self.held.len()) {
+            self.held[axis] = 0;
+            self.tapped[axis] = false;
+        }
+    }
+}
 impl Desk {
     pub(super) fn uncapture(&mut self) -> bool {
         let Some(i) = self.mouse.owner.take() else {
@@ -61,10 +72,8 @@ impl Desk {
         self.mouse.origin = None;
         self.mouse.pending = 0.;
         let s = &mut self.seats[i];
-        s.view.mouse = Mode::Off;
+        s.change_pointer_mode(Mode::Off);
         s.view.look = Default::default();
-        s.held.fill(0);
-        s.tapped.fill(false);
         true
     }
     pub(super) fn capture(&mut self, i: usize) {
@@ -88,10 +97,7 @@ impl Desk {
         if self.mouse.raw {
             self.mouse.output.extend_from_slice(QUERY);
         }
-        let s = &mut self.seats[i];
-        s.view.mouse = Mode::Cell;
-        s.held.fill(0);
-        s.tapped.fill(false);
+        self.seats[i].change_pointer_mode(Mode::Cell);
     }
     pub(super) fn check_panel(&mut self) {
         if let Some(i) = self.mouse.owner {
@@ -184,10 +190,6 @@ impl Desk {
             let input = &mut inputs[i];
             if game.players.get(seats[i]).is_some_and(|p| p.car.is_some()) {
                 input.look_yaw += delta;
-                // A/D always steer in a vehicle, even with the walk swap enabled.
-                if s.view.swap {
-                    std::mem::swap(&mut input.turn, &mut input.strafe);
-                }
             } else {
                 let edge = if s.view.edge && s.view.mouse == Mode::Cell {
                     match self.mouse.origin {
@@ -207,6 +209,10 @@ impl Desk {
         }
         for ((s, input), &id) in self.seats.iter_mut().zip(&mut inputs).zip(seats) {
             if game.players.get(id).is_some_and(|p| p.car.is_some()) {
+                // The walking swap never changes steering, regardless of pointer ownership.
+                if s.view.swap {
+                    std::mem::swap(&mut input.turn, &mut input.strafe);
+                }
                 s.view.look.yaw = (s.view.look.yaw + input.look_yaw + PI).rem_euclid(TAU) - PI;
                 input.look_yaw = 0.;
             } else {

@@ -2,7 +2,30 @@
 
 Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to scroll it. **M** / **.** opens the map. Panels consume only their seat's movement; the world keeps running. **Esc** backs out for seat 1, **Delete** for seat 2. They cancel pending confirmation, close that seat's panel or release its pointer. Esc on an idle solo street quits. Use **Ctrl+C** to quit either layout. **X** / **N** cancels a job, not a panel.
 
-- Solo: **W/S** walk, **A/D** turn, **Q/R** strafe, Shift runs. Left/right arrows turn your view, up/down tilt it. In a car arrows look without steering. With two seats the arrows move and turn seat 2 instead; brackets strafe. See [mouse controls](MOUSE.md) for optional capture.
+## Movement and traversal
+
+Defaults assume a shared keyboard. In solo, left/right arrows turn your view and up/down tilt it without steering a car. In split, arrows belong to seat 2 instead.
+
+| Action | Seat 1 | Seat 2 |
+| --- | --- | --- |
+| Forward / reverse | W / S | ↑ / ↓ |
+| Turn or steer | A / D | ← / → |
+| Strafe | Q / R | `[` / `]` |
+| Run | Shift + movement | Shift + movement |
+| Jump on foot / handbrake driving | Space | `\` |
+| Swap turn and strafe on foot | 4 | 9 |
+| Terminal pointer capture | 5 | 0 |
+
+Run toward a low wall and tap jump as you reach it to vault. For a higher outdoor ledge, hold forward and jump together through the top of the jump to pull up. Steer in the air; release jump and press again after landing for another jump. Step off a perch before interacting or boarding. Terminals without release reports can drop a hold if the key stops repeating. See [mouse controls](MOUSE.md) for how capture changes turning, not jumping or steering.
+
+## Lift banks
+
+- **3** / **8** switches guidance between stairs and lift. It doesn't call a car.
+- **E** / **Enter** calls at the landing. At a two-car bank, follow the assigned letter to the correct door, then press again at **Board lift**.
+- Inside, tap **L** / **;** separately to cycle that car's served floors from F1, then back to no selection. Outside, the same key cycles attractions. Each rider chooses privately; **E** / **Enter** submits the displayed stop to the shared queue. With no selection, press it at **Exit lift** when the doors open. See [lift routes and express stops](../../INTERIORS.md).
+
+## Street interactions and view options
+
 - **E** / **Enter** interacts once, including boarding and entering owned or parked vehicles. For an occupied traffic car, read the heat warning, then press again within two seconds for that same car. A reported repeat does not count. On legacy terminals tap separately, at least 1/6 second apart: a terminal that sends repeated presses instead of repeat events cannot distinguish a hold. Movement expires without refresh on terminals without releases. Losing focus clears held input and confirmation.
 - **1** / **6** toggles high contrast. **2** / **7** toggles calm (reduced motion): a floor plan or overhead map replaces the moving camera. Turn calm off before capturing the mouse. Both options are independent per seat.
 

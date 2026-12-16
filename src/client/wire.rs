@@ -314,6 +314,48 @@ mod tests {
         assert_eq!(d.seats[0].view.look.yaw, 0.);
     }
     #[test]
+    fn handoff_preserves_forward_and_jump_until_release() {
+        let mut d = desk();
+        let g = crate::fresh(2);
+        feed(&mut d, b"5W \x1b[A\\0\x1b[?20299;2$y\x1b[<128;10;0M");
+        let inputs = d.inputs(0, &g, &[1, 0]);
+        for input in &inputs {
+            assert_eq!(input.forward, 1.);
+            assert!(input.handbrake);
+        }
+        assert!(inputs[0].run);
+        assert_eq!(inputs[0].look_yaw, 0.);
+        assert!((inputs[1].look_yaw - 0.04).abs() < 0.0001);
+        feed(&mut d, b"\x1b[92;1:3u");
+        let inputs = d.inputs(1, &g, &[1, 0]);
+        assert!(inputs[0].handbrake && !inputs[1].handbrake);
+    }
+
+    #[test]
+    fn walking_swap_never_moves_steering_to_strafe_keys() {
+        let mut d = desk();
+        let mut g = crate::fresh(2);
+        g.players[0].car = Some(0);
+        feed(&mut d, b"59\x1b[C");
+        let input = d.inputs(0, &g, &[1, 0])[1];
+        assert_eq!((input.turn, input.strafe), (1., 0.));
+        g.players[0].car = None;
+        let input = d.inputs(1, &g, &[1, 0])[1];
+        assert_eq!((input.turn, input.strafe), (0., 1.));
+    }
+
+    #[test]
+    fn split_lift_selection_and_submit_stay_ordered_under_capture() {
+        let mut d = desk();
+        let g = crate::fresh(2);
+        feed(&mut d, b"0\x1b[?1016;2$yl;\x1b[59;1:2u\r");
+        let inputs = d.inputs(0, &g, &[1, 0]);
+        assert_eq!((inputs[0].action, inputs[1].action), ('l', 'l'));
+        let inputs = d.inputs(1, &g, &[1, 0]);
+        assert_eq!((inputs[0].action, inputs[1].action), ('\0', 'e'));
+    }
+
+    #[test]
     fn capture_ownership_panels_resize_focus_and_escape() {
         let mut d = desk();
         let g = crate::fresh(2);
