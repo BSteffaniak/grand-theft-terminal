@@ -554,14 +554,83 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             add(0., y, 0., 24., STOREY, 18., paint);
             continue;
         }
-        let floor = if f == 0 {
+        let foyer = h.foyer(f);
+        let floor = if let Some(room) = foyer {
+            room.palette().0
+        } else if f == 0 {
             style.floor
         } else if domestic && f == f0 {
             style.wood
         } else {
             0x8e6a54
         };
-        if f == f0 && !h.on_roof(eye) {
+        if let Some(room) = foyer {
+            let (_, frame, ceiling) = room.palette();
+            add(-0.5, y + 3.39, 0., 15., 0.07, 17.9, ceiling);
+            match room {
+                interiors::Foyer::Inn => {
+                    for z in [-7., -4., -1., 2., 5., 8.] {
+                        add(-0.5, y + 3.05, z, 15., 0.34, 0.24, frame);
+                        for x in [-3., 3.] {
+                            add(x, y + 2.84, z, 0.46, 0.21, 0.46, 0xffc16c);
+                        }
+                    }
+                    add(0., y + 0.025, 0., 2., 0.012, 17.1, 0x94342b);
+                    for x in [-0.89, 0.89] {
+                        add(x, y + 0.037, 0., 0.065, 0.01, 17.1, BRASS);
+                    }
+                }
+                interiors::Foyer::Observatory => {
+                    // Meridian and paired declination tracks under the globe display.
+                    for x in [-1.1, 0., 1.1] {
+                        add(x, y + 0.025, 0., 0.055, 0.012, 17.1, BRASS);
+                    }
+                    for i in -8..=8 {
+                        add(
+                            0.,
+                            y + 0.04,
+                            i as f32,
+                            if i % 4 == 0 { 4. } else { 0.46 },
+                            0.01,
+                            0.05,
+                            0x96dae9,
+                        );
+                    }
+                    for x in [-4., 0., 4.] {
+                        add(x, y + 3.21, 0., 0.21, 0.18, 17.9, 0x6cc2d7);
+                    }
+                }
+                interiors::Foyer::Signal => {
+                    for i in -3..=3 {
+                        let z = i as f32 * 2.3;
+                        add(-0.5, y + 3.12, z, 15., 0.27, 0.16, frame);
+                        add(-0.5, y + 3.04, z, 3.2, 0.08, 0.19, 0xbdf6f1);
+                    }
+                    for x in [-1.35, 1.35] {
+                        add(x, y + 0.025, 0., 0.16, 0.015, 17.95, 0x154e52);
+                    }
+                }
+                interiors::Foyer::Rescue => {
+                    for x in [-1.4, 1.4] {
+                        add(x, y + 3.09, 0., 0.21, 0.3, 17.95, frame);
+                        for i in -5..=5 {
+                            add(x, y + 0.025, i as f32 * 1.6, 0.16, 0.014, 1.05, 0xffda58);
+                        }
+                    }
+                    for z in [-7., -3., 1., 5.] {
+                        add(0., y + 3.02, z, 3.4, 0.07, 0.32, 0xfff2cb);
+                    }
+                    for i in 0..4 {
+                        let z = -1.85 - i as f32 * 1.83;
+                        add(3.42, y + 0.16, z, 0.09, 1.93, 1.36, 0x843127);
+                        add(3.36, y + 1.06, z, 0.05, 0.28, 1.26, 0xffbb41);
+                        for j in 0..3 {
+                            add(3.36, y + 1.6 + j as f32 * 0.12, z, 0.05, 0.055, 0.83, STEEL);
+                        }
+                    }
+                }
+            }
+        } else if f == f0 && !h.on_roof(eye) {
             // First Rise's timber apartments sit above a tiled bakery. Keep
             // the stair and lift cutouts clear and all trim behind existing walls.
             let beams = if domestic { 6 } else { 3 };
@@ -622,7 +691,17 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             add(s * 12., y, 0., 0.2, STOREY, 18., paint);
             let z = s * 9.;
             for a in [-1., 1.] {
-                add(a * 6.75, y, z, 10.5, STOREY, 0.2, paint);
+                if let Some(room) = foyer {
+                    // Continuous sills keep the original wall contact and door width.
+                    let (_, frame, head) = room.palette();
+                    add(a * 6.75, y, z, 10.5, 0.72, 0.2, frame);
+                    add(a * 6.75, y + 2.82, z, 10.5, 0.78, 0.2, head);
+                    for x in [1.59, 5.2, 8.6, 11.88] {
+                        add(a * x, y + 0.72, z, 0.18, 2.1, 0.2, frame);
+                    }
+                } else {
+                    add(a * 6.75, y, z, 10.5, STOREY, 0.2, paint);
+                }
             }
             add(0., y + 2.7, z, 3., 0.9, 0.2, paint);
             if f > 0 || s > 0. {
@@ -635,6 +714,29 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
                     (p.pos.y - y).abs() < 1. && u.abs() < 2.4 && (v - z).abs() < 2.5
                 })
             };
+            if let Some(room) = foyer {
+                // The public hall has no intermediate sliding partition.
+                // A glazed entrance rather than the opaque night shutter.
+                if s < 0. && !open(z) {
+                    for x in [-0.75, 0.75] {
+                        add(x, y, z, 1.49, 0.28, 0.11, room.palette().1);
+                    }
+                    add(0., y, z, 0.085, 2.7, 0.11, room.palette().1);
+                    add(0., y + 1.06, z, 3., 0.075, 0.12, BRASS);
+                }
+                let on = g.changes.get(&h.light(f, s as i32)) == Some(&1);
+                add(
+                    0.,
+                    y + 2.92,
+                    s * 5.,
+                    1.2,
+                    0.12,
+                    0.54,
+                    if on { 0xffea95 } else { room.palette().1 },
+                );
+                add(9. + 2. * s, y, -1., 0.14, STOREY, 4., STEEL);
+                continue;
+            }
             if f == 0 && s < 0. && !open(z) {
                 add(0., y, z, 3., 2.7, 0.1, STEEL)
             }
@@ -718,4 +820,41 @@ fn interior(g: &Game, eye: Pos, h: House, paint: u32, out: &mut Vec<Block>) {
             add(-10., y, 5., 4., 1., 0.15, BRASS)
         }
     }
+}
+
+#[test]
+fn cliff_halls_keep_views_and_cross_aisles() {
+    let mut g = crate::fresh(1);
+    let mut plans = std::collections::HashSet::new();
+    for &(x, z, ..) in terrain::SCARPS {
+        let h = nearby(Pos::new(x, 0., z)).unwrap();
+        let eye = h.at(0., h.y(0), -5.);
+        g.players[0].pos = eye;
+        let mut blocks = Vec::new();
+        building(&g, h, eye, 5., &mut blocks);
+        let mut mask = Vec::new();
+        for i in -10..=10 {
+            for j in -16..=16 {
+                let (u, v) = (i as f32 / 2., j as f32 / 2.);
+                let clear = support(h, h.at(u, h.y(0), v), 0).is_some();
+                if i == 0 || j == 0 {
+                    assert!(clear, "blocked aisle {h:?} {u} {v}");
+                }
+                mask.push(clear);
+            }
+        }
+        assert!(plans.insert(mask));
+        // A standing visitor can see across the hall and out through
+        // either half of the entrance even before its leaves retract.
+        for b in blocks {
+            let (u, v) = h.local(b.pos);
+            if v.abs() <= 9.1 && (b.pos.y - eye.y - 1.55).abs() < b.size.y / 2. {
+                assert!(
+                    u.abs() - b.size.x / 2. > 0.85 || u.abs() + b.size.x / 2. < 0.1,
+                    "{h:?} {b:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(plans.len(), 4);
 }

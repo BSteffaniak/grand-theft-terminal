@@ -1,7 +1,9 @@
 //! Historic floors are unscaled metres, front toward -Z. Keep the sliding
 //! doors, stair circuit, lift approach and service interlock in the shell's frame.
+mod cliffs;
 use super::{House, Rect, STOREY, neighborhood};
 use crate::model::{Block, Pos, Shape};
+pub(super) use cliffs::Foyer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -341,6 +343,10 @@ impl House {
 enum Finish {
     Plain,
     Hearth,
+    Orrery,
+    Beacon,
+    Stretcher,
+    Locker,
     BreadRack,
     Basin,
     Toilet,
@@ -378,6 +384,13 @@ fn layout(h: House, f: i32, mut put: impl FnMut(Rect, f32, u32, Finish)) {
         put(Rect(6.5, 4.5, 3., 0.16), STOREY, 0x72848a, Plain);
         put(Rect(11., 4.5, 2., 0.16), STOREY, 0x72848a, Plain);
         put(Rect(6.5, 7.5, 1.8, 1.), 1.35, 0x698a8b, Plain);
+    }
+    if let Some(foyer) = h.foyer(f) {
+        if h.service(f) {
+            put(Rect(5., 6.75, 0.16, 4.5), STOREY, IRON, Plain);
+        }
+        foyer.furnish(put);
+        return;
     }
     let (name, front, rear) = h.plan(f);
     for (s, room) in [(-1., front), (1., rear)] {
@@ -1007,6 +1020,66 @@ pub(super) fn details(h: House, f: i32, out: &mut Vec<Block>) {
         };
         match finish {
             Plain => (),
+            Orrery => {
+                top(Drum, 0., 0., 0., 2.3, 0.23, 2.3, IRON);
+                top(Column, 0., 0.23, 0., 0.22, 1.42, 0.22, 0xe5bd6a);
+                for (i, c) in [0xf09e47, 0x52b7c9, 0xc66e4b].into_iter().enumerate() {
+                    let a = i as f32 * 2.4;
+                    let (dx, dz) = (a.cos() * 0.96, a.sin() * 0.96);
+                    let y = 0.57 + i as f32 * 0.38;
+                    top(
+                        Drum,
+                        0.,
+                        y,
+                        0.,
+                        2.14 - i as f32 * 0.16,
+                        0.045,
+                        2.14 - i as f32 * 0.16,
+                        0xc49650,
+                    );
+                    top(Dome, dx, y + 0.04, dz, 0.42, 0.3, 0.42, c);
+                }
+                top(Dome, 0., 1.65, 0., 0.92, 0.76, 0.92, 0xffc459);
+            }
+            Beacon => {
+                top(Drum, 0., 0., 0., 1.25, 0.26, 1.25, IRON);
+                for i in 0..6 {
+                    top(
+                        Drum,
+                        0.,
+                        0.26 + i as f32 * 0.18,
+                        0.,
+                        1.03,
+                        0.18,
+                        1.03,
+                        if i % 2 == 0 { 0xffcc68 } else { 0xe37730 },
+                    );
+                }
+                for side in [-1., 1.] {
+                    top(Column, side * 0.56, 0.26, 0., 0.09, 1.08, 0.09, IRON);
+                }
+                top(Dome, 0., 1.34, 0., 1.32, 0.48, 1.32, 0x1c4347);
+            }
+            Stretcher => {
+                top(Bevel, 0., 0., 0., w, 0.19, d, 0x358f96);
+                top(Bevel, 0., 0.19, 1., 1.1, 0.21, 0.68, LINEN);
+                for side in [-1., 1.] {
+                    top(
+                        Shape::Box,
+                        side * 0.68,
+                        0.18,
+                        0.,
+                        0.07,
+                        0.18,
+                        2.45,
+                        0xfda542,
+                    );
+                    top(Shape::Box, 0., 0.19, side * 0.54, w, 0.05, 0.18, 0xf47332);
+                }
+            }
+            Locker => {
+                top(Bevel, 0., 0., 0., w, 0.21, d, 0xfcac44);
+            }
             Hearth => {
                 top(Vault, 0., 0., 0., w, 1.24, d, 0xb45531);
                 top(Vault, 0., 0., -0.48 * d, 1.55, 0.78, 0.14, 0x392227);

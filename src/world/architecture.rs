@@ -1551,7 +1551,7 @@ pub(super) fn exterior(
     if d <= 95. && (rooms || eye.1 < -8.) {
         shell.porch(s, hero_at(h).is_some_and(|e| e.id == Design::FirstRise));
     }
-    if eye.1 < -8. && d <= 95. {
+    if eye.1 < -8. && d <= 95. && !(rooms && h.foyer(0).is_some()) {
         shell.frontage(s, !rooms, attraction(h));
     }
     shell.windows(h, s, eye);

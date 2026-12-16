@@ -159,11 +159,40 @@ impl Building<'_> {
                 }
             };
             if let Some((center, width)) = opening {
+                let lintel = bottom + if domestic { 2.3 } else { 2.55 };
                 let door = center - x;
                 bay(-span / 2., door - width / 2.);
                 bay(door + width / 2., span / 2.);
-                let lintel = bottom + if domestic { 2.3 } else { 2.55 };
-                self.add(strip(door, width, WALL), lintel, top - lintel, paint);
+                if sign < 0.
+                    && let Some(site) = self.h.landmark()
+                {
+                    // A fanlight above the public door carries the view up to
+                    // the porch. Its side lights share the structural sill;
+                    // the actual opening and contact stay 2.4 m wide.
+                    let (spring, trim) = match site {
+                        Landmark::Crown => (3.65, 0x387b78),
+                        Landmark::Works => (3.15, 0xd88938),
+                        Landmark::Guild => (2.75, 0x905339),
+                        Landmark::Court => (2.65, 0xa43421),
+                        Landmark::Glass => (3.6, 0x317163),
+                        Landmark::Hotel => (3., 0x774933),
+                    };
+                    self.add(strip(door, width, 0.3), bottom + spring, 0.14, trim);
+                    // A continuous plate may span several storeys. Only
+                    // open the public floor, not the rooms above the porch.
+                    let head = self.h.y(1) - SLAB - 0.34;
+                    self.add(strip(door, width, WALL), head, top - head, paint);
+                    for s in [-1., 1.] {
+                        self.add(
+                            strip(door + s * 0.57, 0.07, 0.18),
+                            bottom + spring + 0.14,
+                            head - bottom - spring - 0.14,
+                            trim,
+                        );
+                    }
+                } else {
+                    self.add(strip(door, width, WALL), lintel, top - lintel, paint);
+                }
                 if sign > 0. {
                     for s in [-1., 1.] {
                         self.add(
