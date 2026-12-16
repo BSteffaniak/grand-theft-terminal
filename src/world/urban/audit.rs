@@ -1,6 +1,7 @@
 //! Run `urban::audit` with --nocapture to inspect the ledger. The slow
 //! regional audit is separate so a pilot failure stays cheap to reproduce.
 use super::*;
+use crate::world::tests::survey_ordered;
 
 fn approach(plot: &Plot, d: f32, side: f32) -> Pos {
     let h = plot.house;
@@ -213,8 +214,8 @@ fn pilot_square_metre_ledger() {
 #[ignore = "regional doorway and clearance survey; run serially with --nocapture"]
 fn regional_approaches() {
     let mut rejected = 0;
-    for plot in &LAND.plots {
-        let result = (1..=96).find_map(|i| {
+    let results = survey_ordered(&LAND.plots, |plot| {
+        (1..=96).find_map(|i| {
             let d = i as f32 * 0.5;
             let mut verge = true;
             for side in [-0.9, 0., 0.9] {
@@ -231,7 +232,9 @@ fn regional_approaches() {
                 verge &= matches!(g.usage, Use::Sidewalk | Use::Shoulder);
             }
             verge.then_some(Ok(()))
-        });
+        })
+    });
+    for (plot, result) in LAND.plots.iter().zip(results) {
         if !matches!(result, Some(Ok(()))) {
             rejected += 1;
             eprintln!("{:08x} {:?} {result:?}", plot.house.seed, plot.house.c);
@@ -315,10 +318,34 @@ fn regional_accessible_walks() {
     let mut longest = 0_f32;
     let mut detours = 0;
     let mut repaired = 0;
-    for plot in &LAND.plots {
+    let walks = survey_ordered(&LAND.plots, |plot| {
         let h = plot.house;
         let door = approach(plot, 0., 0.);
-        let Some(mut path) = street_exit(door) else {
+        let mut path = street_exit(door)?;
+        assert!(path[0].dist(door) < 0.002);
+        let end = *path.last().unwrap();
+        let usage = ground(end.x, end.z).usage;
+        let mut before_verge = path
+            .iter()
+            .take_while(|p| !matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder));
+        let detour = before_verge
+            .clone()
+            .any(|&p| (h.metric(p).0 - plot.entry).abs() > 0.1);
+        let repaired = before_verge.any(|&p| {
+            let (u, v) = h.metric(p);
+            (u - plot.entry).abs() > 1.6 && plot.bypass(u, -v - h.d() * 0.5)
+        });
+        assert!(matches!(usage, Use::Sidewalk | Use::Shoulder));
+        assert!(replay(&path), "outbound {:08x} {door:?}", h.seed);
+        path.reverse();
+        assert!(replay(&path), "inbound {:08x} {door:?}", h.seed);
+        let length = path.windows(2).map(|w| w[0].dist(w[1])).sum::<f32>();
+        Some((usage, length, detour, repaired))
+    });
+    for (plot, walk) in LAND.plots.iter().zip(walks) {
+        let Some((usage, length, detour, repair)) = walk else {
+            let h = plot.house;
+            let door = approach(plot, 0., 0.);
             failed += 1;
             eprintln!(
                 "no verified connection {:08x} {} door={door:?} face={:?} run={:.1}",
@@ -329,29 +356,8 @@ fn regional_accessible_walks() {
             );
             continue;
         };
-        assert!(path[0].dist(door) < 0.002);
-        let end = *path.last().unwrap();
-        let usage = ground(end.x, end.z).usage;
-        let mut before_verge = path
-            .iter()
-            .take_while(|p| !matches!(ground(p.x, p.z).usage, Use::Sidewalk | Use::Shoulder));
-        if before_verge
-            .clone()
-            .any(|&p| (h.metric(p).0 - plot.entry).abs() > 0.1)
-        {
-            detours += 1;
-        }
-        if before_verge.any(|&p| {
-            let (u, v) = h.metric(p);
-            (u - plot.entry).abs() > 1.6 && plot.bypass(u, -v - h.d() * 0.5)
-        }) {
-            repaired += 1;
-        }
-        assert!(matches!(usage, Use::Sidewalk | Use::Shoulder));
-        assert!(replay(&path), "outbound {:08x} {door:?}", h.seed);
-        path.reverse();
-        assert!(replay(&path), "inbound {:08x} {door:?}", h.seed);
-        let length = path.windows(2).map(|w| w[0].dist(w[1])).sum::<f32>();
+        detours += usize::from(detour);
+        repaired += usize::from(repair);
         metres += length;
         longest = longest.max(length);
         *counts.entry(usage).or_insert(0_usize) += 1;
@@ -524,12 +530,27 @@ fn regional_land_overlay() {
     let mut audit = LandAudit::default();
     // LAND indexes rotated footprints, their margins and long door runs.
     // Traverse disjoint bins, including unclaimed ground between neighbours.
-    for (&(i, j), ids) in &LAND.index {
-        let plots: Vec<_> = ids.iter().map(|&id| &LAND.plots[id]).collect();
-        for x in i * 20..i * 20 + 20 {
-            for z in j * 20..j * 20 + 20 {
-                audit.cell(x as f32 + 0.5, z as f32 + 0.5, &plots);
+    let bins: Vec<_> = LAND.index.iter().collect();
+    let batches: Vec<_> = bins.chunks(128).collect();
+    let ledgers = survey_ordered(&batches, |batch| {
+        let mut audit = LandAudit::default();
+        for &(&(i, j), ids) in *batch {
+            let plots: Vec<_> = ids.iter().map(|&id| &LAND.plots[id]).collect();
+            for x in i * 20..i * 20 + 20 {
+                for z in j * 20..j * 20 + 20 {
+                    audit.cell(x as f32 + 0.5, z as f32 + 0.5, &plots);
+                }
             }
+        }
+        audit
+    });
+    // Contiguous batches in index order preserve each finding's first cell.
+    for ledger in ledgers {
+        for (usage, area) in ledger.area {
+            *audit.area.entry(usage).or_default() += area;
+        }
+        for (key, (area, x, z)) in ledger.findings {
+            audit.findings.entry(key).or_insert((0, x, z)).0 += area;
         }
     }
     let mut overlaps = 0;
@@ -542,8 +563,9 @@ fn regional_land_overlay() {
         }
     }
     let mut blocked = 0;
-    for plot in &LAND.plots {
-        if let Some(p) = blocked_opening(plot, contact) {
+    let openings = survey_ordered(&LAND.plots, |plot| blocked_opening(plot, contact));
+    for (plot, opening) in LAND.plots.iter().zip(openings) {
+        if let Some(p) = opening {
             blocked += 1;
             eprintln!(
                 "blocked {:08x} {} {p:?} setback={:.2}m",

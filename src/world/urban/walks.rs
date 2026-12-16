@@ -500,6 +500,7 @@ pub(super) fn connection(plot: &Plot) -> Option<Vec<Pos>> {
 #[cfg(test)]
 mod destinations {
     use super::*;
+    use crate::world::tests::survey_ordered;
 
     // Replay the proposed chain, not just the two endpoints. A dropped
     // sample must not become a long walk command across an obstruction.
@@ -615,35 +616,32 @@ mod destinations {
     #[test]
     #[ignore = "full regional centre-line sweep"]
     fn surveyed_footways_are_walkable() {
-        for (i, path) in footways::PATHS.iter().enumerate() {
+        let paths: Vec<_> = footways::PATHS.iter().enumerate().collect();
+        survey_ordered(&paths, |&(i, path)| {
             for w in path.windows(2) {
                 let at = |(x, z)| surface_point(x, z);
                 assert!(line(at(w[0]), at(w[1])).is_some(), "footway {i} {w:?}");
             }
-        }
+        });
     }
 
     #[test]
     #[ignore = "regional door pairs; run serially with --nocapture"]
     fn regional_legal_destinations() {
-        let exits: Vec<_> = LAND
-            .plots
-            .iter()
-            .map(|plot| {
-                let path = connection(plot).unwrap_or_else(|| panic!("{:08x}", plot.house.seed));
-                (plot.house.seed, *path.last().unwrap(), path)
-            })
-            .collect();
+        let exits = survey_ordered(&LAND.plots, |plot| {
+            let path = connection(plot).unwrap_or_else(|| panic!("{:08x}", plot.house.seed));
+            (plot.house.seed, *path.last().unwrap(), path)
+        });
         assert_eq!(exits.len(), 1601);
         let mut linked = vec![false; exits.len()];
         let mut candidates = 0;
         let mut pairs = 0;
         let mut rejected = 0;
         let mut metres = 0.;
-        for (i, (id, a, out)) in exits.iter().enumerate() {
-            if linked[i] {
-                continue;
-            }
+        // Only the origin is skipped when linked; destination eligibility
+        // never changes. Propose first links in parallel, then commit them
+        // in the original greedy order, dropping newly linked origins.
+        let proposals = survey_ordered(&exits, |(id, a, _)| {
             // Bound the local search. A short chord is only a proposal:
             // line checks both wheels, public use and support at every step.
             let mut nearby: Vec<_> = exits
@@ -652,12 +650,23 @@ mod destinations {
                 .filter(|(_, (other, b, _))| other != id && a.dist(*b) <= 520.)
                 .collect();
             nearby.sort_by(|(_, x), (_, y)| a.dist(x.1).total_cmp(&a.dist(y.1)));
-            candidates += usize::from(!nearby.is_empty());
-            for (j, (other, b, back)) in nearby {
-                let Some(join) = link(*a, *b) else {
-                    rejected += 1;
-                    continue;
-                };
+            let total = nearby.len();
+            for (misses, (j, (_, b, _))) in nearby.into_iter().enumerate() {
+                if let Some(join) = link(*a, *b) {
+                    return (misses, Some((j, join)));
+                }
+            }
+            (total, None)
+        });
+        for (i, (misses, proposal)) in proposals.into_iter().enumerate() {
+            if linked[i] {
+                continue;
+            }
+            rejected += misses;
+            candidates += usize::from(misses > 0 || proposal.is_some());
+            if let Some((j, join)) = proposal {
+                let (id, _, out) = &exits[i];
+                let (other, _, back) = &exits[j];
                 let mut path = out.clone();
                 path.extend(join.into_iter().skip(1));
                 path.extend(back.iter().rev().skip(1).copied());
@@ -670,7 +679,6 @@ mod destinations {
                 linked[i] = true;
                 linked[j] = true;
                 pairs += 1;
-                break;
             }
         }
         let reached = linked.iter().filter(|&&ok| ok).count();

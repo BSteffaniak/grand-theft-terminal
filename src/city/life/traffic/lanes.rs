@@ -657,42 +657,68 @@ mod tests {
         }
     }
 
+    fn check_movement(m: &Movement) -> (usize, Option<Pos>, f32) {
+        let mut probes = 0;
+        let mut hit = None;
+        let mut offset = 0_f32;
+        sweep(m, |p| {
+            probes += 1;
+            offset = offset.max(world::road_distance(p.x, p.z));
+            if p.x.abs() > 4960.
+                || p.z.abs() > 3920.
+                || world::solid(p)
+                || crate::transit::trench(p.x, p.z)
+            {
+                hit.get_or_insert(p);
+            }
+        });
+        (probes, hit, offset)
+    }
+
     #[test]
     #[ignore = "regional chassis sweep; serial --nocapture"]
     fn citywide_swept_bodies() {
-        let (mut turns, mut probes, mut blocked, mut overhang) = (0, 0, 0, 0);
-        let mut worst = 0_f32;
+        // Sweep independent movements in parallel, but keep probe order within
+        // each turn and reduce diagnostics in the original graph order.
+        let mut jobs = Vec::new();
         for j in &graph().nodes {
             for (from, arm) in j.arms.iter().enumerate() {
                 for m in &arm.exits {
-                    turns += 1;
-                    let mut hit = None;
-                    let mut offset = 0_f32;
-                    sweep(m, |p| {
-                        probes += 1;
-                        offset = offset.max(world::road_distance(p.x, p.z));
-                        if p.x.abs() > 4960.
-                            || p.z.abs() > 3920.
-                            || world::solid(p)
-                            || crate::transit::trench(p.x, p.z)
-                        {
-                            hit.get_or_insert(p);
-                        }
-                    });
-                    if let Some(p) = hit {
-                        blocked += 1;
-                        eprintln!("blocked {:?} {from}->{} at {p:?}", j.center, m.to);
-                    }
-                    if offset > world::urban::streets::LANE_EDGE {
-                        overhang += 1;
-                        eprintln!(
-                            "overhang {:?} {from}->{} {:?}: {offset:.3}m",
-                            j.center, m.to, m.class
-                        );
-                    }
-                    worst = worst.max(offset);
+                    jobs.push((j, from, m, (0, None, 0_f32)));
                 }
             }
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(6);
+        let chunk = jobs.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for batch in jobs.chunks_mut(chunk) {
+                scope.spawn(move || {
+                    for (_, _, m, result) in batch {
+                        *result = check_movement(m);
+                    }
+                });
+            }
+        });
+
+        let (mut turns, mut probes, mut blocked, mut overhang) = (0, 0, 0, 0);
+        let mut worst = 0_f32;
+        for (j, from, m, (count, hit, offset)) in jobs {
+            turns += 1;
+            probes += count;
+            if let Some(p) = hit {
+                blocked += 1;
+                eprintln!("blocked {:?} {from}->{} at {p:?}", j.center, m.to);
+            }
+            if offset > world::urban::streets::LANE_EDGE {
+                overhang += 1;
+                eprintln!(
+                    "overhang {:?} {from}->{} {:?}: {offset:.3}m",
+                    j.center, m.to, m.class
+                );
+            }
+            worst = worst.max(offset);
         }
         eprintln!(
             "{turns} turns, {probes} probes, {blocked} blocked, \

@@ -1,5 +1,34 @@
 use super::*;
 use crate::model::Player;
+
+// Detours vary greatly in cost. Hand out independent work on demand, but
+// consume results in survey order (including diagnostics and f32 sums).
+pub(super) fn survey_ordered<T: Sync, R: Send>(
+    items: &[T],
+    check: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6);
+    if workers == 1 {
+        return items.iter().map(check).collect();
+    }
+    let mut results: Vec<_> = items.iter().map(|_| None).collect();
+    let jobs = std::sync::Mutex::new(items.iter().zip(&mut results));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let job = jobs.lock().unwrap().next();
+                    let Some((item, slot)) = job else { break };
+                    *slot = Some(check(item));
+                }
+            });
+        }
+    });
+    results.into_iter().map(Option::unwrap).collect()
+}
+
 fn game(pos: Pos) -> Game {
     Game {
         players: vec![Player {
@@ -499,7 +528,8 @@ impl CartSurvey {
 #[ignore = "regional fixed onward walks; run serially with --nocapture"]
 fn k02_regional_verge_continuations() {
     let mut survey = CartSurvey::default();
-    for (id, door) in urban::door_inventory() {
+    let doors: Vec<_> = urban::door_inventory().collect();
+    let routes = survey_ordered(&doors, |&(id, door)| {
         let path = urban::street_exit(door).unwrap_or_else(|| panic!("door {id:08x}"));
         // Keep the arrival, the turn and the existing 3 m verge run. Extend
         // that exact heading another 12 m, without searching for a door pair.
@@ -516,6 +546,9 @@ fn k02_regional_verge_continuations() {
             let z = b.z + (b.z - a.z) * i as f32 / 12.;
             route.push(Pos::new(x, height(x, z), z));
         }
+        route
+    });
+    for route in routes {
         survey.record(&route, false);
     }
     survey.report("door tangents", 1601);
