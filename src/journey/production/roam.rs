@@ -3,10 +3,12 @@
 use super::super::*;
 use std::f32::consts::PI;
 
+const MERIDIAN_X: f32 = 8.5;
+
 fn to_fork() -> Trip {
     let mut t = descend(fresh(1));
     t.walk_to(24., 15.);
-    t.walk_to(7.8, 15.);
+    t.walk_to(MERIDIAN_X, 15.);
     t
 }
 
@@ -59,6 +61,26 @@ fn optional_meridian_bike_detour_and_return_to_salt_exchange() {
     t.interact();
     assert_eq!(t.game.players[0].cash, cash - 2);
     follow_street(&mut t, "Cycle ·");
+    // The bike needs more clearance than a pedestrian past the parked car.
+    // Steer out between the racks, then line up with the promenade again.
+    for (z, angle) in [(42., PI / 4.), (52., -PI / 4.)] {
+        for _ in 0..60 {
+            if t.game.players[0].pos.z >= z {
+                break;
+            }
+            t.step(Input {
+                forward: 1.,
+                ..Input::default()
+            });
+        }
+        for look_yaw in [angle, 0., 0., -angle] {
+            t.step(Input {
+                forward: 1.,
+                look_yaw,
+                ..Input::default()
+            });
+        }
+    }
     follow_street(&mut t, "E lock and return bike");
     let end = t.game.players[0].pos;
     assert!(end.z - start.z > 25.);
@@ -68,8 +90,8 @@ fn optional_meridian_bike_detour_and_return_to_salt_exchange() {
         look_yaw: PI,
         ..Input::default()
     });
-    t.walk_to(7.8, 34.);
-    t.walk_to(7.8, 15.);
+    t.walk_to(MERIDIAN_X, 34.);
+    t.walk_to(MERIDIAN_X, 15.);
     assert!(t.game.players[0].pos.dist(fork) < 0.1);
     station(&mut t);
     assert!(t.game.players[0].pos.dist(direct.game.players[0].pos) < 0.1);
