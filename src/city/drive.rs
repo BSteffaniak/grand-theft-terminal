@@ -1,6 +1,9 @@
 //! Units: metres, seconds and radians. Car.pos is the sprung body's nominal
 //! ground point; velocities are in its yaw frame. Wheel order FL, FR, RL, RR.
 use super::*;
+#[path = "drive_state.rs"]
+mod state;
+use state::Dynamics;
 const G: f32 = 9.81;
 const R: f32 = 0.34;
 const TRACK: f32 = 0.81;
@@ -13,6 +16,8 @@ struct Spec {
     lock: f32,
     grip: f32,
     cg: f32,
+    wheel_inertia: f32, // kg m²
+    front_drive: f32,
 }
 // Stable fleet handles, not paint, select the mechanical package.
 fn spec(id: usize) -> Spec {
@@ -25,6 +30,8 @@ fn spec(id: usize) -> Spec {
             lock: 0.49,
             grip: 0.93,
             cg: 0.82,
+            wheel_inertia: 1.85,
+            front_drive: 0.42,
         },
         2 => Spec {
             mass: 1380.,
@@ -34,6 +41,8 @@ fn spec(id: usize) -> Spec {
             lock: 0.53,
             grip: 1.19,
             cg: 0.43,
+            wheel_inertia: 1.18,
+            front_drive: 0.,
         },
         _ => Spec {
             mass: 1110.,
@@ -43,6 +52,8 @@ fn spec(id: usize) -> Spec {
             lock: 0.61,
             grip: 1.04,
             cg: 0.54,
+            wheel_inertia: 0.98,
+            front_drive: 0.08,
         },
     }
 }
@@ -166,23 +177,43 @@ pub(super) fn settle(c: &mut Car, id: usize) {
     }
 }
 
-// Quasi-static longitudinal tyre curve. Invert the elastic region to find
-// the slip required by the applied torque, then saturate at the friction
-// circle. ABS limits braking slip; excess drive torque spins the rubber
-// past peak grip. Return force/mass and signed tread speed (m/s).
-fn traction(along: f32, request: f32, available: f32, powered: bool) -> (f32, f32) {
-    const PEAK: f32 = 0.12;
-    let slip = (PEAK * request / available.max(0.001)).clamp(-0.8, 0.8);
-    let elastic = slip.clamp(-PEAK, PEAK);
-    let excess = if powered { slip - elastic } else { 0. };
-    let thrust = request.clamp(-available, available) * (1. - 0.18 * excess.abs());
-    let tread = along + elastic * along.abs() + excess * along.abs().max(2.);
-    (thrust, tread)
+// Integrate the wheel torque and tyre spring together (backward Euler).
+// I/R² is the inertial mass seen at the tread. In the linear region,
+// F = cap * (omega_new*R - along) / peak; beyond it the wheel can run
+// away, but the road impulse is still bounded by the friction circle.
+fn traction(
+    tread: &mut f32,
+    along: f32,
+    request: f32,
+    cap: f32,
+    inertia: f32,
+    powered: bool,
+) -> f32 {
+    let peak = 0.12 * along.abs().max(1.);
+    let free = *tread + request / inertia;
+    let force = (free - along) * inertia * cap / (cap + inertia * peak);
+    let mut thrust = force.clamp(-cap, cap);
+    let mut next = free - thrust / inertia;
+    if cap > 0. {
+        if powered && force.abs() > cap {
+            // Progressive traction control. Keep some overspeed on loose ground.
+            let excess = ((next - along).abs() - peak)
+                .max(0.)
+                .min(0.68 * along.abs().max(2.));
+            thrust *= 1. - 0.18 * excess / along.abs().max(2.);
+            next = along + force.signum() * (peak + excess);
+        } else if !powered && request * along < 0. && force * along < 0. {
+            // ABS releases brake torque before the tread reverses.
+            next = along + (next - along).clamp(-peak, peak);
+        }
+    }
+    *tread = next.clamp(-105., 105.);
+    thrust
 }
 
 // Solve in acceleration units (forces divided by total mass). Spring preload
 // supports a quarter of the car. Drooped wheels cannot propel or brake it.
-fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
+fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     let gas = input.forward.clamp(-1., 1.);
     let lock = s.lock_at(c.speed);
     let turn = (input.turn + input.strafe).clamp(-1., 1.);
@@ -224,7 +255,8 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         // when crawling over a kerb. Bound closing rate by wheel approach
         // plus body descent, so a vertical landing still uses full damping.
         let speed = (c.speed - c.yaw_rate * x).hypot(c.lateral + c.yaw_rate * z);
-        let closing = (speed + (-c.vertical).max(0.)).clamp(0.25, 2.);
+        let descent = -(c.vertical + d.pitch_rate * z + d.roll_rate * x);
+        let closing = (speed.min(2.) + descent.max(0.)).clamp(0.25, 6.);
         let rate = ((stroke - c.suspension[i]) / dt).clamp(-2., closing);
         c.suspension[i] = stroke;
         if gap > -0.19 {
@@ -239,6 +271,10 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
             loads[i] += transfer;
             loads[i + 1] -= transfer;
         }
+    }
+    #[cfg(test)]
+    {
+        d.loads = loads.map(|a| a * s.mass);
     }
     let load = loads.iter().sum::<f32>();
     // A drop below full extension is not a ramp. A dangling axle must
@@ -285,7 +321,13 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
                 0.
             })
             * 0.25;
-        let demand = if rear { engine * 0.5 } else { 0. };
+        let demand = engine
+            * 0.5
+            * if rear {
+                1. - s.front_drive
+            } else {
+                s.front_drive
+            };
         let longitudinal = demand - along.signum() * (brake + drag).min(along.abs() / (4. * dt));
         // City Racer retains lateral authority even under full power. Here
         // traction control trades thrust for it inside the friction circle;
@@ -299,7 +341,26 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
             corner * if rear { 0.96 } else { 0.82 }
         };
         let available = (budget * budget - reserve * reserve).max(0.).sqrt();
-        let (thrust, tread) = traction(along, longitudinal, available, demand != 0.);
+        let inertia = s.wheel_inertia / (R * R * s.mass * dt);
+        let thrust = if skid {
+            d.tread[i] = 0.;
+            -along.signum() * available.min(along.abs() / (4. * dt))
+        } else {
+            traction(
+                &mut d.tread[i],
+                along,
+                longitudinal,
+                available,
+                inertia,
+                demand != 0.,
+            )
+        };
+        #[cfg(test)]
+        {
+            d.slip[i] = (d.tread[i] - along) / along.abs().max(1.);
+        }
+        d.phase[i] = (d.phase[i] + dt * d.tread[i] / R).rem_euclid(TAU);
+        spin += d.tread[i];
         let remaining = (budget * budget - thrust * thrust).max(0.).sqrt();
         // Cap low-speed correction at the impulse that removes slip. This
         // matters for the coarser traffic step as well as parking manoeuvres.
@@ -310,14 +371,18 @@ fn integrate(c: &mut Car, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
         fx += right;
         fz += forward;
         torque += right * z - forward * x;
-        if !skid && normal > 0. {
-            spin += tread;
-        }
     }
-    // Implicit rotational damping: balance suspension and tyre moments at the
-    // contact arms. No independent visual lean added to the physical pose.
-    c.pitch = (c.pitch + dt * (nose + s.cg * fz) / (15. * s.axle * s.axle)).clamp(-1., 1.);
-    c.roll = (c.roll + dt * (side + s.cg * fx) / (16. * TRACK * TRACK)).clamp(-0.86, 0.86);
+    // Moments divided by mass about the sprung body's principal axes.
+    // Damper force already acts at each corner. A small bearing loss only
+    // acts under load; in flight angular momentum carries through the crest.
+    let bearing = 1. + dt * 1.6 * (load / G).min(1.);
+    let pitch_inertia = (s.length * s.length + s.cg * s.cg) / 3.;
+    let roll_inertia = (0.95 * 0.95 + s.cg * s.cg) / 3.;
+    d.pitch_rate =
+        ((d.pitch_rate + dt * (nose + s.cg * fz) / pitch_inertia) / bearing).clamp(-4., 4.);
+    d.roll_rate = ((d.roll_rate + dt * (side + s.cg * fx) / roll_inertia) / bearing).clamp(-5., 5.);
+    c.pitch = (c.pitch + dt * d.pitch_rate).clamp(-1., 1.);
+    c.roll = (c.roll + dt * d.roll_rate).clamp(-0.86, 0.86);
     let supported = (load / G).min(1.);
     c.vertical += dt * (load - G);
     // Limit the predicted drop, not the last frame’s compression.
@@ -833,7 +898,7 @@ struct RoadStep<'a> {
     trains: &'a [Pos],
 }
 impl RoadStep<'_> {
-    fn substep(self, car: &mut Car, input: &mut Input) {
+    fn substep(self, car: &mut Car, d: &mut Dynamics, input: &mut Input) {
         let Self {
             s,
             tick,
@@ -849,7 +914,7 @@ impl RoadStep<'_> {
         } else {
             supports(car, s, sample)
         };
-        integrate(car, s, *input, w, dt);
+        advance(car, d, s, *input, w, dt);
         if stopping && car.speed == 0. {
             input.forward = 0.;
             input.handbrake = true;
@@ -888,7 +953,7 @@ impl RoadStep<'_> {
 // Only player controls are independent of earlier fleet updates. Compute their
 // tyre and wall queries concurrently, but consume every intermediate state in
 // fleet order. Any contact invalidates the remaining path of both participants.
-type Path = Vec<(Car, Input)>;
+type Path = Vec<(Car, Dynamics, Input)>;
 fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>> {
     let mut jobs: Vec<_> = g
         .players
@@ -917,6 +982,7 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
             let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
                 for (id, input, path) in batch {
                     let mut car = g.cars[*id].clone();
+                    let mut d = Dynamics::read(g, *id);
                     car.traffic = false;
                     let steps = substeps(&car);
                     let road = RoadStep {
@@ -929,8 +995,8 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
                     };
                     path.reserve(steps);
                     for _ in 0..steps {
-                        road.substep(&mut car, input);
-                        path.push((car.clone(), *input));
+                        road.substep(&mut car, &mut d, input);
+                        path.push((car.clone(), d, *input));
                     }
                 }
             });
@@ -979,6 +1045,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
         let mut car = c.clone();
+        let mut d = Dynamics::read(g, id);
         // Keep a full authority sample at zero between braking and reverse.
         // Otherwise the sign can change inside one tick, depending on substeps.
         let stopping = input.forward * c.speed < 0.;
@@ -997,9 +1064,9 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         let mut predicted = paths.get_mut(id).and_then(Option::take);
         for k in 0..steps {
             if let Some(path) = predicted.as_ref() {
-                (car, input) = path[k].clone();
+                (car, d, input) = path[k].clone();
             } else {
-                road.substep(&mut car, &mut input);
+                road.substep(&mut car, &mut d, &mut input);
             }
             // Guided services hold their reservation. Resolve wheel traffic
             // against their actual oriented bodies, including across a reload.
@@ -1040,6 +1107,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                 }
             }
         }
+        d.save(g, id, &car);
         g.cars[id] = car;
     }
     for p in &mut g.players {
@@ -1050,186 +1118,20 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
     }
 }
 
-pub(super) fn vehicle(out: &mut Vec<Block>, c: &Car, id: usize, near: bool) {
-    let s = spec(id);
-    let van = id % 3 == 1;
-    let roof = if van {
-        2.18
-    } else if id % 3 == 2 {
-        1.34
-    } else {
-        1.54
-    };
-    use crate::model::Shape::{Bevel, Chassis, Glass, Roof};
-    let mut part = |shape, x, y, z, w, h, d, color| {
-        out.push(
-            Block::part(
-                c.pos,
-                Pos::new(x, y, z),
-                Pos::new(w, h, d),
-                color,
-                c.yaw,
-                c.pitch,
-                c.roll,
-            )
-            .shaped(shape),
-        )
-    };
-    let coupe = id % 3 == 2;
-    let glass_length = if coupe { 2.88 } else { 2.61 };
-    let center = if van { 0.42 } else { -0.15 };
-    part(Chassis, 0., 0.755, 0., 1.89, 0.48, s.length * 2., c.color);
-    part(Bevel, 0., 0.43, 0., 1.82, 0.27, 2. * s.axle - 0.85, c.color);
-    part(
-        Glass,
-        0.,
-        (roof + 0.94) / 2.,
-        center,
-        1.76,
-        roof - 0.94,
-        glass_length,
-        0x49718a,
-    );
-    part(
-        Roof,
-        0.,
-        roof,
-        center - 0.045 * glass_length,
-        1.48,
-        0.115,
-        glass_length * 0.61,
-        c.color,
-    );
-    if van {
-        part(Bevel, 0., 1.54, -1.23, 1.84, 1.36, 2.21, c.color);
-    }
-    if near {
-        part(Bevel, 0., 0.68, s.length, 0.85, 0.17, 0.045, 0x182231);
-        part(Bevel, 0., 0.72, -s.length, 0.36, 0.13, 0.045, 0xeedab4);
-        if coupe {
-            part(
-                Roof,
-                0.,
-                1.025,
-                -s.length + 0.22,
-                1.63,
-                0.09,
-                0.24,
-                0x292737,
-            );
-        }
-        for side in [-1., 1.] {
-            part(
-                Bevel,
-                side * 0.59,
-                0.79,
-                s.length - 0.01,
-                0.45,
-                0.12,
-                0.08,
-                0xfff1b2,
-            );
-            part(
-                Bevel,
-                side * 0.59,
-                0.78,
-                -s.length + 0.01,
-                0.49,
-                0.135,
-                0.08,
-                if c.speed < 0. { 0xffeece } else { 0xff3727 },
-            );
-            part(
-                Bevel,
-                0.,
-                0.48,
-                side * (s.length - 0.16),
-                1.8,
-                0.22,
-                0.32,
-                0x343744,
-            );
-            part(
-                Bevel,
-                side * 0.94,
-                1.05,
-                center + 0.73,
-                0.245,
-                0.115,
-                0.18,
-                c.color,
-            );
-            part(
-                Bevel,
-                side * 0.81,
-                (roof + 0.94) / 2.,
-                center - 0.2,
-                0.15,
-                roof - 0.94,
-                0.105,
-                0x23303e,
-            );
-            part(
-                Bevel,
-                side * 0.914,
-                0.38,
-                0.,
-                0.06,
-                0.075,
-                2. * s.axle - 0.83,
-                0x293445,
-            );
-        }
-    }
-    for i in 0..4 {
-        let (x, z) = s.arm(i);
-        let y = R + c.suspension[i];
-        let mut tire = Block::part(
-            c.pos,
-            Pos::new(x, y, z),
-            Pos::new(0.30, 2. * R, 2. * R),
-            0x191922,
-            c.yaw,
-            c.pitch,
-            c.roll,
-        );
-        // Compose the steered axle with the body, not a second world yaw.
-        let (sn, cs) = s.steering(i, c.steer);
-        let steer = sn.atan2(cs);
-        let rotate = |p: Pos| p.rotated(steer, 0., 0.).rotated(c.yaw, c.pitch, c.roll);
-        let forward = rotate(Pos::new(0., 0., 1.));
-        let axle = rotate(Pos::new(1., 0., 0.));
-        tire.yaw = forward.x.atan2(forward.z);
-        tire.pitch = forward.y.clamp(-1., 1.).asin();
-        tire.roll = axle.y.atan2(rotate(Pos::new(0., 1., 0.)).y);
-        tire.wheel = true;
-        out.push(tire);
-        if near {
-            let mut hub = Block::part(
-                tire.pos,
-                Pos::new(0.16 * x.signum(), 0., 0.),
-                Pos::new(0.04, 0.4, 0.4),
-                0xaaaeb2,
-                tire.yaw,
-                tire.pitch,
-                tire.roll,
-            );
-            hub.wheel = true;
-            out.push(hub);
-            let (sn, cs) = c.spin.sin_cos();
-            out.push(Block::part(
-                hub.pos,
-                Pos::new(0.023 * x.signum(), 0.12 * cs, 0.12 * sn),
-                Pos::new(0.025, 0.07, 0.07),
-                0x343444,
-                tire.yaw,
-                tire.pitch,
-                tire.roll,
-            ));
-        }
-    }
+#[path = "drive_view.rs"]
+mod view;
+pub(super) use view::vehicle;
+pub(super) fn fleet_vehicle(out: &mut Vec<Block>, g: &Game, id: usize, near: bool) {
+    let c = &g.cars[id];
+    view::assembly(out, c, id, near, state::phases(g, id, c));
 }
-
+#[cfg(test)]
+#[path = "drive_racer.rs"]
+mod racer;
 #[cfg(test)]
 #[path = "drive_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "drive_course.rs"]
+mod course;

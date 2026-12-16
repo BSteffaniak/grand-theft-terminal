@@ -167,7 +167,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     for (id, c) in g.cars.iter().enumerate() {
         let d = eye.dist(c.pos);
         if d < 155. {
-            drive::vehicle(out, c, id, d < 65.);
+            drive::fleet_vehicle(out, g, id, d < 65.);
         }
     }
     streets().render(eye, g, out);

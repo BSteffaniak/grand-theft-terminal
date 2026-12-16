@@ -20,8 +20,9 @@ fn braking(id: usize, mu: f32) -> f32 {
         speed: 18.,
         ..Default::default()
     };
+    let mut dyns = Dynamics::new(&c);
     for _ in 0..1500 {
-        integrate(&mut c, spec(id), gas(-1.), flat(mu), H);
+        advance(&mut c, &mut dyns, spec(id), gas(-1.), flat(mu), H);
         assert!(c.speed >= 0., "skipped stop");
         if c.speed == 0. {
             return c.pos.z;
@@ -42,8 +43,9 @@ fn braking_matrix_and_reverse() {
         }
     }
     let mut c = Car::default();
+    let mut dyns = Dynamics::new(&c);
     for _ in 0..60 {
-        integrate(&mut c, spec(0), gas(-1.), flat(1.), H);
+        advance(&mut c, &mut dyns, spec(0), gas(-1.), flat(1.), H);
     }
     assert!(c.speed < -0.5);
 }
@@ -93,25 +95,29 @@ fn side_scrape_transfers_spin_without_a_normal_lever() {
 #[test]
 fn steering_slip_and_recovery() {
     let mut c = Car::default();
+    let mut dyns = Dynamics::new(&c);
     let turn = Input {
         turn: 1.,
         ..Default::default()
     };
     for _ in 0..120 {
-        integrate(&mut c, spec(0), turn, flat(1.), H);
+        advance(&mut c, &mut dyns, spec(0), turn, flat(1.), H);
     }
     assert_eq!(c.yaw, 0.);
     assert!(c.steer > 0.5);
     c.speed = 12.;
+    dyns = Dynamics::new(&c);
     for _ in 0..45 {
-        integrate(&mut c, spec(0), turn, flat(1.), H);
+        advance(&mut c, &mut dyns, spec(0), turn, flat(1.), H);
     }
     assert!(c.yaw_rate > 0.1 && c.pos.x > 0.);
     let mut slide = c.clone();
+    let mut slide_d = dyns;
     for _ in 0..40 {
-        integrate(&mut c, spec(0), turn, flat(1.), H);
-        integrate(
+        advance(&mut c, &mut dyns, spec(0), turn, flat(1.), H);
+        advance(
             &mut slide,
+            &mut slide_d,
             spec(0),
             Input {
                 handbrake: true,
@@ -123,7 +129,7 @@ fn steering_slip_and_recovery() {
     }
     assert!(slide.lateral.abs() > c.lateral.abs());
     for _ in 0..600 {
-        integrate(&mut slide, spec(0), gas(0.), flat(1.), H);
+        advance(&mut slide, &mut slide_d, spec(0), gas(0.), flat(1.), H);
     }
     assert_eq!(slide.steer, 0.);
     assert!(
@@ -170,6 +176,7 @@ fn rolling_arc_catches_short_lip_in_both_directions() {
                 speed: dir * speed,
                 ..Default::default()
             };
+            let mut dyns = Dynamics::new(&c);
             // 10 cm lip between successive centres at 24 m/s. Only the
             // left wheel should strike it, never the axle travelling away.
             let height = |p: Pos| {
@@ -186,17 +193,24 @@ fn rolling_arc_catches_short_lip_in_both_directions() {
             };
             assert!(supports(&c, s, sample).iter().all(|q| q.y == 0.));
             let w = rolling_supports(&c, s, sample, height);
-            integrate(&mut c, s, gas(0.), w, H);
-            c
+            advance(&mut c, &mut dyns, s, gas(0.), w, H);
+            // Inertia delays the peak roll. Measure the first two substeps,
+            // including the rebound after the leading edge has passed.
+            let mut response = c.clone();
+            advance(&mut response, &mut dyns, s, gas(0.), flat(1.), H);
+            (c, response.roll)
         };
-        let fast = cross(24., 0.12);
-        let slow = cross(0.3, 0.12);
-        let low = cross(24., 0.04);
+        let (fast, roll) = cross(24., 0.12);
+        let (slow, _) = cross(0.3, 0.12);
+        let (low, _) = cross(24., 0.04);
         let wheel = if dir > 0. { 0 } else { 2 };
         assert!(fast.suspension[wheel] > 0.10 && fast.suspension[wheel + 1] == 0.);
         assert!(fast.vertical > slow.vertical + 0.02 && fast.vertical > low.vertical + 0.015);
-        assert!(fast.roll < -0.002 && fast.speed * dir > 23.8);
-        for control in [cross(24., 0.), cross(24., 4.), cross(-24., 0.12)] {
+        assert!(
+            fast.roll < 0. && roll < -0.002 && fast.speed * dir > 23.8,
+            "{fast:?} {roll}"
+        );
+        for (control, _) in [cross(24., 0.), cross(24., 4.), cross(-24., 0.12)] {
             assert!(control.vertical.abs() < 1e-5 && control.roll.abs() < 1e-5);
         }
     }
@@ -209,7 +223,8 @@ fn drooped_axle_does_not_pull_car_over_edge() {
         w[0].y = y;
         w[1].y = y;
         let mut c = Car::default();
-        integrate(&mut c, spec(0), gas(0.), w, H);
+        let mut dyns = Dynamics::new(&c);
+        advance(&mut c, &mut dyns, spec(0), gas(0.), w, H);
         assert!(c.vertical < -0.03 && c.pitch < 0.);
         assert_eq!(c.speed, 0.);
     }
@@ -223,8 +238,12 @@ fn driven_and_braked_slip_track_grip_in_both_directions() {
                 speed: dir * 6.,
                 ..Default::default()
             };
-            integrate(&mut c, spec(0), gas(dir * pedal), flat(mu), H);
-            let tread = (dir * c.spin).rem_euclid(TAU) * R / H;
+            let mut dyns = Dynamics::new(&c);
+            // Allow one authority tick for the tyre to wind up.
+            for _ in 0..4 {
+                advance(&mut c, &mut dyns, spec(0), gas(dir * pedal), flat(mu), H);
+            }
+            let tread = (dir * c.spin).rem_euclid(TAU) * R / DT;
             (dir * c.speed, tread)
         };
         let dry = run(1., 1.);
@@ -244,13 +263,14 @@ fn in_air_then_landing() {
         pos: Pos::new(0., 2., 0.),
         ..Default::default()
     };
+    let mut dyns = Dynamics::new(&c);
     for _ in 0..30 {
-        integrate(&mut c, spec(0), gas(1.), flat(1.), H);
+        advance(&mut c, &mut dyns, spec(0), gas(1.), flat(1.), H);
     }
     assert_eq!(c.speed, 0.);
     assert!(c.vertical < -2.);
     for _ in 0..500 {
-        integrate(&mut c, spec(0), gas(0.), flat(1.), H);
+        advance(&mut c, &mut dyns, spec(0), gas(0.), flat(1.), H);
         assert!(c.pos.y >= -0.25);
     }
     assert!(c.pos.y.abs() < 0.01 && c.vertical.abs() < 0.01, "{c:?}");
@@ -262,6 +282,7 @@ fn graded_wheels_and_inverse_pose() {
             yaw,
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         let s = spec(0);
         let surface = |p: Pos| Patch {
             y: p.z * 0.13,
@@ -270,8 +291,9 @@ fn graded_wheels_and_inverse_pose() {
         };
         for _ in 0..360 {
             let w = supports(&c, s, surface);
-            integrate(
+            advance(
                 &mut c,
+                &mut dyns,
                 s,
                 Input {
                     handbrake: true,
@@ -320,14 +342,16 @@ fn rack_centres_and_grade_release() {
             pitch: (-0.08_f32).atan(),
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         for i in 0..360 {
             let w = supports(&c, spec(0), |p| Patch {
                 y: -0.08 * p.z,
                 mu,
                 drag: 0.14,
             });
-            integrate(
+            advance(
                 &mut c,
+                &mut dyns,
                 spec(0),
                 Input {
                     handbrake: i < 120 || !release,
@@ -356,11 +380,12 @@ fn verge_transition_and_surface_stops() {
             speed: 18.,
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         let w = [Patch { y: 0., mu, drag }; 4];
-        integrate(&mut c, spec(0), gas(0.), w, H);
+        advance(&mut c, &mut dyns, spec(0), gas(0.), w, H);
         assert!(c.speed > 17.9 && c.speed < 18.);
         for _ in 0..1200 {
-            integrate(&mut c, spec(0), gas(-1.), w, H);
+            advance(&mut c, &mut dyns, spec(0), gas(-1.), w, H);
             if c.speed == 0. {
                 break;
             }
@@ -381,13 +406,14 @@ fn downhill_coasts_faster() {
             yaw: i as f32 * PI,
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         for _ in 0..150 {
             let w = supports(&c, spec(0), |p| Patch {
                 y: p.z * 0.12,
                 mu: 1.,
                 drag: 0.14,
             });
-            integrate(&mut c, spec(0), gas(0.), w, H);
+            advance(&mut c, &mut dyns, spec(0), gas(0.), w, H);
         }
         *d = c.pos.z.abs();
     }
@@ -516,10 +542,11 @@ fn approaching_red_brakes_before_stop_line() {
         speed: 10.,
         ..Default::default()
     };
+    let mut dyns = Dynamics::new(&c);
     for t in red..red + 300 {
         let cmd = pilot(&c, t);
         for _ in 0..4 {
-            integrate(&mut c, spec(0), cmd, flat(0.64), H);
+            advance(&mut c, &mut dyns, spec(0), cmd, flat(0.64), H);
         }
         assert!(c.pos.z < 72., "{t}: {c:?}");
     }
@@ -527,7 +554,7 @@ fn approaching_red_brakes_before_stop_line() {
     for t in red + 300..red + 410 {
         let cmd = pilot(&c, t);
         for _ in 0..4 {
-            integrate(&mut c, spec(0), cmd, flat(1.), H);
+            advance(&mut c, &mut dyns, spec(0), cmd, flat(1.), H);
         }
     }
     assert!(c.pos.z > 80., "{c:?}");
@@ -539,6 +566,7 @@ fn drive_crossing_preserves_support_layer() {
             pos: ground(0., 120.),
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&car);
         if elevated {
             car.pos.y += 5.;
             car.yaw = FRAC_PI_2;
@@ -546,7 +574,7 @@ fn drive_crossing_preserves_support_layer() {
         settle(&mut car, 0);
         for _ in 0..120 {
             let w = supports(&car, spec(0), |p| patch(p, 0));
-            integrate(&mut car, spec(0), gas(0.), w, H);
+            advance(&mut car, &mut dyns, spec(0), gas(0.), w, H);
         }
         assert!(
             (car.pos.y - world::height(0., 120.) - if elevated { 5. } else { 0. }).abs() < 0.02
@@ -555,10 +583,10 @@ fn drive_crossing_preserves_support_layer() {
 }
 
 // Flat test strip, same 30 Hz control samples and adaptive substeps as step().
-fn frame(c: &mut Car, id: usize, input: Input, mu: f32) {
+fn frame(c: &mut Car, dyns: &mut Dynamics, id: usize, input: Input, mu: f32) {
     let n = substeps(c);
     for _ in 0..n {
-        integrate(c, spec(id), input, flat(mu), DT / n as f32);
+        advance(c, dyns, spec(id), input, flat(mu), DT / n as f32);
     }
 }
 #[test]
@@ -576,6 +604,7 @@ fn handling_trace() {
             speed,
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         let mut peak = 0f32;
         let mut heading = 0f32;
         let mut tail = 0f32;
@@ -590,7 +619,7 @@ fn handling_trace() {
             } else {
                 Input::default()
             };
-            frame(&mut c, 0, input, mu);
+            frame(&mut c, &mut dyns, 0, input, mu);
             peak = peak.max(c.lateral.abs());
             if t == 29 {
                 heading = c.yaw.to_degrees();
@@ -623,8 +652,9 @@ fn handling_trace() {
         speed: 18.,
         ..Default::default()
     };
+    let mut dyns = Dynamics::new(&c);
     for _ in 0..60 {
-        frame(&mut c, 0, gas(0.), 1.);
+        frame(&mut c, &mut dyns, 0, gas(0.), 1.);
     }
     assert!((12.0..14.0).contains(&c.speed));
     eprintln!("coast 2s {:.2} m/s", c.speed);
@@ -637,8 +667,10 @@ fn parking_tap_and_slalom_recover_across_classes() {
             speed: 3.,
             ..Default::default()
         };
+        let mut dyns = Dynamics::new(&c);
         frame(
             &mut c,
+            &mut dyns,
             id,
             Input {
                 turn: 1.,
@@ -647,13 +679,14 @@ fn parking_tap_and_slalom_recover_across_classes() {
             1.,
         );
         assert!(c.steer > 0.10 && c.yaw_rate > 0.035, "tap: {c:?}");
-        frame(&mut c, id, gas(0.4), 1.);
+        frame(&mut c, &mut dyns, id, gas(0.4), 1.);
         assert!(c.steer.abs() < 0.001);
         for mu in [1., 0.64] {
             let mut c = Car {
                 speed: 16.,
                 ..Default::default()
             };
+            let mut dyns = Dynamics::new(&c);
             for t in 0..90 {
                 let cmd = if t < 60 {
                     Input {
@@ -664,7 +697,7 @@ fn parking_tap_and_slalom_recover_across_classes() {
                 } else {
                     Input::default()
                 };
-                frame(&mut c, id, cmd, mu);
+                frame(&mut c, &mut dyns, id, cmd, mu);
                 assert!(c.lateral.abs() < 3., "class={id} mu={mu} t={t} {c:?}");
             }
             assert!(
@@ -698,13 +731,14 @@ fn route_fleet_has_real_support_and_moves() {
         moving += 1;
         sectors[usize::from(seed.pos.x > 0.) + 2 * usize::from(seed.pos.z > 0.)] = true;
         let mut c = seed.clone();
+        let mut dyns = Dynamics::new(&c);
         // A returning car can finish near its starting point.
         let mut travelled = 0.;
         for t in 0..600 {
             let prev = c.pos;
             let cmd = pilot(&c, t);
             let w = supports(&c, spec(id), |p| patch(p, t));
-            integrate(&mut c, spec(id), cmd, w, DT);
+            advance(&mut c, &mut dyns, spec(id), cmd, w, DT);
             travelled += prev.dist(c.pos);
             let offset = world::road_distance(c.pos.x, c.pos.z);
             assert!(offset < 9., "id={id} t={t} offset={offset} {c:?}");
@@ -732,10 +766,11 @@ fn open_route_returns_without_cross_map_chord() {
         speed: 8.,
         ..Default::default()
     };
+    let mut dyns = Dynamics::new(&c);
     for _ in 0..480 {
         let (route, i) = map.nearest(&c).unwrap();
         let cmd = follow(&c, route, i);
-        frame(&mut c, 0, cmd, 1.);
+        frame(&mut c, &mut dyns, 0, cmd, 1.);
         assert!((c.pos.x - 1200.).abs() < 9. && c.pos.z < 401., "{c:?}");
     }
     assert!(c.yaw.cos() < -0.95 && c.pos.z < 340., "{c:?}");
