@@ -10,6 +10,27 @@ enum Axis {
 type Section = (f32, f32, f32, f32, f32);
 const DIVIDES: &[(Axis, &[Section])] = &include!("../../../data/terrain-divides.in");
 
+// Both toes interpolate with the same eased weight as the center, so their
+// extrema occur at stations. Pad by a metre for f32 rounding at survey scale.
+const CROSS_BOUNDS: [(f32, f32); DIVIDES.len()] = {
+    let mut bounds = [(0., 0.); DIVIDES.len()];
+    let mut i = 0;
+    while i < DIVIDES.len() {
+        let line = DIVIDES[i].1;
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut j = 0;
+        while j < line.len() {
+            let (_, center, left, right, _) = line[j];
+            low = low.min(center - left);
+            high = high.max(center + right);
+            j += 1;
+        }
+        bounds[i] = (low - 1., high + 1.);
+        i += 1;
+    }
+    bounds
+};
+
 fn loft(chain: f32, cross: f32, line: &[Section]) -> f32 {
     if chain <= line[0].0 || chain >= line[line.len() - 1].0 {
         return 0.;
@@ -34,9 +55,17 @@ fn loft(chain: f32, cross: f32, line: &[Section]) -> f32 {
 pub(super) fn relief(x: f32, z: f32) -> f32 {
     DIVIDES
         .iter()
-        .map(|(axis, line)| match axis {
-            East => loft(x, z, line),
-            North => loft(z, x, line),
+        .zip(CROSS_BOUNDS.iter())
+        .map(|((axis, line), &(low, high))| {
+            let (chain, cross) = match axis {
+                East => (x, z),
+                North => (z, x),
+            };
+            if cross < low || cross > high {
+                0.
+            } else {
+                loft(chain, cross, line)
+            }
         })
         .sum()
 }
@@ -45,6 +74,41 @@ pub(super) fn relief(x: f32, z: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::world::terrain::{grade, height};
+
+    fn check_parity(x: f32, z: f32) {
+        let unbounded: f32 = DIVIDES
+            .iter()
+            .map(|(axis, line)| match axis {
+                East => loft(x, z, line),
+                North => loft(z, x, line),
+            })
+            .sum();
+        assert_eq!(relief(x, z).to_bits(), unbounded.to_bits(), "{x}, {z}");
+    }
+
+    #[test]
+    fn transverse_culling_matches_unculled_relief() {
+        for ((axis, line), &(low, high)) in DIVIDES.iter().zip(CROSS_BOUNDS.iter()) {
+            for pair in line.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                for fraction in [0., 0.25, 0.5, 0.75, 1.] {
+                    let chain = a.0 + (b.0 - a.0) * fraction;
+                    let mix = |u: f32, v: f32| u + (v - u) * smooth(fraction);
+                    let center = mix(a.1, b.1);
+                    let left = center - mix(a.2, b.2);
+                    let right = center + mix(a.3, b.3);
+                    for edge in [low, left, center, right, high] {
+                        for cross in [edge - 0.25, edge, edge + 0.25] {
+                            match axis {
+                                East => check_parity(chain, cross),
+                                North => check_parity(cross, chain),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn surveyed_crests_and_toes_join_without_steps() {
