@@ -58,6 +58,19 @@ fn cargo(g: &Game, i: usize) -> i32 {
         .unwrap_or(0)
         .clamp(0, 3)
 }
+// Derive spoilage from the original manifest so retries and reloads never
+// halve an already reduced load.
+fn usable(g: &Game, i: usize) -> i32 {
+    let age = g.tick.saturating_sub(g.players[i].job_start);
+    let loaded = cargo(g, i);
+    if age >= MELT {
+        0
+    } else if age >= DUE {
+        (loaded + 1) / 2
+    } else {
+        loaded
+    }
+}
 fn capacity(g: &Game, i: usize) -> i32 {
     let p = &g.players[i];
     match p.car {
@@ -217,10 +230,10 @@ pub(super) fn deliver(g: &mut Game, i: usize, b: Pos, elapsed: u64) {
     let (k, shelf) = stock(g, b, false);
     let loaded = cargo(g, i);
     let late = elapsed >= DUE / HZ;
-    let usable = if late { (loaded + 1) / 2 } else { loaded };
-    let accepted = usable.min(SHELF - shelf);
+    let accepted = usable(g, i).min(SHELF - shelf);
     if accepted == 0 {
-        return g.players[i].say(g.tick, "Market full • wait for sales or X return");
+        let exit = if late { "discard" } else { "return" };
+        return g.players[i].say(g.tick, format!("Market full • wait for sales or X {exit}"));
     }
     let base = if late {
         35 * accepted
@@ -231,10 +244,21 @@ pub(super) fn deliver(g: &mut Game, i: usize, b: Pos, elapsed: u64) {
     if loaded > 1 {
         garage::haul(g, i);
     }
+    let split = g.changes.contains_key(&key(i, "second"));
     clear(g, i);
     let before = g.players[i].cash;
     let released = !late && loaded == 1 && garage::earn_release(g, i);
-    pay(g, i, base);
+    if split {
+        // Both slips chose hauling instead of escort. Switching back to Crew
+        // after the first sale must not earn another cut on the second.
+        let p = &mut g.players[i];
+        let amount = base + if p.home.is_some() { 30 } else { 0 };
+        p.cash = p.cash.saturating_add(amount);
+        p.score = p.score.saturating_add(1);
+        cancel(p);
+    } else {
+        pay(g, i, base);
+    }
     let p = &mut g.players[i];
     let label = if late {
         "Late salvage"
@@ -275,7 +299,7 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         };
         format!(
             "Ice ×{} {label} {left}s • F sell • room {room}",
-            cargo(g, i)
+            usable(g, i)
         )
     };
     format!(
@@ -295,7 +319,7 @@ pub(super) fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {
     } else {
         0xe6aa67
     };
-    for n in 0..cargo(g, i) {
+    for n in 0..usable(g, i) {
         out.push(Block::part(
             p.pos,
             Pos::new(

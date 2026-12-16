@@ -154,6 +154,152 @@ fn paired_collection_requires_consent_and_two_real_walks() {
     assert!(g.players.iter().all(|p| p.cash == 145 && p.score == 1));
 }
 
+fn split_order(driving: bool) -> (Game, Pos) {
+    let mut g = street_game(2);
+    for i in 0..2 {
+        select(&mut g, i, "Crew");
+    }
+    act(&mut g, 0, 'k');
+    act(&mut g, 1, 'k');
+    assert_eq!(crew::partner(&g, 0), Some(1));
+    if driving {
+        for i in 0..2 {
+            g.players[i].car = Some(i);
+        }
+    }
+    let b = load(&mut g, 0);
+    g.tick += 10 * HZ;
+    act(&mut g, 1, 'k');
+    assert_eq!(g.players[1].job, ice::DROP);
+    assert_eq!(g.players[1].job_start, g.players[0].job_start);
+    assert_eq!(
+        g.changes["service/ice/works/Switchback"],
+        if driving { 0 } else { 4 }
+    );
+    (reload(&g), b)
+}
+
+#[test]
+fn simultaneous_crew_hauls_sell_only_the_four_cases_that_fit() {
+    let (mut g, b) = split_order(true);
+    for i in 0..2 {
+        let mut at = b;
+        at.x += if i == 0 { -3. } else { 3. };
+        g.players[i].pos = at;
+        g.cars[i].pos = at;
+    }
+    let sell = Input {
+        action: 'f',
+        ..Default::default()
+    };
+    crate::advance(&mut g, &[sell; 2]);
+    assert!(g.players[1].msg.contains("Partial 1/3"));
+    assert!(g.players.iter().all(|p| p.job.is_empty()));
+    assert!(!g.changes.keys().any(|k| k.contains(":ice:")));
+    for i in 0..2 {
+        assert_eq!(garage::worn(&g, i), Some(i));
+    }
+    let mut g = reload(&g);
+    crate::advance(&mut g, &[sell; 2]);
+    assert_eq!(g.changes[&market(b)], 4);
+    assert_eq!(g.players[0].cash, 285);
+    assert_eq!(g.players[1].cash, 145);
+    assert!(g.players.iter().all(|p| p.score == 1));
+}
+
+#[test]
+fn neither_hauler_can_rejoin_as_escort_for_the_same_order() {
+    for first in 0..2 {
+        let (mut g, b) = split_order(false);
+        for p in &mut g.players {
+            p.pos = b;
+        }
+        act(&mut g, first, 'f');
+        select(&mut g, first, "Crew");
+        act(&mut g, first, 'k');
+        assert_eq!(g.players[first].job, "Crew");
+        assert_eq!(g.changes["service/ice/works/Switchback"], 4);
+        let mut g = reload(&g);
+        act(&mut g, 1 - first, 'f');
+        assert_eq!(g.changes[&market(b)], 2);
+        assert!(g.players.iter().all(|p| p.cash == 145 && p.score == 1));
+    }
+}
+
+#[test]
+fn leaving_a_split_order_returns_only_the_departing_seats_fresh_cases() {
+    for (seconds, returned, paid) in [(54, 3, 240), (55, 0, 70)] {
+        let (mut g, b) = split_order(true);
+        g.tick = seconds * HZ;
+        act(&mut g, 0, 'x');
+        assert_eq!(crew::partner(&g, 1), None);
+        assert_eq!(g.changes["service/ice/works/Switchback"], returned);
+        assert_eq!(g.changes["jobs:1:ice:cases"], 3);
+        let mut g = reload(&g);
+        g.players[1].pos = b;
+        g.cars[1].pos = b;
+        act(&mut g, 1, 'f');
+        assert_eq!(g.players[0].cash, 0);
+        assert_eq!(g.players[1].cash, paid);
+        assert_eq!(g.changes[&market(b)], if seconds == 54 { 3 } else { 2 });
+        assert!(!g.changes.keys().any(|k| k.contains(":ice:")));
+    }
+}
+
+#[test]
+fn disconnected_collectors_load_expires_independently_after_partner_sells() {
+    let (mut g, b) = split_order(false);
+    g.cars.clear();
+    for p in &mut g.players {
+        p.owned.clear();
+        p.pos = b;
+    }
+    // As on the host, the disconnected seat remains with neutral input.
+    let sell = Input {
+        action: 'f',
+        ..Default::default()
+    };
+    crate::advance(&mut g, &[sell]);
+    assert_eq!(g.changes[&market(b)], 1);
+    assert_eq!(g.changes["jobs:1:ice:cases"], 1);
+    let mut g = reload(&g);
+    g.tick = 120 * HZ - 1;
+    crate::advance(&mut g, &[Input::default()]);
+    assert!(g.players[1].job.is_empty());
+    assert!(!g.changes.keys().any(|k| k.contains(":ice:")));
+    crate::advance(&mut g, &[Input::default(), sell]);
+    assert_eq!((g.players[1].cash, g.players[1].score), (0, 0));
+    assert_eq!((g.players[0].cash, g.players[0].score), (145, 1));
+    assert_eq!(ice::drinks(&g, b, 4), 0);
+}
+
+#[test]
+fn late_crew_cargo_thaws_once_even_when_market_is_full() {
+    let (mut g, b) = split_order(true);
+    g.tick = 55 * HZ - 1;
+    for i in 0..2 {
+        g.players[i].pos = b;
+        g.cars[i].pos = b;
+    }
+    g.changes.insert(market(b), 1);
+    act(&mut g, 0, 'f');
+    assert_eq!(g.players[0].cash, 240);
+    assert_eq!(g.changes[&market(b)], 4);
+    g.tick += 1;
+    act(&mut g, 1, 'f');
+    assert_eq!(g.players[1].cash, 0);
+    let mut g = reload(&g);
+    assert!(prompt(&g, 1).contains("Ice ×2 late"));
+    let mut blocks = Vec::new();
+    ice::blocks(&g, 1, &mut blocks);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(ice::serve(&mut g, b, 2), 2);
+    act(&mut g, 1, 'f');
+    assert_eq!(g.players[1].cash, 70);
+    assert_eq!(g.changes[&market(b)], 4);
+    assert!(!g.changes.keys().any(|k| k.contains(":ice:")));
+}
+
 #[test]
 fn guest_rest_ends_with_pair_without_transferring_property_or_public_consent() {
     let mut g = street_game(2);
