@@ -98,6 +98,12 @@ pub(super) fn restore(game: &mut Game) -> io::Result<()> {
         mut taken,
         mut loads,
     } = assignments(game)?;
+    // A job recovery can drop the last ticket after the host's occupancy pass.
+    // Discard cached counts before ride() can decrement them on a terminal stop;
+    // rebuild only from surviving player tickets, not rail transfers.
+    for id in 0..COACHES {
+        game.changes.remove(&format!("service/bus/{id}/load"));
+    }
     for (seat, slot) in transfers {
         game.changes.insert(slot, seat);
     }
@@ -151,6 +157,19 @@ mod tests {
         let p = &g.players[12];
         assert_eq!(p.pos, world::spawn());
         assert_eq!((p.cash, p.score), (970, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_last_passenger_leaves_no_phantom_load() -> io::Result<()> {
+        let mut g = decode(MULTI)?;
+        g.changes.remove("places:0:jade");
+        assert_eq!(g.changes["service/bus/0/load"], 1);
+        let resumed = decode(&encode(&g)?)?;
+        assert!(!resumed.changes.contains_key("service/bus/0/load"));
+        assert_eq!(resumed.changes["service/bus/slot/0"], 11);
+        assert_eq!(resumed.changes["service/bus/slot/30"], 10);
+        assert_eq!(resumed.tick, g.tick);
         Ok(())
     }
 

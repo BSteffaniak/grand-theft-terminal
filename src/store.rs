@@ -55,6 +55,22 @@ fn validate(game: &Game) -> io::Result<()> {
     if game.tick > i64::MAX as u64 {
         return Err(invalid("invalid game clock"));
     }
+    // Match net::seat_start's packed split ranges. Local seats can be unclaimed,
+    // but two returning identities must never control the same actor.
+    let mut claimed = std::collections::HashSet::new();
+    for (key, &packed) in &game.changes {
+        if !key.starts_with("net:v1:") {
+            continue;
+        }
+        let packed = usize::try_from(packed).map_err(|_| invalid("invalid saved seat range"))?;
+        let (start, count) = (packed / 4, packed % 4);
+        if !(1..=2).contains(&count) || start + count > game.players.len() {
+            return Err(invalid("invalid saved seat range"));
+        }
+        if (start..start + count).any(|seat| !claimed.insert(seat)) {
+            return Err(invalid("overlapping saved seat ranges"));
+        }
+    }
     let mut owners = std::collections::HashSet::new();
     let mut drivers = std::collections::HashSet::new();
     for p in &game.players {
@@ -339,7 +355,21 @@ fn read_checkpoint(dir: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn load(dir: &Path) -> io::Result<Option<Game>> {
-    read_checkpoint(dir)?.as_deref().map(decode).transpose()
+    let Some(bytes) = read_checkpoint(dir)? else {
+        return Ok(None);
+    };
+    let mut game = decode(&bytes)?;
+    // Local play can open a restored hosted world without going through net::serve.
+    // Withdraw only on session load, never by rewriting the backup or saved policy.
+    for player in &mut game.players {
+        if player.job == "Duel" {
+            player.job.clear();
+            player.goal = None;
+            player.job_start = 0;
+            player.say(game.tick, "Free roam • Duel ended");
+        }
+    }
+    Ok(Some(game))
 }
 
 fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1150,6 +1180,60 @@ mod tests {
         game.cars[0].suspension[3] = 0.;
         game.cars[0].yaw_rate = f32::NAN;
         assert!(encode(&game).is_err());
+    }
+
+    #[test]
+    fn restored_split_keeps_jobs_and_ownership_but_not_duel_consent() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut game = sold();
+        game.players[0].job = "Rail mail".into();
+        game.players[0].goal = Some(world::spawn());
+        game.players.push(Player {
+            job: "Duel".into(),
+            job_start: 42,
+            ..Default::default()
+        });
+        game.changes.insert(format!("net:v1:{}", "a".repeat(64)), 2);
+        save(dir, &game)?;
+        let file = dir.join("split.gtt");
+        backup(dir, &file)?;
+        let restored = dir.join("restored");
+        restore(&restored, &file)?;
+        let resumed = load(&restored)?.unwrap();
+        assert!(resumed.pvp);
+        assert_eq!(resumed.changes, game.changes);
+        assert_eq!(resumed.players[0].owned, [0]);
+        assert_eq!(resumed.players[0].job, "Rail mail");
+        assert_eq!(resumed.players[0].goal, game.players[0].goal);
+        assert!(resumed.players[1].job.is_empty());
+        assert_eq!(resumed.players[1].job_start, 0);
+        assert_eq!(read_checkpoint(&restored)?.unwrap(), encode(&game)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_saved_ranges_cannot_replace_a_split() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut game = sold();
+        game.players.extend([Player::default(), Player::default()]);
+        game.changes.insert(format!("net:v1:{}", "a".repeat(64)), 2);
+        let key = format!("net:v1:{}", "b".repeat(64));
+        game.changes.insert(key.clone(), 9); // seat 2, solo
+        save(dir, &game)?;
+        let original = encode(&game)?;
+        let path = dir.join("invalid.gtt");
+        for packed in [-1, 0, 3, 5, 6, 10, 13] {
+            game.changes.insert(key.clone(), packed);
+            assert!(save(dir, &game).is_err());
+            // Valid checksum, but an ambiguous or out-of-bounds roster.
+            let mut bytes = MAGIC.to_vec();
+            serde_json::to_writer(&mut bytes, &game)?;
+            bytes.extend_from_slice(&checksum(&bytes));
+            fs::write(&path, bytes)?;
+            assert!(restore(dir, &path).is_err());
+            assert_eq!(read_checkpoint(dir)?.unwrap(), original);
+        }
+        Ok(())
     }
 
     #[test]
