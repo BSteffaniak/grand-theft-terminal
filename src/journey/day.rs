@@ -562,8 +562,13 @@ fn stalled_transfer_alarms_before_retirement_then_recovers_on_foot() {
 #[test]
 #[ignore = "K04 service day and near/far replay; run serially in release"]
 fn actual_service_day() {
-    let log = replay(true);
-    assert_eq!(log, replay(false));
+    // Each replay owns a fresh game. Parallelize observers, never ticks.
+    let log = std::thread::scope(|scope| {
+        let far = scope.spawn(|| replay(false));
+        let near = replay(true);
+        assert_eq!(near, far.join().unwrap());
+        near
+    });
     let mut gaps: Vec<_> = log.openings.windows(2).map(|w| w[1] - w[0]).collect();
     gaps.sort_unstable();
     let median = gaps[gaps.len() / 2];
