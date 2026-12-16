@@ -145,8 +145,12 @@ fn send(stream: &mut impl Write, body: &[u8], limit: usize) -> io::Result<()> {
     if body.len() > limit {
         return Err(invalid());
     }
-    stream.write_all(&(body.len() as u32).to_be_bytes())?;
-    stream.write_all(body)?;
+    // A rustls Stream flushes even tiny writes to the socket. Keep the length
+    // with its payload; the receiver still sees the same v9 byte stream.
+    let mut packet = Vec::with_capacity(4 + body.len());
+    packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    packet.extend_from_slice(body);
+    stream.write_all(&packet)?;
     stream.flush()
 }
 
@@ -235,8 +239,16 @@ fn reply(
 ) -> io::Result<Vec<Input>> {
     let mut wire = delta::encode(base, &frame.public)?;
     loop {
-        send(stream, &wire, SNAPSHOT + 1)?;
-        send(stream, &frame.private, SNAPSHOT - frame.public.len())?;
+        if frame.private.len() > SNAPSHOT - frame.public.len() {
+            return Err(invalid());
+        }
+        let mut packet = Vec::with_capacity(8 + wire.len() + frame.private.len());
+        for body in [&wire, &frame.private] {
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            packet.extend_from_slice(body);
+        }
+        stream.write_all(&packet)?;
+        stream.flush()?;
         let inputs: Vec<Input> = receive(stream, COMMAND)?;
         if inputs.is_empty() && wire[0] == delta::DELTA {
             wire = delta::encode(None, &frame.public)?;
@@ -536,6 +548,14 @@ fn run(
     )
 }
 
+fn publication_stride(connections: usize) -> u32 {
+    match connections {
+        0..=16 => 1,
+        17..=48 => 2,
+        _ => 3,
+    }
+}
+
 fn host_loop(
     listener: TcpListener,
     dir: &Path,
@@ -655,11 +675,7 @@ fn host_loop(
         }
         // Coalesce pending replies at high fanout; a stalled socket never
         // requests a second observation until its first one is consumed.
-        let stride = match peers.len() {
-            0..=16 => 1,
-            17..=48 => 2,
-            _ => 3,
-        };
+        let stride = u64::from(publication_stride(peers.len()));
         if game.tick.is_multiple_of(stride) && peers.iter().any(|p| p.waiting) {
             // Share only identical visibility sets, and only within this tick.
             let mut frames = BTreeMap::new();
@@ -779,20 +795,40 @@ mod client {
         stream: &mut (impl Read + Write),
         base: &mut Option<Vec<u8>>,
     ) -> io::Result<(Game, Vec<usize>)> {
-        let wire = receive_bytes(stream, SNAPSHOT + 1)?;
-        let body = match delta::decode(base.as_deref(), &wire)? {
-            Some(body) => body,
-            None => {
-                // Never combine a private suffix with the wrong public frame.
-                receive_bytes(stream, SNAPSHOT - wire.len())?;
-                send(stream, b"[]", COMMAND)?;
-                let full = receive_bytes(stream, SNAPSHOT + 1)?;
-                delta::decode(None, &full)?.ok_or_else(invalid)?
+        ordered_snapshot(stream, base, 1).map(|(game, seats, _)| (game, seats))
+    }
+
+    // A repair request follows all previously sent batches. If a delta is
+    // unusable, drain their replies and repair the newest one, never replay
+    // input or attach an old private suffix to a newer public baseline.
+    fn ordered_snapshot(
+        stream: &mut (impl Read + Write),
+        base: &mut Option<Vec<u8>>,
+        outstanding: usize,
+    ) -> io::Result<(Game, Vec<usize>, usize)> {
+        let mut consumed = 1;
+        let mut wire = receive_bytes(stream, SNAPSHOT + 1)?;
+        let body = loop {
+            match delta::decode(base.as_deref(), &wire)? {
+                Some(body) => break body,
+                None => {
+                    // Never combine a private suffix with the wrong public frame.
+                    receive_bytes(stream, SNAPSHOT - wire.len())?;
+                    if consumed < outstanding {
+                        consumed += 1;
+                        wire = receive_bytes(stream, SNAPSHOT + 1)?;
+                        *base = None;
+                        continue;
+                    }
+                    send(stream, b"[]", COMMAND)?;
+                    let full = receive_bytes(stream, SNAPSHOT + 1)?;
+                    break delta::decode(None, &full)?.ok_or_else(invalid)?;
+                }
             }
         };
-        let frame = read_frame(stream, &body)?;
+        let (game, seats) = read_frame(stream, &body)?;
         *base = Some(body);
-        Ok(frame)
+        Ok((game, seats, consumed))
     }
 
     fn read_frame(stream: &mut impl Read, body: &[u8]) -> io::Result<(Game, Vec<usize>)> {
@@ -845,13 +881,13 @@ mod client {
         Ok((game, seats))
     }
 
-    // One stop-and-wait request can be in flight. Deltas received while
-    // it travels belong to the next request, not to its acknowledgement.
+    // TCP preserves request order. A reply retires only the yaw included
+    // in its own batch, not subsequent split-seat turns or unsent input.
     struct Mailbox {
         held: Vec<Input>,
         actions: Vec<VecDeque<(Instant, char)>>,
         last: Instant,
-        in_flight: [f32; 2],
+        in_flight: VecDeque<[f32; 2]>,
         newest: Option<u64>,
         latest: Option<Game>,
         disconnected: bool,
@@ -862,7 +898,7 @@ mod client {
                 held: vec![Input::default(); count],
                 actions: vec![VecDeque::new(); count],
                 last: Instant::now(),
-                in_flight: [0.; 2],
+                in_flight: VecDeque::new(),
                 newest: None,
                 latest: None,
                 disconnected: false,
@@ -871,6 +907,10 @@ mod client {
         fn submit(&mut self, inputs: &[Input]) {
             self.last = Instant::now();
             for ((held, q), cmd) in self.held.iter_mut().zip(&mut self.actions).zip(inputs) {
+                // Withdrawal supersedes queued actions, even at capacity.
+                if cmd.action == 'x' {
+                    q.clear();
+                }
                 if cmd.action != '\0' && q.len() < 8 {
                     q.push_back((self.last, cmd.action));
                 }
@@ -883,6 +923,7 @@ mod client {
             }
         }
         fn take_batch(&mut self) -> Vec<Input> {
+            let mut angles = [0.; 2];
             let stale = self.last.elapsed() > STALE;
             let mut batch = Vec::with_capacity(self.held.len());
             for (i, (held, q)) in self.held.iter_mut().zip(&mut self.actions).enumerate() {
@@ -895,9 +936,10 @@ mod client {
                 }
                 q.retain(|(at, _)| at.elapsed() < STALE);
                 cmd.action = q.pop_front().map_or('\0', |(_, key)| key);
-                self.in_flight[i] = cmd.look_yaw;
+                angles[i] = cmd.look_yaw;
                 batch.push(cmd);
             }
+            self.in_flight.push_back(angles);
             batch
         }
         fn acknowledge(&mut self, game: Game) -> bool {
@@ -907,7 +949,7 @@ mod client {
             }
             self.newest = Some(game.tick);
             self.latest = Some(game);
-            self.in_flight = [0.; 2];
+            self.in_flight.pop_front();
             true
         }
     }
@@ -1084,12 +1126,16 @@ mod client {
             }
             let mut state = Mailbox::new(count);
             state.newest = Some(game.tick);
+            let interval = TICK * publication_stride(game.players.len());
             let mailbox = Arc::new(Mutex::new(state));
             let output = mailbox.clone();
+            let timer = socket.try_clone()?;
             let assigned = seats.clone();
             thread::Builder::new().spawn(move || {
                 let _ = exchange(
                     &mut tls,
+                    &timer,
+                    interval,
                     &output,
                     assigned,
                     base,
@@ -1155,7 +1201,12 @@ mod client {
             state.submit(&inputs);
             self.deferred = [0.; 2];
             let frame = state.latest.take();
-            let mut pending = state.in_flight;
+            let mut pending = [0.; 2];
+            for angles in &state.in_flight {
+                for (sum, angle) in pending.iter_mut().zip(angles) {
+                    *sum = wrap_yaw(*sum + angle);
+                }
+            }
             for (angle, cmd) in pending.iter_mut().zip(&state.held) {
                 *angle = wrap_yaw(*angle + cmd.look_yaw);
             }
@@ -1242,6 +1293,115 @@ mod client {
             serde_json::to_vec(&last)?
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn second_split_batch_precedes_first_reply_over_tls() -> io::Result<()> {
+        // Deliberately withhold the first reply. Stop-and-wait deadlocks here.
+        let dir = env::temp_dir().join(format!("gtt-window-{}", std::process::id()));
+        let config = Arc::new(server_config(&dir)?);
+        let pin = fs::read(dir.join("server.der"))?;
+        fs::remove_dir_all(dir)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let host = thread::spawn(move || -> io::Result<()> {
+            let (socket, _) = listener.accept()?;
+            configure(&socket)?;
+            let mut tls = StreamOwned::new(
+                ServerConnection::new(config).map_err(io::Error::other)?,
+                socket,
+            );
+            let hello: Hello = receive(&mut tls, COMMAND)?;
+            assert!(hello.admitted("test"));
+            let game = crate::fresh(2);
+            let first = observation(&game, &[0, 1], public_frame(&game)?)?;
+            validate(&reply(&mut tls, &first, None, 2)?, 2)?;
+            let next: Vec<Input> = receive(&mut tls, COMMAND)?;
+            validate(&next, 2)?;
+            Ok(())
+        });
+        let (_remote, _, _) = Remote::join(&addr, 2, "test".into(), pin, [19; 32])?;
+        host.join().unwrap()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pipelined_repair_drains_old_suffix_and_retires_split_turns_in_order() -> io::Result<()> {
+        let mut state = Mailbox::new(2);
+        let turn = |look_yaw| Input {
+            look_yaw,
+            ..Default::default()
+        };
+        state.submit(&[turn(0.25), turn(-0.5)]);
+        state.take_batch();
+        state.submit(&[turn(0.5), turn(-0.25)]);
+        state.take_batch();
+        assert!(state.acknowledge(Game::default()));
+        assert!(!state.acknowledge(Game::default()));
+        assert_eq!(state.in_flight.front(), Some(&[0.5, -0.25]));
+        assert_eq!(state.in_flight.len(), 1);
+
+        let mut game = crate::fresh(2);
+        let old = public_frame(&game)?;
+        game.tick += 1;
+        game.players[0].msg = "old suffix".into();
+        let one = observation(&game, &[0, 1], public_frame(&game)?)?;
+        game.tick += 1;
+        game.players[0].msg = "latest suffix".into();
+        let two = observation(&game, &[0, 1], public_frame(&game)?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut socket = TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        configure(&socket)?;
+        configure(&server)?;
+        let worker = thread::spawn(move || -> io::Result<()> {
+            for (prior, frame) in [(old.as_slice(), &one), (one.public.as_slice(), &two)] {
+                let delta = delta::encode(Some(prior), &frame.public)?;
+                assert_eq!(delta[0], delta::DELTA);
+                send(&mut server, &delta, SNAPSHOT + 1)?;
+                send(&mut server, &frame.private, SNAPSHOT)?;
+            }
+            assert_eq!(receive_bytes(&mut server, COMMAND)?, b"[]");
+            send(
+                &mut server,
+                &delta::encode(None, &two.public)?,
+                SNAPSHOT + 1,
+            )?;
+            send(&mut server, &two.private, SNAPSHOT)
+        });
+        let mut base = None;
+        let (view, seats, n) = ordered_snapshot(&mut socket, &mut base, 2)?;
+        worker.join().unwrap()?;
+        assert_eq!(n, 2);
+        assert_eq!(seats, [0, 1]);
+        assert_eq!(view.tick, game.tick);
+        assert_eq!(view.players[0].msg, "latest suffix");
+        assert_eq!(base.as_deref(), Some(public_frame(&game)?.as_slice()));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn withdrawal_supersedes_only_its_own_seats_queued_actions() {
+        let mut state = Mailbox::new(2);
+        let action = |action| Input {
+            action,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            state.submit(&[action('j'), action('l')]);
+        }
+        state.submit(&[action('x'), Input::default()]);
+        assert_eq!(
+            state
+                .take_batch()
+                .iter()
+                .map(|i| i.action)
+                .collect::<Vec<_>>(),
+            ['x', 'l']
+        );
+        assert_eq!(state.take_batch()[0].action, '\0');
     }
 
     #[cfg(test)]
@@ -1451,13 +1611,17 @@ mod client {
 
     fn exchange(
         tls: &mut StreamOwned<ClientConnection, impl Read + Write>,
+        timer: &TcpStream,
+        mut interval: Duration,
         mailbox: &Mutex<Mailbox>,
         seats: Vec<usize>,
         mut base: Option<Vec<u8>>,
         #[cfg(test)] impaired: bool,
     ) -> io::Result<()> {
+        use std::io::BufRead;
         #[cfg(test)]
         let mut script = Script::default();
+        let mut outstanding = 0;
         loop {
             let batch = mailbox.lock().map_err(|_| closed())?.take_batch();
             #[cfg(test)]
@@ -1465,21 +1629,57 @@ mod client {
                 thread::sleep(script.delay());
             }
             send(tls, &serde_json::to_vec(&batch)?, COMMAND)?;
-            let (frame, ids) = snapshot(tls, &mut base)?;
+            outstanding += 1;
+            // Probe only before the first byte. Never retry read_exact after
+            // a partial header/body. The clone shares the socket's timeout.
+            // Give a normal LAN tick a chance to reply without queueing ahead.
+            #[cfg(not(test))]
+            let impaired = false;
+            // At high fanout a publication takes two or three ticks even on
+            // loopback. Don't queue a second command just for that cadence.
+            if outstanding == 1 && !impaired {
+                timer.set_read_timeout(Some(interval + Duration::from_millis(5)))?;
+                let ready = tls.fill_buf().map(|bytes| !bytes.is_empty());
+                timer.set_read_timeout(Some(TIMEOUT))?;
+                match ready {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(false) => return Err(closed()),
+                    Ok(true) => (),
+                }
+            }
+            let (frame, ids, consumed) = ordered_snapshot(tls, &mut base, outstanding)?;
+            outstanding -= consumed;
+            interval = TICK * publication_stride(frame.players.len());
             if ids != seats {
                 return Err(invalid());
             }
             #[cfg(test)]
             if impaired {
                 thread::sleep(script.delay());
-                script.deliver(&mut *mailbox.lock().map_err(|_| closed())?, frame)?;
+                let mut state = mailbox.lock().map_err(|_| closed())?;
+                script.deliver(&mut state, frame)?;
                 if script.round.is_multiple_of(4) {
                     base = None;
                 }
+                if matches!(script.round % 4, 1 | 3) {
+                    state.in_flight.clear();
+                }
                 continue;
             }
-            if !mailbox.lock().map_err(|_| closed())?.acknowledge(frame) {
+            let mut state = mailbox.lock().map_err(|_| closed())?;
+            if !state.acknowledge(frame) {
                 return Err(invalid());
+            }
+            for _ in 1..consumed {
+                state.in_flight.pop_front();
             }
         }
     }
