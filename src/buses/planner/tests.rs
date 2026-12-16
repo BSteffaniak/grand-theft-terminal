@@ -119,3 +119,63 @@ fn final_drop_is_not_a_departure_but_quay_runs_across_reset() {
     assert!(ride(&mut g, 0, e()));
     assert_eq!(g.players[0].pos, quay_bay());
 }
+
+#[test]
+fn regional_cut_suspends_boarding_not_exits_or_other_decks() {
+    let mut g = crate::fresh(2);
+    let stop = ROUTES[0].stops[0].p;
+    for p in &mut g.players {
+        p.pos = stop;
+    }
+    let cut = |y: f32| {
+        format!(
+            "service/street/closure/{:.0}/{:.0}/{:.0}",
+            stop.x * 10.,
+            y * 10.,
+            stop.z * 10.
+        )
+    };
+    g.changes.insert(cut(stop.y + 5.), 300);
+    assert!(ride(&mut g, 0, e()));
+    assert!(g.changes.contains_key(&key(0)));
+    let here = cut(stop.y);
+    g.changes.insert(here.clone(), 630);
+    let mut g: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    assert_eq!(atlas::live_stops(&g).next(), Some((stop, None)));
+    assert!(atlas::live_board(&g, stop, Some(0)).1.contains("closed"));
+    assert!(rides(&g, 1, Some(0), 1).is_empty());
+    assert!(ride(&mut g, 1, e()));
+    assert!(!g.changes.contains_key(&key(1)));
+    assert!(ride(&mut g, 0, e()));
+    assert_eq!(load(&g, 0), 0);
+    g.changes.remove(&here);
+    assert_eq!(rides(&g, 1, Some(0), 1)[0].board, 1);
+    assert!(ride(&mut g, 1, e()));
+    assert_eq!(load(&g, 0), 1);
+}
+
+#[test]
+fn selected_quay_shuttle_agrees_with_graph_through_day_change_and_full_dwell() {
+    let mut g = crate::fresh(1);
+    let yard = stops().iter().position(|s| s.0 == "Freight Yard").unwrap();
+    let (r, k) = atlas::itinerary::selected(yard).unwrap();
+    let origin = r.stops[k].p;
+    let target = yard - k;
+    g.players[0].pos = origin;
+    g.tick = DAY + r.calls[0].last().unwrap().start;
+    let departure = |g: &Game| atlas::itinerary::departure(g, 0, target, origin, 0.).unwrap();
+    let load_key = format!("service/bus/{}/load", r.first);
+    g.changes.insert(load_key.clone(), CAPACITY as i32);
+    assert!(departure(&g).starts_with("Full · next"));
+    assert!(rides(&g, 0, Some(yard), g.tick + 1)[0].board > 2 * DAY);
+    g.changes.remove(&load_key);
+    assert!(departure(&g).contains("E board"));
+    assert!(ride(&mut g, 0, e()));
+    g.tick = 2 * DAY - 2;
+    let cue = atlas::itinerary::riding(&g, 0, target).unwrap();
+    assert!(cue.contains("in 1s"), "{cue}");
+    assert!(atlas::itinerary::riding(&g, 0, 0).is_none());
+    g.tick = 2 * DAY;
+    assert!(ride(&mut g, 0, e()));
+    assert_eq!(g.players[0].pos, quay_bay());
+}

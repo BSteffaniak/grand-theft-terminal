@@ -33,51 +33,27 @@ pub(crate) fn departure(
 ) -> Option<String> {
     let (r, end) = selected(index)?;
     let k = r.stops.iter().position(|s| s.p == origin)?;
-    let now = g.tick % DAY;
-    // Input is applied after the clock advances, including the last tick of
-    // a dwell. Walking time is an estimate, not permission to cross.
-    let ready = now + (walk * 10.).ceil() as u64 + 1;
-    let legs = (end + r.stops.len() - k) % r.stops.len();
-    let mut full = false;
-    let mut queue = false;
-    let (board, arrive, delay) = r
-        .calls
-        .iter()
-        .enumerate()
-        .filter_map(|(n, calls)| {
-            let id = r.first + n;
-            let i = calls.partition_point(|c| c.close <= ready);
-            let first = calls.get(i)?;
-            let mut j = i + (k + r.stops.len() - first.k) % r.stops.len();
-            let c = calls.get(j)?;
-            if c.start <= now {
-                full = load(g, id) >= CAPACITY;
-                queue = !priority(g, seat, r, k);
-                if full || queue {
-                    j += r.stops.len();
-                }
-            }
-            let start = calls.get(j)?;
-            let finish = calls.get(j + legs)?;
-            (start.k == k && !start.last && finish.k == end).then_some((
-                start.start.max(ready),
-                finish.start,
-                start.delay,
-            ))
-        })
-        .min()?;
-    let status = if full {
-        "Full · next "
-    } else if queue {
-        "Queue ahead · next "
+    // Use the graph's live edges: an advertised link and a selected bay
+    // must agree even when a full shuttle crosses the service-day seam.
+    let now = g.tick;
+    let ready = now
+        .checked_add((walk * 10.).ceil() as u64)?
+        .checked_add(1)?;
+    let from = index - end + k;
+    let edge = planner::rides(g, seat, Some(from), ready)
+        .into_iter()
+        .find(|e| e.end == index)?;
+    let board = edge.board;
+    let arrive = edge.arrive;
+    let (_, call) = r.doors(k, board)?;
+    let delay = call.delay;
+    let (earliest, reason) = planner::boarding_window(g, seat, r, k, ready);
+    let status = if earliest > ready {
+        format!("{reason}next ")
     } else {
-        ""
+        String::new()
     };
-    let action = if board == now + 1
-        && walk < 0.15
-        && !g.players[seat].gait.airborne
-        && !g.players[seat].perched
-    {
+    let action = if board == now + 1 {
         "E board"
     } else {
         "E when open"
@@ -98,17 +74,18 @@ pub(crate) fn departure(
 pub(crate) fn riding(g: &Game, seat: usize, index: usize) -> Option<String> {
     let (r, end) = selected(index)?;
     let id = usize::try_from(*g.changes.get(&key(seat))?).ok()?;
-    let calls = r.calls.get(id.checked_sub(r.first)?)?;
-    let now = g.tick % DAY;
-    let i = calls.partition_point(|c| c.end <= now);
-    let c = r.live(g, id, r.call(id, g.tick)?);
+    let now = g.tick;
+    let c = r.live(g, id, r.call(id, now)?);
     let target = r.stops[end].name;
-    let arrival = calls[i..].iter().find(|a| a.k == end && a.close > now + 1);
+    let ready = now.checked_add(1)?;
+    let arrival = planner::rides(g, seat, None, ready)
+        .into_iter()
+        .find(|e| e.end == index);
     let cue = match arrival {
         None => format!("No through run to {target} · replan"),
-        Some(a) if a.start <= now => format!("E leave now · {target}"),
+        Some(a) if a.arrive == ready => format!("E leave now · {target}"),
         Some(a) => {
-            let action = if c.close <= now && a.start == c.end {
+            let action = if c.close <= now % DAY + 1 && a.arrive == now - now % DAY + c.end {
                 if read(g, seat, "bell") > 0 {
                     "Requested · E at stop"
                 } else {
@@ -117,7 +94,7 @@ pub(crate) fn riding(g: &Game, seat: usize, index: usize) -> Option<String> {
             } else {
                 "Stay aboard"
             };
-            format!("{action} · {target} in {}s", (a.start - now).div_ceil(30))
+            format!("{action} · {target} in {}s", (a.arrive - now).div_ceil(30))
         }
     };
     Some(format!(

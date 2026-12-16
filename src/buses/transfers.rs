@@ -118,6 +118,7 @@ pub(super) fn step(g: &mut Game) {
             WAIT if wait >= walk_time(r) => record(g, start, WALK_HOME),
             WAIT => {
                 if let Some((id, _)) = r.doors(0, t)
+                    && !closed(g, r.stops[0].p)
                     && load(g, id) < CAPACITY
                     && !(0..g.players.len()).any(|i| waiting(g, i, r, 0) && queue_age(g, i) >= wait)
                 {

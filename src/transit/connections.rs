@@ -3,6 +3,7 @@ use super::*;
 
 // Arrival times are not enough: a passenger can catch a train already
 // dwelling, including during its signal extension but not the closing chime.
+#[cfg(test)]
 pub(crate) fn ridge_doors(ready: u64, x: f32, dir: f32) -> (usize, u64) {
     let next = ready - ready % LEG + LEG;
     for t in [ready, next] {
@@ -16,10 +17,13 @@ pub(crate) fn ridge_doors(ready: u64, x: f32, dir: f32) -> (usize, u64) {
     unreachable!("one Ridge train in each direction per slot at interior stations")
 }
 
-pub(crate) fn ridge_connection(tick: u64, x: f32, walk: u64) -> String {
-    let wait = |dir| (ridge_doors(tick + walk, x, dir).1 - tick).div_ceil(HZ);
+pub(crate) fn ridge_connection(g: &Game, x: f32, walk: u64) -> String {
+    let wait = |dir| match forecast(g, Line::Ridge, x, dir, g.tick + walk, None) {
+        Some((_, at, _)) => format!("{}s", (at - g.tick).div_ceil(HZ)),
+        None => "full".to_owned(),
+    };
     format!(
-        "Rail · {} ~{}m · West {}s / East {}s · E at platform",
+        "Rail · {} ~{}m · West {} / East {} · E at platform",
         Line::Ridge.name(x),
         walk.div_ceil(10),
         wait(-1.),
@@ -31,11 +35,7 @@ impl Run {
     pub(super) fn onward(self, g: &Game) -> String {
         let mut hint = self.line.transfer(self.x).to_owned();
         if self.line == Line::Ridge
-            && let Some(bus) = if self.open() {
-                crate::buses::ridge_board(g.tick, self.x, Some((g, self.dir)))
-            } else {
-                crate::buses::from_ridge(g.tick, self.x)
-            }
+            && let Some(bus) = crate::buses::ridge_board(g, self.x, self.dir)
         {
             hint += " | ";
             hint += &bus;
@@ -72,4 +72,27 @@ fn missed_ridge_chime_points_to_a_real_next_train() {
             assert_eq!(g.players[0].train, Some(next));
         }
     }
+}
+
+#[test]
+fn bus_exit_forecast_skips_full_pulses_only_in_the_affected_direction() {
+    let mut g = Game::default();
+    let x = 0.;
+    let ready = LEG;
+    let before = ridge_connection(&g, x, ready);
+    assert!(before.contains("West 60s / East 60s"));
+    for t in [ready, ready + LEG] {
+        let (id, _) = ridge_doors(t, x, -1.);
+        g.players.extend(vec![
+            crate::model::Player {
+                train: Some(id),
+                ..Default::default()
+            };
+            CAPACITY
+        ]);
+    }
+    let after = ridge_connection(&g, x, ready);
+    assert!(after.contains("West 180s / East 60s"), "{after}");
+    g.players.clear();
+    assert_eq!(ridge_connection(&g, x, ready), before);
 }

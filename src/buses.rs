@@ -15,10 +15,39 @@ mod shift;
 mod tests;
 mod transfers;
 mod view;
+pub(crate) use dispatch::ridge_board;
 use dispatch::*;
-pub(crate) use dispatch::{from_ridge, ridge_board};
 use routes::{Pose, ROUTES, Route, offset};
 pub use view::blocks;
+
+// Same public decimetre snapshot as the atlas. Warnings suspend new
+// boardings too, but never prevent a passenger from getting off.
+pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = Pos> + '_ {
+    use std::ops::Bound::{Included, Unbounded};
+    const PREFIX: &str = "service/street/closure/";
+    g.changes
+        .range::<str, _>((Included(PREFIX), Unbounded))
+        .take_while(|(key, _)| key.starts_with(PREFIX))
+        .filter_map(|(key, left)| {
+            let mut fields = key[PREFIX.len()..].split('/');
+            let mut coordinate = || Some(fields.next()?.parse::<i32>().ok()? as f32 / 10.);
+            let p = Pos::new(coordinate()?, coordinate()?, coordinate()?);
+            (fields.next().is_none() && (1..=630).contains(left)).then_some(p)
+        })
+}
+
+fn closed(g: &Game, p: Pos) -> bool {
+    let near = |c: Pos| p.dist(c) < 4. && (p.y - c.y).abs() < 1.8;
+    if let Some(&(site @ 22..=58)) = g.changes.get("service/street/site")
+        && g.changes
+            .get("service/street/incident")
+            .is_some_and(|&t| t > 0)
+        && near(Pos::new(2.9, world::height(2.9, site as f32), site as f32))
+    {
+        return true;
+    }
+    regional_closures(g).any(near)
+}
 
 pub(crate) fn near_stop(p: Pos) -> bool {
     ROUTES
@@ -80,6 +109,9 @@ pub(crate) fn quay_bay() -> Pos {
 pub(crate) fn quay_connection(g: &Game, gate: Pos) -> String {
     let r = ROUTES.iter().find(|r| r.quay()).unwrap();
     let p = r.stops[0].p;
+    if closed(g, p) {
+        return "Quay 6 bay closed · check map".into();
+    }
     let walk = (p.x - gate.x).abs() + (p.z - gate.z).abs();
     let ready = g.tick + (walk * 10.).ceil() as u64 + 1;
     let wait = r.next_boarding(g, 0, ready) - ready;
@@ -104,7 +136,7 @@ pub fn board(tick: u64, p: Pos) -> String {
         p.dist(s.p),
         bay(r, k),
         r.name,
-        r.destination(k),
+        r.destination_at(k, tick),
         r.stops[r.next(k)].name,
         times(r, k, tick)
     )
@@ -135,7 +167,7 @@ fn through(r: &Route, k: usize, ready: u64, skip: Option<usize>) -> Option<(u64,
             let i = calls.partition_point(|c| c.close <= ready);
             let first = calls.get(i)?;
             let mut index = i + (k + r.stops.len() - first.k) % r.stops.len();
-            if skip == Some(r.first + vehicle) && index == i {
+            if skip == Some(r.first + vehicle) {
                 index += r.stops.len();
             }
             let arrival = calls.get(index + legs)?;
@@ -144,7 +176,7 @@ fn through(r: &Route, k: usize, ready: u64, skip: Option<usize>) -> Option<(u64,
         .min()
 }
 
-fn works_hint(g: &Game, r: &Route, k: usize) -> String {
+fn works_hint(g: &Game, seat: usize, r: &Route, k: usize) -> String {
     let works = &ROUTES[1];
     let (j, walk, flag) = if r.first == works.first {
         (k, 0, String::new())
@@ -159,13 +191,21 @@ fn works_hint(g: &Game, r: &Route, k: usize) -> String {
     } else {
         return String::new();
     };
+    if closed(g, works.stops[j].p) {
+        return " · Works 5 bay closed".into();
+    }
     let now = g.tick % DAY;
-    let full = works
-        .doors(j, now)
-        .filter(|(id, c)| now + walk < c.close && load(g, *id) >= CAPACITY)
+    let ready = now + walk + 1;
+    let first = ready + works.arrivals(j, ready)[0];
+    let skip = works
+        .doors(j, first)
+        .filter(|(id, call)| {
+            (call.start <= now && first < DAY && load(g, *id) >= CAPACITY)
+                || !priority(g, seat, works, j)
+        })
         .map(|(id, _)| id);
     let end = works.destination(j);
-    let Some((board, arrival)) = through(works, j, now + walk, full) else {
+    let Some((board, arrival)) = through(works, j, ready, skip) else {
         return format!(" · No through run to {end} today · walk or bike");
     };
     let wait = (board - now).div_ceil(30);
@@ -219,6 +259,9 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         return Some(cue);
     }
     let (r, k) = nearby(player.pos)?;
+    if closed(g, r.stops[k].p) {
+        return Some(format!("Bay closed · {} · check map", r.name));
+    }
     let next = r.stops[r.next(k)].name;
     let status = match r.doors(k, g.tick) {
         Some((id, _)) if load(g, id) >= CAPACITY => "Full · E queue",
@@ -248,7 +291,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         "{status} {} → {next}{incident} · bay {}{} · {}{shift}",
         r.name,
         bay(r, k),
-        works_hint(g, r, k),
+        works_hint(g, i, r, k),
         times(r, k, g.tick)
     ))
 }
@@ -297,7 +340,7 @@ fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
         return;
     }
     if let Some((x, walk)) = interchange(p) {
-        let text = crate::transit::ridge_connection(g.tick, x, walk + 1);
+        let text = crate::transit::ridge_connection(g, x, walk + 1);
         g.players[i].say(g.tick, text);
     }
 }
@@ -322,6 +365,10 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         let Some((r, k)) = nearby(p.pos) else {
             return false;
         };
+        if closed(g, r.stops[k].p) {
+            g.players[i].say(g.tick, "Bay closed · choose another stop");
+            return true;
+        }
         if input.action == 'j' {
             if k != 0 {
                 return false;

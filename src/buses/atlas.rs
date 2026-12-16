@@ -125,7 +125,7 @@ pub fn queue_board(g: &Game, seat: usize) -> Option<String> {
             r.stops[r.next(k)].name,
             bay(r, k),
             times(r, k, g.tick),
-            works_hint(g, r, k)
+            works_hint(g, seat, r, k)
         ));
     }
     prompt(g, seat).filter(|text| text.starts_with("Queue"))
@@ -142,6 +142,17 @@ pub fn live_board(g: &Game, p: Pos, selected: Option<usize>) -> (Pos, String) {
     } else {
         String::new()
     };
+    if closed(g, stop.p) {
+        return (
+            stop.p,
+            format!(
+                "Bay closed · {} · {} · bay {}",
+                stop.name,
+                r.name,
+                bay(r, k)
+            ),
+        );
+    }
     let capacity = match view::dwell_load(g, r, k) {
         Some(n) if n >= CAPACITY => {
             let next = next_wait(g, r, k);
@@ -155,7 +166,7 @@ pub fn live_board(g: &Game, p: Pos, selected: Option<usize>) -> (Pos, String) {
         stop.name,
         bay(r, k),
         r.name,
-        r.destination(k),
+        r.destination_at(k, r.next_boarding(g, k, g.tick)),
         r.stops[r.next(k)].name,
         times(r, k, g.tick)
     );

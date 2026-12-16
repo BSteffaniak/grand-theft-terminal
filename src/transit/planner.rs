@@ -35,38 +35,17 @@ pub(crate) fn stops() -> Vec<(&'static str, Pos)> {
 fn board_at(g: &Game, seat: usize, from: usize, ready: u64) -> Option<(Run, u64, String)> {
     let (line, x, side) = platforms().nth(from)?;
     let dir = line.outbound(x, side);
-    let mut t = ready;
-    let mut reason = "";
-    // One call per slot. Try the fleet again after any bakery reservations
-    // clear. Other players are assumed to stay aboard, not the transferring seat.
-    for _ in 0..=4 * line.legs() {
-        let run = line
-            .ids()
-            .map(|id| Run::at(t, id))
-            .find(|r| r.x == x && r.dir == dir)?;
-        if !run.open() {
-            if t == ready {
-                reason = "Missed · ";
-            }
-        } else if occupancy(g, run.id, t) - usize::from(g.players[seat].train == Some(run.id))
-            >= CAPACITY
-        {
-            reason = "Full · ";
-        } else {
-            let cue = if t == ready {
-                format!("E board{}", run.delay())
-            } else {
-                format!(
-                    "{reason}Wait {}s · E board{}",
-                    (t - ready).div_ceil(HZ),
-                    run.delay()
-                )
-            };
-            return Some((run, t, cue));
-        }
-        t = t.checked_add(LEG - run.elapsed)?;
-    }
-    None
+    let (run, t, reason) = forecast(g, line, x, dir, ready, g.players[seat].train)?;
+    let cue = if t == ready {
+        format!("E board{}", run.delay())
+    } else {
+        format!(
+            "{reason}Wait {}s · E board{}",
+            (t - ready).div_ceil(HZ),
+            run.delay()
+        )
+    };
+    Some((run, t, cue))
 }
 
 pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> Vec<Ride> {

@@ -12,33 +12,13 @@ pub(crate) fn stops() -> Vec<(&'static str, Pos)> {
         .collect()
 }
 
-pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> Vec<Ride> {
-    let Some(p) = g.players.get(seat) else {
-        return vec![];
-    };
-    if ready <= g.tick || ready > u64::MAX - 3 * DAY {
-        return vec![];
-    }
-    let Some(index) = from else {
-        return aboard(g, seat, ready);
-    };
-    let Some((r, k)) = atlas::itinerary::selected(index) else {
-        return vec![];
-    };
-    // Future transfer nodes describe the position *after* a walk or ride.
-    // Only a next-input origin can be checked against the current player.
-    if ready == g.tick + 1
-        && (p.train.is_some()
-            || p.car.is_some()
-            || p.perched
-            || p.gait.airborne
-            || shift::active(g, seat)
-            || g.changes.contains_key(&key(seat))
-            || !nearby(p.pos).is_some_and(|(line, j)| line.first == r.first && j == k))
-    {
-        return vec![];
-    }
-    let mut day = ready - ready % DAY;
+pub(super) fn boarding_window(
+    g: &Game,
+    seat: usize,
+    r: &Route,
+    k: usize,
+    ready: u64,
+) -> (u64, &'static str) {
     let next = g.tick + 1;
     let mut earliest = ready;
     let mut status = "";
@@ -59,6 +39,40 @@ pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> V
             status = "Missed · ";
         }
     }
+    (earliest, status)
+}
+
+pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> Vec<Ride> {
+    let Some(p) = g.players.get(seat) else {
+        return vec![];
+    };
+    if ready <= g.tick || ready > u64::MAX - 3 * DAY {
+        return vec![];
+    }
+    let Some(index) = from else {
+        return aboard(g, seat, ready);
+    };
+    let Some((r, k)) = atlas::itinerary::selected(index) else {
+        return vec![];
+    };
+    if closed(g, r.stops[k].p) {
+        return vec![];
+    }
+    // Future transfer nodes describe the position *after* a walk or ride.
+    // Only a next-input origin can be checked against the current player.
+    if ready == g.tick + 1
+        && (p.train.is_some()
+            || p.car.is_some()
+            || p.perched
+            || p.gait.airborne
+            || shift::active(g, seat)
+            || g.changes.contains_key(&key(seat))
+            || !nearby(p.pos).is_some_and(|(line, j)| line.first == r.first && j == k))
+    {
+        return vec![];
+    }
+    let mut day = ready - ready % DAY;
+    let (mut earliest, status) = boarding_window(g, seat, r, k, ready);
     // There is no overnight service gap or final drop on the quay shuttle.
     if r.quay() {
         earliest += r.arrivals(k, earliest)[0];

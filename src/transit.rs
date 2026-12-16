@@ -224,6 +224,44 @@ fn occupancy(g: &Game, id: usize, tick: u64) -> usize {
     g.players.iter().filter(|p| p.train == Some(id)).count() + crate::city::passengers(tick, id)
 }
 
+// Common forecast for platform boards, interchange signs and the atlas.
+// Other players keep their seats; a transferring passenger vacates theirs.
+// Revisit the fleet once so temporary commuter reservations can clear.
+fn forecast(
+    g: &Game,
+    line: Line,
+    x: f32,
+    dir: f32,
+    ready: u64,
+    vacating: Option<usize>,
+) -> Option<(Run, u64, &'static str)> {
+    let mut tick = ready;
+    let mut reason = "";
+    for _ in 0..=4 * line.legs() {
+        let run = line
+            .ids()
+            .map(|id| Run::at(tick, id))
+            .find(|r| r.x == x && r.dir == dir)?;
+        if !run.open() {
+            reason = "Missed · ";
+        } else if occupancy(g, run.id, tick) - usize::from(vacating == Some(run.id)) >= CAPACITY {
+            reason = "Full · ";
+        } else {
+            return Some((run, tick, reason));
+        }
+        tick = tick.checked_add(LEG - run.elapsed)?;
+    }
+    None
+}
+
+fn next_opening(g: &Game, r: Run) -> String {
+    let ready = g.tick.saturating_add(LEG - g.tick % LEG);
+    match forecast(g, r.line, r.x, r.dir, ready, None) {
+        Some((_, tick, _)) => format!("next {}s", (tick - g.tick).div_ceil(HZ)),
+        None => "no space forecast".to_owned(),
+    }
+}
+
 fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static str> {
     let p = g.players[i].pos;
     if remaining > r.departure() {
@@ -236,7 +274,11 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
         return Err("Full");
     }
     let (along, side) = r.line.local(p);
-    if (along - r.x).abs() > 2.5 || side.abs() > 8. || side.abs() < r.line.track(r.x) + 1.75 {
+    if (along - r.x).abs() > 2.5
+        || side.abs() > 8.
+        || side.abs() < r.line.track(r.x) + 1.75
+        || (p.y - r.line.ground(along, side)).abs() >= 0.55
+    {
         return Err("Approach doors");
     }
     Ok(())
@@ -244,34 +286,39 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
     if let Some(id) = g.players.get(i)?.train {
         let r = Run::at(g.tick, id);
-        let side = if r.line.terminal(r.x + r.dir * SPACING) {
+        let dwelling = r.elapsed < r.departure();
+        let stop = if dwelling { r.x } else { r.x + r.dir * SPACING };
+        let side = if r.line.terminal(stop) {
             "both sides"
         } else {
             "left"
         };
-        return Some(if r.elapsed < r.departure() {
+        return Some(if dwelling {
             let doors = if r.open() { "E exit" } else { "Closed" };
             format!(
-                "{} | {doors} | {} to {} in {}s{}{}",
+                "{} | {doors} | {} to {} in {}s{} | {} · doors {side}{}",
                 r.line.name(r.x),
                 r.direction(),
                 r.next(),
                 (r.departure() - r.elapsed).div_ceil(HZ),
                 r.delay(),
+                r.line.label(),
                 r.onward(g)
             )
         } else {
             format!(
-                "{} | {} in {}s | doors {side}",
+                "{} | {} in {}s | doors {side} | {}",
                 r.direction(),
                 r.next(),
-                (LEG - r.elapsed).div_ceil(HZ)
+                (LEG - r.elapsed).div_ceil(HZ),
+                r.line.label()
             )
         });
     }
     let (r, remaining) = departure(g, i)?;
     let status = match boarding(g, i, r, remaining) {
-        Err("Full") => format!("Full · next {}s", (LEG - g.tick % LEG).div_ceil(HZ)),
+        Err("Full") => format!("Full · {}", next_opening(g, r)),
+        Err(reason @ ("Doors closed" | "Wait")) => format!("{reason} | {}", next_opening(g, r)),
         Err(reason) => reason.to_owned(),
         Ok(()) => format!("E board · {}/{CAPACITY}", occupancy(g, r.id, g.tick)),
     };
@@ -590,11 +637,13 @@ mod tests {
         let mut g = platform(480., 6.);
         g.tick = LEG - 24 * HZ;
         assert!(prompt(&g, 0).unwrap().contains("35s (+3s delay)"));
+        assert!(prompt(&g, 0).unwrap().contains("Wait | next 24s"));
         assert!(!ride(&mut g, 0, interact()));
         g.tick = LEG + DWELL;
         assert!(prompt(&g, 0).unwrap().contains("E board"));
         assert_eq!(train_pos(g.tick, 0).x, 480.);
         g.tick += 2 * HZ;
+        assert!(prompt(&g, 0).unwrap().contains("Doors closed | next 50s"));
         assert!(!ride(&mut g, 0, interact()));
         g.tick += 2 * HZ;
         assert!(train_pos(g.tick, 0).x > 480.);
@@ -628,6 +677,66 @@ mod tests {
         assert!(ride(&mut g, 0, interact()));
         assert!(ride(&mut g, CAPACITY, interact()));
     }
+    #[test]
+    fn full_calls_and_chime_forecast_the_first_free_doors() {
+        let mut g = platform(0., -6.);
+        let mut ids = Vec::new();
+        for slot in 0..3 {
+            g.tick = slot * LEG;
+            let (call, _) = departure(&g, 0).unwrap();
+            ids.push(call.id);
+            if slot < 2 {
+                g.players.extend((0..CAPACITY).map(|_| Player {
+                    train: Some(call.id),
+                    ..Default::default()
+                }));
+            }
+        }
+        g.tick = 0;
+        assert!(prompt(&g, 0).unwrap().contains("Full · next 120s"));
+        assert!(!ride(&mut g, 0, interact()));
+        g.tick = Run::at(0, ids[0]).departure() - HZ;
+        let seconds = (2 * LEG - g.tick).div_ceil(HZ);
+        assert!(
+            prompt(&g, 0)
+                .unwrap()
+                .contains(&format!("Doors closed | next {seconds}s"))
+        );
+        for tick in [LEG, 2 * LEG - 1] {
+            g.tick = tick;
+            assert!(!ride(&mut g, 0, interact()));
+            assert_eq!(g.players[0].train, None);
+        }
+        g.tick = 2 * LEG;
+        assert!(ride(&mut g, 0, interact()));
+        assert_eq!(g.players[0].train, Some(ids[2]));
+    }
+
+    #[test]
+    fn platform_layer_and_turnback_door_cues_follow_the_run() {
+        for line in LINES {
+            let mut g = platform(0., 0.);
+            let feet = line.platform(line.start(), -1.);
+            g.players[0].pos = feet;
+            g.players[0].pos.y += 1.;
+            assert!(!prompt(&g, 0).unwrap().contains("E board"));
+            assert!(!ride(&mut g, 0, interact()));
+            g.players[0].pos = feet;
+            assert!(ride(&mut g, 0, interact()));
+            let id = g.players[0].train.unwrap();
+            let run = Run::at(g.tick, id);
+            assert_eq!(run.dir, 1.);
+            for (tick, side) in [(0, "both sides"), (run.departure(), "left")] {
+                g.tick = tick;
+                let text = prompt(&g, 0).unwrap();
+                assert!(text.contains(line.label()) && text.contains(run.next()));
+                assert!(text.contains(&format!("doors {side}")), "{text}");
+            }
+            assert!(ride(&mut g, 0, interact()));
+            assert_eq!(g.players[0].train, Some(id));
+        }
+    }
+
     #[test]
     fn observer_and_rider_share_elevated_floor() {
         let mut g = platform(0., 6.);

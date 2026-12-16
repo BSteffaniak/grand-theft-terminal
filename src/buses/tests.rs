@@ -614,7 +614,8 @@ fn works_round_trip_uses_both_curbs_and_recovers_a_rail_hold() {
     let (x, walk) = interchange(r.stops[pair.k].p).unwrap();
     let pulse = pair.close - walk - 30;
     assert!(pulse.is_multiple_of(crate::transit::LEG));
-    assert!(from_ridge(pulse, x).unwrap().contains("bay"));
+    g.tick = pulse;
+    assert!(ridge_board(&g, x, -1.).unwrap().contains("bay"));
     g.tick = pair.close - 1;
     g.players[0].pos = r.stops[pair.k].p;
     assert!(ride(&mut g, 0, action('e')));
@@ -836,4 +837,68 @@ fn far_side_and_lane_protection_are_directional_on_every_line() {
             assert_eq!(cars.map(|car| car.speed), [0., 8., 8., 8.]);
         }
     }
+}
+
+#[test]
+fn jade_infill_preserves_two_way_headways_and_distinct_through_service() {
+    // Three 250 m legs cannot fit between the two rail exchanges. Jade
+    // serves Chinatown; Works bypasses it on a longer Lantern–Switchback leg.
+    let jade = &ROUTES[0];
+    let works = &ROUTES[1];
+    for k in 0..jade.stops.len() {
+        assert!((100.0..250.).contains(&jade.distance(k)));
+        assert!(
+            jade.boards[k]
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == 3 * LEG)
+        );
+        assert!(jade.arrivals(k, jade.boards[k].last().unwrap() + DWELL)[0] > 3 * LEG);
+    }
+    for k in [1, 6] {
+        assert!((250.0..=450.).contains(&works.distance(k)));
+        assert_ne!(works.stops[works.next(k)].name, "Chinatown Gate");
+    }
+    assert_eq!(jade.stops[2].name, "Chinatown Gate");
+    assert_eq!(jade.stops[4].name, "Chinatown Gate");
+}
+
+#[test]
+fn last_short_turn_advertises_only_the_reachable_terminus() {
+    let mut short = 0;
+    for r in ROUTES.iter().filter(|r| !r.circular && !r.quay()) {
+        for run in &r.calls {
+            let c = run[run.len() - 2];
+            let end = r.stops[run.last().unwrap().k].name;
+            if end != r.destination(c.k) {
+                assert_eq!(r.destination_at(c.k, c.start), end);
+                assert_eq!(r.destination_at(c.k, DAY + c.start), end);
+                assert_eq!(r.destination_at(c.k, DAY), r.destination(c.k));
+                short += 1;
+            }
+        }
+    }
+    assert!(short > 0);
+}
+
+#[test]
+fn through_hint_observes_last_input_tick_and_fifo() {
+    let r = &ROUTES[1];
+    let mut g = game(2);
+    for p in &mut g.players {
+        p.pos = r.stops[0].p;
+    }
+    let first = r.calls[0][0];
+    let next = through(r, 0, first.close, None).unwrap().0;
+    g.tick = first.close - 2;
+    assert!(works_hint(&g, 0, r, 0).contains("board 1s /"));
+    g.changes.insert(field(1, "queue"), bay(r, 0) as i32);
+    let wait = |t| format!("board {}s /", (next - t).div_ceil(30));
+    assert!(works_hint(&g, 0, r, 0).contains(&wait(g.tick)));
+    assert!(works_hint(&g, 1, r, 0).contains("board 1s /"));
+    g.tick += 1;
+    assert!(works_hint(&g, 1, r, 0).contains(&wait(g.tick)));
+    g.tick += 1;
+    assert!(ride(&mut g, 1, action('e')));
+    assert!(waiting(&g, 1, r, 0));
+    assert!(!g.changes.contains_key(&key(1)));
 }

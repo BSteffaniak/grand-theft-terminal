@@ -292,6 +292,21 @@ impl Route {
         })
     }
 
+    // The published line terminus is not necessarily reachable on the
+    // next coach. Follow this vehicle up to its turn or final drop-off.
+    pub fn destination_at(&self, k: usize, tick: u64) -> &'static str {
+        let board = tick % DAY + self.arrivals(k, tick)[0];
+        let (id, c) = self.doors(k, board).expect("boarding index");
+        if self.circular || self.quay() {
+            return self.destination(k);
+        }
+        let calls = &self.calls[id - self.first];
+        let i = calls.partition_point(|a| a.start < c.start);
+        let half = self.stops.len() / 2;
+        let end = calls[(i + half - k % half).min(calls.len() - 1)];
+        self.stops[end.k].name
+    }
+
     // A known full bus is unavailable only during this dwell. Don't carry
     // its load into the next trip on the same vehicle (especially Quay 6).
     pub fn next_boarding(&self, g: &Game, k: usize, ready: u64) -> u64 {
@@ -336,11 +351,8 @@ pub(super) fn interchange(p: Pos) -> Option<(f32, u64)> {
 
 // At the station compare boardable trips *after* the walk, not the
 // closest flag or the next departure from a platform we cannot reach.
-pub(crate) fn from_ridge(tick: u64, x: f32) -> Option<String> {
-    ridge_board(tick, x, None)
-}
-
-pub(crate) fn ridge_board(tick: u64, x: f32, live: Option<(&Game, f32)>) -> Option<String> {
+pub(crate) fn ridge_board(g: &Game, x: f32, dir: f32) -> Option<String> {
+    let tick = g.tick;
     if !matches!(x, -480. | 0. | 480.) {
         return None;
     }
@@ -350,18 +362,16 @@ pub(crate) fn ridge_board(tick: u64, x: f32, live: Option<(&Game, f32)>) -> Opti
             let Some((station, walk)) = interchange(stop.p) else {
                 continue;
             };
-            if station != x {
+            if station != x || closed(g, stop.p) {
                 continue;
             }
-            let walk = match live {
-                Some((_, dir)) if stop.p.z * dir > 0. => walk - 120,
-                _ => walk,
+            let walk = if stop.p.z * dir > 0. {
+                walk - 120
+            } else {
+                walk
             };
             let ready = tick + walk + 1;
-            let arrival = match live {
-                Some((g, _)) => r.next_boarding(g, k, ready),
-                None => ready + r.arrivals(k, ready)[0],
-            };
+            let arrival = r.next_boarding(g, k, ready);
             if best.is_none_or(|(time, _, _, _)| arrival < time) {
                 best = Some((arrival, r, k, walk));
             }
@@ -379,7 +389,7 @@ pub(crate) fn ridge_board(tick: u64, x: f32, live: Option<(&Game, f32)>) -> Opti
     Some(format!(
         "{} → {} · bay {} ~{}m {north}{east} via {east} exit{via} · board in {}s",
         r.name,
-        r.destination(k),
+        r.destination_at(k, arrival),
         bay(r, k),
         walk.div_ceil(10),
         (arrival - tick).div_ceil(30)
