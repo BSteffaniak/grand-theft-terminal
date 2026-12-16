@@ -11,7 +11,7 @@ cargo run --release --locked -- play
 cargo run --release --locked -- play --split
 ```
 
-Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape cancels seat one's current action, panel or pointer capture; Delete does the same for seat two. Use Ctrl+C to exit either layout. See [controls and remapping](src/client/CONTROLS.md). Let the program exit normally to save your most recent position.
+Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape backs out of seat one's pending confirmation, panel or pointer capture; on an idle solo street it quits. Delete backs out for seat two. Use Ctrl+C to exit either layout. See [controls and remapping](src/client/CONTROLS.md). Let the program exit normally to save your most recent position.
 
 | Action | Player 1 | Player 2 |
 |---|---|---|
@@ -23,37 +23,51 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Interact, board, exit or enter car | E | Enter |
 | Job action / arcade ability | F | U |
 | Cycle jobs / cancel | J / X | I / N |
-| Buy vehicle or repair stopped owned ride ($25) / garage or impound release ($50) / property | B / K / H | O / Y / P |
+| Buy / service car, garage / job option, property | B / K / H | O / Y / P |
 | Phone / map / next attraction | Tab / M / L | Backspace / . / ; |
 | First-person toggle / glyph mode | V / G | , / slash |
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
-In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. Both seats currently share one keyboard.
+In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. The table assumes a shared keyboard. In [native split-screen](NATIVE.md), try **F9** on each keyboard. Only use solo bindings on both if the title confirms pairing; **F8** restores shared controls.
 
 ### City services
 
 At an active district court, stand on amber for two seconds, cross to mint and stay for the displayed time. Try Marble Arch lunch at 12:30 or weekend Garden Belt sports at 14:20. The place is shared; a completed turn pays once per player per day. For a night ride back from Jade Arcade, cross to the gold taxi sign at (40, 87.4). Press **E** for Meridian West or hold **W** and press **E** for First Rise West ($6).
 
-Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. For Northlight Works, board **Works 5** at Salt Exchange North (near 99, 80), not the Jade bay. Check the through-service prompt before boarding; stay on through Switchback North and Lock Approach. Use the opposite curb for the return. Ridge transfers include the walk from the platform; check the door prompt when you arrive.
+Look for the teal Jade Street shelters near (25, 88), north of Salt Exchange. **E** joins the queue; press **E** at open doors to board. A full bus leaves you at the curb. On board, **E** requests the next stop or exits during a dwell. Jade holds for Meridian lights, Night 4 can detour around incidents, and Quay 6 connects with the ferries. For Northlight Works, board **Works 5** at Salt Exchange North (near 99, 80), not the Jade bay. Check the through-service prompt before boarding; stay on through Switchback North and Lock Approach. Use the opposite curb for the return. Ridge forecasts include walking time and check train doors and available seats. They don't reserve a place. At the closing chime, look for the next train. Check the bus destination too: a short turn may end your trip early, and a closed bay can allow exits but no boarding. Quay 6 runs across the service-day change.
+
+Watch the station rows around shift changes. Workers and couriers walk between buildings and platforms; some groups visiting the courts head back indoors during bad weather or a nearby closure and return if time allows.
 
 At a free origin bay, **J** starts a one-leg relief shift; hold **W** while pressing **J** for a full circuit. **E** loads at rest. Wait for the doors to shut, then use **W/S** to accelerate and brake. Stop within 2 m before the marker and press **E** again. A rough stop can cost the payout; **J** abandons the duty.
 
-Open **M** for the atlas. **Q** changes layers, **R** cycles Bus → Rail → Ferry → Walk → Changes → Off. In the first four modes, **A/D** (←/→) select a stop, platform, pier or Ridge address; changing modes resets that seat’s target. Close the atlas for street directions. **3** toggles access guidance (second seat: **[** layer, **]** mode, **8** access). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from the bus origin, cycle **J** to Market setup, Night food or Roof to quay; follow the job prompts.
+### Atlas and job options
+
+Open **M** for the atlas. **Q** cycles Transit → Ground → Deck → Below. Transit combines levels. Zoom in to compare individual parcels, the deck over a road or rail cut, and the tracks or garage below. A blank patch on one layer doesn't mean there’s nothing above or below it. Live markers depend on the selected level and view.
+
+**R** cycles Bus → Rail → Ferry → Walk → Changes → Off. In the first four modes, **A/D** (←/→) select a stop, platform, pier or walking destination. Walk starts with Ridge shortcuts and continues through surveyed doorways; changing modes resets that seat’s target. Close the atlas for street directions. **3** toggles access guidance (second seat: **[** layer, **]** mode, **8** access). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from a relief shift, try these [job options](JOBS.md) before collecting anything:
+
+- **J** to Market setup, then **K** for Roll cart. Buy trays at the Jade 1 Lantern Court stop and sell them at First Rise. Local ice deliveries can boost your sale.
+- **J** to Roof to quay, then **K** for Postcard hunt. Try the market entrance and roof in different weather.
+- For a two-player Ice run, both choose Crew and pair with **K** before one cycles to the job. On a shared keyboard seat two uses **I** to cycle, **Y** for the option and **U** for job actions.
 
 ### Harbor post and street services
 
-Select **Harbor post** with **J**. At Basin Steps (4780, 263), press **F** to collect mail and **E** to board. Leave at Crane Quay with **E** and sign with **F** for $145 base pay once daily. Follow the waterfront west for Quay 6. North of the port, try the Stonecut tunnel (4708, 390) and the summit road (4708, 414). Start a fresh world to see the new freight circuits.
+Select **Harbor post** with **J**. At Basin Steps (4780, 263), press **F** to collect mail and **E** to board. Leave at Crane Quay with **E** and sign with **F** for $145 base pay once daily. Follow the waterfront west for Quay 6. North of the port, try the Stonecut tunnel (4708, 390) and the summit road (4708, 414). Follow the lit paving inland from the piers. Look for the tide marks, flood stairs and slips along the working bank; the industrial fence still separates the public walk from the yard. Beyond the waterfront, look for coastal spurs and branching ridges above the roads.
 
 At Berth 1, press **E** at the weighbridge (4756, 134.5), pump controls (4784, 161.8), then east fence (4767.6, 185) to release the launch. The work order is shared. For stacked parking, approach Copper Quay garage (−84, −68) facing north: left goes down, center stays level, right goes up.
 
 At a district workbench, press **E** on green for a shift kit or unpack a delivery when prompted. Take kits to a food stand and use **E** for each stage (frame, roof, stove), then return for a daily meal.
 
+When hurt, approach the serving side of a market fruit crate or Copper Quay lunch locker. Press **E** for oranges ($3, up to 12 HP) or a shift lunch ($8, up to 40 HP).
+
 Look for water points beside marked bays: **E** restores up to 5 HP with a 60-second refill. At a covered motor court, stand at the kiosk and use **K** to recall an owned car into the bay. Occupied courts refuse delivery.
 
 ### Jumping and health
 
-Tap **Space** on foot (second seat: **`\`**). Run before takeoff for more distance. Steer in the air; release and press again after landing for another jump. Try the low courtyard wall at (24, 40) behind First Rise. You can jump over a roof parapet, but a long drop can cost all 100 HP. Ordinary jumps on level ground are safe. When you're not wanted or dueling, you recover 2 HP per second. Food and treatment also restore HP. At zero HP you return home or to spawn; outstanding heat can mean a fine.
+Tap **Space** on foot (second seat: **`\`**). Run before takeoff for more distance. Steer in the air; release and press again after landing for another jump. Run north and press jump just as you reach the low wall at (24, 40) behind First Rise to vault it. For a higher ledge, start near (9.5, 54.4), walk north and **hold forward and jump** through the top of the jump. You can pull up the last 30 cm onto the court. This needs a solid outdoor foothold and clearance, not just a wall. You can't catch yourself on the way down. Step off a perch before interacting or boarding.
+
+Landing damage depends on speed at contact. You can jump over a roof parapet, but a long drop can cost all 100 HP. Ordinary jumps on level ground are safe. When you're not wanted or dueling, you recover 2 HP per second. Food and treatment also restore HP. At zero HP you return home or to spawn; outstanding heat can mean a fine.
 
 ### Walk the neighborhoods
 
@@ -63,7 +77,7 @@ Open **M** and compare Greektown (585, −245) around Marble Arch with Little It
 
 ### Find a landmark
 
-Open the atlas with **M** (player 2: **.**). Tap **W/S** (↑/↓) to zoom in/out. Outdoors, north is up. Indoors the closest view is your current floor, aligned to the building; the legend tells you which compass direction is up. Zoom out to see streets and rail again.
+Open the atlas with **M** (player 2: **.**). Tap **W/S** (↑/↓) to zoom in/out. Outdoors, north is up. Indoors, set **Q** to Transit and **R** to Off, then zoom all the way in for your current floor, aligned to the building; the legend tells you which compass direction is up. Zoom out to see streets and rail again.
 
 With trip guidance off or on Changes, open the map and tap **A/D** (←/→) to cycle backward/forward through six landmarks and off. Try **D** once from off for Tidal Crown. Close the map to walk. The selection stays with that local seat and takes priority over the usual goal cue without changing the job. It guides you around the building to the front and toward the ground-floor service point, not through every street or errand step.
 
@@ -75,15 +89,15 @@ For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass a
 
 ### Try the hills
 
-Take a car to **X−480 Z80** and head north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. The four wheels sample grip and height separately. Walls, guardrails and open rail cuts still block travel.
+Take a car to **X−480 Z80** and head north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. Drive with **W/S** (forward/reverse; the opposite direction brakes first), steer with **A/D**, and use **Space** for the rear handbrake. The wheels spin and load independently. Watch the body pitch under braking and lean over uneven ground. Braking and turning compete for grip, especially on wet bends and grades. Slow before turning and leave room for the suspension to settle after a crest. Different cars can turn at different radii; repainting doesn't change handling. Walls, guardrails and open rail cuts still block travel.
 
 Press **5** to look around, scroll to zoom and **Esc** to release. On foot A/D now strafe; while driving they steer independently of the camera. Ordinary terminals report absolute positions, so try **Z** for continuous turning at a screen edge. See [mouse modes](src/client/MOUSE.md). For true relative motion on supported desktops, run `cargo run --release --locked --features native -- play --native` and click inside the [native BMUX window](NATIVE.md).
 
-See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets and twelve historic elevations, and [rail](RAIL.md) for the three services.
+See the [interior walks and lift controls](INTERIORS.md), [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets and twelve historic elevations, and [rail](RAIL.md) for the three services.
 
 ### Your first ride
 
-- Follow the bottom cue through the room door to the east lift. Call the lift with **E**, board when the doors open, then use **L** to cycle floors and **E** to confirm F1. Press **E** to leave when the doors open. Without calls it runs as a shuttle. Or press **3** and take the west stairs. Go through the ground floor to the front entrance at X24 Z18.
+- Follow the bottom cue through the room door to the east lift. Press **E** to call, then **E** again at **Board lift**. Inside, tap **L** once for F1 and **E** to submit. Press **E** to leave when the doors open at F1. This lift shuttles when idle. Or press **3** and take the west stairs. Go through the ground floor to the front entrance at X24 Z18.
 - Stand at X24 Z21 for three seconds to work at the bakery. If you're hurt, **F** with no active job buys breakfast for $5 while stock lasts. The morning delivery and other customers affect availability.
 - Walk to X0 Z6. Read the next departure, wait for **E board**, and ride one stop east. Missing the doors doesn't end the trip. You can walk in the carriage. Step off at High Lantern and go to X504 Z18. Take the lift to the highest floor, then the final stairs to the open roof. The counter is at X504 Z21.
 - Explore [all three rail lines](RAIL.md), [the ten-stop stamp tour](PLACES.md), [jobs, pursuits and crew play](JOBS.md), or [host a private server](NET.md).
@@ -91,6 +105,8 @@ See [architecture](ARCHITECTURE.md) for the six landmark sites, ordinary streets
 ## Saves and self-hosting
 
 **Checkpoint v6 · network protocol v9.** Upgrade client and host together. Back up before upgrading: v1–v5 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v6).
+
+To reclaim hosted seats, run `join` again with the same identity, certificate pin, token and seat count. There's no automatic reconnect. A returning seat can retain its ride, but Duel requires fresh consent. Remote views show visible players' perched poses. Look for the cyan marker over your paired Crew partner. Other clients don't see your unsubmitted lift choice. The host saves **E** interactions and cash changes before sending the next update. Slow replies can still delay feedback; don't press twice just because a purchase hasn't appeared yet.
 
 Local saves default to `.gtt/local`, hosted worlds to `.gtt/server`. A world directory permits one writer. To test a backup without replacing the original, restore to a new directory:
 
@@ -148,8 +164,8 @@ cargo run --locked --release -- bench 7200 100 --spread
 
 For the twelve-view 200×64-cell contact sheet, run `cargo test --release --locked postcards::postcards -- --ignored --exact` and open `target/postcards.ppm`. For the six landmark inspections use `cargo test --release --locked postcards::inspections -- --ignored --exact`. These are visual review aids, not acceptance scores.
 
-The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey regression uses actual movement commands, misses a train, saves and reloads aboard, changes floors and verifies the market payout and replay with two observers.
+The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey checks exercise movement, missed connections, save/reload, public doorways, mountain driving and repeated service days. These scripted trips aren't a live playtest.
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Modern interiors vary by use, but repeat layouts and share stair and lift designs. Households and businesses follow scheduled routines rather than a full economic simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, independent device support and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Interiors and stair landings vary with use and available space, but plans and furnishings repeat. Households and businesses follow scheduled routines rather than a full economic simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
