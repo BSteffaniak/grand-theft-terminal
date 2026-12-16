@@ -36,17 +36,38 @@ pub(crate) fn regional_closures(g: &Game) -> impl Iterator<Item = (Pos, i32)> + 
         })
 }
 
+fn closures(g: &Game) -> impl Iterator<Item = Pos> + '_ {
+    let incident = g
+        .changes
+        .get("service/street/site")
+        .copied()
+        .filter(|site| {
+            (22..=58).contains(site)
+                && g.changes
+                    .get("service/street/incident")
+                    .is_some_and(|&t| t > 0)
+        });
+    incident
+        .into_iter()
+        .map(|site| Pos::new(2.9, world::height(2.9, site as f32), site as f32))
+        .chain(regional_closures(g).map(|(p, _)| p))
+}
+
 fn closed(g: &Game, p: Pos) -> bool {
-    let near = |c: Pos| p.dist(c) < 4. && (p.y - c.y).abs() < 1.8;
-    if let Some(&site @ 22..=58) = g.changes.get("service/street/site")
-        && g.changes
-            .get("service/street/incident")
-            .is_some_and(|&t| t > 0)
-        && near(Pos::new(2.9, world::height(2.9, site as f32), site as f32))
-    {
-        return true;
-    }
-    regional_closures(g).any(|(p, _)| near(p))
+    closures(g).any(|c| p.dist(c) < 4. && (p.y - c.y).abs() < 1.8)
+}
+
+// Surveyed transfers are axis-aligned ground walks. Check the nearest
+// point on every leg, not just the two flags or a chord across a corner.
+fn walk_closed(g: &Game, points: &[(f32, f32)]) -> bool {
+    closures(g).any(|c| {
+        points.windows(2).any(|leg| {
+            let [(x, z), (u, v)] = [leg[0], leg[1]];
+            let px = c.x.clamp(x.min(u), x.max(u));
+            let pz = c.z.clamp(z.min(v), z.max(v));
+            (px - c.x).hypot(pz - c.z) < 4. && (world::height(px, pz) - c.y).abs() < 1.8
+        })
+    })
 }
 
 pub(crate) fn near_stop(p: Pos) -> bool {
@@ -106,11 +127,26 @@ pub(crate) fn quay_bay() -> Pos {
     ROUTES.iter().find(|r| r.quay()).unwrap().stops[0].p
 }
 
+fn quay_walk_closed(g: &Game, gate: Pos) -> bool {
+    let p = quay_bay();
+    walk_closed(g, &[(p.x, p.z), (p.x, gate.z), (gate.x, gate.z)])
+}
+
+fn ferry_hint(g: &Game) -> String {
+    if quay_walk_closed(g, crate::ferry::crane_quay()) {
+        return "Ferry walk closed · check map".into();
+    }
+    crate::ferry::connection(g)
+}
+
 pub(crate) fn quay_connection(g: &Game, gate: Pos) -> String {
     let r = ROUTES.iter().find(|r| r.quay()).unwrap();
     let p = r.stops[0].p;
     if closed(g, p) {
         return "Quay 6 bay closed · check map".into();
+    }
+    if quay_walk_closed(g, gate) {
+        return "Quay 6 walk closed · check map".into();
     }
     let walk = (p.x - gate.x).abs() + (p.z - gate.z).abs();
     let ready = g.tick + (walk * 10.).ceil() as u64 + 1;
@@ -223,7 +259,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         let c = r.live(g, id as usize, r.call(id as usize, g.tick)?);
         if g.tick % DAY < c.close {
             if r.quay() && c.k == 0 {
-                return Some(format!("E leave · {}", crate::ferry::connection(g)));
+                return Some(format!("E leave · {}", ferry_hint(g)));
             }
             if r.first == ROUTES[1].first && !c.last {
                 let runs = &r.calls[id as usize - r.first];
@@ -335,12 +371,20 @@ fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
     }
     change_load(g, id, -1);
     if r.quay() && k == 0 {
-        let text = crate::ferry::connection(g);
+        let text = ferry_hint(g);
         g.players[i].say(g.tick, text);
         return;
     }
     if let Some((x, walk)) = interchange(p) {
-        let text = crate::transit::ridge_connection(g, x, walk + 1);
+        // The combined forecast promises both platforms.
+        let text = if [-6., 6.]
+            .into_iter()
+            .any(|z| walk_closed(g, &ridge_path(x, z, p)))
+        {
+            "Rail walk disrupted · check map".into()
+        } else {
+            crate::transit::ridge_connection(g, x, walk + 1)
+        };
         g.players[i].say(g.tick, text);
     }
 }

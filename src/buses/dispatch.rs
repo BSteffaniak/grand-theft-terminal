@@ -330,6 +330,18 @@ impl Route {
     }
 }
 
+pub(super) fn ridge_path(x: f32, z: f32, bay: Pos) -> [(f32, f32); 5] {
+    let exit = x + (bay.x - x).signum() * 7.6;
+    let turn = if x == 480. { 72.4 } else { bay.z };
+    [
+        (x, z),
+        (exit, z),
+        (exit, turn),
+        (bay.x, turn),
+        (bay.x, bay.z),
+    ]
+}
+
 // These are surveyed platform exits, not proximity matches. The southern
 // Lock flags need a different approach. East Market uses a dogleg around
 // the frontage. Both platform directions are replayed in tests.
@@ -362,7 +374,7 @@ pub(crate) fn ridge_board(g: &Game, x: f32, dir: f32) -> Option<String> {
             let Some((station, walk)) = interchange(stop.p) else {
                 continue;
             };
-            if station != x || closed(g, stop.p) {
+            if station != x || walk_closed(g, &ridge_path(x, 6. * dir, stop.p)) {
                 continue;
             }
             let walk = if stop.p.z * dir > 0. {

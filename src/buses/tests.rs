@@ -902,3 +902,37 @@ fn through_hint_observes_last_input_tick_and_fifo() {
     assert!(waiting(&g, 1, r, 0));
     assert!(!g.changes.contains_key(&key(1)));
 }
+
+#[test]
+fn connections_check_the_walk_not_only_the_bay() {
+    let mut g = game(1);
+    let cut = |x: f32, z: f32, up: f32| {
+        format!(
+            "service/street/closure/{:.0}/{:.0}/{:.0}",
+            x * 10.,
+            (world::height(x, z) + up) * 10.,
+            z * 10.
+        )
+    };
+    // Both East Market flags share this leg west of the Ridge exit.
+    for dir in [-1., 1.] {
+        let before = ridge_board(&g, 480., dir).unwrap();
+        g.changes.insert(cut(420., 72.4, 5.), 300);
+        assert_eq!(ridge_board(&g, 480., dir).unwrap(), before);
+        let key = cut(420., 72.4, 0.);
+        g.changes.insert(key.clone(), 630);
+        assert!(ridge_board(&g, 480., dir).is_none());
+        assert!(ridge_board(&g, 0., dir).is_some());
+        g.changes.insert(key, 0);
+        assert_eq!(ridge_board(&g, 480., dir).unwrap(), before);
+    }
+    let gate = crate::ferry::crane_quay();
+    let before = quay_connection(&g, gate);
+    let key = cut(4720., gate.z, 0.);
+    g.changes.insert(key.clone(), 1);
+    assert!(!closed(&g, quay_bay()));
+    assert!(quay_connection(&g, gate).contains("walk closed"));
+    assert!(ferry_hint(&g).contains("walk closed"));
+    g.changes.remove(&key);
+    assert_eq!(quay_connection(&g, gate), before);
+}
