@@ -64,6 +64,27 @@ def inputs():
                 environment=digest(dict(os.environ)))
 
 
+def external_evidence(matrix):
+    """Describe optional inputs, never infer human approval from a test exit."""
+    review = 'journey::release::release_review'
+    replay = 'postcards::replay_sites'
+    comparison = 'postcards::citylife::comparison::comparison_sheets'
+    costs = {'postcards::citylife::reference_sheets', 'postcards::citylife::costs::crossing_cost'}
+    selected = {name for suite in matrix.values() for name, row in suite['tests'].items()
+                if row['status'] != 'excluded'}
+    requirements = {}
+    if review in selected:
+        requirements[review] = ['GTT_CITYLIFE_REVIEW', 'GTT_CITYLIFE_REVISION']
+    if replay in selected:
+        requirements[replay] = ['GTT_REPLAY_SITES']
+    for name in sorted(selected & (costs | {comparison})):
+        requirements[name] = ['GTT_CITYLIFE_HOST', 'GTT_CITYLIFE_BUILD', 'GTT_CITYLIFE_REVISION']
+        if name in costs:
+            requirements[name].append('GTT_CITYLIFE_BASELINES')
+    return {name: [key for key in keys if not os.environ.get(key, '').strip()]
+            for name, keys in requirements.items()}
+
+
 def save(path, data):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(data, sort_keys=True, indent=2) + '\n')

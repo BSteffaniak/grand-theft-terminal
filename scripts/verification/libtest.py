@@ -5,15 +5,15 @@ import re
 import subprocess
 import time
 
-FEATURES = {'default': [], 'headless': ['--no-default-features'], 'native': ['--features', 'native']}
+FEATURES = {'default': [], 'headless': ['--no-default-features'], 'native': ['--all-features']}
 STATE = Path('target/verify')
 
 
-def build(feature, jobs):
+def build(feature, jobs, locks=()):
     command = ['cargo', 'test', '--release', '--locked', '--offline', '--no-run',
                '--message-format=json-render-diagnostics', '--target-dir', str(STATE / 'cargo'),
                '-j', str(jobs), *FEATURES[feature]]
-    messages = subprocess.check_output(command, text=True)
+    messages = subprocess.check_output(command, text=True, pass_fds=tuple(f.fileno() for f in locks))
     artifacts = [json.loads(line) for line in messages.splitlines()]
     binaries = [a for a in artifacts if a['reason'] == 'compiler-artifact'
                 and a['profile']['test'] and a['executable']]
@@ -40,9 +40,10 @@ def parse_list(text):
     return set(names)
 
 
-def inventory(binary):
+def inventory(binary, locks=()):
     def listing(*flags):
-        return parse_list(subprocess.check_output([binary, '--list', *flags], text=True))
+        return parse_list(subprocess.check_output(
+            [binary, '--list', *flags], text=True, pass_fds=tuple(f.fileno() for f in locks)))
 
     names, ignored = listing(), listing('--ignored')
     if not names or not ignored <= names:

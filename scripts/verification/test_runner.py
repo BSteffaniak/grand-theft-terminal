@@ -1,6 +1,8 @@
 """python3 -B -m unittest discover -s scripts/verification"""
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -126,3 +128,114 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(resume(), 'pending')
         log.unlink()
         self.assertEqual(resume(), 'pending')
+
+    def test_changed_native_and_explicit_override(self):
+        binary = Path('fake')
+        binary.touch()
+        names = {'native::keys::layout': False, 'client::native_ui::tests::focus': False}
+        with patch.object(runner, 'build', return_value=binary), \
+             patch.object(runner, 'inventory', return_value=names), redirect_stdout(StringIO()):
+            for path in ('src/native.rs', 'src/native_ui.rs', 'src/native_keys.rs', 'src/client/mouse.rs',
+                         'src/main.rs', 'Cargo.toml', 'src/render.rs'):
+                matrix = runner.discover(runner.arguments(['changed']), [path])
+                self.assertEqual(list(matrix), ['native'])
+                self.assertTrue(all(r['status'] == 'pending' for r in matrix['native']['tests'].values()))
+            args = runner.arguments(['changed', '--feature', 'default'])
+            self.assertEqual(list(runner.discover(args, ['src/native.rs'])), ['default'])
+        self.assertEqual(policy.changed_feature(['src/jobs.rs']), 'default')
+
+    def test_reservations_reach_cargo_and_inventory(self):
+        artifact = dict(reason='compiler-artifact', profile=dict(test=True, debug_assertions=False),
+                        executable=str(libtest.STATE / 'cargo/gtt'), target=dict(name='gtt'),
+                        features=['client', 'native', 'default'])
+        outputs = [json.dumps(artifact), 'a: test\n1 test, 0 benchmarks', '0 tests, 0 benchmarks']
+        with open('local', 'w') as local, open('shared', 'w') as shared, \
+             patch('subprocess.check_output', side_effect=outputs) as call:
+            locks = (local, shared)
+            binary = libtest.build('native', 2, locks)
+            self.assertEqual(libtest.inventory(binary, locks), {'a': False})
+            self.assertIn('--all-features', call.call_args_list[0].args[0])
+            for invocation in call.call_args_list:
+                self.assertEqual(invocation.kwargs['pass_fds'], (local.fileno(), shared.fileno()))
+
+    def test_release_exclusive_and_complete(self):
+        isolated = ['store::save', 'net::load', 'journey::day', 'postcards::sheet',
+                    'render::tests::frame_cost', 'client::atlas::tests::capture_survey', 'ignored']
+        names = {n: n == 'ignored' for n in isolated + ['ordinary']}
+        args = runner.arguments(['release'])
+        rows, _ = policy.plan(args, names, [])
+        self.assertEqual(policy.batches(rows, 4), ([['ordinary']], [[n] for n in isolated]))
+        for schedule in [([['ordinary']], []), ([isolated + ['ordinary']], []),
+                         ([['ordinary', 'ordinary']], [[n] for n in isolated])]:
+            with patch.object(runner, 'batches', return_value=schedule), self.assertRaises(RuntimeError):
+                runner.execute('default', {'tests': rows}, 2, Path('.'), (None, None), None)
+        with patch.object(policy, 'candidates', return_value=(isolated, [])), self.assertRaises(ValueError):
+            policy.plan(args, names, [])
+
+    def test_external_evidence_is_not_human_acceptance(self):
+        names = ['journey::release::release_review', 'postcards::replay_sites',
+                 'postcards::citylife::costs::crossing_cost', 'postcards::citylife::reference_sheets',
+                 'postcards::citylife::comparison::comparison_sheets']
+        rows = {n: {'status': 'pending'} for n in names}
+        matrix = {'native': {'tests': rows}}
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(StringIO()) as output:
+            missing = evidence.external_evidence(matrix)
+            runner.evidence_summary(dict(mode='release', external_evidence_missing=missing))
+            self.assertEqual(set(missing), set(names))
+            self.assertIn('GTT_CITYLIFE_REVIEW', missing[names[0]])
+            self.assertIn('GTT_REPLAY_SITES', missing[names[1]])
+            self.assertIn('GTT_CITYLIFE_BASELINES', missing[names[2]])
+            self.assertIn('GTT_CITYLIFE_HOST', missing[names[4]])
+            self.assertIn('human release acceptance remains unverified', output.getvalue())
+            os.environ['GTT_REPLAY_SITES'] = '/private/input'
+            self.assertEqual(evidence.external_evidence(matrix)[names[1]], [])
+        Path('log').write_text('path: incomplete baseline, unverified')
+        runner.record(rows, dict(log='log', names=[names[2]], passed=True, results={names[2]: ('ok', 1)}))
+        self.assertIn('incomplete baseline', rows[names[2]]['evidence_warning'])
+
+    def test_resume_only_after_final_validation(self):
+        runner.STATE.mkdir(parents=True)
+        binary = Path('fake')
+        binary.touch()
+        args = runner.arguments(['integration', '--resume'])
+
+        def latest():
+            return json.loads(runner.LATEST.read_text())
+
+        def run(binary, names, ignored, log, locks):
+            log.write_text('test tests::a ... ok')
+            return dict(log=str(log), names=names, results={'tests::a': ('ok', 1)}, passed=True, exit=0)
+
+        with patch.object(runner, 'inputs', return_value={'stamp': 1}) as inputs, \
+             patch.object(runner, 'build', return_value=binary), \
+             patch.object(runner, 'inventory', return_value={'tests::a': False}), \
+             patch.object(runner, 'run_batch', side_effect=run) as batch, redirect_stdout(StringIO()):
+            locks = (None, None)
+            self.assertEqual(runner.verify(args, locks), 0)
+            good = latest()
+            self.assertTrue(good['validated'])
+            self.assertEqual(runner.verify(args, locks), 0)
+            self.assertEqual(batch.call_count, 1)
+            for status, validated in [('running', True), ('interrupted', True), ('passed', False)]:
+                evidence.save(runner.LATEST, dict(good, status=status, validated=validated))
+                batch.reset_mock()
+                self.assertEqual(runner.verify(args, locks), 0)
+                batch.assert_called_once()
+            args.resume = False
+
+            def interrupt():
+                checkpoint = latest()
+                if 'matrix' not in checkpoint:
+                    return {'stamp': 1}
+                self.assertEqual(checkpoint['status'], 'running')
+                self.assertFalse(checkpoint['validated'])
+                self.assertNotIn('fingerprint', checkpoint['matrix']['default'])
+                self.assertEqual(checkpoint['matrix']['default']['tests']['tests::a']['status'], 'passed')
+                raise KeyboardInterrupt
+
+            inputs.side_effect = interrupt
+            with self.assertRaises(KeyboardInterrupt):
+                runner.verify(args, locks)
+            self.assertEqual(latest()['status'], 'interrupted')
+            self.assertFalse(latest()['validated'])
+            self.assertNotIn('fingerprint', latest()['matrix']['default'])

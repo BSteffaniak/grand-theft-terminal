@@ -21,8 +21,21 @@ jobs::tests::delivery_can_change_modes_and_pays_once
 net::delta::tests::lost_update_requires_full_before_deltas_resume
 store::tests::rejected_replacements_keep_last_commit
 '''.split()
-VISUAL = ('client::atlas::', 'render::', 'postcards::', 'mesh::', 'world::view::', 'native::')
+VISUAL = ('client::atlas::', 'render::', 'postcards::', 'mesh::', 'world::view::', 'native::', 'client::native_ui::')
 INTEGRATION = ('journey::', 'net::', 'store::', 'tests::', 'client::tests::')
+
+
+# Keep shared-state, capture and timing checks isolated even if the Rust
+# ignore attribute changes. Journey checkpoints exercise the real store.
+EXCLUSIVE = ('net::', 'store::', 'journey::', 'postcards::', 'world::lifts::', 'client::atlas::')
+
+
+def changed_feature(paths):
+    # NativeUi lives under client, and the host shares the presentation stack.
+    if any(path in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'src/main.rs', 'src/scene.rs', 'src/mesh.rs')
+           or path.startswith(('.cargo/', 'src/native', 'src/client', 'src/render')) for path in paths):
+        return 'native'
+    return 'default'
 
 
 def candidates(mode, inventory, paths):
@@ -54,11 +67,14 @@ def plan(args, inventory, paths):
             raise ValueError(f'not selected (check --include-ignored): {set(args.exact) - selected}')
         selected = set(args.exact)
         reasons.append('limited by --exact')
+    if args.mode == 'release' and selected != inventory.keys():
+        raise ValueError('release must include the entire inventory')
     if not selected:
         raise ValueError('no tests selected; inspect ignored policy or feature')
     rows = {}
     for name, ignored in inventory.items():
-        exclusive = ignored or name.startswith(('net::', 'store::')) or args.mode == 'profile'
+        exclusive = (ignored or name.startswith(EXCLUSIVE) or name.endswith(('_cost', '_benchmark'))
+                     or args.mode == 'profile')
         rows[name] = dict(ignored=ignored, exclusive=exclusive,
                           status='pending' if name in selected else 'excluded',
                           reason='selected' if name in selected else 'outside scope' if name not in names

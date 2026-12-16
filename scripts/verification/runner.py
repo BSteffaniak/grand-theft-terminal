@@ -10,9 +10,9 @@ import subprocess
 import sys
 import time
 
-from evidence import changed, checksum, digest, inputs, reservation, save
+from evidence import changed, checksum, digest, external_evidence, inputs, reservation, save
 from libtest import FEATURES, STATE, build, inventory, run_batch
-from policy import MODES, SUBSYSTEMS, batches, plan
+from policy import MODES, SUBSYSTEMS, batches, changed_feature, plan
 
 LATEST = STATE / 'latest.json'
 COSTS = STATE / 'costs.json'
@@ -21,7 +21,8 @@ COSTS = STATE / 'costs.json'
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
         epilog='Visual and endurance include ignored checks. Release always runs the full '
-               'three-feature matrix fresh. Reports: target/verify/latest.json and runs/*/.')
+               'three-feature matrix fresh (verification only, not human acceptance). '
+               'Reports: target/verify/latest.json and runs/*/.')
     parser.add_argument('mode', nargs='?', default='quick', choices=(*MODES, 'status', 'explain', 'subsystem'))
     parser.add_argument('scope', nargs='?', choices=MODES, help='mode for explain or subsystem')
     parser.add_argument('--feature', choices=FEATURES, help='default, headless or native')
@@ -50,13 +51,14 @@ def arguments(argv):
     return args
 
 
-def discover(args, paths):
+def discover(args, paths, locks=()):
     matrix = {}
-    for feature in FEATURES if args.mode == 'release' else [args.feature or 'default']:
+    automatic = changed_feature(paths) if args.mode == 'changed' else 'default'
+    for feature in FEATURES if args.mode == 'release' else [args.feature or automatic]:
         start = time.monotonic()
-        binary = build(feature, args.jobs)
+        binary = build(feature, args.jobs, locks)
         built = time.monotonic()
-        names = inventory(binary)
+        names = inventory(binary, locks)
         rows, reasons = plan(args, names, paths)
         matrix[feature] = dict(binary=str(binary), sha256=checksum(binary), tests=rows,
                                reasons=reasons, build_seconds=built - start,
@@ -71,34 +73,54 @@ def discover(args, paths):
     return matrix
 
 
+def matching_log(row):
+    if not row.get('log') or not row.get('log_sha256'):
+        return False
+    path = Path(row['log'])
+    return path.is_file() and checksum(path) == row['log_sha256']
+
+
+def logs_intact(matrix):
+    return all(matching_log(row) for suite in matrix.values() for row in suite['tests'].values()
+               if row['status'] in ('passed', 'reused'))
+
+
 def reuse(tests, previous, fingerprint):
     if not previous or previous.get('fingerprint') != fingerprint:
         return
     for name, row in tests.items():
         old = previous['tests'].get(name, {})
         if (row['status'] == 'pending' and not row['exclusive']
-                and old.get('status') in ('passed', 'reused') and Path(old['log']).is_file()
-                and checksum(Path(old['log'])) == old.get('log_sha256')):
+                and old.get('status') in ('passed', 'reused') and matching_log(old)):
             row.update(status='reused', log=old['log'], seconds=old['seconds'], log_sha256=old['log_sha256'])
 
 
 def record(rows, batch):
     # Even an apparent success is untrusted if the process crashed, reported
     # fewer cases, or failed another assertion. Re-run the entire batch then.
-    log_digest = checksum(Path(batch['log']))
+    log = Path(batch['log'])
+    log_digest = checksum(log)
+    first = batch['names'][0]
+    if first.startswith('postcards::') and 'incomplete baseline, unverified' in log.read_text():
+        rows[first]['evidence_warning'] = 'incomplete baseline, unverified'
     for name in batch['names']:
         verdict, seconds = batch['results'].get(name, ('missing', None))
         rows[name].update(status='passed' if batch['passed'] else 'failed',
                           verdict=verdict, seconds=seconds, log=batch['log'], log_sha256=log_digest)
     if not batch['passed']:
         print(f'FAILED (exit {batch["exit"]}): {batch["log"]}', file=sys.stderr)
-        print(Path(batch['log']).read_text()[-2000:], file=sys.stderr)
+        print(log.read_text()[-2000:], file=sys.stderr)
 
 
 def execute(feature, suite, jobs, directory, locks, checkpoint):
     _, lock = locks
     rows = suite['tests']
     routine, exclusive = batches(rows, jobs)
+    scheduled = Counter(name for group in routine + exclusive for name in group)
+    pending = Counter(name for name, row in rows.items() if row['status'] == 'pending')
+    if (scheduled != pending or any(rows[n]['exclusive'] for group in routine for n in group)
+            or any(len(group) != 1 for group in exclusive)):
+        raise RuntimeError('incomplete, duplicated or unsafe verification schedule')
     suite['batches'] = []
 
     def run(i, names):
@@ -126,10 +148,26 @@ def execute(feature, suite, jobs, directory, locks, checkpoint):
         fcntl.flock(lock, fcntl.LOCK_SH)
 
 
+def evidence_summary(report):
+    if report['mode'] == 'release' or report.get('external_evidence_missing'):
+        print('Automated verification only; human release acceptance remains unverified.')
+    for name, missing in report.get('external_evidence_missing', {}).items():
+        if name.endswith('::crossing_cost'):
+            print('Live terminal delivery unverified; GTT_CITYLIFE_TTY=1 requires a separate interactive run.')
+        if missing:
+            print(f'{name}: external evidence unverified; missing {", ".join(missing)}')
+        else:
+            print(f'{name}: external inputs configured; not independent sign-off')
+
+
 def summary(report):
-    print(f'{report["mode"]}: {report["status"]} ({report["seconds"]:.2f}s) {report["directory"]}')
+    print(f'{report["mode"]} verification: {report["status"]} ({report["seconds"]:.2f}s) {report["directory"]}')
+    evidence_summary(report)
     for feature, suite in report['matrix'].items():
         rows = suite['tests']
+        for name, row in rows.items():
+            if 'evidence_warning' in row:
+                print(feature, name, row['evidence_warning'])
         print(feature, dict(Counter(row['status'] for row in rows.values())))
         measured = sorted(((row['seconds'], n) for n, row in rows.items()
                            if row.get('seconds') is not None), reverse=True)
@@ -139,22 +177,37 @@ def summary(report):
 
 def verify(args, lock):
     start = time.monotonic()
-    stamp = inputs()
-    paths = changed(args.base or 'HEAD') if args.mode == 'changed' else []
-    matrix = discover(args, paths)
+    previous = json.loads(LATEST.read_text()) if args.resume and LATEST.exists() else {}
+    if not args.preview:
+        save(LATEST, dict(mode=args.mode, status='running', validated=False, message='building inventory'))
+    try:
+        stamp = inputs()
+        paths = changed(args.base or 'HEAD') if args.mode == 'changed' else []
+        matrix = discover(args, paths, lock)
+    except KeyboardInterrupt:
+        if not args.preview:
+            save(LATEST, dict(mode=args.mode, status='interrupted', validated=False, message='inventory interrupted'))
+        raise
+    if args.mode == 'release' and matrix.keys() != FEATURES.keys():
+        raise RuntimeError('incomplete release feature matrix')
+    evidence = dict(mode=args.mode, external_evidence_missing=external_evidence(matrix),
+                    human_release='unverified')
     if args.preview:
+        evidence_summary(evidence)
         return 0
     if inputs() != stamp:
         raise RuntimeError('verification inputs changed during build; retry')
     directory = STATE / 'runs' / str(time.time_ns())
     directory.mkdir(parents=True)
-    report = dict(mode=args.mode, jobs=args.jobs, inputs=stamp, paths=paths, base=args.base,
+    report = dict(evidence, validated=False, jobs=args.jobs, inputs=stamp, paths=paths, base=args.base,
                   matrix=matrix, directory=str(directory), status='running')
-    previous = json.loads(LATEST.read_text()) if args.resume and LATEST.exists() else {}
+    if previous.get('status') not in ('passed', 'failed') or previous.get('validated') is not True:
+        previous = {}
+    fingerprints = {}
     costs = json.loads(COSTS.read_text()) if COSTS.exists() else {}
     for feature, suite in matrix.items():
         key = digest([stamp, args.mode, args.base, paths, args.jobs, feature, suite['sha256'], suite['tests']])
-        suite['fingerprint'] = key
+        fingerprints[feature] = key
         reuse(suite['tests'], previous.get('matrix', {}).get(feature), key)
         observations = costs.setdefault(feature, {})
         for name, row in suite['tests'].items():
@@ -171,18 +224,23 @@ def verify(args, lock):
             execute(feature, suite, args.jobs, directory, lock, checkpoint)
         if inputs() != stamp or any(checksum(Path(s['binary'])) != s['sha256'] for s in matrix.values()):
             raise RuntimeError('inputs or binary changed during verification')
+        if not logs_intact(matrix):
+            raise RuntimeError('verification log changed or missing')
         valid = {'passed'} if args.mode == 'release' else {'passed', 'reused', 'excluded'}
         ok = all(row['status'] in valid for s in matrix.values() for row in s['tests'].values())
         for feature, suite in matrix.items():
             costs[feature].update({name: row['seconds'] for name, row in suite['tests'].items()
                                    if row['status'] == 'passed'})
         save(COSTS, costs)
-        report['status'] = 'passed' if ok else 'failed'
+        # Never publish reusable keys in a running checkpoint, even on SIGKILL.
+        for feature, suite in matrix.items():
+            suite['fingerprint'] = fingerprints[feature]
+        report.update(validated=True, status='passed' if ok else 'failed')
     except BaseException as error:
         report['status'] = 'interrupted' if isinstance(error, KeyboardInterrupt) else 'error'
-        if not isinstance(error, KeyboardInterrupt):
-            for s in matrix.values():
-                s.pop('fingerprint', None)
+        report['validated'] = False
+        for suite in matrix.values():
+            suite.pop('fingerprint', None)
         raise
     finally:
         checkpoint()
@@ -209,6 +267,9 @@ def main(argv=None):
             if inputs() != report['inputs'] or any(
                     checksum(Path(s['binary'])) != s['sha256'] for s in report['matrix'].values()):
                 print('Stale inputs: run verification again.')
+                return 1
+            if not report.get('validated') or not logs_intact(report['matrix']):
+                print('Unvalidated checkpoint or missing/changed logs; run verification again.')
                 return 1
             return int(report['status'] != 'passed')
         with reservation() as locks:
