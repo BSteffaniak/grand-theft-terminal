@@ -408,15 +408,28 @@ fn live_roster_ban_and_session_consent() -> io::Result<()> {
         assert!(first.pvp && first.players[0].job.is_empty());
         assert_eq!(first.players.len(), 2);
         let neutral = vec![Input::default(); 2];
+        // Cold simulation ticks can outlast STALE and legitimately revoke a
+        // Duel before the client sees it. Let the host catch up on neutral
+        // input before sending the single opt-in.
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(view) = split.step(neutral.clone())?
+                && view.tick >= first.tick + 3
+            {
+                assert_eq!(view.players[1].job, "Park sprint");
+                break;
+            }
+            assert!(Instant::now() < deadline, "split session never advanced");
+            thread::sleep(TICK);
+        }
         let mut select = neutral.clone();
         select[1].action = 'j';
         split.step(select)?;
-        let deadline = Instant::now() + TIMEOUT;
         loop {
-            if split
-                .step(neutral.clone())?
-                .is_some_and(|g| g.players[1].job == "Duel")
+            if let Some(view) = split.step(neutral.clone())?
+                && view.players[1].job == "Duel"
             {
+                assert!(view.players[0].job.is_empty());
                 break;
             }
             assert!(Instant::now() < deadline, "second seat never opted in");
