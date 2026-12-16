@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""GTT verification entry point; always run from this checkout."""
+import os
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+root = Path(__file__).resolve().parent
+os.chdir(root)
+sys.path.insert(0, str(root / 'scripts/verification'))
+from runner import main
+
+sys.exit(main())
