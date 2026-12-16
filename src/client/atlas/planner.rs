@@ -521,7 +521,7 @@ fn walking_hint(g: &Game, p: Pos, path: &[Pos], stairs: bool) -> String {
     }
     let (next, d) = directions(p, path);
     let access = if stairs { "Walk" } else { "Step-free" };
-    format!("{access} {} · {d:.0}m", super::super::bearing(p, next))
+    format!("{access} {} · {d:.0}m", bearing(p, next))
 }
 
 #[cfg(test)]

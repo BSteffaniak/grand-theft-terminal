@@ -347,7 +347,11 @@ pub(in crate::client) fn street_hint(
             let plan = plans[local]
                 .as_ref()
                 .filter(|t| t.seat == seat && t.choice == choice(v))?;
-            if plan.closed != closures(g)
+            let current = closures(g);
+            // An unrelated overpass closure must not erase street guidance.
+            // Transit also depends on conditions beyond the walking leg.
+            if (plan.closed != current
+                && (v.guide != Guide::Walk || current.iter().any(|&c| blocked(&plan.points, c))))
                 || plan
                     .points
                     .windows(2)
@@ -363,12 +367,15 @@ pub(in crate::client) fn street_hint(
             {
                 return Some("Trip changed · M replan".into());
             }
-            let (i, foot) = plan
+            let Some((i, foot)) = plan
                 .points
                 .iter()
                 .enumerate()
                 .filter(|(_, q)| (q.y - p.y).abs() < 0.15)
-                .min_by(|(_, a), (_, b)| a.dist(p).total_cmp(&b.dist(p)))?;
+                .min_by(|(_, a), (_, b)| a.dist(p).total_cmp(&b.dist(p)))
+            else {
+                return Some(format!("{} · M replan", level_name(p)));
+            };
             if foot.dist(p) > 0.45 {
                 return Some("Off route · M replan".into());
             }
@@ -385,10 +392,7 @@ pub(in crate::client) fn street_hint(
                 return Some("Jade WAIT · check crossing".into());
             }
             let (next, metres) = directions(*foot, path);
-            Some(format!(
-                "{} · {metres:.0}m left",
-                super::super::bearing(p, next)
-            ))
+            Some(format!("{} · {metres:.0}m left", bearing(p, next)))
         })
         .map(|text| super::super::seat_text(&text, v.legend(local)))
 }
@@ -1095,15 +1099,28 @@ mod tests {
 
     #[test]
     fn regional_cordon_avoids_only_its_deck_then_restores_after_reload() {
-        let mut g = crate::fresh(1);
+        let mut g = crate::fresh(2);
         let p = Pos::new(32., 0., 3.);
         let q = Pos::new(52., 0., 3.);
         let plan = |g: &Game| route(p, q, g.tick, false, &closures(g));
         let normal = plan(&g);
         assert!(!normal.is_empty());
+        g.players[1].pos = p;
+        g.players[1].goal = Some(q);
+        let view = View {
+            guide: Guide::Walk,
+            ..Default::default()
+        };
+        let mut points = vec![p];
+        points.extend_from_slice(&normal);
+        remember(1, 1, view, &points, Some(q), &[]);
+        let cue = |g: &Game| street_hint(g, 1, 1, view).unwrap();
+        let east = cue(&g);
+        assert!(east.starts_with("East "), "{east}");
         g.changes
             .insert("service/street/closure/420/70/30".into(), 70);
         assert_eq!(normal, plan(&g));
+        assert_eq!(cue(&g), east);
         let k = "service/street/closure/420/0/30";
         g.changes.insert(k.into(), 90);
         let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
@@ -1111,8 +1128,12 @@ mod tests {
         assert_eq!(closures(&loaded).len(), 2);
         assert!(!alternate.is_empty() && !blocked(&alternate, Pos::new(42., 0., 3.)));
         assert_ne!(normal, alternate);
+        assert!(cue(&loaded).contains("replan"));
         loaded.changes.remove(k);
         assert_eq!(normal, plan(&loaded));
+        assert_eq!(cue(&loaded), east);
+        loaded.players[1].pos.y = 7.;
+        assert!(cue(&loaded).contains("replan"));
     }
 
     #[test]

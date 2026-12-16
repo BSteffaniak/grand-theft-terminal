@@ -603,8 +603,8 @@ pub(super) fn map(
         let (mut i, mut j) = (qx - left, qy - top);
         if ch == '*' && w >= 2 && h >= 2 && (!(0..w).contains(&i) || !(0..h).contains(&j)) {
             let (dx, dy) = ((qx - x) as f32, (qy - y) as f32);
-            let factor = ((w / 2 - 1) as f32 / dx.abs())
-                .min((h / 2 - 1) as f32 / dy.abs())
+            let factor = (((w - 1) / 2) as f32 / dx.abs())
+                .min(((h - 1) / 2) as f32 / dy.abs())
                 .min(1.);
             i = w / 2 + (dx * factor).round() as i32;
             j = h / 2 + (dy * factor).round() as i32;
@@ -711,8 +711,35 @@ impl Layer {
             Self::Survey => "N↑ Transit",
             Self::Ground => "Ground",
             Self::Deck => "Deck ╬",
-            Self::Below => "Below ◇ rail p garage",
+            Self::Below => "Below ◇",
         }
+    }
+}
+
+// Seat legends translate a standalone E into the interaction key (Enter on
+// keyboard two). A compass direction is never a command.
+fn bearing(p: Pos, q: Pos) -> String {
+    let text = super::bearing(p, q);
+    match text.strip_prefix("E ") {
+        Some(distance) => format!("East {distance}"),
+        None => text,
+    }
+}
+
+fn level_name(p: Pos) -> String {
+    if let Some(f) = super::Floor::at(p)
+        && (p.y - f.center.y).abs() < 0.3
+    {
+        return f.label();
+    }
+    if Layer::Deck.shows(p) {
+        "Deck".into()
+    } else if Layer::Ground.shows(p) {
+        "Ground".into()
+    } else if Layer::Below.shows(p) {
+        "Below".into()
+    } else {
+        format!("{:+.1}m", p.y)
     }
 }
 
@@ -720,16 +747,23 @@ pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
     let column = Column::at(p.x, p.z);
     let ground = column.ground;
     if column.garage {
+        let level = level_name(p);
         let low = world::drive_height(p.x, p.z, f32::MIN);
         let high = world::drive_height(p.x, p.z, f32::MAX);
         return if low == high {
-            format!("Garage · feet {:+.1}m · aisle {low:+.1}m", p.y)
+            format!("Garage {level} · feet {:+.1}m · aisle {low:+.1}m", p.y)
         } else {
             format!(
-                "Garage · feet {:+.1}m · p below {low:+.1}m · ground {ground:+.1}m · ╬ deck {high:+.1}m",
+                "Garage {level} · feet {:+.1}m · p below {low:+.1}m · ground {ground:+.1}m · ╬ deck {high:+.1}m",
                 p.y
             )
         };
+    }
+    if let Some(f) = super::Floor::at(p)
+        && (f.roof || f.level > 1)
+        && (p.y - f.center.y).abs() < 0.3
+    {
+        return format!("{} plan: Transit/Off · zoom in", f.label());
     }
     if let Some(deck) = column.upper {
         let position = if Layer::Deck.shows(p) {
@@ -1133,6 +1167,95 @@ fn directions(mut p: Pos, path: &[Pos]) -> (Pos, f32) {
     (next, total)
 }
 
+// At minimum split size only two board rows and a 23-cell footer survive.
+// Put live changes ahead of background status; never translate map glyphs as keys.
+fn changes_board(
+    g: &Game,
+    id: usize,
+    local: usize,
+    v: super::View,
+    count: usize,
+) -> (Option<Pos>, String, String) {
+    let p = g.players[id].pos;
+    let primary = incident(g);
+    let calls = primary
+        .map(|q| (q, g.changes["service/street/incident"]))
+        .into_iter()
+        .chain(buses::regional_closures(g));
+    // Prefer the inspected layer. On Transit, break overlapping calls by height.
+    let nearest = calls.min_by(|(a, _), (b, _)| {
+        v.layer.shows(*b).cmp(&v.layer.shows(*a)).then_with(|| {
+            p.dist(*a)
+                .hypot(p.y - a.y)
+                .total_cmp(&p.dist(*b).hypot(p.y - b.y))
+        })
+    });
+    let mut updates = Vec::new();
+    let jade = if crossing_open(g) {
+        "Jade WALK"
+    } else {
+        "Jade WAIT"
+    };
+    let relief = diverted(g.tick);
+    if relief {
+        updates.push("Basin shut → West Pier".to_string());
+    }
+    let marks = regional::changes(g);
+    if marks.iter().any(|m| m.1 == '♪') {
+        updates.push("♪ Guild lane shut to 16:30".into());
+    }
+    updates.push(jade.into());
+    if primary.is_some() {
+        updates.push("Meridian: use west side".into());
+    }
+    for (_, glyph, label) in marks {
+        updates.push(format!("{glyph} {label}"));
+    }
+    if nearest.is_some() {
+        updates.push(format!("{count} incident(s)"));
+    }
+    if primary.is_none() {
+        updates.push("Meridian clear".into());
+    }
+    for cue in [
+        crate::city::street_prompt(g, id),
+        crate::districts::prompt(g, id),
+        ferry::prompt(g, id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        updates.push(super::seat_text(&cue, v.legend(local)));
+    }
+    let (target, hint) = if let Some((q, left)) = nearest {
+        // The first 90 of the 630 replicated ticks warn before the cordon.
+        let phase = if left > 540 { "Warn" } else { "Closed" };
+        let location = if p.dist(q) < 0.5 {
+            if (p.y - q.y).abs() < 0.3 {
+                "here".into()
+            } else if q.y > p.y {
+                "above".into()
+            } else {
+                "below".into()
+            }
+        } else {
+            bearing(p, q)
+        };
+        (Some(q), format!("{phase} {} {location}", level_name(q)))
+    } else if relief {
+        let west = piers(g.tick)[0].1;
+        let cue = if p.dist(west) < 0.5 && (p.y - west.y).abs() < 0.3 {
+            "At West Pier".into()
+        } else {
+            format!("West Pier {}", bearing(p, west))
+        };
+        (Some(west), cue)
+    } else {
+        (None, format!("{jade} · 0 incidents"))
+    };
+    (target, updates.join(" · "), hint)
+}
+
 pub(super) fn journey(
     g: &Game,
     id: usize,
@@ -1219,45 +1342,9 @@ pub(super) fn journey(
                 site.map_or("Select street entrance or job", |s| s.0).into(),
             ),
             Guide::Changes => {
-                let mut text = if incident(g).is_some() {
-                    "Meridian incident · use west side".to_string()
-                } else {
-                    "Meridian clear".into()
-                };
-                if !closed.is_empty() {
-                    text += &format!(" · {} incident(s)", closed.len());
-                }
-                text += if crossing_open(g) {
-                    " · Jade WALK"
-                } else {
-                    " · Jade wait"
-                };
-                if diverted(g.tick) {
-                    text += " · Basin Steps closed → West Pier";
-                }
-                for (_, glyph, label) in regional::changes(g) {
-                    text += &format!(" · {glyph} {label}");
-                    if glyph == '♪' {
-                        text += " · service lane closed until 16:30";
-                    }
-                }
-                for cue in [
-                    crate::city::street_prompt(g, id),
-                    crate::districts::prompt(g, id),
-                    ferry::prompt(g, id),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    text += &format!(" · {cue}");
-                }
-                (
-                    closed
-                        .iter()
-                        .copied()
-                        .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))),
-                    text,
-                )
+                let (target, board, hint) = changes_board(g, id, local, v, closed.len());
+                ride_hint = Some(hint);
+                (target, board)
             }
         }
     };
@@ -1272,10 +1359,8 @@ pub(super) fn journey(
             _ => "Exit at open doors · R / ] for transfers".into(),
         }
     } else if let Some(q) = target {
-        let bearing = super::bearing(p, q);
-        if v.guide == Guide::Changes {
-            format!("Incident {bearing}")
-        } else if riding.is_some() || g.players[id].car.is_some() {
+        let direct = bearing(p, q);
+        if riding.is_some() || g.players[id].car.is_some() {
             "Alight before walking".into()
         } else {
             path = planned.unwrap_or_else(|| live_route(g, p, q, !v.stairs, &closed));
@@ -1292,12 +1377,23 @@ pub(super) fn journey(
                 let (next, metres) = directions(p, &path);
                 format!(
                     "Exit only {} · {:.0}m · no onward route",
-                    super::bearing(p, next),
+                    bearing(p, next),
                     metres
                 )
+            } else if path.is_empty() && p.dist(q) < 0.15 && (p.y - q.y).abs() >= 0.15 {
+                format!("{} → {} · no route", level_name(p), level_name(q))
             } else if path.is_empty() {
-                format!("No {mode} route · bearing only {bearing}")
-            } else if p.dist(q) < 0.15 {
+                if let Some(f) = super::Floor::at(p)
+                    && (f.level > 1 || f.roof)
+                {
+                    format!(
+                        "{} plan: Transit/Off · zoom in · No {mode} route",
+                        f.label()
+                    )
+                } else {
+                    format!("No {mode} route · bearing only {direct}")
+                }
+            } else if p.dist(q) < 0.15 && (p.y - q.y).abs() < 0.15 {
                 "At destination".into()
             } else {
                 let (next, metres) = directions(p, &path);
@@ -1315,8 +1411,8 @@ pub(super) fn journey(
                     ""
                 };
                 format!(
-                    "{signal}{mode} {} · {:.0}m via route · target {bearing}",
-                    super::bearing(p, next),
+                    "{signal}{mode} {} · {:.0}m via route · target {direct}",
+                    bearing(p, next),
                     metres
                 )
             }
@@ -1336,7 +1432,19 @@ pub(super) fn journey(
     if v.panel == super::Panel::Map {
         regional::remember(local, id, v, &path, target, &closed);
     }
-    board = super::seat_text(&board, v.legend(local));
+    if v.guide == Guide::Walk
+        && let Some(q) = target
+        && (p.y - q.y).abs() >= 0.15
+    {
+        let here = level_name(p);
+        let there = level_name(q);
+        if here != there {
+            board = format!("{here} → {there} · {board}");
+        }
+    }
+    if v.guide != Guide::Changes {
+        board = super::seat_text(&board, v.legend(local));
+    }
     let lines = wrap(&board, w, h);
     Some(Journey {
         marks: vec![],
@@ -1349,9 +1457,8 @@ pub(super) fn journey(
 fn wrap(board: &str, w: u16, h: u16) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in board.split_whitespace() {
-        if lines.last().unwrap().chars().count() + word.chars().count() + 1
-            >= usize::from(w.saturating_sub(1))
-        {
+        let used = lines.last().unwrap().chars().count();
+        if used > 0 && used + word.chars().count() + 1 > usize::from(w.saturating_sub(1)) {
             lines.push(String::new());
         }
         let line = lines.last_mut().unwrap();
@@ -1368,6 +1475,128 @@ fn wrap(board: &str, w: u16, h: u16) -> Vec<String> {
 mod tests {
     use super::*;
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+
+    // Exercise the actual viewport, child clipping, header and footer bars,
+    // not just unbounded Journey strings. Both orientations give 24x8 seats.
+    fn split_maps(g: &Game, area: Rect, views: [super::super::View; 2]) -> [Vec<String>; 2] {
+        use super::super::{LocalRect, draw, viewport};
+        let mut buffer = Buffer::empty(area);
+        let mut frame = Frame::new(&mut buffer);
+        let mut cx = PaintCx::new(&mut frame);
+        for (seat, view) in views.into_iter().enumerate() {
+            let r = viewport(area, 2, seat);
+            assert_eq!((r.width, r.height), (24, 8));
+            cx.with_child(r.x.into(), r.y.into(), LocalRect::new(0, 0, 24, 8), |cx| {
+                draw(cx, Rect::new(0, 0, 24, 8), g, seat, seat, view, true);
+            });
+        }
+        std::array::from_fn(|seat| {
+            let r = viewport(area, 2, seat);
+            (0..8)
+                .map(|y| {
+                    let mut row = String::new();
+                    for x in 0..24 {
+                        row.push_str(
+                            buffer
+                                .get(Point::new(r.x + x, r.y + y))
+                                .unwrap()
+                                .symbol
+                                .as_str(),
+                        );
+                    }
+                    row.trim().to_owned()
+                })
+                .collect()
+        })
+    }
+
+    fn detail(layer: Layer, guide: Guide) -> super::super::View {
+        super::super::View {
+            panel: super::super::Panel::Map,
+            layer,
+            guide,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn minimum_split_explains_blank_layers_and_stacked_floors() {
+        let mut g = crate::fresh(2);
+        let p = g.players[1].pos;
+        g.players[1].pos.y = world::roof(p).unwrap();
+        let views = [
+            detail(Layer::Below, Guide::Off),
+            detail(Layer::Deck, Guide::Off),
+        ];
+        for area in [Rect::new(0, 0, 48, 8), Rect::new(0, 0, 24, 16)] {
+            let [a, b] = split_maps(&g, area, views);
+            assert!(a[6].contains("Q layer R trip"));
+            assert!(b[6].contains("[ layer ] trip"));
+            assert!(a[7].starts_with("F6 plan: Transit/Off"), "{a:?}");
+            assert!(b[7].starts_with("ROOF plan: Transit/Off"), "{b:?}");
+        }
+        let start = g.players[0].pos;
+        g.players[0].goal = Some(Pos { y: 0., ..start });
+        let [a, _] = split_maps(
+            &g,
+            Rect::new(0, 0, 48, 8),
+            [detail(Layer::Survey, Guide::Walk), views[1]],
+        );
+        assert!(a[4..6].join(" ").contains("F6 → F1"), "{a:?}");
+        assert!(
+            !a[7].contains("At destination") && !a[7].contains("N 0m"),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn minimum_split_tracks_warning_cordon_and_reopening_on_each_slab() {
+        let mut g = crate::fresh(2);
+        let area = Rect::new(0, 0, 48, 8);
+        let views = [
+            detail(Layer::Below, Guide::Changes),
+            detail(Layer::Deck, Guide::Changes),
+        ];
+        for (player, y) in g.players.iter_mut().zip([-4., 4.]) {
+            player.pos = Pos::new(-88., y, -36.);
+        }
+        let below = "service/street/closure/-840/-40/-360";
+        let deck = "service/street/closure/-840/40/-360";
+        g.changes.insert(below.into(), 1);
+        g.changes.insert(deck.into(), 541);
+        let [a, b] = split_maps(&g, area, views);
+        assert_eq!(a[7], "Closed Below East 4m");
+        assert_eq!(b[7], "Warn Deck East 4m");
+        assert!(b[4..6].join(" ").contains("C Boxcar fenced"), "{b:?}");
+        g.changes.remove(below);
+        g.changes.insert(deck.into(), 540);
+        let saved: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let [a, b] = split_maps(&saved, area, views);
+        assert_eq!(b[7], "Closed Deck East 4m");
+        assert!(!a[1..4].join("").contains('*'));
+        assert!(b[1..4].join("").contains('*'));
+        g.changes.remove(deck);
+        let [a, b] = split_maps(&g, area, views);
+        assert_eq!(a[7], "Jade WAIT · 0 incidents");
+        assert_eq!(a[7], b[7]);
+    }
+
+    #[test]
+    fn minimum_split_keeps_relief_and_north_edge_target_visible() {
+        let mut g = crate::fresh(2);
+        g.tick = 6 * ferry::LEG + 240;
+        g.players[0].pos = ferry::landing();
+        g.players[1].pos = Pos::new(4736., 0., 163.);
+        let views = [detail(Layer::Survey, Guide::Changes); 2];
+        let [a, b] = split_maps(&g, Rect::new(0, 0, 24, 16), views);
+        assert_eq!(a[4], "Basin shut → West Pier");
+        assert_eq!(a[7], "West Pier W 44m");
+        assert!(b[1].contains('*'), "{b:?}");
+        g.tick = 8 * ferry::LEG;
+        let [a, _] = split_maps(&g, Rect::new(0, 0, 24, 16), views);
+        assert!(!a.join(" ").contains("West Pier"));
+    }
+
     #[test]
     fn sampled_layers_match_ground_and_deck_at_each_detail_zoom() {
         for scale in [2, 5, 10] {
