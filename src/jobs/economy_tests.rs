@@ -1,0 +1,238 @@
+//! Input-path checks for the district economy. Only the initial street pose
+//! is seeded for the walking journey; both collectors use host movement.
+use super::*;
+use crate::model::Input;
+
+fn street_game(count: usize) -> Game {
+    let mut g = Game::default();
+    for i in 0..count {
+        g.players.push(Player {
+            hp: 100,
+            pos: street(0., 0.),
+            ..Default::default()
+        });
+        g.cars.push(Car {
+            pos: street(0., 0.),
+            ..Default::default()
+        });
+        g.players[i].owned.push(i);
+    }
+    g
+}
+fn select(g: &mut Game, i: usize, job: &str) {
+    for _ in MENU {
+        act(g, i, 'j');
+        if g.players[i].job == job {
+            return;
+        }
+    }
+    panic!("unreachable offer {job}");
+}
+fn load(g: &mut Game, i: usize) -> Pos {
+    select(g, i, ice::PICKUP);
+    act(g, i, 'f');
+    assert_eq!(g.players[i].job, ice::DROP);
+    g.players[i].goal.unwrap()
+}
+fn reload(g: &Game) -> Game {
+    serde_json::from_slice(&serde_json::to_vec(g).unwrap()).unwrap()
+}
+fn market(p: Pos) -> String {
+    format!("service/ice/market/{}", district(p))
+}
+
+#[test]
+fn competition_for_last_space_debits_actual_load_and_wears_owned_car() {
+    let mut g = street_game(2);
+    g.players[0].car = Some(0);
+    g.players[1].car = Some(1);
+    let b = load(&mut g, 0);
+    assert_eq!(load(&mut g, 1), b);
+    let mut g = reload(&g);
+    assert_eq!(g.changes["service/ice/works/Switchback"], 0);
+    for i in 0..2 {
+        g.players[i].pos = b;
+        g.cars[i].pos = b;
+        act(&mut g, i, 'f');
+        act(&mut g, i, 'f');
+        assert!(prompt(&g, i).contains("repair"));
+        assert_eq!(g.players[i].score, 1);
+    }
+    assert_eq!(g.changes[&market(b)], 4);
+    assert_eq!(g.players[0].cash, 285);
+    assert_eq!(g.players[1].cash, 145);
+    assert!(!g.changes.keys().any(|k| k.contains(":ice:")));
+}
+
+#[test]
+fn solo_late_salvage_melt_and_recovery_do_not_duplicate_stock() {
+    for (seconds, amount, units) in [
+        (24, 285, 3),
+        (25, 240, 3),
+        (55, 70, 2),
+        (119, 70, 2),
+        (120, 0, 0),
+    ] {
+        let mut g = street_game(1);
+        g.players[0].car = Some(0);
+        let b = load(&mut g, 0);
+        g.tick = seconds * HZ;
+        g.players[0].pos = b;
+        g.cars[0].pos = b;
+        let mut g = reload(&g);
+        act(&mut g, 0, 'f');
+        assert_eq!(g.players[0].cash, amount);
+        assert_eq!(g.changes.get(&market(b)).copied().unwrap_or(0), units);
+        assert!(g.players[0].job.is_empty());
+    }
+    for key in ['x', 'j', '\0'] {
+        let mut g = street_game(1);
+        let b = load(&mut g, 0);
+        if key == '\0' {
+            g.players[0].hp = 0;
+        }
+        act(&mut g, 0, key);
+        assert_eq!(g.players[0].hp, 100);
+        assert_eq!(g.players[0].cash, 0);
+        assert_eq!(g.changes["service/ice/works/Switchback"], 6);
+        assert!(!g.changes.contains_key(&market(b)));
+        assert!(!g.changes.contains_key("jobs:0:ice:cases"));
+    }
+}
+
+#[test]
+fn paired_collection_requires_consent_and_two_real_walks() {
+    let mut g = street_game(2);
+    g.cars.clear();
+    for p in &mut g.players {
+        p.owned.clear();
+    }
+    let press = |action| Input {
+        action,
+        ..Default::default()
+    };
+    for _ in 0..6 {
+        crate::advance(&mut g, &[press('j'); 2]);
+    }
+    crate::advance(&mut g, &[press('k')]);
+    assert!(crew::partner(&g, 0).is_none());
+    crate::advance(&mut g, &[Input::default(), press('k')]);
+    assert_eq!(crew::partner(&g, 0), Some(1));
+    for _ in MENU {
+        crate::advance(&mut g, &[press('j')]);
+        if g.players[0].job == ice::PICKUP {
+            break;
+        }
+    }
+    crate::advance(&mut g, &[press('f')]);
+    let b = g.players[0].goal.unwrap();
+    assert_eq!(g.players[1].job, "Crew");
+    assert_eq!(g.changes["service/ice/works/Switchback"], 5);
+    crate::advance(&mut g, &[Input::default(), press('k')]);
+    assert_eq!(g.players[1].job, ice::DROP);
+    assert_eq!(g.players[1].job_start, g.players[0].job_start);
+    assert_eq!(g.changes["service/ice/works/Switchback"], 4);
+    let mut g = reload(&g);
+    for _ in 0..600 {
+        if g.players.iter().all(|p| p.pos.dist(b) < 4.) {
+            break;
+        }
+        let input: Vec<_> = g
+            .players
+            .iter()
+            .map(|p| Input {
+                strafe: b.x - p.pos.x,
+                forward: b.z - p.pos.z,
+                run: true,
+                ..Default::default()
+            })
+            .collect();
+        crate::advance(&mut g, &input);
+    }
+    crate::advance(&mut g, &[press('f'); 2]);
+    assert_eq!(g.changes[&market(b)], 2);
+    assert!(g.players.iter().all(|p| p.cash == 145 && p.score == 1));
+}
+
+#[test]
+fn guest_rest_ends_with_pair_without_transferring_property_or_public_consent() {
+    let mut g = street_game(2);
+    g.tick = 1;
+    g.players[0].home = Some(g.players[0].pos);
+    for i in 0..2 {
+        select(&mut g, i, "Crew");
+    }
+    act(&mut g, 0, 'k');
+    g.players[1].hp = 50;
+    act(&mut g, 1, 'h');
+    assert_eq!(g.players[1].hp, 50);
+    act(&mut g, 1, 'k');
+    act(&mut g, 1, 'h');
+    assert_eq!(g.players[1].hp, 100);
+    assert!(g.players[1].home.is_none());
+    act(&mut g, 0, 'x');
+    assert!(g.players[1].job.is_empty());
+    g.players[1].hp = 50;
+    act(&mut g, 1, 'h');
+    assert_eq!(g.players[1].hp, 50);
+}
+
+#[test]
+fn fresh_foot_order_earns_single_release_without_bypassing_impound() {
+    let mut g = street_game(1);
+    g.players[0].heat = 1;
+    g.players[0].car = Some(0);
+    g.players[0].hp = 0;
+    act(&mut g, 0, '\0');
+    assert!(garage::held(&g, 0, 0));
+    g.players[0].pos = street(0., 0.);
+    let b = load(&mut g, 0);
+    g.players[0].pos = b;
+    act(&mut g, 0, 'f');
+    let mut g = reload(&g);
+    assert!(garage::held(&g, 0, 0));
+    assert!(prompt(&g, 0).contains("impound $0"));
+    act(&mut g, 0, 'k');
+    assert!(!garage::held(&g, 0, 0));
+    assert_eq!(g.players[0].cash, 145);
+}
+
+#[test]
+fn ice_order_feeds_cart_sales_once() {
+    let mut g = street_game(1);
+    let b = load(&mut g, 0);
+    assert_eq!(district(b), district(crate::places::bakery()));
+    g.players[0].pos = b;
+    act(&mut g, 0, 'f');
+    assert_eq!(g.changes[&market(b)], 1);
+    g.players[0].cash = 350;
+    select(&mut g, 0, rounds::MARKET);
+    act(&mut g, 0, 'k');
+    g.players[0].pos = crate::buses::lantern();
+    act(&mut g, 0, 'f');
+    act(&mut g, 0, 'f');
+    let mut g = reload(&g);
+    g.players[0].pos = crate::places::bakery();
+    assert!(prompt(&g, 0).contains("1 iced"));
+    act(&mut g, 0, 'f');
+    assert_eq!(g.changes[&market(b)], 0);
+    assert_eq!(g.changes[crate::places::STOCK], 2);
+    assert_eq!(g.players[0].cash, 350 - 240 - 30 + 110 + 15);
+}
+
+#[test]
+fn branches_reachable_with_public_menu_and_keys() {
+    for (from, to) in [
+        (rounds::MARKET, business::OFFER),
+        (rounds::ROOF, explore::OFFER),
+    ] {
+        let mut g = street_game(1);
+        select(&mut g, 0, from);
+        assert!(prompt(&g, 0).contains("K "));
+        act(&mut g, 0, 'k');
+        assert_eq!(g.players[0].job, to);
+        assert!(g.players[0].goal.is_some());
+        act(&mut g, 0, 'x');
+        assert!(g.players[0].job.is_empty());
+    }
+}

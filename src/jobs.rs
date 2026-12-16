@@ -2,9 +2,14 @@
 use crate::model::{Block, Car, Game, Player, Pos};
 use crate::world::{district, drive_height, height, solid, spawn};
 
+mod business;
 mod common;
 mod crew;
+#[cfg(test)]
+mod economy_tests;
+mod explore;
 mod garage;
+mod ice;
 mod rounds;
 pub(crate) use rounds::ferry_call;
 
@@ -12,7 +17,7 @@ const HZ: u64 = 30;
 const PRICE: i32 = 350;
 const DEED: i32 = 750;
 const MENU: &[&str] = &[
-    "Ice run",
+    ice::PICKUP,
     "Taxi",
     "Circuit",
     "Boost",
@@ -298,6 +303,7 @@ fn enter_exit(g: &mut Game, i: usize) {
             cancel(p);
             p.say(t, "Ride abandoned • J for another shift");
         }
+        ice::dismount(g, i);
         return;
     }
     let Some(n) = nearest(g, i) else {
@@ -407,7 +413,13 @@ fn property(g: &mut Game, i: usize) {
     if p.heat > 0 || p.car.is_some() {
         return g.players[i].say(t, "Home • on foot without heat");
     }
-    if let Some(h) = p.home {
+    if p.job == "Duel" {
+        return g.players[i].say(t, "X leave Duel before resting");
+    }
+    if crew::rest(g, i) {
+        return;
+    }
+    if let Some(h) = g.players[i].home {
         let p = &mut g.players[i];
         if near(p.pos, h, 8.) {
             p.hp = 100;
@@ -425,8 +437,8 @@ fn property(g: &mut Game, i: usize) {
             )
         }
     } else {
-        let h = curb(p.pos);
-        if !near(p.pos, h, 8.) || solid(h) {
+        let h = curb(g.players[i].pos);
+        if !near(g.players[i].pos, h, 8.) || solid(h) {
             return g.players[i].say(t, "Find a street to buy a flat");
         }
         if g.players
@@ -472,7 +484,11 @@ fn cycle(g: &mut Game, i: usize) {
         "Pixel Pop" => Some(leg(p.pos, 10.)),
         _ => Some(closest_road(p.pos).ground()),
     };
-    if p.job == "Crew" && paired {
+    if p.job == rounds::MARKET {
+        p.say(g.tick, "Market setup • K run roll cart • J next");
+    } else if p.job == rounds::ROOF {
+        p.say(g.tick, "Roof to quay • K postcard hunt • J next");
+    } else if p.job == "Crew" && paired {
         p.say(
             g.tick,
             "Private escort • follow gold gate • stay within 12m • X leave",
@@ -490,11 +506,10 @@ fn stage(p: &mut Player, name: &str, goal: Pos, t: u64) {
 }
 fn limit(job: &str) -> u64 {
     match job {
-        "Ice run" | "Taxi" | "Circuit" => 90,
+        ice::PICKUP | "Taxi" | "Circuit" => 90,
         "Rail mail" => 180,
         "Lantern Drive" => 600,
         j if pilot_gate(j).is_some() => 300,
-        "Cold drop" => 55,
         "Fare" => 45,
         "Gate 1" | "Gate 2" | "Finish" => 40,
         "Getaway" => 30,
@@ -513,11 +528,7 @@ fn pay(g: &mut Game, i: usize, base: i32) {
         .iter()
         .enumerate()
         .filter(|(s, q)| {
-            *s != i
-                && q.job == "Crew"
-                && q.train.is_none()
-                && near(q.pos, pos, 12.)
-                && crew::compatible(g, i, *s)
+            *s != i && crew::eligible(g, *s) && near(q.pos, pos, 12.) && crew::compatible(g, i, *s)
         })
         .map(|(s, _)| s)
         .collect();
@@ -558,7 +569,7 @@ fn checkpoint(g: &mut Game, i: usize) {
     {
         return p.say(t, "Bring a car");
     }
-    if MENU.contains(&p.job.as_str()) {
+    if MENU.contains(&p.job.as_str()) && p.job != ice::PICKUP {
         p.job_start = t;
     }
     match p.job.as_str() {
@@ -579,8 +590,7 @@ fn checkpoint(g: &mut Game, i: usize) {
                 .enumerate()
                 .find(|(s, q)| {
                     *s != i
-                        && q.job == "Crew"
-                        && q.train.is_none()
+                        && crew::eligible(g, *s)
                         && near(q.pos, a, 8.)
                         && crew::compatible(g, i, *s)
                 })
@@ -601,7 +611,7 @@ fn checkpoint(g: &mut Game, i: usize) {
             }
         }
         "Anchor" => pay(g, i, 360),
-        "Ice run" => stage(p, "Cold drop", leg(a, 80. * dir), t),
+        ice::PICKUP => ice::pickup(g, i, a, dir),
         "Rail mail" => {
             let step = if a.x.abs() >= 4800. {
                 -a.x.signum()
@@ -614,7 +624,7 @@ fn checkpoint(g: &mut Game, i: usize) {
         "Circuit" => stage(p, "Gate 1", leg(a, 160. * dir), t),
         "Gate 1" => stage(p, "Gate 2", leg(a, 80.), t),
         "Gate 2" => stage(p, "Finish", leg(a, -160. * dir), t),
-        "Cold drop" => pay(g, i, if elapsed < 25 { 145 } else { 100 }),
+        ice::DROP => ice::deliver(g, i, a, elapsed),
         "Express" => pay(g, i, 315),
         "Fare" => pay(g, i, 180 + 2 * (45 - elapsed as i32)),
         "Finish" => pay(g, i, if elapsed < 25 { 320 } else { 235 }),
@@ -649,6 +659,10 @@ fn wanted(g: &mut Game, i: usize, stars: u32) {
     g.changes.insert(format!("jobs:{i}:clock"), 300);
 }
 fn recover(g: &mut Game, i: usize) {
+    ice::abandon(g, i);
+    if g.players[i].job == "Crew" {
+        crew::withdraw(g, i);
+    }
     crate::ferry::release(g, i);
     let impounded = garage::arrest(g, i);
     let p = &mut g.players[i];
@@ -711,6 +725,10 @@ fn duelist(p: &Player) -> bool {
         && p.heat == 0
         && p.car.is_none()
         && p.train.is_none()
+        && p.hp > 0
+        && !p.gait.airborne
+        && !p.perched
+        && p.home.is_none_or(|home| !near(p.pos, home, 8.))
         && p.pos.dist(spawn()) > 35.
 }
 fn action(g: &mut Game, i: usize) {
@@ -848,6 +866,9 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     if let Some(life) = g.changes.get_mut(&format!("jobs:{i}:burst")) {
         *life = (*life - 1).max(0);
     }
+    ice::advance(g, i);
+    business::advance(g, i);
+    explore::advance(g, i);
     rounds::advance(g, i);
     common::advance(g, i);
     let p = &mut g.players[i];
@@ -861,6 +882,9 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     }
     if p.heat > 0 {
         chase(g, i);
+    }
+    if matches!(action_key, 'x' | 'j') {
+        ice::abandon(g, i);
     }
     let pair = action_key == 'k' && crew::partner(g, i).is_none();
     let p = &mut g.players[i];
@@ -885,6 +909,8 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     }
     match action_key {
         'e' => enter_exit(g, i),
+        'f' if business::active(&p.job) => business::interact(g, i),
+        'f' if explore::active(&p.job) => explore::interact(g, i),
         'f' if common::active(&p.job) => common::interact(g, i),
         'f' if rounds::active(&p.job) => rounds::interact(g, i),
         'f' if p.job.is_empty() => {
@@ -894,7 +920,14 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
         }
         'f' => action(g, i),
         'b' => garage(g, i, true),
+        'k' if p.job == rounds::MARKET => business::start(g, i),
+        'k' if p.job == rounds::ROOF => explore::start(g, i),
         'k' if p.job == "Crew" && pair => crew::invite(g, i),
+        'k' if p.job == "Crew" => {
+            if !ice::collect(g, i) {
+                garage(g, i, false);
+            }
+        }
         'k' => garage(g, i, false),
         'h' => property(g, i),
         _ => (),
@@ -919,11 +952,25 @@ pub fn prompt(g: &Game, i: usize) -> String {
         return crew::prompt(g, i);
     }
     if let Some(a) = p.goal {
+        if matches!(p.job.as_str(), ice::PICKUP | ice::DROP) {
+            return ice::prompt(g, i, a);
+        }
+        if business::active(&p.job) {
+            return business::prompt(g, i, a);
+        }
+        if explore::active(&p.job) {
+            return explore::prompt(g, i, a);
+        }
         if common::active(&p.job) {
             return common::prompt(g, i, a);
         }
         if rounds::active(&p.job) {
-            return rounds::prompt(g, i, a);
+            let hint = rounds::prompt(g, i, a);
+            return match p.job.as_str() {
+                rounds::MARKET => format!("{hint} • K roll cart"),
+                rounds::ROOF => format!("{hint} • K postcards"),
+                _ => hint,
+            };
         }
         let left = limit(&p.job).saturating_sub(g.tick.saturating_sub(p.job_start) / HZ);
         let instruction = match p.job.as_str() {
@@ -955,7 +1002,7 @@ pub fn prompt(g: &Game, i: usize) -> String {
         return if duelist(p) {
             format!("Prism • F tag 14m • {} HP • X leave", p.hp)
         } else {
-            "Duel • on foot 35m from spawn • X leave".into()
+            "Duel • on foot away from home & spawn • X leave".into()
         };
     }
     if p.train.is_some() {
@@ -1082,6 +1129,7 @@ fn cruiser(a: Pos, target: Pos, t: u64, out: &mut Vec<Block>) {
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(p) = g.players.get(seat) else { return };
+    ice::blocks(g, seat, out);
     common::blocks(g, seat, out);
     crew::marker(g, seat, out);
     let pilot = if p.job == "Lantern Drive" {
@@ -1092,7 +1140,9 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let road_heading = |a: Pos| closest_road(a).heading();
     let heading = pilot.map_or_else(
         || {
-            if rounds::active(&p.job)
+            if business::active(&p.job)
+                || explore::active(&p.job)
+                || rounds::active(&p.job)
                 || common::active(&p.job)
                 || matches!(p.job.as_str(), "Rail mail" | "Express")
             {

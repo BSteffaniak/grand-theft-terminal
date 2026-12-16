@@ -24,10 +24,37 @@ pub(super) fn compatible(g: &Game, i: usize, s: usize) -> bool {
         _ => false,
     }
 }
+// Private members share a rest stop, never a deed, respawn or rent.
+pub(super) fn rest(g: &mut Game, i: usize) -> bool {
+    let Some(s) = partner(g, i) else {
+        return false;
+    };
+    let p = &g.players[i];
+    if !compatible(g, i, s) || !g.players[s].home.is_some_and(|h| near(p.pos, h, 8.)) {
+        return false;
+    }
+    let p = &mut g.players[i];
+    p.hp = 100;
+    p.say(g.tick, format!("P{} guest room • fully rested", s + 1));
+    true
+}
+// An outstanding invitation isn't consent to a public transfer or payout.
+pub(super) fn eligible(g: &Game, i: usize) -> bool {
+    let p = &g.players[i];
+    p.job == "Crew"
+        && p.hp > 0
+        && p.train.is_none()
+        && pending(g, i).is_none()
+        && incoming(g, i).is_none()
+        && !g.changes.contains_key(&format!("places:{i}:jade"))
+        && !g.changes.contains_key(&format!("service/ferry/{i}"))
+}
 fn ready(g: &Game, i: usize) -> bool {
     let p = &g.players[i];
     p.job == "Crew"
         && p.train.is_none()
+        && !g.changes.contains_key(&format!("places:{i}:jade"))
+        && !g.changes.contains_key(&format!("service/ferry/{i}"))
         && p.car.is_none()
         && p.heat == 0
         && p.hp > 0
@@ -70,7 +97,10 @@ pub(super) fn invite(g: &mut Game, i: usize) {
         for (a, b) in [(i, s), (s, i)] {
             g.changes.remove(&offer(a));
             g.changes.insert(key(a), b as i32);
-            g.players[a].say(t, format!("Paired P{} • J work or escort • X leave", b + 1));
+            g.players[a].say(
+                t,
+                format!("Paired P{} • share rest at home • J work • X leave", b + 1),
+            );
         }
     } else {
         g.changes.insert(offer(i), s as i32);
@@ -97,9 +127,9 @@ pub(super) fn leave(g: &mut Game, i: usize) {
             g.changes.remove(&key(s));
             let q = &mut g.players[s];
             if q.job == "Crew" {
-                q.goal = None;
+                super::cancel(q);
             }
-            q.say(g.tick, "Pair ended • public play");
+            q.say(g.tick, "Pair ended • J to opt back in");
         }
     }
 }
@@ -120,6 +150,11 @@ pub(super) fn prompt(g: &Game, i: usize) -> String {
     if let Some(s) = partner(g, i) {
         let p = &g.players[i];
         let pos = g.players[s].pos;
+        if let Some(h) = g.players[s].home
+            && near(p.pos, h, 8.)
+        {
+            return format!("H rest at P{} home • X leave", s + 1);
+        }
         let target = p.goal.unwrap_or(pos);
         let what = if p.goal.is_some() { "gate" } else { "meet" };
         return format!(
@@ -129,6 +164,9 @@ pub(super) fn prompt(g: &Game, i: usize) -> String {
             target.x - p.pos.x,
             target.z - p.pos.z
         );
+    }
+    if let Some(s) = pending(g, i) {
+        return format!("Waiting for P{} • X withdraw", s + 1);
     }
     "Crew • K pair 8m • F heal • escort 12m for half pay".into()
 }

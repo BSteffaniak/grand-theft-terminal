@@ -57,30 +57,56 @@ pub(super) fn held(g: &Game, i: usize, n: usize) -> bool {
     g.changes.contains_key(&hold_key(i, n))
 }
 
+// Finishing a fresh hand-carried delivery earns a release voucher for the
+// first held car. No placement or garage rotation until a successful K.
+pub(super) fn earn_release(g: &mut Game, i: usize) -> bool {
+    let p = &g.players[i];
+    let Some(&n) = p.owned.first() else {
+        return false;
+    };
+    if p.car.is_some() || p.heat > 0 || g.changes.get(&hold_key(i, n)) != Some(&1) {
+        return false;
+    }
+    g.changes.insert(hold_key(i, n), 2);
+    true
+}
+fn release_fee(g: &Game, i: usize, n: usize) -> i32 {
+    if g.changes.get(&hold_key(i, n)) == Some(&2) {
+        0
+    } else {
+        RELEASE
+    }
+}
+
 // Only call after delivery has found clear space, immediately before infallible placement.
 pub(super) fn release(g: &mut Game, i: usize, n: usize) -> Result<String, String> {
     if !held(g, i, n) {
         return Ok(String::new());
     }
-    if g.players[i].cash < RELEASE {
-        return Err(format!("Impound ${RELEASE} • walk or E loaner for free"));
+    let fee = release_fee(g, i, n);
+    if g.players[i].cash < fee {
+        return Err(format!("Impound ${fee} • fresh ice on foot earns release"));
     }
-    g.players[i].cash -= RELEASE;
+    g.players[i].cash -= fee;
     g.changes.remove(&hold_key(i, n));
-    Ok(format!(" • impound -${RELEASE}"))
+    Ok(format!(" • impound -${fee}"))
 }
 
 // Inspect the terminal stage before pay clears it; optional car use isn't a drive job.
-pub(super) fn wear(g: &mut Game, i: usize) {
-    let job = g.players[i].job.as_str();
-    if (matches!(job, "Fare" | "Finish") || pilot_gate(job).is_some())
-        && let Some(n) = owned_driver(g, i)
-    {
+pub(super) fn haul(g: &mut Game, i: usize) {
+    if let Some(n) = owned_driver(g, i) {
         g.changes.insert(wear_key(i, n), 1);
     }
 }
 
-fn worn(g: &Game, i: usize) -> Option<usize> {
+pub(super) fn wear(g: &mut Game, i: usize) {
+    let job = g.players[i].job.as_str();
+    if matches!(job, "Fare" | "Finish") || pilot_gate(job).is_some() {
+        haul(g, i);
+    }
+}
+
+pub(super) fn worn(g: &Game, i: usize) -> Option<usize> {
     owned_driver(g, i).filter(|&n| g.changes.contains_key(&wear_key(i, n)))
 }
 
@@ -100,8 +126,14 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
             None => format!("Quay X−84 Z−36 • paint ${PAINT} • free repair"),
         });
     }
-    if p.car.is_none() && p.owned.first().is_some_and(|&n| held(g, i, n)) {
-        return Some(format!("K impound ${RELEASE} • walk or E loaner for free"));
+    if p.car.is_none()
+        && let Some(&n) = p.owned.first()
+        && held(g, i, n)
+    {
+        return Some(format!(
+            "K impound ${} • fresh ice on foot earns release",
+            release_fee(g, i, n)
+        ));
     }
     None
 }
@@ -109,7 +141,7 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
 pub(super) fn needs_service(g: &Game, i: usize) -> bool {
     matches!(
         g.players[i].job.as_str(),
-        "Taxi" | "Circuit" | "Lantern Drive"
+        "Taxi" | "Circuit" | "Lantern Drive" | super::ice::PICKUP
     ) && worn(g, i).is_some()
 }
 
