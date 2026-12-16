@@ -11,50 +11,113 @@ pub(super) fn detail_radius(h: House) -> f32 {
     (340. + h.floors as f32 * 52.).min(DETAIL)
 }
 
+// The last landmark sections are view-independent beyond the tower fins
+// (950 m). Keep them through the renderer's far plane: the former 4 km cut
+// could remove an entire tower while still in view from the high divide.
+pub(super) fn landmarks(eye: Pos, out: &mut Vec<Block>) {
+    const STATIC: f32 = 1000.;
+    static PROFILES: LazyLock<Vec<(House, Vec<Block>)>> = LazyLock::new(|| {
+        sites()
+            .iter()
+            .map(|&h| {
+                let mut blocks = Vec::new();
+                monuments::emit(h, h.point(0., h.c.y, -h.d() * 0.5 - STATIC), &mut blocks);
+                (h, blocks)
+            })
+            .collect()
+    });
+    for (h, profile) in PROFILES.iter() {
+        let d = h.distance_to_edge(eye);
+        if d >= STATIC {
+            out.extend_from_slice(profile);
+        } else if d >= 110. {
+            monuments::emit(*h, eye, out);
+        }
+    }
+}
+
 struct Mass {
     block: Block,
+    roof: Option<Block>,
     start: f32,
     end: f32,
 }
 
+// Sloped roof sheets carry most of their rise on the local X axis.
+fn peak(b: &Block) -> f32 {
+    let (s, c) = b.roll.sin_cos();
+    let (p, q) = b.pitch.sin_cos();
+    b.pos.y + 0.5 * ((s.abs() * b.size.x + c.abs() * b.size.y) * q.abs() + p.abs() * b.size.z)
+}
+
+fn mass(h: House, parts: &mut Vec<Block>) -> Mass {
+    // Sample the actual last elevation once. This includes address variants,
+    // quarter overrides and the occupied terrace above the last floor.
+    parts.clear();
+    let start = detail_radius(h);
+    if h.modern() {
+        frontages::emit(h, h.point(0., h.c.y, -start), parts);
+    } else {
+        architecture::silhouette(h, parts);
+    }
+    let deck = h.y(h.floors);
+    let ridge = parts.iter().map(peak).fold(deck, f32::max);
+    // Keep the largest shaped section (including its orientation and offset).
+    // For sheet-built roofs use a single transverse ridge instead of a flat box.
+    let area = |b: &Block| b.size.x * b.size.z;
+    let mut roof = parts
+        .iter()
+        .filter(|b| b.shape != Shape::Box && b.pos.y > deck)
+        .max_by(|a, b| area(a).total_cmp(&area(b)))
+        .copied();
+    let eaves = if let Some(b) = &roof {
+        (b.pos.y - b.size.y * 0.5).max(deck)
+    } else if h.modern() {
+        let mut cap = Block::new(h.c, h.d() + 1., 1., h.w() + 1., parts.last().unwrap().color)
+            .shaped(Shape::Hip);
+        cap.yaw = h.yaw + std::f32::consts::FRAC_PI_2;
+        roof = Some(cap);
+        // The upright end screens terminate at the spring line.
+        parts
+            .iter()
+            .filter(|b| b.pos.y > deck && b.pos.y - b.size.y * 0.5 <= deck && b.roll == 0.)
+            .map(peak)
+            .fold(deck, f32::max)
+    } else {
+        ridge
+    };
+    if let Some(cap) = &mut roof {
+        cap.size.y = ridge - eaves;
+        cap.pos.y = (ridge + eaves) * 0.5;
+    }
+    let foot = h.c.y - 3.;
+    let mut block = Block::new(
+        Pos::new(h.c.x, (foot + eaves) * 0.5, h.c.z),
+        h.w(),
+        eaves - foot,
+        h.d(),
+        parts[0].color,
+    );
+    block.yaw = h.yaw;
+    let end = REACH - 700. + (h.seed % 700) as f32 + (h.floors.min(10) as f32 * 45.);
+    Mass {
+        block,
+        roof,
+        start,
+        end,
+    }
+}
+
 static CITY: LazyLock<Vec<Mass>> = LazyLock::new(|| {
     let mut city = Vec::new();
+    let mut parts = Vec::new();
     for i in -63..63 {
         for j in -50..50 {
             for &h in settlement::lots(i, j) {
                 if h.landmark().is_some() {
                     continue;
                 }
-                let color = match neighborhood(h.c) {
-                    "Old Town" => 0xb47c5c,
-                    "Chinatown" => 0xbd8b67,
-                    "Exchange" => 0x61818e,
-                    "University" => 0x985948,
-                    "Docklands" => 0x824e42,
-                    "Hill Country" => 0x99775e,
-                    _ if h.seed & 1 == 0 => 0xbd906d,
-                    _ => 0x9a9083,
-                };
-                // Fold the pitched roof into the volume. Embed a short skirt
-                // in the coarser terrain so the uphill edge cannot show sky.
-                let top = h.y(h.floors) + 1.8;
-                let foot = h.c.y - 3.;
-                let mut b = Block::new(
-                    Pos::new(h.c.x, (top + foot) * 0.5, h.c.z),
-                    h.w() + 1.,
-                    top - foot,
-                    h.d() + 1.,
-                    color,
-                );
-                b.yaw = h.yaw;
-                // Stagger the final loss of small roofs, retain the significant
-                // profiles past the last inspection distance.
-                let end = REACH - 700. + (h.seed % 700) as f32 + (h.floors.min(10) as f32 * 45.);
-                city.push(Mass {
-                    block: b,
-                    start: detail_radius(h),
-                    end,
-                });
+                city.push(mass(h, &mut parts));
             }
         }
     }
@@ -115,9 +178,34 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         let x = m.block.pos.x - eye.x;
         let z = m.block.pos.z - eye.z;
         let d2 = x * x + z * z;
-        if d2 >= m.start * m.start && d2 < m.end * m.end {
-            out.push(m.block);
+        // Use the same hypot as skyline at the inclusive boundary, not a
+        // separately rounded squared comparison. Reject distant lots cheaply.
+        if d2 >= m.end * m.end {
+            continue;
         }
+        const BAND: f32 = 240.;
+        let d = if d2 > (m.start + BAND).powi(2) {
+            m.start + BAND
+        } else {
+            x.hypot(z)
+        };
+        if d < m.start {
+            continue;
+        }
+        let mut body = m.block;
+        if let Some(mut roof) = m.roof {
+            // Converge on one volume halfway between eaves and ridge. Only
+            // a narrow annulus pays for a second block; no abrupt roof loss.
+            let fold = ((d - m.start) / BAND).min(1.);
+            let lift = roof.size.y * 0.5 * fold;
+            body.size.y += lift;
+            body.pos.y += lift * 0.5;
+            roof.size.y *= 1. - fold;
+            if roof.size.y > 0.01 {
+                out.push(roof);
+            }
+        }
+        out.push(body);
     }
     let tile = |v: f32| (v / 40.).floor() * 40. + 20.;
     let (cx, cz) = (tile(eye.x), tile(eye.z));
@@ -189,7 +277,8 @@ fn skyline_cache_budget_and_tile_handoff() {
                         relative(p.x + v.x, h.c.x).max(relative(p.z + v.z, h.c.z)) >= EDGE - 0.01
                     );
                 }
-            } else {
+            } else if b.shape == Shape::Box {
+                // Only the body is centred on the lot; a ridge can be offset.
                 assert!(p.dist(h.c) >= 392.);
             }
         }
@@ -200,4 +289,63 @@ fn skyline_cache_budget_and_tile_handoff() {
         ROADS.len()
     );
     assert!(peak > 0 && CITY.len() + ROADS.len() < 5000);
+}
+
+#[test]
+fn landmark_profiles_cross_cache_and_old_horizon_once() {
+    let mut expected = Vec::new();
+    let mut sky = Vec::new();
+    for &h in sites() {
+        for range in [999., 1001., 3999., 4001.] {
+            let eye = h.point(h.w() * 0.5 + range, h.c.y, 0.);
+            expected.clear();
+            sky.clear();
+            monuments::emit(h, eye, &mut expected);
+            super::skyline(eye, &mut sky);
+            assert!(!expected.is_empty());
+            let same = |a: &Block, b: &Block| {
+                a.pos == b.pos
+                    && a.size == b.size
+                    && a.shape == b.shape
+                    && a.color == b.color
+                    && a.yaw == b.yaw
+                    && a.pitch == b.pitch
+                    && a.roll == b.roll
+            };
+            for part in &expected {
+                let count = |blocks: &[Block]| blocks.iter().filter(|b| same(b, part)).count();
+                assert_eq!(count(&sky), count(&expected), "{h:?} {range} {part:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_profiles_keep_their_wall_and_ridge_at_handoff() {
+    let mut sections = Vec::new();
+    let mut shapes = std::collections::BTreeSet::new();
+    for m in CITY.iter() {
+        let p = m.block.pos;
+        let h = settlement::lots(cell(p.x), cell(p.z))
+            .iter()
+            .copied()
+            .find(|h| h.c.x == p.x && h.c.z == p.z)
+            .unwrap();
+        assert!(h.landmark().is_none());
+        if !h.modern() {
+            continue;
+        }
+        sections.clear();
+        frontages::emit(h, h.point(m.start - 1., h.c.y, 0.), &mut sections);
+        assert_eq!(m.block.color, sections[0].color);
+        let roof = m.roof.unwrap();
+        assert!(roof.size.y > 0.);
+        assert!((peak(&m.block) - (roof.pos.y - roof.size.y * 0.5)).abs() < 0.001);
+        let high = sections.iter().map(peak).fold(h.c.y, f32::max);
+        assert!((peak(&roof) - high).abs() < 0.001, "{h:?}");
+        shapes.insert(roof.shape as u8);
+    }
+    for shape in [Shape::Hip, Shape::Vault, Shape::Bevel] {
+        assert!(shapes.contains(&(shape as u8)), "{shape:?}");
+    }
 }

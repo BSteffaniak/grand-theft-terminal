@@ -11,12 +11,7 @@ const BRASS: u32 = 0xe7ad50;
 #[cfg(feature = "client")]
 pub(crate) fn skyline(eye: Pos, out: &mut Vec<Block>) {
     let near = if inside(eye) { 110. } else { 160. };
-    for &h in sites() {
-        let d = h.distance_to_edge(eye);
-        if (110.0..=4000.).contains(&d) {
-            monuments::emit(h, eye, out);
-        }
-    }
+    distant::landmarks(eye, out);
     distant::emit(eye, out);
     let radius = distant::DETAIL;
     for i in cell(eye.x - radius)..=cell(eye.x + radius) {
