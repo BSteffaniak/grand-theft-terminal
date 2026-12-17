@@ -91,6 +91,20 @@ impl Line {
     // tangents. Keep the Switchback throat and Mill Creek footbridge in
     // their narrow reservations. Values are signed mid-leg offsets in m.
     fn bend(self, x: f32) -> (f32, f32, f32) {
+        // Separate the viaduct from Ridge Street within the first block.
+        // The two quintic easements meet a tangent between the frontages.
+        if self == Self::Ridge && (0.0..SPACING).contains(&x) {
+            let run = 72.;
+            let width = 10.25;
+            let t = ((x.min(SPACING - x) - 18.) / run).clamp(0., 1.);
+            let sign = if x < SPACING / 2. { 1. } else { -1. };
+            let u = t * (1. - t);
+            return (
+                width * t * t * t * (10. + t * (6. * t - 15.)),
+                sign * width * 30. * u * u / run,
+                width * 60. * u * (1. - 2. * t) / (run * run),
+            );
+        }
         const TANGENT: f32 = 40.;
         const LENGTH: f32 = SPACING - 2. * TANGENT;
         if x <= self.start() || x >= self.end() {

@@ -51,7 +51,7 @@ pub fn rail_solid(p: Pos) -> bool {
         }
         side <= 2.
             && (center - x).abs() <= 0.9
-            && track::pier(k, center, head, ground)
+            && track::pier(line, k, center, head, ground)
             && (ground..head - 0.5).contains(&p.y)
     })
 }

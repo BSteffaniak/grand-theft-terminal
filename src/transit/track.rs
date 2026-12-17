@@ -75,8 +75,14 @@ pub(super) fn span(line: Line, a: f32, b: f32, out: &mut Vec<Block>) {
     }
 }
 
-pub(super) fn pier(k: i32, x: f32, head: f32, ground: f32) -> bool {
-    head - ground > 1. && k.rem_euclid(3) == 0 && (x - (x / 80.).round() * 80.).abs() > 10.
+pub(super) fn pier(line: Line, k: i32, x: f32, head: f32, ground: f32) -> bool {
+    if head - ground <= 1. || k.rem_euclid(3) != 0 {
+        return false;
+    }
+    // The old chainage grid missed oblique crossings on the curved route.
+    // Leave the full carriageway and the pier's diagonal clear of each other.
+    let p = line.world(x, ground, 0.);
+    crate::world::road_distance(p.x, p.z) > 8.5
 }
 
 pub(super) fn draw(line: Line, eye: f32, out: &mut Vec<Block>) {
@@ -97,7 +103,7 @@ pub(super) fn draw(line: Line, eye: f32, out: &mut Vec<Block>) {
         let ground = line.ground(x, 0.);
         let mut add =
             |y, z, w, h, d, color| out.push(line.block(Pos::new(x, y, z), w, h, d, color));
-        if pier(k, x, head, ground) {
+        if pier(line, k, x, head, ground) {
             let h = head - ground - 0.5;
             add(ground + h / 2., 0., 1.8, h, 4., 0x747981);
         }

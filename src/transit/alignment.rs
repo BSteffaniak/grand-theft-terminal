@@ -29,6 +29,16 @@ fn ramp(x: f32, length: f32, transition: f32) -> f32 {
 }
 
 pub(super) fn ridge(x: f32) -> f32 {
+    // Clear Ridge Street laterally before climbing, then return to grade
+    // before the Kiln / Tramway junction. The earlier crest leaves a level
+    // east crossing and keeps both approaches below 4 percent.
+    if (0.0..SPACING).contains(&x) {
+        return 6.13 * ramp((x - 56.).min(407.5 - x), 168., 14.);
+    }
+    original_ridge(x)
+}
+
+fn original_ridge(x: f32) -> f32 {
     let d = x.rem_euclid(SPACING);
     let rise = match (x / SPACING).floor() as i32 {
         -8 | -4 | 0 | 4 | 8 => 6.4,
@@ -294,8 +304,15 @@ impl Run {
             self.x
         };
         let point = |a| {
-            self.line
-                .straight(a, self.line.head(a), self.dir * self.line.track(a))
+            self.line.straight(
+                a,
+                if self.line == Line::Ridge {
+                    HEAD + original_ridge(a)
+                } else {
+                    self.line.head(a)
+                },
+                self.dir * self.line.track(a),
+            )
         };
         let arc = Arc::sample(start, point);
         let (mut old, _) = Self::solve(self.position(&arc, start), PIVOT, point);

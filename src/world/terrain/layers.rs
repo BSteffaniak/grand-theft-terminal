@@ -250,7 +250,15 @@ pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
     section(x, z, 0.)
         .filter(|s| !s.foot_only && y >= s.top - 0.65)
         .map(|s| s.top)
-        .or_else(|| rail_support(Pos::new(x, y, z)))
+        .or_else(|| {
+            // Embedded freight rails cross the paved yard slips at grade.
+            // A tyre rides the crossing infill, not the raised steel head.
+            let rail = rail_support(Pos::new(x, y, z))?;
+            if port::paved(x, z) && (rail - height(x, z)).abs() <= 0.13 {
+                return None;
+            }
+            Some(rail)
+        })
 }
 
 pub(super) fn blocked(p: Pos) -> bool {
