@@ -34,6 +34,8 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+mod director;
+pub use director::CameraMode;
 mod horizon;
 mod lighting;
 mod paving;
@@ -69,7 +71,14 @@ fn ground(x: i32, z: i32) -> Mesh {
     for &z in &zs {
         for &x in &xs {
             offsets.push(world::curve_offset(x, z));
-            mesh.push_vertex(point(Pos::new(x, world::mesh_height(x, z), z)), white);
+            mesh.push_vertex(
+                point(Pos::new(
+                    x,
+                    horizon::surface(x, z, world::mesh_height(x, z)),
+                    z,
+                )),
+                white,
+            );
         }
     }
     let stride = xs.len() as u32;
@@ -90,6 +99,7 @@ fn ground(x: i32, z: i32) -> Mesh {
 }
 
 struct Pass {
+    director: director::Director,
     motion: pose::Motion,
     frame: FrameBuffer,
     raster: Rasterizer,
@@ -115,6 +125,7 @@ impl Default for Pass {
             rgb(0xffffff).rgb().unwrap(),
         );
         Self {
+            director: director::Director::default(),
             motion: pose::Motion::default(),
             frame: FrameBuffer::new(),
             raster: Rasterizer::new(),
@@ -222,28 +233,53 @@ pub fn draw_look(
     first: bool,
     look: Look,
 ) {
-    let Some(p) = game.players.get(seat) else {
-        return;
+    let mode = if first && game.players.get(seat).is_some_and(|p| p.car.is_some()) {
+        CameraMode::Cockpit
+    } else if first {
+        CameraMode::First
+    } else {
+        CameraMode::Chase
     };
-    if area.width == 0 || area.height == 0 {
+    draw_mode(cx, area, game, seat, glyph, mode, look);
+}
+
+/// Pass the live game every paint, even for stills and quarter-speed replay.
+/// Look controls remain live. Use Chase or First to return to the live feed.
+pub fn draw_mode(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    game: &Game,
+    seat: usize,
+    glyph: bool,
+    mode: CameraMode,
+    look: Look,
+) {
+    if seat >= game.players.len() || area.width == 0 || area.height == 0 {
         return;
     }
-    let (mut blocks, avatar_start) = scene::with_avatar(game, seat);
-    let indoor = world::inside(p.pos) || p.train.is_some();
-    let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
+    let snapshot = PASSES.with_borrow_mut(|passes| {
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
         }
+        let pass = &mut passes[seat];
+        let (frame, cut) = pass.director.select(game, mode);
+        if cut {
+            pass.motion = pose::Motion::default();
+            pass.last_pose = None;
+            pass.bands.clear();
+            pass.hold = ColorHold::new(4);
+        }
+        frame
+    });
+    let game = snapshot.as_deref().unwrap_or(game);
+    let p = &game.players[seat];
+    let (mut blocks, avatar_start) = scene::with_avatar(game, seat);
+    let indoor = world::inside(p.pos) || p.train.is_some();
+    let drops_allowed = !sheltered(p, &blocks[..avatar_start]);
+    let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
         let motion = &mut passes[seat].motion;
         motion.animate(game.tick, p, seat, &mut blocks, avatar_start);
-        motion.camera(
-            p,
-            &blocks[..avatar_start],
-            first,
-            indoor,
-            look,
-            p.car.and_then(|id| game.cars.get(id)),
-        )
+        director::lens(motion, game, p, &mut blocks, avatar_start, mode, look)
     });
     let camera = camera.clip(camera.near, horizon::FAR);
     // Same lens and visibility pass. Only a picture presenter pays for
@@ -265,7 +301,7 @@ pub fn draw_look(
     }
     let day = env::light(game.tick);
     let front = env::front(game.tick, p.pos.x, p.pos.z);
-    let drops = front.rain > 0. && !sheltered(p, &blocks[..avatar_start]);
+    let drops = front.rain > 0. && drops_allowed;
     world::skyline(p.pos, &mut blocks);
     let accent = district_light(p.pos);
     let weather = Weather::from_front(game.tick, day, accent, front, drops);

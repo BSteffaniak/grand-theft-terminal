@@ -1,0 +1,316 @@
+//! Client-only camera director. The simulation is never paused or rewound.
+use super::{Block, Game, Look, Player, Pos, Rc, point, pose, smooth};
+use crate::model::{Car, Shape};
+use bmux_tui_components::world::Camera;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraMode {
+    #[default]
+    Chase,
+    First,
+    Cockpit,
+    Hood,
+    Photo,
+    Replay,
+}
+
+// Capture the last three seconds of presented ticks (30 Hz), not a second
+// simulation. Repeated paints never advance the shutter or duplicate frames.
+#[derive(Default)]
+pub(super) struct Director {
+    mode: CameraMode,
+    last: Option<u64>,
+    cut: u64,
+    frames: VecDeque<Rc<Game>>,
+    still: Option<Rc<Game>>,
+}
+
+impl Director {
+    pub(super) fn select(&mut self, game: &Game, mode: CameraMode) -> (Option<Rc<Game>>, bool) {
+        let reset = self
+            .last
+            .is_some_and(|t| game.tick < t || game.tick - t > 90)
+            || self
+                .still
+                .as_ref()
+                .is_some_and(|g| g.players.len() != game.players.len())
+            || self
+                .frames
+                .back()
+                .is_some_and(|g| g.players.len() != game.players.len());
+        if reset {
+            *self = Self::default();
+        }
+        self.last = Some(game.tick);
+        let changed = reset || mode != self.mode;
+        if changed {
+            self.mode = mode;
+            self.cut = game.tick;
+            self.still = None;
+        }
+        if mode == CameraMode::Photo {
+            let still = self.still.get_or_insert_with(|| Rc::new(game.clone()));
+            return (Some(still.clone()), changed);
+        }
+        if mode == CameraMode::Replay {
+            if self.frames.is_empty() {
+                self.frames.push_back(Rc::new(game.clone()));
+            }
+            let time = self.frames[0]
+                .tick
+                .saturating_add((game.tick - self.cut) / 4);
+            let i = self.frames.partition_point(|g| g.tick <= time);
+            return (Some(self.frames[i - 1].clone()), changed);
+        }
+        while self
+            .frames
+            .front()
+            .is_some_and(|g| game.tick - g.tick >= 90)
+        {
+            self.frames.pop_front();
+        }
+        if self.frames.back().is_none_or(|g| g.tick != game.tick) {
+            self.frames.push_back(Rc::new(game.clone()));
+        }
+        (None, changed)
+    }
+}
+
+fn speed(c: &Car) -> f32 {
+    smooth((c.speed.hypot(c.lateral) - 4.) / 34.)
+}
+
+// Only open the matching driver's opaque cabin. Keep the actual bonnet,
+// mirrors, roof, livery and every other vehicle in the scene.
+fn mounted(c: &Car, hood: bool, look: Look, blocks: &mut Vec<Block>) -> Camera {
+    // Read the actual window volume instead of duplicating the fleet catalog.
+    // Upright vans use a bevel for the glass rather than a sloped greenhouse.
+    let cabin = blocks.iter().enumerate().find_map(|(i, b)| {
+        if !(b.shape == Shape::Glass || (b.shape == Shape::Bevel && b.color == 0x426781))
+            || b.size.z < 0.9
+            || b.size.x < 1.
+            || b.yaw != c.yaw
+            || b.pitch != c.pitch
+            || b.roll != c.roll
+        {
+            return None;
+        }
+        let q = Pos::new(b.pos.x - c.pos.x, b.pos.y - c.pos.y, b.pos.z - c.pos.z)
+            .unrotated(c.yaw, c.pitch, c.roll);
+        (q.x.abs() < 0.05 && q.z.abs() < 1.6 && (0.85..2.).contains(&q.y)).then_some((i, q, b.size))
+    });
+    let local = if let Some((i, q, size)) = cabin {
+        let height = q.y + 0.12 * size.y;
+        let nose = q.z + size.z * 0.5;
+        if hood {
+            Pos::new(0., q.y - size.y * 0.5 + 0.25, nose + 0.08)
+        } else {
+            blocks.remove(i);
+            // A dark dash and a single high-contrast rev strip read even at 80x24.
+            let z = nose - (size.z * 0.31).min(0.85);
+            let mut part = |x, y, depth, w, h, d, color| {
+                blocks.push(Block::part(
+                    c.pos,
+                    Pos::new(x, height + y, z + depth),
+                    Pos::new(w, h, d),
+                    color,
+                    c.yaw,
+                    c.pitch,
+                    c.roll,
+                ))
+            };
+            part(0., -0.34, 0.58, 1.73, 0.25, 0.23, 0x182333);
+            let width = 0.06 + 0.39 * speed(c);
+            part(
+                -0.56 + width * 0.5,
+                -0.235,
+                0.455,
+                width,
+                0.032,
+                0.015,
+                if speed(c) > 0.85 { 0xff7941 } else { 0x6bfff1 },
+            );
+            for side in [-1., 1.] {
+                part(side * 0.79, 0., 0.83, 0.065, 0.89, 0.085, 0x242c38);
+            }
+            Pos::new(-0.32, height, z)
+        }
+    } else {
+        // Open vehicles have no windshield to remove.
+        if hood {
+            Pos::new(0., 1.28, 0.9)
+        } else {
+            Pos::new(0., 1.67, 0.2)
+        }
+    };
+    let orient = |p: Pos| point(p.rotated(c.yaw, c.pitch, c.roll));
+    let eye = point(c.pos) + orient(local);
+    let dir =
+        orient(Pos::new(0., 0., 1.).rotated(look.yaw, (look.pitch - 0.065).clamp(-1.42, 1.42), 0.));
+    Camera::new(eye, eye + dir)
+        .up(orient(Pos::new(0., 1., 0.)))
+        .fov(f64::from(60. * look.zoom.clamp(0.35, 2.).sqrt()).to_radians())
+        .clip(0.045, 155.)
+}
+
+pub(super) fn lens(
+    motion: &mut pose::Motion,
+    game: &Game,
+    p: &Player,
+    blocks: &mut Vec<Block>,
+    start: usize,
+    mode: CameraMode,
+    mut look: Look,
+) -> (Camera, bool) {
+    let vehicle = p.car.and_then(|id| game.cars.get(id).map(|c| (id, c)));
+    let indoor = super::world::inside(p.pos) || p.train.is_some();
+    let first = matches!(
+        mode,
+        CameraMode::First | CameraMode::Cockpit | CameraMode::Hood
+    );
+    let action = vehicle.is_none()
+        && p.train.is_none()
+        && (p.gait.airborne || p.perched || p.jump_floor.is_some());
+    match mode {
+        CameraMode::Replay => {
+            // Slow three-quarter tracking shot; time comes from the recorded tick.
+            look.yaw +=
+                0.94 + 0.42 * ((game.tick % 360) as f32 * std::f32::consts::TAU / 360.).sin();
+            look.pitch += 0.09;
+            look.zoom *= 1.22;
+        }
+        CameraMode::Photo => look.zoom *= 1.25,
+        CameraMode::Chase if action => {
+            // Expose the landing, keeping the same swept boom and ceiling tests.
+            look.pitch -= 0.21 + (-p.vertical_speed * 0.018).clamp(0., 0.13);
+            // A low wall behind a jumper can force an abrupt first-person cut.
+            // Try a steeper sight line before the normal collision sweep. Never
+            // discard a parapet: the final pose still checks all geometry.
+            let pivot = Pos::new(p.pos.x, p.pos.y + 1.63, p.pos.z);
+            let clearance = |pitch: f32| {
+                let delta = Pos::new(0., 0., -3.).rotated(
+                    p.yaw + look.yaw,
+                    (pitch - 0.255).clamp(-1.42, 1.42),
+                    0.,
+                );
+                blocks[..start]
+                    .iter()
+                    .filter(|b| {
+                        let reach = 3.2 + (b.size.x + b.size.y + b.size.z) * 0.5;
+                        (b.pos.x - pivot.x).abs() < reach && (b.pos.z - pivot.z).abs() < reach
+                    })
+                    .map(|b| pose::hit(pivot, delta, b, 0.19))
+                    .fold(1_f32, f32::min)
+            };
+            let room = clearance(look.pitch);
+            if room < 0.75 && clearance(look.pitch - 0.38) > room + 0.2 {
+                look.pitch -= 0.38;
+            }
+        }
+        CameraMode::Chase => {
+            if let Some((_, c)) = vehicle {
+                look.zoom *= 1. - 0.08 * speed(c);
+                look.yaw += (c.lateral * 0.012 - c.yaw_rate * 0.038).clamp(-0.14, 0.14) * speed(c);
+            }
+        }
+        _ => {}
+    }
+    let (mut camera, hidden) = if let Some((_, c)) = vehicle
+        && matches!(mode, CameraMode::Cockpit | CameraMode::Hood)
+    {
+        // Hide the door transfer animation before attaching the dashboard.
+        blocks.truncate(start);
+        (mounted(c, mode == CameraMode::Hood, look, blocks), false)
+    } else {
+        motion.camera(
+            p,
+            &blocks[..start],
+            first,
+            indoor,
+            look,
+            vehicle.map(|(_, c)| c),
+        )
+    };
+    if let Some((_, c)) = vehicle
+        && !matches!(mode, CameraMode::Photo | CameraMode::Replay)
+    {
+        camera.fov_y += f64::from(13. * speed(c)).to_radians();
+    } else if matches!(mode, CameraMode::Photo | CameraMode::Replay) {
+        camera.fov_y = 46_f64.to_radians();
+    }
+    (camera, hidden)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shutter_replay_and_rewind_are_seat_local() {
+        let mut director = Director::default();
+        let mut g = Game::default();
+        for t in 0..100 {
+            g.tick = t;
+            director.select(&g, CameraMode::Chase);
+            director.select(&g, CameraMode::Chase);
+        }
+        assert_eq!(director.frames.len(), 90);
+        assert_eq!(director.select(&g, CameraMode::Replay).0.unwrap().tick, 10);
+        g.tick += 8;
+        assert_eq!(director.select(&g, CameraMode::Replay).0.unwrap().tick, 12);
+        director.select(&g, CameraMode::Photo);
+        g.tick += 20;
+        assert_eq!(director.select(&g, CameraMode::Photo).0.unwrap().tick, 107);
+        g.tick = 1;
+        assert_eq!(director.select(&g, CameraMode::Photo).0.unwrap().tick, 1);
+        assert!(director.frames.is_empty());
+    }
+    #[test]
+    fn cockpit_opens_only_the_local_glass_and_hood_stays_ahead() {
+        let c = Car::default();
+        let glass =
+            |x| Block::new(Pos::new(x, 1.3, 0.), 1.7, 0.6, 2.4, 0x49718a).shaped(Shape::Glass);
+        let mut blocks = vec![glass(0.), glass(3.)];
+        let hood = mounted(&c, true, Look::default(), &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        let cab = mounted(&c, false, Look::default(), &mut blocks);
+        assert!(hood.eye.z < cab.eye.z);
+        assert_eq!(blocks.iter().filter(|b| b.shape == Shape::Glass).count(), 1);
+        assert_eq!(blocks[0].pos.x, 3.);
+        assert!(
+            speed(&Car {
+                speed: 40.,
+                ..Default::default()
+            }) > speed(&c)
+        );
+    }
+    #[test]
+    fn airborne_boom_clears_a_lip_but_not_a_wall() {
+        let mut p = Player {
+            pos: Pos::new(0., 100., 0.),
+            ..Default::default()
+        };
+        p.gait.airborne = true;
+        let shot = |height| {
+            let mut blocks = vec![Block::new(
+                Pos::new(0., 100. + height / 2., -1.6),
+                6.,
+                height,
+                0.2,
+                0x808080,
+            )];
+            lens(
+                &mut pose::Motion::default(),
+                &Game::default(),
+                &p,
+                &mut blocks,
+                1,
+                CameraMode::Chase,
+                Look::default(),
+            )
+            .0
+        };
+        assert!(shot(2.3).eye.z > 2.);
+        assert!(shot(6.).eye.z < 1.6);
+    }
+}

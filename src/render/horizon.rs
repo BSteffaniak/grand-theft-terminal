@@ -25,8 +25,30 @@ fn marine_layer_thins_above_the_quay_in_either_direction() {
     assert!(climb < 0.5 && climb > marine_density(360., 360.));
 }
 
+// Sea datum is shared with the marine simulation. Keep the historical
+// channel and inland cuts below zero; they have their own surveyed surfaces.
+pub(super) fn surface(x: f32, z: f32, y: f32) -> f32 {
+    if x >= 5140. || z <= -8240. {
+        y.max(0.)
+    } else {
+        y
+    }
+}
+
 /// Broad changes in vegetation and exposed stone, not per-triangle speckle.
 pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
+    let coast = x >= 5140. || z <= -8240.;
+    if coast && y <= 0.15 {
+        return if world::ocean(x, z) {
+            mix(
+                0x0e405e,
+                0x14627c,
+                0.5 + 0.5 * (x * 0.013 + z * 0.026).sin(),
+            )
+        } else {
+            0x259d9e
+        };
+    }
     // The detailed mesh ends at a tile boundary, not at the city limit.
     // Keep surveyed rural shoulders and hillside roads on the first rings.
     let d = world::road_distance(x, z);
@@ -37,20 +59,44 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     }
     let moisture =
         0.5 + 0.26 * (x * 0.021 + z * 0.009).sin() + 0.20 * (z * 0.033 - x * 0.007).cos();
-    let meadow = mix(0x879557, 0x426c4e, moisture);
-    let forest = mix(meadow, 0x204742, smooth((y + moisture * 55. - 30.) / 110.));
-    let alpine = mix(forest, 0x797e64, smooth((y - 180.) / 220.));
-    let stone = mix(0x45485c, 0x907967, moisture);
+    let meadow = mix(0xc0b866, 0x41794c, moisture);
+    let forest = mix(meadow, 0x163f3b, smooth((y + moisture * 55. - 30.) / 110.));
+    let alpine = mix(forest, 0x888563, smooth((y - 180.) / 160.));
+    let stone = mix(0x3b425a, 0x927865, moisture);
     let rock = mix(
         alpine,
         stone,
-        smooth((slope - 0.24) / 0.46).max(smooth((y - 330.) / 200.)),
+        smooth((slope - 0.24) / 0.46).max(smooth((y - 310.) / 150.)),
     );
-    mix(
-        rock,
-        0xeeeef2,
-        smooth((y - 430. + moisture * 84. - slope * 115.) / 100.),
-    )
+    if coast {
+        let beach = mix(0x9d785c, 0xf6d491, smooth(y / 2.5));
+        return mix(
+            beach,
+            rock,
+            smooth((y - 4.) / 9.).max(smooth((slope - 0.12) / 0.32)),
+        );
+    }
+    // Southwest dunes, salt pans and red sandstone benches. Use broad bands
+    // tied to elevation so distant facets don't shimmer at half-cell density.
+    let dry = smooth((-z - 4250.) / 500.) * smooth(-x / 750.);
+    if dry > 0. {
+        let strata = 0.5 + 0.5 * (y * 0.28 + x * 0.003).sin();
+        let sandstone = mix(0x974332, 0xe69759, strata);
+        let dune = mix(0xb67a48, 0xf5d392, moisture);
+        let salt =
+            smooth((x + 7400.) / 500.) * smooth((-x - 4200.) / 500.) * smooth((42. - y) / 9.);
+        let desert = mix(
+            mix(sandstone, dune, smooth((-x - 4650.) / 950.)),
+            0xf6e9cf,
+            salt,
+        );
+        return mix(rock, desert, dry);
+    }
+    // Accumulation extends down sheltered gullies but leaves steep ribs bare.
+    let snow = smooth((y - 405. + moisture * 105. - slope * 135.) / 68.)
+        * (1. - smooth((slope - 0.73) / 0.46));
+    let ice = mix(0xa6c7ec, 0xfffdf6, smooth((y - 370.) / 155.));
+    mix(rock, ice, snow)
 }
 
 // Surveys are immutable once filled. Two split seats may be on opposite
@@ -217,7 +263,7 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
                 Some(v) => (x, v),
                 None => (x, z),
             };
-            let y = world::height(x, z);
+            let y = surface(x, z, world::height(x, z));
             let id = mesh.push_vertex(point(Pos::new(x, y, z)), white);
             outer.push((u / r, id));
         };
@@ -530,4 +576,12 @@ mod tests {
             cold[cold.len() / 2]
         );
     }
+}
+
+#[test]
+fn sea_datum_preserves_inland_cuts_and_dry_islands() {
+    assert_eq!(surface(6000., 0., -36.), 0.);
+    assert_eq!(surface(0., -8600., -1.), 0.);
+    assert_eq!(surface(4708., 390., -3.), -3.);
+    assert_eq!(surface(6720., 4350., 86.), 86.);
 }

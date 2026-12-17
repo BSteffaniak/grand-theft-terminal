@@ -2,6 +2,8 @@
 use super::*;
 use std::f32::consts::TAU;
 
+mod surf;
+
 fn seed(p: Pos) -> f32 {
     let x = (p.x * 4.).round() as i32 as u32;
     let z = (p.z * 4.).round() as i32 as u32;
@@ -93,6 +95,7 @@ pub(super) fn landscape(out: &mut Vec<Block>, eye: Pos, tick: u64) {
             }
         }
     }
+    surf::draw(out, eye, tick, wind[0].hypot(wind[1]));
 }
 
 fn ripples(out: &mut Vec<Block>, eye: Pos, tile: Block, phase: f32, day: f32) {
