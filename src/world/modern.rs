@@ -789,10 +789,16 @@ impl Building<'_> {
 }
 
 pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
-    let local = h.metric(eye);
-    if !h.modern() || distance(h.plate(0), local) > 110. {
+    let range = h.distance_to_edge(eye);
+    if !h.modern() || range > 110. {
         return;
     }
+    // In a deep row the eye can be within 110 m of forty shop houses.
+    // Use their shared street proxy instead of compiling hidden interiors.
+    if h.downtown() && range >= super::infill::SHELL {
+        return;
+    }
+    let local = h.metric(eye);
     let level = h.floor(eye.y);
     let mut building = Building {
         h,

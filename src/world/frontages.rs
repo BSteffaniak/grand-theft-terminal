@@ -9,6 +9,7 @@ use Idiom::*;
 #[cfg(test)]
 mod bay_tests;
 mod bays;
+mod downtown;
 mod frames;
 mod joinery;
 mod roofs;
@@ -38,6 +39,10 @@ pub(super) fn emit(h: House, eye: Pos, out: &mut Vec<Block>) {
         key,
         range,
     };
+    if h.downtown() {
+        street.street_wall(eye, layout.entry);
+        return;
+    }
     let (w, d) = (h.w(), h.d());
     street.roofscape(h.plate(h.floors - 1), layout.court);
     if range > 185. {
