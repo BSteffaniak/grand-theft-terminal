@@ -117,7 +117,7 @@ pub(super) fn draw(out: &mut Vec<Block>, eye: Pos, tick: u64, wind: f32) {
     } else {
         (eye.x, eye.z, 0.)
     };
-    let at = |x, z| {
+    let at = |x: f32, z: f32| {
         if south {
             Pos::new(z, 0., -x)
         } else {

@@ -88,7 +88,7 @@ pub(super) fn ride(g: &mut Game, i: usize, input: Input) -> bool {
 }
 
 fn duck(out: &mut Vec<Block>, p: Pos, yaw: f32, adult: bool) {
-    let s = if adult { 1. } else { 0.65 };
+    let s: f32 = if adult { 1. } else { 0.65 };
     let mut part = |y, z, w, h, d, color| {
         out.push(
             Block::part(
