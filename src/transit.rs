@@ -308,7 +308,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 } else {
                     ""
                 };
-                format!("E exit {seconds}s{alert}")
+                format!("E exit · {seconds}s{alert}")
             };
             format!(
                 "{} | {doors} | {} to {} in {}s{} | {} · doors {side}{}",
