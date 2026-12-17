@@ -39,42 +39,56 @@ fn ground(x: f32, z: f32) -> Pos {
 // Survey short northbound strips against the procedural parcels once. Keep
 // identifiers stable even if an updated parcel survey moves a threshold.
 fn strip(name: &'static str, x: f32, z: f32) -> Field {
-    let mut best = (f32::INFINITY, x, z);
-    for dx in [0., 80., -80., 160., -160.] {
-        for dz in [0., 80., -80., 160., -160.] {
-            let (x, z) = (x + dx, z + dz);
-            let mut score = 0.0_f32;
-            for lane in [-6., 0., 6., 14.] {
-                let mut prev = ground(x + lane, z - 6.);
-                for j in 0..=18 {
-                    let p = ground(x + lane, z - 6. + 4. * j as f32);
-                    if world::roof(p).is_some()
-                        || crate::transit::trench(p.x, p.z)
-                        || world::road_distance(p.x, p.z) < 8.
-                    {
-                        score += 100.;
-                        break;
+    // A road at the first probe used to hide everything farther down the
+    // lane. Never rank a blocked threshold (including one under a roof).
+    let mut best = None;
+    for ring in 0_i32..=16 {
+        for i in -ring..=ring {
+            'candidate: for j in -ring..=ring {
+                if i.abs().max(j.abs()) != ring {
+                    continue;
+                }
+                let (x, z) = (x + i as f32 * 40., z + j as f32 * 40.);
+                let start = ground(x, z);
+                let pad = ground(x + 14., z);
+                if world::solid(start) || world::solid(pad) {
+                    continue;
+                }
+                let mut grade = 0_f32;
+                for lane in [0., -6., 6., 14.] {
+                    let mut prev = ground(x + lane, z - 6.);
+                    for k in 0..=18 {
+                        let p = ground(x + lane, z - 6. + 4. * k as f32);
+                        if world::roof(p).is_some()
+                            || world::solid(p)
+                            || world::road_distance(p.x, p.z) < 8.
+                        {
+                            continue 'candidate;
+                        }
+                        grade = grade.max((p.y - prev.y).abs());
+                        prev = p;
                     }
-                    score = score.max((p.y - prev.y).abs());
-                    prev = p;
+                }
+                let field = Field {
+                    name,
+                    pad,
+                    plane: Some(start),
+                };
+                if grade < 0.12 {
+                    return field;
+                }
+                if best.is_none_or(|(old, _)| grade < old) {
+                    best = Some((grade, field));
                 }
             }
-            if score < best.0 {
-                best = (score, x, z);
-            }
-            if score < 0.12 {
-                break;
-            }
         }
-        if best.0 < 0.12 {
-            break;
+        if ring >= 4
+            && let Some((_, field)) = best
+        {
+            return field;
         }
     }
-    Field {
-        name,
-        pad: ground(best.1 + 14., best.2),
-        plane: Some(ground(best.1, best.2)),
-    }
+    unreachable!("no clear runway near {name}")
 }
 fn fields() -> &'static [Field; 4] {
     static FIELDS: OnceLock<[Field; 4]> = OnceLock::new();
@@ -90,8 +104,10 @@ fn fields() -> &'static [Field; 4] {
                 plane: None,
             },
             strip("Meridian", 960., -720.),
-            strip("Redstone", -6800., 800.),
-            strip("Sunhaven", 3200., -6100.),
+            // The city grids are dense all the way to their 1.5 km rims.
+            // Start on the level apron outside the last row of parcels.
+            strip("Redstone", -5680., 960.),
+            strip("Sunhaven", 3360., -4980.),
         ]
     })
 }

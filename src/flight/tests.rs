@@ -67,18 +67,31 @@ fn helicopter_to_suit_to_canopy() {
 fn runway_roll_then_automatic_rotation() {
     for f in &fields()[1..] {
         let start = f.plane.unwrap();
-        let mut g = at(start);
-        assert!(ride(&mut g, 0, interact()));
+        let mut g = crate::fresh(1);
+        g.players[0].pos = start;
+        assert_eq!(deck(start), start.y, "{} threshold", f.name);
+        assert_eq!(deck(f.pad), f.pad.y, "{} pad", f.name);
+        crate::advance(&mut g, &[interact()]);
         assert_eq!(mode(&g, 0), Some(Plane));
-        for _ in 0..45 {
-            assert!(ride(
+        for tick in 1..=45 {
+            crate::advance(
                 &mut g,
-                0,
-                Input {
+                &[Input {
                     forward: 1.,
                     ..Default::default()
-                }
-            ));
+                }],
+            );
+            assert_eq!(
+                mode(&g, 0),
+                Some(Plane),
+                "{} tick {tick}: {}",
+                f.name,
+                g.players[0].msg
+            );
+            if tick == 10 {
+                let pos = g.players[0].pos;
+                assert!(pos.z > start.z && (pos.y - deck(pos)).abs() < 0.1);
+            }
         }
         let p = g.players[0].pos;
         assert!(
@@ -88,15 +101,90 @@ fn runway_roll_then_automatic_rotation() {
             start,
             p
         );
-        ride(
+        let speed = get(&g, 0, "speed");
+        crate::advance(
             &mut g,
-            0,
-            Input {
+            &[Input {
+                turn: 1.,
+                strafe: 1.,
+                forward: -1.,
+                ..Default::default()
+            }],
+        );
+        assert!(
+            g.players[0].pos.x > p.x && g.players[0].pos.y > p.y && get(&g, 0, "speed") < speed
+        );
+        crate::advance(
+            &mut g,
+            &[Input {
                 action: 'x',
                 ..Default::default()
-            },
+            }],
         );
         assert!(!mounted(&g, 0));
+        assert_eq!(g.players[0].pos, f.pad);
+    }
+}
+#[test]
+fn integrated_roof_flight_and_glide_controls() {
+    let mut g = crate::fresh(1);
+    let pad = fields()[0].pad;
+    g.players[0].pos = pad;
+    crate::advance(&mut g, &[interact()]);
+    assert_eq!(mode(&g, 0), Some(Heli));
+    for _ in 0..40 {
+        crate::advance(
+            &mut g,
+            &[Input {
+                strafe: 1.,
+                ..Default::default()
+            }],
+        );
+    }
+    let high = g.players[0].pos;
+    assert!(high.y > pad.y + 19.);
+    let nav = get(&g, 0, "nav");
+    crate::advance(
+        &mut g,
+        &[Input {
+            action: 'f',
+            turn: 1.,
+            forward: 1.,
+            strafe: -1.,
+            ..Default::default()
+        }],
+    );
+    let p = g.players[0].pos;
+    assert_ne!(get(&g, 0, "nav"), nav);
+    assert!(p.x > high.x && p.z > high.z && p.y < high.y);
+    crate::advance(&mut g, &[interact()]);
+    assert_eq!(mode(&g, 0), Some(Suit));
+    for m in [Suit, Chute] {
+        if m == Chute {
+            crate::advance(&mut g, &[interact()]);
+        }
+        assert_eq!(mode(&g, 0), Some(m));
+        let from = g.players[0].pos;
+        crate::advance(
+            &mut g,
+            &[Input {
+                turn: -1.,
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        let fast = g.players[0].pos;
+        crate::advance(
+            &mut g,
+            &[Input {
+                turn: -1.,
+                forward: -1.,
+                ..Default::default()
+            }],
+        );
+        let slow = g.players[0].pos;
+        assert!(fast.dist(from) > slow.dist(fast) && slow.x < fast.x);
+        assert!(from.y - fast.y > fast.y - slow.y && slow.y < fast.y);
     }
 }
 #[test]
