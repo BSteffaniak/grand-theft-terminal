@@ -1272,10 +1272,17 @@ mod tests {
 
     #[test]
     fn all_surveyed_doors_are_selectable() {
-        assert_eq!(DOORS.len(), 1601);
-        for (_, p) in urban::door_inventory() {
-            assert!(DOORS.iter().any(|&(_, q)| q == p));
-        }
+        // Infill changes the census. Keep the original coverage floor and
+        // compare every selectable landing, including elevation, one for one.
+        let key = |p: Pos| [p.x, p.y, p.z].map(f32::to_bits);
+        let mut surveyed: Vec<_> = urban::door_inventory().map(|(_, p)| key(p)).collect();
+        assert!(surveyed.len() >= 1601, "lost historic door coverage");
+        let n = count(Guide::Walk) - activities().len();
+        assert_eq!(n, surveyed.len());
+        let mut selected: Vec<_> = (1..=n).map(|i| key(door(i).unwrap().1)).collect();
+        surveyed.sort_unstable();
+        selected.sort_unstable();
+        assert_eq!(selected, surveyed);
     }
 
     #[test]
