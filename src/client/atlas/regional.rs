@@ -275,7 +275,16 @@ fn survey_start(start: (&str, f32, f32), p: Pos) -> Option<Vec<Pos>> {
     if start == world::JADE_START {
         append_level(&mut path, Pos::new(p.x, 0., 72.3))?;
     } else if start == world::GARAGE_START {
-        append_level(&mut path, Pos::new(p.x, 0., -20.))?;
+        // Street furniture can pinch one wheel track just outside the
+        // north opening. Shift within the through aisle, then rejoin the
+        // Station Row pavement. Sweep every turn before accepting a flank.
+        return [0., 1.5, -1.5, 2.5, -2.5].into_iter().find_map(|dx| {
+            let mut trial = vec![p];
+            for (x, z) in [(p.x, -27.), (p.x + dx, -27.), (p.x + dx, -20.), (p.x, -20.)] {
+                append_level(&mut trial, Pos::new(x, 0., z))?;
+            }
+            Some(trial)
+        });
     } else if start == world::MILL_START {
         for q in [
             Pos::new(p.x, 0., 225.),
@@ -335,6 +344,22 @@ fn append_level(path: &mut Vec<Pos>, end: Pos) -> Option<()> {
 // Join at the actual pavement, or resume part-way down a surveyed aisle.
 fn activity_walk(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     for (gate, from, reverse) in [(b, a, true), (a, b, false)] {
+        // The south entrance reaches the booth without using the north
+        // exit. Do not condition this trip on the Station Row survey.
+        if gate.x == world::GARAGE_START.1
+            && gate.z == world::GARAGE_START.2
+            && gate.y == 0.
+            && (from.x - gate.x).abs() <= 2.
+            && (-68. ..=gate.z).contains(&from.z)
+        {
+            let mut aisle = vec![gate];
+            append_level(&mut aisle, Pos { z: from.z, ..gate })?;
+            append_level(&mut aisle, from)?;
+            if reverse {
+                aisle.reverse();
+            }
+            return Some(aisle);
+        }
         let Some(lead) = activity_lead(gate) else {
             continue;
         };
@@ -351,15 +376,6 @@ fn activity_walk(a: Pos, b: Pos) -> Option<Vec<Pos>> {
                 append_level(&mut partial, from)?;
             }
             partial
-        } else if gate.x == world::GARAGE_START.1
-            && gate.z == world::GARAGE_START.2
-            && (from.x - gate.x).abs() <= 2.
-            && (-68. ..=gate.z).contains(&from.z)
-        {
-            let mut aisle = vec![gate];
-            append_level(&mut aisle, Pos { z: from.z, ..gate })?;
-            append_level(&mut aisle, from)?;
-            aisle
         } else {
             let join = *lead.last()?;
             let tail = if join == ferry::crane_quay() {
@@ -1236,7 +1252,11 @@ mod tests {
         for y in [-4., 4.] {
             assert!(regional(Pos { y, ..garage }, garage, &[]).is_empty());
         }
+        let north = activity_lead(garage).expect("full-width Station Row exit");
+        assert_eq!(north.last(), Some(&Pos::new(-84., 0., -20.)));
+        replay(north);
         for (a, b) in [
+            (Pos::new(-84., 0., -68.), garage),
             (Pos::new(52., 0., 72.3), jade),
             (ferry::crane_quay(), mill),
             (Pos::new(-84., 0., -20.), garage),
