@@ -124,6 +124,90 @@ fn trials_reserve_seats_timeout_and_clear_on_transfer() {
     }
 }
 #[test]
+fn jade_passenger_can_request_and_leave_with_motorcycle_active() {
+    let mut g = at(&JADE);
+    g.players.push(crate::model::Player {
+        pos: ground(25., 87.6),
+        hp: 100,
+        ..Default::default()
+    });
+    let e = Input {
+        action: 'e',
+        ..Default::default()
+    };
+    let idle = Input::default();
+    assert!(crate::prompt(&g, 1).starts_with("E board Jade 1"));
+    crate::advance(&mut g, &[e, e]);
+    let coach = g.changes["places:1:jade"];
+    while g.tick < 930 {
+        let request = if g.tick == 400 { e } else { idle };
+        let drive = Input {
+            forward: if g.tick < 50 { 1. } else { 0. },
+            ..idle
+        };
+        crate::advance(&mut g, &[drive, request]);
+        assert_eq!(g.changes["places:1:jade"], coach);
+        assert!(motor_rider(&g, 0) && !motor_rider(&g, 1));
+        assert!(street_prompt(&g, 1).is_none());
+    }
+    assert_eq!(crate::prompt(&g, 1), "E leave · Lantern Court");
+    crate::advance(&mut g, &[idle, e]);
+    assert!(!g.changes.contains_key("places:1:jade"));
+    assert_eq!(g.players[1].pos, crate::buses::lantern());
+    assert!(motor_rider(&g, 0));
+}
+
+#[test]
+fn motorcycle_stops_for_a_car_on_its_own_deck() {
+    let mut g = at(&JADE);
+    press(&mut g);
+    let start = g.players[0].pos;
+    let (s, c) = g.players[0].yaw.sin_cos();
+    let obstacle = ground(start.x + 10. * s, start.z + 10. * c);
+    g.cars.push(Car {
+        pos: obstacle,
+        ..Default::default()
+    });
+    let throttle = Input {
+        forward: 1.,
+        ..Default::default()
+    };
+    for _ in 0..90 {
+        assert!(street_ride(&mut g, 0, throttle));
+        assert!(g.players[0].pos.dist(obstacle) >= 2.25);
+    }
+    assert!(g.players[0].pos.dist(start) > 7.);
+    assert_eq!(speed(&g, 0), 0.);
+    g.cars[0].pos.y += 5.;
+    for _ in 0..30 {
+        street_ride(&mut g, 0, throttle);
+    }
+    assert!(g.players[0].pos.dist(start) > 10.);
+}
+
+#[test]
+fn scene_uses_one_seated_body_instead_of_walking_avatar() {
+    for (course, coat) in [(&JADE, 0xb53e28), (&MILL, 0xff7029)] {
+        let mut g = at(course);
+        press(&mut g);
+        let (blocks, local) = crate::scene::with_avatar(&g, 0);
+        assert_eq!(local, blocks.len(), "standing avatar on ride");
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| b.shape == crate::model::Shape::Jacket
+                    && b.color == coat
+                    && b.pos.dist(g.players[0].pos) < 0.5)
+                .count(),
+            1
+        );
+        press(&mut g);
+        let (blocks, local) = crate::scene::with_avatar(&g, 0);
+        assert!(local < blocks.len());
+    }
+}
+
+#[test]
 fn directions_do_not_take_e_and_banks_stop_motion() {
     for c in [&JADE, &MILL] {
         let mut g = at(c);

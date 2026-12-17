@@ -120,6 +120,15 @@ pub(super) fn discovery(g: &Game, i: usize) -> Option<String> {
             && (p.y - world::height(x, z)).abs() < 3.
     })?;
     if !near(p, c.station) {
+        // Directions are passive. Don't cover a door, platform or local
+        // interaction with a trial several streets away.
+        if world::inside(p)
+            || crate::transit::prompt(g, i).is_some()
+            || crate::people::prompt(g, i).is_some()
+            || world::prompt(g, i).is_some()
+        {
+            return None;
+        }
         return Some(format!("{} trial · {}", c.name, bearing(p, c.station)));
     }
     if c.busy(g) {
