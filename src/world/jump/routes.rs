@@ -149,6 +149,51 @@ fn crosses_to_adjacent_roof_and_catches_edge() {
 }
 
 #[test]
+fn broken_planter_no_longer_supports_a_landing() {
+    use crate::model::Car;
+    let ground = Pos::new(22., height(22., 11.), 11.);
+    let mut changes = Changes::new();
+    let top = crate::impact::top(ground, &changes).unwrap();
+    let land = |changes: &Changes| {
+        let mut p = Player {
+            pos: Pos {
+                y: top + 0.1,
+                ..ground
+            },
+            hp: 100,
+            ..Default::default()
+        };
+        p.gait.airborne = true;
+        for tick in 1..=30 {
+            motion_live(&mut p, 0., 0., false, tick, changes);
+            if !p.gait.airborne {
+                break;
+            }
+        }
+        p
+    };
+    let before = land(&changes);
+    assert!(before.perched && before.pos.y == top);
+    let mut car = Car {
+        pos: Pos {
+            z: ground.z - 2.2,
+            ..ground
+        },
+        speed: 8.,
+        ..Default::default()
+    };
+    assert!(crate::impact::collide(
+        &mut changes,
+        0,
+        &mut car,
+        2.05,
+        1110.
+    ));
+    let after = land(&changes);
+    assert!(!after.perched && !after.gait.airborne && after.pos == ground);
+}
+
+#[test]
 fn early_press_is_buffered_but_held_takeoff_does_not_repeat() {
     let mut p = Player {
         pos: Pos::new(0., height(0., 15.) + 0.48, 15.),

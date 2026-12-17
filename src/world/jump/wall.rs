@@ -90,10 +90,10 @@ impl Face {
 
 // The cliff itself is expected here, but never bypass the street solver
 // for a neighbouring solid or pier, even at a rotated lot corner.
-fn clear(h: House, q: Pos) -> bool {
+fn clear(h: House, q: Pos, changes: &Changes) -> bool {
     terrain::outdoor_support(q, true).is_some_and(|y| y <= q.y + 0.02)
         && terrain::ceiling(q).is_none_or(|limit| q.y <= limit)
-        && fixture_top(q).is_none_or(|top| top <= q.y + 0.02)
+        && fixture_top(q, changes).is_none_or(|top| top <= q.y + 0.02)
         && settlement::close(q.x, q.z).iter().all(|other| {
             if other.c == h.c || q.y >= other.y(other.floors) {
                 return true;
@@ -103,7 +103,14 @@ fn clear(h: House, q: Pos) -> bool {
         })
 }
 
-pub(super) fn step(p: &mut Player, dx: f32, dz: f32, pressed: bool, launch: bool) -> bool {
+pub(super) fn step(
+    p: &mut Player,
+    dx: f32,
+    dz: f32,
+    pressed: bool,
+    launch: bool,
+    changes: &Changes,
+) -> bool {
     let attached = p.perched && p.gait.airborne;
     if attached && !pressed {
         p.perched = false;
@@ -178,7 +185,7 @@ pub(super) fn step(p: &mut Player, dx: f32, dz: f32, pressed: bool, launch: bool
         h.c.y
     };
     let q = face.point(u, OFFSET, y.max(base));
-    if !clear(h, q) {
+    if !clear(h, q, changes) {
         return attached;
     }
     p.yaw = face.yaw().rem_euclid(std::f32::consts::TAU);
@@ -197,7 +204,7 @@ pub(super) fn step(p: &mut Player, dx: f32, dz: f32, pressed: bool, launch: bool
         // Step onto the actual parapet or terrace. The ordinary airborne
         // solver owns the rest of the vault and checks roof obstructions.
         let q = face.point(u.clamp(-span + OFFSET, span - OFFSET), 0.23, limit);
-        if p.pos.dist(q) < 0.31 && clear(h, q) {
+        if p.pos.dist(q) < 0.31 && clear(h, q, changes) {
             p.pos = q;
             p.gait.airborne = false;
             p.vertical_speed = 0.;
@@ -208,7 +215,7 @@ pub(super) fn step(p: &mut Player, dx: f32, dz: f32, pressed: bool, launch: bool
 
 // Across a setback, walk the exposed slab rather than snapping to the
 // next shaft or falling into the storey under the open sky.
-pub(super) fn terrace(p: &mut Player, dx: f32, dz: f32, pressed: bool) -> bool {
+pub(super) fn terrace(p: &mut Player, dx: f32, dz: f32, pressed: bool, changes: &Changes) -> bool {
     if !p.perched || p.gait.airborne || !pressed {
         return false;
     }
@@ -237,14 +244,14 @@ pub(super) fn terrace(p: &mut Player, dx: f32, dz: f32, pressed: bool) -> bool {
     let (a, b) = ((target.x - p.pos.x) * step, (target.z - p.pos.z) * step);
     p.gait.airborne = true;
     p.perched = false;
-    if self::step(p, a, b, true, false) {
+    if self::step(p, a, b, true, false, changes) {
         return true;
     }
     p.gait.airborne = false;
     p.perched = true;
     let q = Pos::new(p.pos.x + a, p.pos.y, p.pos.z + b);
     let (u, v) = h.metric(q);
-    if !h.plate(f).encloses(u, v, -R) && clear(h, q) {
+    if !h.plate(f).encloses(u, v, -R) && clear(h, q, changes) {
         p.pos = q;
     }
     true

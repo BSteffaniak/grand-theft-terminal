@@ -18,7 +18,7 @@ const PULL: f32 = 0.30;
 fn outdoor(q: Pos, tick: u64, changes: &Changes) -> Option<f32> {
     let feet = q.y;
     let mut top = terrain::outdoor_support(q, true)?;
-    if let Some(y) = train::top(q, tick) {
+    if let Some(y) = train::top(q, tick, changes) {
         top = top.max(y);
     }
     if let Some(h) = nearby(q) {
@@ -48,11 +48,11 @@ fn outdoor(q: Pos, tick: u64, changes: &Changes) -> Option<f32> {
             }
         }
     }
-    Some(fixture_top(q).map_or(top, |y| top.max(y)))
+    Some(fixture_top(q, changes).map_or(top, |y| top.max(y)))
 }
 
-fn fixture_top(q: Pos) -> Option<f32> {
-    let mut top = urban::furniture::top(q);
+fn fixture_top(q: Pos, changes: &Changes) -> Option<f32> {
+    let mut top = crate::impact::top(q, changes);
     street(cell(q.x), cell(q.z), |r, dy, _| {
         if r.hits(q.x, q.z) {
             let back = dy < 1. && r.2 < 1. && q.x > r.0 + 0.24 - R;
@@ -65,12 +65,12 @@ fn fixture_top(q: Pos) -> Option<f32> {
 
 // Only street solids qualify. Check the lip and a foothold beyond the
 // capsule margin. Never move to the probe or search up through a slab.
-fn ledge(from: Pos, next: Pos) -> Option<f32> {
+fn ledge(from: Pos, next: Pos, changes: &Changes) -> Option<f32> {
     let distance = from.dist(next);
     if !(0.03..=0.201).contains(&distance) || nearby(from).is_some() {
         return None;
     }
-    let y = fixture_top(next)?;
+    let y = fixture_top(next, changes)?;
     if y <= from.y || terrain::ceiling(from).is_some_and(|limit| limit < y) {
         return None;
     }
@@ -81,7 +81,7 @@ fn ledge(from: Pos, next: Pos) -> Option<f32> {
             next.z + (next.z - from.z) * depth / distance,
         );
         if nearby(q).is_some()
-            || fixture_top(q)? != y
+            || fixture_top(q, changes)? != y
             || terrain::outdoor_support(q, true)? > from.y + 0.01
             || terrain::ceiling(q).is_some_and(|limit| limit < y)
         {
@@ -116,10 +116,10 @@ pub(crate) fn motion_live(
     let was_airborne = p.gait.airborne;
     let launch = pressed && !p.jump_held;
     p.jump_held = pressed;
-    let on_train = train::carry(p, tick);
-    if wall::step(p, dx, dz, pressed, launch)
-        || (!launch && wall::terrace(p, dx, dz, pressed))
-        || train::catch(p, dx, dz, tick)
+    let on_train = train::carry(p, tick, changes);
+    if wall::step(p, dx, dz, pressed, launch, changes)
+        || (!launch && wall::terrace(p, dx, dz, pressed, changes))
+        || train::catch(p, dx, dz, tick, changes)
     {
         return;
     }
@@ -174,8 +174,12 @@ pub(crate) fn motion_live(
         let vault = !p.perched
             && p.jump_floor.is_none()
             && dx.hypot(dz) > 0.15
-            && ledge(p.pos, Pos::new(p.pos.x + dx, p.pos.y, p.pos.z + dz))
-                .is_some_and(|y| (0.35..=0.9).contains(&(y - p.pos.y)));
+            && ledge(
+                p.pos,
+                Pos::new(p.pos.x + dx, p.pos.y, p.pos.z + dz),
+                changes,
+            )
+            .is_some_and(|y| (0.35..=0.9).contains(&(y - p.pos.y)));
         // A sprint off an exposed edge carries across narrow streets;
         // preserve the flat jump arc used by the marked rooftop courses.
         let leap = dx.hypot(dz) > 0.18
@@ -238,6 +242,7 @@ pub(crate) fn motion_live(
                     ..next
                 },
                 tick,
+                changes,
             )
             && (q.y - y).abs() < 0.03
         {
@@ -250,7 +255,7 @@ pub(crate) fn motion_live(
             top = y;
         } else if pulling
             && a * dx + b * dz > 0.
-            && let Some(y) = ledge(q, next)
+            && let Some(y) = ledge(q, next, changes)
             && y - q.y <= PULL
         {
             q = Pos { y, ..next };
