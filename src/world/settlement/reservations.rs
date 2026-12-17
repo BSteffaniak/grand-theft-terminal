@@ -27,7 +27,7 @@ impl Survey {
                     dz,
                     inv: 1. / (dx * dx + dz * dz),
                 };
-                // All legacy rejection radii are less than 24 m.
+                // Index a 24 m margin; wider queries expand their search below.
                 for i in cell(a.x.min(b.x) - 24.)..=cell(a.x.max(b.x) + 24.) {
                     for j in cell(a.z.min(b.z) - 24.)..=cell(a.z.max(b.z) + 24.) {
                         bins[index(i, j).unwrap()].push(chord);
@@ -39,11 +39,18 @@ impl Survey {
     }
 
     pub(super) fn occupied(&self, x: f32, z: f32, r: f32) -> bool {
-        debug_assert!(r <= 24.);
-        self.0[index(cell(x), cell(z)).unwrap()].iter().any(|l| {
-            let (u, v) = (x - l.a.x, z - l.a.z);
-            let t = ((u * l.dx + v * l.dz) * l.inv).clamp(0., 1.);
-            (u - t * l.dx).powi(2) + (v - t * l.dz).powi(2) < r * r
+        // Wider footprints also need chords indexed in adjacent sectors.
+        let extra = (r - 24.).max(0.);
+        (cell(x - extra)..=cell(x + extra)).any(|i| {
+            (cell(z - extra)..=cell(z + extra)).any(|j| {
+                index(i, j).is_some_and(|n| {
+                    self.0[n].iter().any(|l| {
+                        let (u, v) = (x - l.a.x, z - l.a.z);
+                        let t = ((u * l.dx + v * l.dz) * l.inv).clamp(0., 1.);
+                        (u - t * l.dx).powi(2) + (v - t * l.dz).powi(2) < r * r
+                    })
+                })
+            })
         })
     }
 }
