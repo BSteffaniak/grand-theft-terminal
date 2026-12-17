@@ -6,11 +6,19 @@ use std::sync::OnceLock;
 mod parcels;
 mod redstone;
 mod registry;
+mod reservations;
 mod sunhaven;
 mod towns;
-pub use parcels::address_at;
+
 use registry::Street;
-pub use registry::{CENTERS, CITY_RADIUS, TOWN_RADIUS, district_at, local_streets, zoning};
+pub use registry::{CENTERS, district_at, local_streets, zoning};
+
+/// Postal lookup for the atlas and signage. Unlike zoning, this reads the
+/// completed parcel index and must never be called while fitting a house.
+pub fn address_at(p: Pos) -> Option<(&'static str, u32)> {
+    let h = nearby(p)?;
+    region().1.get(&h.seed).copied()
+}
 
 const SITES: [(f32, f32, f32, f32, f32, i32); 6] = include!("../../data/landmark-sites.in");
 const FORECOURT: f32 = 18.;
@@ -210,13 +218,13 @@ impl Region {
         let routes: std::collections::BTreeMap<_, _> = road_routes().collect();
         // The original four surveys have 112 routes. Appended highways
         // must not compete with their second-pass infill for legacy keys.
-        const ORIGINAL_ROUTES: usize = 112;
+        let old = reservations::Survey::original();
         // Return for narrow infill sites between the larger anchor lots.
         for infill in [false, true] {
             if infill && !include_infill {
                 break;
             }
-            for (name, points) in road_routes().take(ORIGINAL_ROUTES) {
+            for (name, points) in road_routes().take(reservations::ORIGINAL) {
                 let mut hash = name.bytes().fold(2166136261u32, |h, b| {
                     (h ^ u32::from(b)).wrapping_mul(16777619)
                 });
@@ -282,7 +290,7 @@ impl Region {
                             || (x + 480.).abs() < radius + 11.
                             || (x.abs() < 55. && (z - 120.).abs() < 31.)
                             || terrain::park(x, z)
-                            || road_distance(x, z) < 9. + 9. * sz
+                            || old.occupied(x, z, 9. + 9. * sz)
                         {
                             continue;
                         }
@@ -306,7 +314,7 @@ impl Region {
                         if [-12., 0., 12.].into_iter().any(|u| {
                             [-9., 0., 9.].into_iter().any(|v| {
                                 let q = h.at(u, y, v);
-                                road_distance(q.x, q.z) < 9.5
+                                old.occupied(q.x, q.z, 9.5)
                             })
                         }) {
                             continue;
@@ -331,6 +339,7 @@ impl Region {
                 }
             }
         }
+        drop(old);
         // Shrink only after fitting all plots. Otherwise a newly available
         // gap can displace a whole sequence of established addresses.
         for sector in &mut r.0 {
@@ -361,6 +370,7 @@ impl Region {
                 h.c.y = terrain::grade(landing.x, landing.z);
             }
         }
+        reservations::ease_crossings(&mut r);
         // Fit the measured rows after shrinking the commuter plots so the
         // new alleys neither displace addresses nor inherit garden setbacks.
         if include_infill {

@@ -3,24 +3,24 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn address_at(p: Pos) -> Option<(&'static str, u32)> {
-    let h = nearby(p)?;
-    region().1.get(&h.seed).copied()
-}
-
 #[test]
 fn regional_address_census() {
     let r = region();
     let mut seen = BTreeSet::new();
+    let mut legacy = Vec::new();
     let mut counts = [0; CENTERS.len()];
     let mut homes = counts;
     for &h in r.0.iter().flat_map(|s| &s.lots) {
         let Some(&address) = r.1.get(&h.seed) else {
+            if !h.downtown() {
+                legacy.push(h.seed);
+            }
             continue;
         };
         let (id, _) = registry::catchment(h.c).unwrap();
         assert!(seen.insert(address), "duplicate {address:?}");
-        assert!(h.modern() && h.landmark().is_none());
+        assert!(h.modern() && h.landmark().is_none() && !h.downtown());
+        assert!(district_at(h.c).is_some());
         let door = h.point(h.layout().entry, h.c.y, -h.d() / 2.);
         assert_eq!(address_at(door), Some(address));
         assert_eq!(support_live(h, door, 0, &Changes::new()), Some(h.c.y));
@@ -32,6 +32,13 @@ fn regional_address_census() {
         "{} numbered addresses: {counts:?}, detached {homes:?}",
         seen.len()
     );
+    legacy.sort_unstable();
+    // Sorted address keys from the original 112-route survey before
+    // moving any frontage. A count alone misses replacement lots.
+    let fingerprint = legacy
+        .iter()
+        .fold(0u64, |h, &n| h.wrapping_mul(16777619) ^ n as u64);
+    assert_eq!((legacy.len(), fingerprint), (1601, 0xca9b_6bed_1696_32fe));
     assert_eq!(seen.len(), r.1.len());
     assert!(seen.len() >= 12_000);
     assert!(counts[..2].iter().all(|&n| n >= 3000));
@@ -73,18 +80,21 @@ fn frontage(p: Pos, nx: f32, nz: f32, seed: u32) -> Option<House> {
         yaw: nx.atan2(nz),
         floors,
     };
-    if registry::catchment(h.c)?.0 != id
-        || terrain::park(x, z)
-        || road_distance(x, z) < 9.5 + h.d() * 0.5
-    {
+    let center_gap = road_distance(x, z);
+    if registry::catchment(h.c)?.0 != id || terrain::park(x, z) || center_gap < 9.5 + h.d() * 0.5 {
         return None;
     }
     let landing = h.point(h.layout().entry, 0., -h.d() * 0.5 - 2.6 * sz);
     h.c.y = terrain::grade(landing.x, landing.z);
+    // A distance field is 1-Lipschitz. A clear bounding circle saves
+    // eight network searches on the deeper suburban setbacks.
+    let clear = center_gap >= 10. + (h.w() * 0.5).hypot(h.d() * 0.5);
     for u in [-12., 0., 12.] {
         for v in [-9., 0., 9.] {
             let q = h.at(u, 0., v);
-            if road_distance(q.x, q.z) < 10. || (terrain::grade(q.x, q.z) - h.c.y).abs() > 3.8 {
+            if (!clear && (u != 0. || v != 0.) && road_distance(q.x, q.z) < 10.)
+                || (terrain::grade(q.x, q.z) - h.c.y).abs() > 3.8
+            {
                 return None;
             }
         }
@@ -120,7 +130,10 @@ pub(super) fn populate(r: &mut Region, routes: &BTreeMap<&str, &[Pos]>) {
                     number += 1;
                     let mut seed = (street ^ n).wrapping_mul(0x9e37_79b9);
                     seed ^= seed >> 16;
-                    while used.contains(&seed) || (0xfff0_0000..0xfff0_0006).contains(&seed) {
+                    while used.contains(&seed)
+                        || seed >> 16 == 0xd70a
+                        || (0xfff0_0000..0xfff0_0006).contains(&seed)
+                    {
                         seed = seed.wrapping_add(0x85eb_ca6b);
                     }
                     let Some(h) = frontage(p, -side * dz, side * dx, seed) else {
