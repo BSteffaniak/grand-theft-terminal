@@ -87,19 +87,84 @@ impl Line {
             _ => None,
         }
     }
-    pub fn local(self, p: Pos) -> (f32, f32) {
+    // One C2 sextic per leg, clamped to the surveyed straight platform
+    // tangents. Keep the Switchback throat and Mill Creek footbridge in
+    // their narrow reservations. Values are signed mid-leg offsets in m.
+    fn bend(self, x: f32) -> (f32, f32, f32) {
+        const TANGENT: f32 = 40.;
+        const LENGTH: f32 = SPACING - 2. * TANGENT;
+        if x <= self.start() || x >= self.end() {
+            return (0., 0., 0.);
+        }
+        let leg = ((x - self.start()) / SPACING).floor() as usize;
+        if leg >= self.legs() {
+            return (0., 0., 0.);
+        }
+        let t = (x - (self.start() + leg as f32 * SPACING) - TANGENT) / LENGTH;
+        if !(0.0..1.).contains(&t) {
+            return (0., 0., 0.);
+        }
+        let width = match self {
+            Self::Ridge => [
+                -16., 12., 22., -19., -12., 8., -21., 18., 11., -3., 17., -5., -14., 21., -18.,
+                -3., 15., -22., 18., 12.,
+            ][leg],
+            Self::North => [16., -20., -14., 18., -22.][leg],
+            Self::Coast => [-22., 14., -17., 18., 12., -19., 22., -15.][leg],
+        };
+        let u = 4. * t * (1. - t);
+        let du = (4. - 8. * t) / LENGTH;
+        (
+            width * u * u * u,
+            3. * width * u * u * du,
+            3. * width * u * (2. * du * du - 8. * u / (LENGTH * LENGTH)),
+        )
+    }
+    fn baseline(self, p: Pos) -> (f32, f32) {
         match self {
             Self::Ridge => (p.x, p.z),
             Self::North => (p.z, -480. - p.x),
             Self::Coast => (p.x, p.z + 960.),
         }
     }
-    pub fn world(self, x: f32, y: f32, z: f32) -> Pos {
+    pub fn local(self, p: Pos) -> (f32, f32) {
+        let (a, b) = self.baseline(p);
+        // Orthogonal projection: solve (C(x)-p) dot C'(x) = 0.
+        // Distant observers only use this estimate for culling. Bound
+        // Newton steps outside the unique normal neighbourhood.
+        if b.abs() > 300. {
+            return (a, b);
+        }
+        let mut x = a;
+        for _ in 0..5 {
+            let (z, m, k) = self.bend(x);
+            let dx = ((x - a) + (z - b) * m) / (1. + m * m + (z - b) * k).max(0.35);
+            if dx.abs() < 0.0001 {
+                break;
+            }
+            x -= dx.clamp(-48., 48.);
+        }
+        let (z, m, _) = self.bend(x);
+        (x, (b - z - (a - x) * m) / (1. + m * m).sqrt())
+    }
+    pub fn world(self, x: f32, y: f32, side: f32) -> Pos {
+        let (z, m, _) = self.bend(x);
+        let d = side / (1. + m * m).sqrt();
+        self.straight(x - m * d, y, z + d)
+    }
+    pub(super) fn straight(self, x: f32, y: f32, z: f32) -> Pos {
         match self {
             Self::Ridge => Pos::new(x, y, z),
             Self::North => Pos::new(-480. - z, y, x),
             Self::Coast => Pos::new(x, y, z - 960.),
         }
+    }
+    pub(super) fn corridor(self, p: Pos) -> Option<(f32, f32)> {
+        let (a, b) = self.baseline(p);
+        if b.abs() > 28. || a < self.start() - 16. || a > self.end() + 16. {
+            return None;
+        }
+        Some(self.local(p))
     }
     pub fn ground(self, x: f32, z: f32) -> f32 {
         let p = self.world(x, 0., z);
@@ -127,13 +192,14 @@ impl Line {
             Self::Coast => "Coast",
         }
     }
-    // The North line is a quarter turn; swapping box extents is exact.
     pub fn block(self, p: Pos, w: f32, h: f32, d: f32, color: u32) -> Block {
         let pos = self.world(p.x, p.y, p.z);
-        if self == Self::North {
+        let mut block = if self == Self::North {
             Block::new(pos, d, h, w, color)
         } else {
             Block::new(pos, w, h, d, color)
-        }
+        };
+        block.yaw = -self.bend(p.x).1.atan();
+        block
     }
 }

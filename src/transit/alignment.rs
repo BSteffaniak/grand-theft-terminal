@@ -1,5 +1,5 @@
 //! Survey in line coordinates. Rail heads are the reference surface; all
-//! distances below are metres. Both tracks have the same arc length by symmetry.
+//! distances below are metres. Survey each running direction independently on bends.
 use super::*;
 use std::sync::OnceLock;
 
@@ -53,15 +53,17 @@ impl Line {
     fn point(self, x: f32, side: f32) -> Pos {
         self.world(x, self.head(x), self.track(x) * side)
     }
-    fn arcs(self) -> &'static [Arc] {
-        static TABLE: OnceLock<[Vec<Arc>; 3]> = OnceLock::new();
+    fn arcs(self, reverse: bool) -> &'static [Arc] {
+        static TABLE: OnceLock<[[Vec<Arc>; 2]; 3]> = OnceLock::new();
         &TABLE.get_or_init(|| {
             LINES.map(|line| {
-                (0..line.legs())
-                    .map(|n| Arc::survey(line, line.start() + n as f32 * SPACING))
-                    .collect()
+                [1., -1.].map(|side| {
+                    (0..line.legs())
+                        .map(|n| Arc::survey(line, line.start() + n as f32 * SPACING, side))
+                        .collect()
+                })
             })
-        })[self as usize]
+        })[self as usize][reverse as usize]
     }
 }
 
@@ -70,16 +72,19 @@ impl Line {
 struct Arc {
     distance: [f64; 241],
     slope: [f64; 240], // signed rise per metre of 3D track
-    // Indexed by reverse travel, then signal hold. No integration state in saves.
-    profiles: [[OnceLock<Vec<f64>>; 2]; 2],
+    // Indexed by signal hold. No integration state in saves.
+    profiles: [OnceLock<Vec<f64>>; 2],
 }
 impl Arc {
-    fn survey(line: Line, start: f32) -> Self {
+    fn survey(line: Line, start: f32, side: f32) -> Self {
+        Self::sample(start, |x| line.point(x, side))
+    }
+    fn sample(start: f32, point: impl Fn(f32) -> Pos) -> Self {
         let mut length = [0.; 241];
         let mut slope = [0.; 240];
-        let mut last = line.point(start, 1.);
+        let mut last = point(start);
         for i in 1..length.len() {
-            let next = line.point(start + i as f32 * 2., 1.);
+            let next = point(start + i as f32 * 2.);
             let ds = distance(last, next) as f64;
             slope[i - 1] = f64::from(next.y - last.y) / ds;
             length[i] = length[i - 1] + ds;
@@ -174,8 +179,8 @@ mod tests {
         let mut braking = 0f64;
         let mut error = 0f64;
         for line in LINES {
-            for arc in line.arcs() {
-                for reverse in [false, true] {
+            for reverse in [false, true] {
+                for arc in line.arcs(reverse) {
                     for ticks in [LEG - DWELL, LEG - DWELL - 3 * HZ] {
                         let mut last = 0.;
                         let path = arc
@@ -210,7 +215,7 @@ mod tests {
     #[test]
     fn signed_grade_changes_effort_and_limits_recovery() {
         // Constant rise per arc metre isolates the sign from vertical curvature.
-        let mut arc = Arc::survey(Line::Ridge, 0.);
+        let mut arc = Arc::survey(Line::Ridge, 0., 1.);
         arc.slope.fill(0.02);
         let ticks = LEG - DWELL;
         let [up, down] = [false, true].map(|reverse| {
@@ -243,20 +248,26 @@ impl Run {
         }
         let reverse = self.dir < 0.;
         let start = if reverse { self.x - SPACING } else { self.x };
-        let arc = &self.line.arcs()[self.line.index(start)];
-        let profile =
-            arc.profiles[reverse as usize][usize::from(self.hold != 0)].get_or_init(|| {
-                arc.simulate(reverse, LEG - self.departure(), EFFORT, |_, _, _| {})
-                    .expect("infeasible rail timetable")
-            });
+        let arc = &self.line.arcs(reverse)[self.line.index(start)];
+        self.position(arc, start)
+    }
+    fn position(self, arc: &Arc, start: f32) -> f32 {
+        let reverse = self.dir < 0.;
+        let profile = arc.profiles[usize::from(self.hold != 0)].get_or_init(|| {
+            arc.simulate(reverse, LEG - self.departure(), EFFORT, |_, _, _| {})
+                .expect("infeasible rail timetable")
+        });
         start + arc.along(profile[(self.elapsed - self.departure()) as usize])
     }
     // Solve for a fixed physical chord rather than assuming horizontal pivot
     // spacing. Positive local Z always faces increasing chainage, even in reverse.
     pub(super) fn chord(self, x: f32, half: f32) -> (Frame, [f32; 2]) {
+        Self::solve(x, half, |a| self.line.point(a, self.dir))
+    }
+    fn solve(x: f32, half: f32, point: impl Fn(f32) -> Pos + Copy) -> (Frame, [f32; 2]) {
         let mut dx = half;
         let mut ends = [x - dx, x + dx];
-        let mut points = ends.map(|a| self.line.point(a, self.dir));
+        let mut points = ends.map(point);
         for _ in 0..2 {
             let length = distance(points[0], points[1]);
             if (length - 2. * half).abs() < 0.0002 {
@@ -264,9 +275,33 @@ impl Run {
             }
             dx *= 2. * half / length;
             ends = [x - dx, x + dx];
-            points = ends.map(|a| self.line.point(a, self.dir));
+            points = ends.map(point);
         }
         (Frame::between(points[0], points[1]), ends)
+    }
+    // Old saves did not carry a layout version. Only try the straight survey
+    // when feet cannot belong to the current cabin. In the overlapping area
+    // current placements must win, or a save/reload could move a rider twice.
+    pub(super) fn cabin_local(self, frame: Frame, feet: Pos) -> Pos {
+        let q = frame.rider(feet);
+        let inside = |q: Pos| q.x.abs() <= 1.202 && q.z.abs() <= 8.402 && q.y.abs() < 0.002;
+        if inside(q) || self.elapsed <= self.departure() {
+            return q;
+        }
+        let start = if self.dir < 0. {
+            self.x - SPACING
+        } else {
+            self.x
+        };
+        let point = |a| {
+            self.line
+                .straight(a, self.line.head(a), self.dir * self.line.track(a))
+        };
+        let arc = Arc::sample(start, point);
+        let (mut old, _) = Self::solve(self.position(&arc, start), PIVOT, point);
+        old.origin = old.world(Pos::new(0., FLOOR, 0.));
+        let saved = old.local(feet);
+        if inside(saved) { saved } else { q }
     }
     pub(super) fn body(self) -> (Frame, [f32; 2]) {
         let (mut f, pivots) = self.chord(self.along(), PIVOT);
@@ -298,6 +333,15 @@ impl Frame {
             self.origin.y + v.y,
             self.origin.z + v.z,
         )
+    }
+    // At the map edge, f32 world-space feet have ~0.49 mm spacing.
+    // Recover on a millimetre lattice so repeated yaw transforms cannot
+    // accumulate a one-sided rounding error while a rider stands still.
+    pub fn rider(self, feet: Pos) -> Pos {
+        let mut q = self.local(feet);
+        q.x = (q.x * 1000.).round() / 1000.;
+        q.z = (q.z * 1000.).round() / 1000.;
+        q
     }
     pub fn local(self, p: Pos) -> Pos {
         Pos::new(

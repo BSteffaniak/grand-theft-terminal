@@ -172,3 +172,39 @@ fn wheel_treads_meet_rendered_rails_and_pivots_fit() {
     println!("max sampled tread/rail error={error:.6} m");
     assert!(error <= 0.01);
 }
+
+#[test]
+fn every_leg_bends_and_round_trips_to_the_station_tangent() {
+    for line in LINES {
+        for n in 0..line.legs() {
+            let start = line.start() + n as f32 * SPACING;
+            for x in [start, start + 18., start + SPACING - 18., start + SPACING] {
+                assert_eq!(line.world(x, 0., 6.), line.straight(x, 0., 6.));
+            }
+            let x = start + 240.;
+            assert!(line.world(x, 0., 0.).dist(line.straight(x, 0., 0.)) >= 3.);
+            for i in 0..=120 {
+                let x = start + 4. * i as f32;
+                for side in [-8., -TRACK, 0., TRACK, 8.] {
+                    let (u, v) = line.local(line.world(x, 0., side));
+                    assert!(
+                        (u - x).abs() < 0.001 && (v - side).abs() < 0.001,
+                        "{x} {side}: {u} {v}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn straight_snapshot_recovers_offset_on_new_viaduct() {
+    let tick = (LEG + DWELL) / 2;
+    let r = Run::at(tick, 0);
+    let feet = Pos::new(244., HEAD + 6.4 + FLOOR, TRACK + 0.8);
+    let q = r.cabin_local(r.body().0, feet);
+    assert!(
+        (q.x + 0.8).abs() < 0.001 && (q.z - 4.).abs() < 0.001,
+        "{q:?}"
+    );
+}

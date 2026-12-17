@@ -19,6 +19,36 @@ pub(super) fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
     let mut part = |x: f32, y, z: f32, w, h, d, color| {
         out.push(body.part(Pos::new(-z, y, x), Pos::new(d, h, w), color));
     };
+    // A level tread over the vault, with matching gold hatch markings on
+    // both decks. The roof is hidden for the cabin camera only.
+    if !inside {
+        part(0., roof::DECK - 0.07, 0., 17.6, 0.14, 2.9, IRON);
+    }
+    for end in [-1., 1.] {
+        let y = if inside { 0. } else { roof::DECK };
+        part(
+            end * (roof::HATCH + 0.7),
+            y + 0.005,
+            0.,
+            1.4,
+            0.01,
+            1.4,
+            GOLD,
+        );
+        if inside {
+            for rung in 0..6 {
+                part(
+                    end * 8.58,
+                    0.28 + rung as f32 * 0.23,
+                    0.,
+                    0.12,
+                    0.05,
+                    0.82,
+                    GOLD,
+                );
+            }
+        }
+    }
     let paint = if r.line != Line::Ridge {
         r.line.color()
     } else if r.dir > 0. {

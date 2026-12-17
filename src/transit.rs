@@ -1,5 +1,9 @@
 //! All three services share the host clock, boarding rules and carriage geometry.
 mod alignment;
+pub mod branch;
+pub mod roof;
+mod support;
+pub use support::{rail_clearance, rail_deck, rail_solid, rail_support};
 mod connections;
 pub(crate) use connections::{east_ridge_board, ridge_connection};
 mod line;
@@ -139,7 +143,9 @@ fn smooth(t: f32) -> f32 {
 pub fn trench(x: f32, z: f32) -> bool {
     let p = Pos::new(x, 0., z);
     LINES.into_iter().any(|line| {
-        let (a, b) = line.local(p);
+        let Some((a, b)) = line.corridor(p) else {
+            return false;
+        };
         if b.abs() >= 4.5 || a < line.start() || a > line.end() {
             return false;
         }
@@ -288,6 +294,9 @@ fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static s
     Ok(())
 }
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
+    if let Some(text) = roof::prompt(g, i).or_else(|| branch::prompt(g, i)) {
+        return Some(text);
+    }
     if let Some(id) = g.players.get(i)?.train {
         let r = Run::at(g.tick, id);
         let dwelling = r.elapsed < r.departure();
@@ -369,12 +378,16 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
 
 /// Called once per host tick after yaw, before ordinary walking or vehicle entry.
 pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
+    if roof::ride(g, i, input) || branch::ride(g, i, input) {
+        return true;
+    }
     let Some(player) = g.players.get(i) else {
         return false;
     };
     if let Some(id) = player.train {
         let r = Run::at(g.tick, id);
-        let old = Run::at(g.tick.saturating_sub(1), id).body().0;
+        let previous = Run::at(g.tick.saturating_sub(1), id);
+        let old = previous.body().0;
         let now = r.body().0;
         let p = &mut g.players[i];
         if input.action == 'e' && r.open() {
@@ -391,7 +404,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         let step = (if input.run { 6. } else { 3. })
             / HZ as f32
             / input.forward.hypot(input.strafe).max(1.);
-        let local = old.local(p.pos);
+        let local = previous.cabin_local(old, p.pos);
         let walk = Pos::new(
             step * (s * input.forward + c * input.strafe),
             0.,
@@ -444,6 +457,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(view) = g.players.get(seat) else {
         return;
     };
+    branch::blocks(g, seat, out);
     for line in LINES {
         let (eye, side) = line.local(view.pos);
         if side.abs() > 260. || eye < line.start() - 260. || eye > line.end() + 260. {
@@ -453,7 +467,11 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         for id in line.ids() {
             let run = Run::at(g.tick, id);
             if run.pos().dist(view.pos) < 260. {
-                carriage(out, run, view.train == Some(id));
+                carriage(
+                    out,
+                    run,
+                    view.train == Some(id) && !roof::on_roof(g.tick, id, view.pos),
+                );
             }
         }
     }
