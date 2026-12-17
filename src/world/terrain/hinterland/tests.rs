@@ -58,6 +58,10 @@ fn city_discs_town_stakes_and_supports() {
 
 #[test]
 fn sea_does_not_extend_the_mill_cut_or_flood_the_interior() {
+    let p = Pos::new(9200., -36., 240.);
+    assert!(!solid(p));
+    assert_eq!(super::super::rescue(p), None);
+    assert_eq!(super::super::stranded(p), None);
     for (x, z) in [(5401., 0.), (9000., 240.), (3200., -8685.), (5426., -6500.)] {
         assert!(ocean(x, z) && height(x, z) <= -8.);
     }

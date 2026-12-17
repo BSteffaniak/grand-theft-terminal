@@ -13,9 +13,22 @@ pub(super) fn outdoor_support(p: Pos, airborne: bool) -> Option<f32> {
     if hinterland::trunk(p) {
         return None;
     }
+    // The historic reach has no end wall: its inset test alone would
+    // classify the entire ocean along the channel axis as a port hazard.
+    if p.x > 5000. && port::deep(p.x, p.z) {
+        return Some(height(p.x, p.z));
+    }
     layers::support(p, airborne)
 }
-pub(super) use port::{public_walk, rescue, stranded, works};
+pub(super) use port::{public_walk, works};
+pub(super) fn rescue(p: Pos) -> Option<Pos> {
+    if p.x > 5000. { return None; }
+    port::rescue(p)
+}
+pub(super) fn stranded(p: Pos) -> Option<Pos> {
+    if p.x > 5000. { return None; }
+    port::stranded(p)
+}
 pub(super) fn reserved(x: f32, z: f32) -> bool {
     if hinterland::outside(x, z) {
         return hinterland::reserved(x, z);
@@ -300,7 +313,7 @@ pub fn solid(p: Pos) -> bool {
         || x.abs() > 10000.
         || z.abs() > 9000.
         || hinterland::trunk(p)
-        || layers::blocked(p)
+        || (x <= 5000. && layers::blocked(p))
     {
         return true;
     }
