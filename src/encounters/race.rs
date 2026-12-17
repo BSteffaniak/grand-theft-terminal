@@ -175,6 +175,33 @@ pub(super) fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {
 mod tests {
     use super::*;
     #[test]
+    fn ordinary_throttle_launches_against_the_coupe() {
+        let mut g = crate::fresh(1);
+        g.tick = RED - 2;
+        g.players[0].car = Some(2);
+        g.players[0].pos = ground(START, -2.4);
+        g.cars[2] = Car {
+            pos: g.players[0].pos,
+            yaw: FRAC_PI_2,
+            ..Default::default()
+        };
+        crate::advance(&mut g, &[Input::default()]);
+        assert!(crate::prompt(&g, 0).contains("Hold for green"));
+        let throttle = Input {
+            forward: 1.,
+            ..Default::default()
+        };
+        crate::advance(&mut g, &[throttle]);
+        assert!(crate::prompt(&g, 0).contains("GO east"));
+        for _ in 0..30 {
+            crate::advance(&mut g, &[throttle]);
+        }
+        assert!(g.cars[2].pos.x > START + 0.5);
+        assert!(rival(g.tick) > START);
+        assert!(g.players[0].job.is_empty());
+    }
+
+    #[test]
     fn red_can_be_left_and_rejoined_green_pays_once() {
         let mut g = Game {
             players: vec![Player {

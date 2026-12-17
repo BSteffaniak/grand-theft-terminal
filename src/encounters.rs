@@ -33,13 +33,18 @@ fn available(g: &Game, i: usize) -> bool {
 }
 
 pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
-    input.action == 'e'
-        && available(g, i)
-        && (race::ride(g, i, input)
-            || arts::ride(g, i, input)
-            || aid::ride(g, i, input)
-            || response::ride(g, i, input)
-            || hazards::ride(g, i, input))
+    if input.action != 'e' || !available(g, i) {
+        return false;
+    }
+    // A passing pursuit can overlap the Jade festival. Don't let an E
+    // press on an already-lit lantern silently file a plate report.
+    if arts::prompt(g, i).is_some() {
+        return arts::ride(g, i, input);
+    }
+    race::ride(g, i, input)
+        || aid::ride(g, i, input)
+        || response::ride(g, i, input)
+        || hazards::ride(g, i, input)
 }
 
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
@@ -107,6 +112,94 @@ fn auto(out: &mut Vec<Block>, p: Pos, yaw: f32, color: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn press(g: &mut Game) {
+        crate::advance(
+            g,
+            &[Input {
+                action: 'e',
+                ..Default::default()
+            }],
+        );
+    }
+
+    #[test]
+    fn ordinary_use_follows_the_advertised_prompt() {
+        let base = crate::fresh(1);
+        for (x, z, tick, hint, prize) in [
+            (-7., 45., 0, "Give first aid", 35),
+            (135., 87., 0, "Radio red car plate", 45),
+            (7., 31., 0, "catch the gold", 25),
+            (5.8, 203., 300, "duck crossing", 25),
+            (356., -5., 2500, "storm drain", 40),
+        ] {
+            let mut g = base.clone();
+            g.tick = tick;
+            g.players[0].pos = ground(x, z);
+            let text = crate::prompt(&g, 0);
+            assert!(text.contains(hint), "{hint}: {text}");
+            press(&mut g);
+            assert_eq!(g.players[0].cash, base.players[0].cash + prize, "{hint}");
+            assert!(g.players[0].job.is_empty() && g.players[0].car.is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_use_advances_meet_parade_and_rescue() {
+        for (x, z, hint, key) in [
+            (401., 6.7, "E admire paint", "service/enc/race/meet/0"),
+            (121., -5.7, "E cheer this flag", "service/enc/arts/ridge/0"),
+            (5.4, -48.5, "E Injured walker", "service/enc/aid/meridian"),
+        ] {
+            let mut g = crate::fresh(1);
+            g.players[0].pos = ground(x, z);
+            let text = crate::prompt(&g, 0);
+            assert!(text.contains(hint), "{hint}: {text}");
+            press(&mut g);
+            assert!(g.changes.contains_key(key), "{key}");
+            assert!(g.players[0].car.is_none() && g.players[0].job.is_empty());
+        }
+    }
+
+    #[test]
+    fn visible_lantern_reminder_does_not_report_a_passing_car() {
+        let mut g = crate::fresh(1);
+        g.tick = 294;
+        g.players[0].pos = ground(37., 87.);
+        assert!(crate::prompt(&g, 0).contains("light this lantern"));
+        press(&mut g);
+        assert!(crate::prompt(&g, 0).contains("Find a dim lantern"));
+        let cash = g.players[0].cash;
+        press(&mut g);
+        assert_eq!(g.players[0].cash, cash);
+        assert!(!g.changes.contains_key("service/enc/response/plate"));
+    }
+
+    #[test]
+    fn walk_from_trunk_to_wheel_with_normal_controls() {
+        let mut g = crate::fresh(1);
+        g.players[0].pos = ground(43.5, -5.4);
+        g.players[0].yaw = std::f32::consts::FRAC_PI_2;
+        let cash = g.players[0].cash;
+        assert!(crate::prompt(&g, 0).contains("E Flat tyre"));
+        press(&mut g);
+        for _ in 0..35 {
+            crate::advance(
+                &mut g,
+                &[Input {
+                    forward: 1.,
+                    ..Default::default()
+                }],
+            );
+        }
+        assert!(
+            crate::prompt(&g, 0).contains("E Fit spare"),
+            "{:?}",
+            g.players[0].pos
+        );
+        press(&mut g);
+        assert_eq!(g.players[0].cash, cash + 60);
+    }
+
     #[test]
     fn saved_intervention_is_shared_without_taking_a_job_or_blocking_travel() {
         let mut g = Game {
