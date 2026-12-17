@@ -4,7 +4,7 @@ An original, playable Rust city sandbox for the BMUX terminal. Start on the sixt
 
 ## Play
 
-This checkout currently expects the BMUX repository at `../bmux` (tested with `0c1e84b2c`). Use a recent Rust toolchain (tested with 1.99.1) and a true-color terminal. Prefer 120×40 or larger, especially for split-screen. Cargo uses the checked-in lockfile; the sibling BMUX workspace must be present even when resolving a server-only build. On macOS the project uses the system SDK linker.
+This checkout currently expects the BMUX repository at `../bmux` (tested with `a8c243ca8`). Use a recent Rust toolchain (tested with 1.99.1) and a true-color terminal. Prefer 120×40 or larger, especially for split-screen. Cargo uses the checked-in lockfile; the sibling BMUX workspace must be present even when resolving a server-only build. On macOS the project uses the system SDK linker.
 
 ```sh
 cargo run --release --locked -- play
@@ -25,7 +25,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Cycle jobs / cancel | J / X | I / N |
 | Buy / service car, garage / job option, property | B / K / H | O / Y / P |
 | Phone / map / next attraction | Tab / M / L | Backspace / . / ; |
-| First-person toggle / glyph mode | V / G | , / slash |
+| Camera cycle / glyph mode | V / G | , / slash |
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
@@ -38,6 +38,10 @@ On foot, press **E** at the **Jade motorcycle (52, 74.8)** or **Mill Creek motor
 Try the [four alternate events](JOBS.md#alternate-events), [Copper Quay garage](JOBS.md#vehicles-recovery-and-home), [First Rise flats](INTERIORS.md#first-rise-homes) or [Wind Atlas](JOBS.md#wind-atlas). Coordinates are (X, Z); north increases Z.
 
 In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Terminal key-release support and keyboard rollover affect which simultaneous keys work. The table assumes a shared keyboard. In [native split-screen](NATIVE.md), try **F9** on each keyboard. Only use solo bindings on both if the title confirms pairing; **F8** restores shared controls.
+
+### Climb and explore
+
+Run into an exterior wall while holding **Space + W** to catch and climb. Keep Space held; **Q/R** traverse, **S** descends, and releasing Space lets go. Try the First Rise roof, or scale the 56-storey Crown. **V** cycles the camera. For a road trip, head west to **Redstone (−7200, 800)** or south to **Sunhaven (3200, −6500)**.
 
 ### Flight and parachuting
 
@@ -57,12 +61,12 @@ Walk up to an open activity and press **E** to play. **E** or **X** exits. Each 
 
 | Where (X, Z) | How to play |
 |---|---|
-| Basketball (1024, 71) and darts (1060, 71) | **A/D** aim and **F** shoots at five basketball spots. For three darts use **WASD** to aim and **F** to throw. |
-| Bowling, pool and mini golf (X1036, 1048, 1072 at Z71) | **A/D** aim, **W/S** adjust power, **F** shoots. **Q/R** slide across the lane in bowling or fine-tune aim in pool and golf. |
-| Slipgate arcade (1084, 71) | **A/D** dodge red obstacles. **F** phases through danger when charged. |
-| Tennis (1100, 71) and volleyball (1116, 71) | First to five. **WASD** move, **A/D + F** serve and aim. Press **F** after the bounce in tennis; in volleyball dig before the drop, then move under the set and spike. |
-| Go-karts (1025, 25) | **W** accelerates, **S** brakes or reverses, **A/D** steer, **F** resets the run. |
-| Skateboard (1116, 25) and BMX (1177, 25) | **W/S** go/brake, **A/D** carve. Tap **F** at a lip or rail, then **F** or **A/D + F** in the air for tricks. Balance a grind with **A/D**, hop off with **F**. |
+| Basketball (4560, 192) and darts (4596, 192) | **A/D** aim and **F** shoots at five basketball spots. For three darts use **WASD** to aim and **F** to throw. |
+| Bowling, pool and mini golf (X4572, 4584, 4608 at Z192) | **A/D** aim, **W/S** adjust power, **F** shoots. **Q/R** slide across the lane in bowling or fine-tune aim in pool and golf. |
+| Slipgate arcade (4620, 192) | **A/D** dodge red obstacles. **F** phases through danger when charged. |
+| Tennis (4636, 192) and volleyball (4652, 192) | First to five. **WASD** move, **A/D + F** serve and aim. Press **F** after the bounce in tennis; in volleyball dig before the drop, then move under the set and spike. |
+| Go-karts (4562, 148) | **W** accelerates, **S** brakes or reverses, **A/D** steer, **F** resets the run. |
+| Skateboard (4612, 148) and BMX (4640, 148) | **W/S** go/brake, **A/D** carve. Tap **F** at a lip or rail, then **F** or **A/D + F** in the air for tricks. Balance a grind with **A/D**, hop off with **F**. |
 | Head Creek fishing (4508, 227) | Lead the shoal with **A/D**, press **F** to cast near 12 m, then **F** at **DIP!** to hook. Pulse **W** to reel while keeping tension between 1 and 99. |
 
 ### Street encounters
@@ -226,4 +230,4 @@ The three explicit benchmarks are opt-in. The loopback test creates hundreds of 
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The original 1,601 addresses are joined by downtown infill and more than 15,000 numbered regional addresses. Buildings include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
