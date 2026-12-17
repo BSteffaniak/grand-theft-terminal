@@ -1538,6 +1538,40 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_run_and_jump_vault_the_courtyard_wall() {
+        for run in [false, true] {
+            let mut d = desk();
+            d.seats.truncate(1);
+            d.exact = true;
+            let mut g = crate::fresh(1);
+            let ground = crate::world::height(24., 38.9);
+            g.players[0].pos = Pos::new(24., ground, 38.9);
+            g.players[0].yaw = 0.;
+
+            let mut forward = KeyStroke::simple(bindings::map(Key::Char('w')));
+            forward.modifiers.shift = run;
+            d.event(Event::Key(forward), Phase::Press, 0);
+            // An unshifted jump must not overwrite the movement key's Shift state.
+            d.event(key(bindings::map(Key::Space)), Phase::Press, 0);
+            let mut peak = ground;
+            for tick in 0..35 {
+                let inputs = d.inputs(tick, &g, &[0]);
+                assert_eq!(inputs[0].run, run);
+                assert!(inputs[0].handbrake && inputs[0].forward == 1.);
+                crate::advance(&mut g, &inputs);
+                peak = peak.max(g.players[0].pos.y);
+            }
+            let p = &g.players[0];
+            if run {
+                assert!((1.0..1.2).contains(&(peak - ground)));
+                assert!(p.pos.z > 41.1 && !p.gait.airborne && !p.perched);
+            } else {
+                assert!(peak - ground > 1.2, "walking should give a normal jump");
+            }
+        }
+    }
+
+    #[test]
     fn solo_look_never_moves_or_steers_and_releases_on_focus_loss() {
         let mut d = desk();
         d.seats.truncate(1);

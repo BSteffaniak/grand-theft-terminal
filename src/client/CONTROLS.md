@@ -4,7 +4,7 @@ Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to 
 
 ## Movement and traversal
 
-Defaults assume a shared keyboard. In solo, left/right arrows turn your view and up/down tilt it without steering a car. In split, arrows belong to seat 2 instead.
+Defaults assume a shared keyboard. In solo, ← / → turn your character on foot but only pan the camera in a car. ↑ / ↓ tilt the camera outside calm mode. In split, arrows control seat 2 instead. **V** / **,** switches between first-person and follow views.
 
 | Action | Seat 1 | Seat 2 |
 | --- | --- | --- |
@@ -16,7 +16,9 @@ Defaults assume a shared keyboard. In solo, left/right arrows turn your view and
 | Swap turn and strafe on foot | 4 | 9 |
 | Terminal pointer capture | 5 | 0 |
 
-Run toward a low wall and tap jump as you reach it to vault. For a higher outdoor ledge, hold forward and jump together through the top of the jump to pull up. Steer in the air; release jump and press again after landing for another jump. Step off a perch before interacting or boarding. Terminals without release reports can drop a hold if the key stops repeating. See [mouse controls](MOUSE.md) for how capture changes turning, not jumping or steering.
+Hold **Shift** before pressing a movement key. Each seat uses the Shift state of its latest movement, turn or strafe press or repeat. Shift alone, key releases, solo look and jump don't update it. To change pace mid-stride, press the movement key again with or without Shift. Turning in place doesn't run.
+
+To vault, run from outdoor ground (not a perch) and tap jump when your next step reaches a ledge 0.35–0.90 m higher. Jumping earlier or walking gives a normal jump instead. For a higher outdoor ledge, hold jump and move into it through the apex; the pull-up can cover the last 0.30 m. Steer in the air; release jump and press again after landing for another jump. Step off a perch before interacting or boarding. Terminals without release reports can drop a hold if the key stops repeating. See [mouse controls](MOUSE.md) for how capture changes turning, not jumping or steering.
 
 ## Lift banks
 
