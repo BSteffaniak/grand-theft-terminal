@@ -3,6 +3,9 @@
 use super::*;
 pub(crate) mod curb;
 mod response;
+mod rides;
+pub(crate) use rides::motor_rider;
+pub(super) use rides::ride_blocks;
 #[cfg(test)]
 mod tests;
 mod traffic;
@@ -164,10 +167,20 @@ fn riding(g: &Game, i: usize) -> bool {
     get(g, RIDER) == i as i32 + 1
 }
 pub fn street_prompt(g: &Game, i: usize) -> Option<String> {
+    interaction(g, i).or_else(|| {
+        if available(g, i) {
+            rides::discovery(g, i)
+        } else {
+            None
+        }
+    })
+}
+// Nearby directions must not capture E at another business, car or doorway.
+fn interaction(g: &Game, i: usize) -> Option<String> {
     if !available(g, i) {
         return None;
     }
-    if let Some(text) = curb::travel_prompt(g, i) {
+    if let Some(text) = rides::prompt(g, i).or_else(|| curb::travel_prompt(g, i)) {
         return Some(text);
     }
     let p = g.players[i].pos;
@@ -278,7 +291,7 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
     if !available(g, i) {
         return false;
     }
-    if curb::travel(g, i, input) {
+    if rides::ride(g, i, input) || curb::travel(g, i, input) {
         return true;
     }
     let e = input.action == 'e';
@@ -306,7 +319,13 @@ pub fn street_ride(g: &mut Game, i: usize, input: Input) -> bool {
         }
         _ => {}
     }
-    if !e || street_prompt(g, i).is_none() {
+    if !e {
+        return false;
+    }
+    if rides::board(g, i) {
+        return true;
+    }
+    if interaction(g, i).is_none() {
         return false;
     }
     g.players[i].drift = [0.; 2];
@@ -408,6 +427,8 @@ pub(super) fn advance(g: &mut Game) {
             }
             if get(g, &mode(i)) == BIKE {
                 lock(g, i);
+            } else if motor_rider(g, i) {
+                rides::clear(g, i);
             } else {
                 set(g, &mode(i), 0);
             }

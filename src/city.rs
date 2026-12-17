@@ -10,7 +10,7 @@ use crate::{
 };
 pub use commute::passengers;
 use drive_streets::streets;
-pub(crate) use life::{curb, jade_reserved};
+pub(crate) use life::{curb, jade_reserved, motor_rider};
 pub use life::{street_prompt, street_ride};
 use std::f32::consts::{PI, TAU};
 
@@ -163,6 +163,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     };
     let eye = player.pos;
     life::blocks(g, eye, out);
+    life::ride_blocks(g, seat, out);
     commute::blocks(g, eye, out);
     for (id, c) in g.cars.iter().enumerate() {
         let d = eye.dist(c.pos);
