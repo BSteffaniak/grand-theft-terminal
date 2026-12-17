@@ -46,7 +46,11 @@ impl NativeUi {
         }
         let key = bindings::mapped(key, local == 1);
         if key == Key::Escape && phase == Phase::Press {
-            seat.panel(Panel::Street);
+            if seat.view.cinematic() {
+                seat.set_camera(CameraMode::Chase);
+            } else {
+                seat.panel(Panel::Street);
+            }
         } else if phase == Phase::Release || !(m.ctrl || m.alt || m.super_key) {
             seat.key(key, m.shift, phase, tick, true);
             self.desk.check_panel();
@@ -112,7 +116,7 @@ impl NativeUi {
         apply_wait(game, inputs, self.desk.seats[0].view.wait);
     }
     pub(crate) fn sample(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
-        self.desk.inputs(tick, game, seats)
+        self.desk.camera_inputs(tick, game, seats)
     }
     pub(crate) fn draw(&self, cx: &mut PaintCx<'_, '_>, area: Rect, game: &Game, seats: &[usize]) {
         if resize_hint(cx, area, seats.len()) {
@@ -142,6 +146,24 @@ impl NativeUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_camera_key_and_cancel_are_local() {
+        let mut ui = NativeUi::new(&[1, 0], false);
+        ui.assign(true);
+        let key = KeyStroke::simple(Key::Char('v'));
+        for (tick, expected) in [
+            (1, CameraMode::First),
+            (2, CameraMode::Photo),
+            (3, CameraMode::Replay),
+        ] {
+            ui.assigned_key(1, key, Phase::Press, tick);
+            ui.assigned_key(1, key, Phase::Release, tick);
+            assert_eq!(ui.desk.seats[1].view.camera, expected);
+            assert_eq!(ui.desk.seats[0].view.camera, CameraMode::Chase);
+        }
+        ui.assigned_key(1, KeyStroke::simple(Key::Escape), Phase::Press, 4);
+        assert_eq!(ui.desk.seats[1].view.camera, CameraMode::Chase);
+    }
     #[test]
     fn same_keys_are_independent_and_unpair_flushes_input() {
         let mut ui = NativeUi::new(&[1, 0], false);

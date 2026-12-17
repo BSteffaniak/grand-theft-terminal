@@ -13,6 +13,7 @@ pub(crate) use native_ui::NativeUi;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod wire;
 use crate::model::{Game, Input, Pos};
+use crate::render::CameraMode;
 use crate::world::{AtlasFloor as Floor, Feature};
 use bmux_keyboard::{KeyCode as Key, KeyStroke, csi_u::KeyEventKind as Phase};
 use bmux_tui::{
@@ -47,7 +48,9 @@ struct View {
     mouse: mouse::Mode,
     edge: bool,
     glyph: bool,
-    first: bool,
+    camera: CameraMode,
+    driving: bool,
+    orbit: f32,
     panel: Panel,
     atlas_zoom: usize,
     layer: atlas::Layer,
@@ -148,7 +151,46 @@ fn label(local: Legend, command: Key) -> String {
     };
     bindings::label(physical)
 }
+impl View {
+    fn cinematic(self) -> bool {
+        !self.calm
+            && self.panel == Panel::Street
+            && matches!(self.camera, CameraMode::Photo | CameraMode::Replay)
+    }
+    fn lens(self, driving: bool) -> CameraMode {
+        match self.camera {
+            CameraMode::First if driving => CameraMode::Cockpit,
+            CameraMode::Hood | CameraMode::Cockpit if !driving => CameraMode::First,
+            mode => mode,
+        }
+    }
+}
 impl Controls {
+    fn cycle_camera(&mut self) {
+        use CameraMode::*;
+        let next = match self.view.lens(self.view.driving) {
+            Chase => First,
+            Cockpit => Hood,
+            First | Hood => Photo,
+            Photo => Replay,
+            Replay => Chase,
+        };
+        self.set_camera(next);
+    }
+    fn set_camera(&mut self, mode: CameraMode) {
+        self.view.camera = mode;
+        self.view.orbit = 0.;
+        self.view.look = Default::default();
+        if matches!(
+            mode,
+            CameraMode::Photo | CameraMode::Replay | CameraMode::Chase
+        ) {
+            self.actions.clear();
+            self.view.confirm = None;
+            self.held.fill(0);
+            self.tapped.fill(false);
+        }
+    }
     fn panel(&mut self, panel: Panel) {
         self.view.panel = if self.view.panel == panel {
             Panel::Street
@@ -263,8 +305,14 @@ impl Controls {
             Key::Char('4') => self.view.swap ^= true,
             Key::Char('z') => self.view.edge ^= true,
             Key::Char('g') => self.view.glyph ^= true,
-            Key::Char('v') => self.view.first ^= true,
+            Key::Char('v') => self.cycle_camera(),
             Key::Char(c) if "efjbhxkcl".contains(c) && self.view.panel != Panel::Map => {
+                if self.view.cinematic() {
+                    return;
+                }
+                if matches!(self.view.camera, CameraMode::Photo | CameraMode::Replay) {
+                    self.set_camera(CameraMode::Chase);
+                }
                 if self.view.panel == Panel::Phone {
                     self.panel(Panel::Street);
                 }
@@ -283,6 +331,12 @@ impl Controls {
         };
         if !self.view.calm {
             self.view.look.pitch = (self.view.look.pitch + axis(9, 10) * 0.045).clamp(-1.25, 1.25);
+        }
+        if self.view.cinematic() {
+            self.view.orbit += axis(3, 2) * 0.052;
+            self.view.look.pitch = (self.view.look.pitch + axis(0, 1) * 0.035).clamp(-1.25, 1.25);
+            self.view.look.zoom = (self.view.look.zoom * (1. + axis(4, 5) * 0.035)).clamp(0.6, 2.5);
+            self.actions.clear();
         }
         let mut input = Input {
             forward: axis(0, 1),
@@ -309,6 +363,20 @@ struct Desk {
     focused: bool,
 }
 impl Desk {
+    // Preserve the existing mouse, swap and binding path. In cinematic views
+    // consume walking yaw locally just as driving already does, never steer.
+    fn camera_inputs(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
+        let mut inputs = self.inputs(tick, game, seats);
+        for ((seat, input), &id) in self.seats.iter_mut().zip(&mut inputs).zip(seats) {
+            let v = &mut seat.view;
+            v.driving = game.players.get(id).is_some_and(|p| p.car.is_some());
+            if v.cinematic() {
+                v.orbit = (v.orbit + input.look_yaw).rem_euclid(std::f32::consts::TAU);
+                *input = Input::default();
+            }
+        }
+        inputs
+    }
     fn event(&mut self, event: Event, phase: Phase, tick: u64) -> bool {
         match event {
             Event::Mouse(event) if self.focused => self.pointer(event),
@@ -356,6 +424,8 @@ impl Desk {
                             || !seat.actions.is_empty()
                         {
                             seat.panel(Panel::Street);
+                        } else if seat.view.cinematic() {
+                            seat.set_camera(CameraMode::Chase);
                         } else if seat.view.mouse != mouse::Mode::Off {
                             self.uncapture();
                         } else if solo {
@@ -567,7 +637,7 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
             thread::sleep((next - now).min(Duration::from_millis(6)));
             continue;
         }
-        let mut inputs = desk.inputs(tick, &session.game, &session.seats);
+        let mut inputs = desk.camera_inputs(tick, &session.game, &session.seats);
         apply_wait(&mut session.game, &mut inputs, desk.seats[0].view.wait);
         session.step(inputs)?;
         tick += 1;
@@ -1044,8 +1114,43 @@ fn draw(
                     atlas::draw(cx, scene, g, id, local, 2, site);
                 }
             } else {
-                crate::render::draw_look(cx, scene, g, id, v.glyph || v.contrast, v.first, v.look);
-                if w >= 44 && h >= 15 {
+                let camera = v.lens(p.car.is_some());
+                let mut look = v.look;
+                if v.cinematic() {
+                    look.yaw += v.orbit;
+                }
+                crate::render::draw_mode(cx, scene, g, id, v.glyph || v.contrast, camera, look);
+                if camera != CameraMode::Chase {
+                    let name = match camera {
+                        CameraMode::Photo => "PHOTO",
+                        CameraMode::Replay => "REPLAY ¼x",
+                        CameraMode::First => "FIRST",
+                        CameraMode::Cockpit => "COCKPIT",
+                        CameraMode::Hood => "HOOD",
+                        CameraMode::Chase => unreachable!(),
+                    };
+                    header = format!("P{} {name}  {} next  {mode}", id + 1, key('v'));
+                }
+                if v.cinematic() {
+                    let hint = format!(
+                        "{}{} orbit  {}{} tilt  {}{} zoom",
+                        key('a'),
+                        key('d'),
+                        key('w'),
+                        key('s'),
+                        key('q'),
+                        key('r')
+                    );
+                    bar(cx, w, h - 2, &hint, PAPER, SLATE);
+                    bar(
+                        cx,
+                        w,
+                        h - 1,
+                        &format!("{} live · world running", cancel),
+                        GOLD,
+                        INK,
+                    );
+                } else if w >= 44 && h >= 15 {
                     let inset = Rect::new(1, h - 10, if floor.is_some() { 19 } else { 15 }, 7);
                     // Picture presenters composite images above cells. Leave the
                     // seat's map in cell space like the header and footers.
@@ -1059,90 +1164,95 @@ fn draw(
                     }
                 }
             }
-            let rider = atlas::onboard(g, id);
-            let instructions = if rider.is_some() {
-                None
-            } else if floor.is_none() {
-                atlas::street_hint(g, id, local, v).or_else(|| {
-                    matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes)
-                        .then_some(instructions)
-                        .flatten()
-                })
-            } else {
-                instructions
-            };
-            let prompt = seat_text(
-                &rider
-                    .as_ref()
-                    .map_or_else(|| crate::prompt(g, id), |(_, text)| text.clone()),
-                legend,
-            );
-            let reminder = format!(
-                "{}{}{}{} · {} help · {} map",
-                key('w'),
-                key('a'),
-                key('s'),
-                key('d'),
-                label(legend, Key::Tab),
-                key('m')
-            );
-            let prompt = if prompt.contains("Room light") {
-                format!("{reminder}  ·  {} light", key('e'))
-            } else {
-                prompt
-            };
-            let (prompt, overflow) = if rider.is_some() && instructions.is_none() {
-                rider_rows(&prompt, w)
-            } else {
-                (prompt.as_str(), "")
-            };
-            if v.confirm.is_some() {
-                bar(cx, w, h - 2, "Take occupied car? +heat", PAPER, SLATE);
-            } else if let Some(route) = &instructions {
-                let other = if v.stairs { "lift" } else { "stairs" };
-                let switch = key('3');
-                let extra = if floor.is_some_and(|f| f.level > 1 && !f.roof && f.has_choice()) {
-                    format!("  ·  {switch} for {other}")
+            if !v.cinematic() {
+                let rider = atlas::onboard(g, id);
+                let instructions = if rider.is_some() {
+                    None
+                } else if floor.is_none() {
+                    atlas::street_hint(g, id, local, v).or_else(|| {
+                        matches!(v.guide, atlas::Guide::Off | atlas::Guide::Changes)
+                            .then_some(instructions)
+                            .flatten()
+                    })
                 } else {
-                    String::new()
+                    instructions
                 };
-                bar(cx, w, h - 2, &format!("{route}{extra}"), GOLD, SLATE);
-            } else {
-                bar(cx, w, h - 2, prompt, PAPER, SLATE);
-            }
-            let notice = if g.tick < p.until && !p.msg.is_empty() {
-                seat_text(&p.msg, legend)
-            } else if let Some(goal) = p.goal {
-                format!("{}  {}  ·  {}", p.job, bearing(p.pos, goal), help)
-            } else {
-                help
-            };
-            let footer = if v.confirm.is_some() {
-                format!("{} again · {cancel} cancel", key('e'))
-            } else if instructions.is_some() {
-                if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN") {
-                    format!("{}  ·  {prompt}", seat_text(&p.msg, legend))
-                } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
-                    format!("{reminder}  ·  {prompt}")
+                let prompt = seat_text(
+                    &rider
+                        .as_ref()
+                        .map_or_else(|| crate::prompt(g, id), |(_, text)| text.clone()),
+                    legend,
+                );
+                let reminder = format!(
+                    "{}{}{}{} · {} help · {} map",
+                    key('w'),
+                    key('a'),
+                    key('s'),
+                    key('d'),
+                    label(legend, Key::Tab),
+                    key('m')
+                );
+                let prompt = if prompt.contains("Room light") {
+                    format!("{reminder}  ·  {} light", key('e'))
                 } else {
-                    prompt.into()
+                    prompt
+                };
+                let (prompt, overflow) = if rider.is_some() && instructions.is_none() {
+                    rider_rows(&prompt, w)
+                } else {
+                    (prompt.as_str(), "")
+                };
+                if v.confirm.is_some() {
+                    bar(cx, w, h - 2, "Take occupied car? +heat", PAPER, SLATE);
+                } else if let Some(route) = &instructions {
+                    let other = if v.stairs { "lift" } else { "stairs" };
+                    let switch = key('3');
+                    let extra = if floor.is_some_and(|f| f.level > 1 && !f.roof && f.has_choice()) {
+                        format!("  ·  {switch} for {other}")
+                    } else {
+                        String::new()
+                    };
+                    bar(cx, w, h - 2, &format!("{route}{extra}"), GOLD, SLATE);
+                } else {
+                    bar(cx, w, h - 2, prompt, PAPER, SLATE);
                 }
-            } else if !overflow.is_empty() && p.heat == 0 && (g.tick >= p.until || p.msg.is_empty())
-            {
-                overflow.into()
-            } else if w as usize > header.chars().count() + status.len() + 5 {
-                notice
-            } else {
-                format!("{status}  {notice}")
-            };
-            bar(
-                cx,
-                w,
-                h - 1,
-                &footer,
-                if p.heat > 0 { ROSE } else { GOLD },
-                INK,
-            );
+                let notice = if g.tick < p.until && !p.msg.is_empty() {
+                    seat_text(&p.msg, legend)
+                } else if let Some(goal) = p.goal {
+                    format!("{}  {}  ·  {}", p.job, bearing(p.pos, goal), help)
+                } else {
+                    help
+                };
+                let footer = if v.confirm.is_some() {
+                    format!("{} again · {cancel} cancel", key('e'))
+                } else if instructions.is_some() {
+                    if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN")
+                    {
+                        format!("{}  ·  {prompt}", seat_text(&p.msg, legend))
+                    } else if floor.is_some() && crate::world::prompt(g, id).is_none() {
+                        format!("{reminder}  ·  {prompt}")
+                    } else {
+                        prompt.into()
+                    }
+                } else if !overflow.is_empty()
+                    && p.heat == 0
+                    && (g.tick >= p.until || p.msg.is_empty())
+                {
+                    overflow.into()
+                } else if w as usize > header.chars().count() + status.len() + 5 {
+                    notice
+                } else {
+                    format!("{status}  {notice}")
+                };
+                bar(
+                    cx,
+                    w,
+                    h - 1,
+                    &footer,
+                    if p.heat > 0 { ROSE } else { GOLD },
+                    INK,
+                );
+            }
         }
         Panel::Phone => {
             header = v.phone_page.header(legend, id, heading);
@@ -1667,6 +1777,37 @@ mod tests {
     }
 
     #[test]
+    fn split_camera_uses_local_bindings_and_keeps_orbit_out_of_inputs() {
+        use CameraMode::*;
+        let mut d = desk();
+        let mut g = crate::fresh(2);
+        g.players[0].car = Some(0);
+        d.camera_inputs(0, &g, &[1, 0]);
+        for (tick, expected) in [(1, Cockpit), (2, Hood), (3, Photo)] {
+            d.event(key(Key::Char(',')), Phase::Press, tick);
+            d.event(key(Key::Char(',')), Phase::Repeat, tick);
+            d.event(key(Key::Char(',')), Phase::Release, tick);
+            assert_eq!(d.seats[1].view.lens(true), expected);
+            assert_eq!(d.seats[0].view.camera, Chase);
+        }
+        for k in [Key::Right, Key::Up, Key::Enter, Key::Char('w')] {
+            d.event(key(k), Phase::Press, 4);
+        }
+        let inputs = d.camera_inputs(4, &g, &[1, 0]);
+        assert_eq!(inputs[0].forward, 1.);
+        assert_eq!(
+            (inputs[1].forward, inputs[1].turn, inputs[1].action),
+            (0., 0., '\0')
+        );
+        assert!(d.seats[1].view.orbit > 0. && d.seats[1].view.look.pitch > 0.);
+        d.event(key(Key::Char(',')), Phase::Press, 5);
+        assert_eq!(d.seats[1].view.camera, Replay);
+        assert!(!d.event(key(Key::Delete), Phase::Press, 6));
+        assert_eq!(d.seats[1].view.camera, Chase);
+        assert_eq!(d.camera_inputs(6, &g, &[1, 0])[1].forward, 0.);
+    }
+
+    #[test]
     fn split_focus_and_ordered_actions() {
         let mut d = desk();
         for k in [
@@ -1679,8 +1820,13 @@ mod tests {
             d.event(key(k), Phase::Press, 0);
         }
         let a = d.seats[0].sample(0);
-        assert!(a.run && a.forward == 1. && d.seats[0].view.glyph && !d.seats[0].view.first);
-        assert!(d.seats[1].view.first && !d.seats[1].view.glyph);
+        assert!(
+            a.run
+                && a.forward == 1.
+                && d.seats[0].view.glyph
+                && d.seats[0].view.camera == CameraMode::Chase
+        );
+        assert!(d.seats[1].view.camera == CameraMode::First && !d.seats[1].view.glyph);
         assert_eq!(d.seats[1].sample(0).forward, 0.);
         d.event(key(Key::Enter), Phase::Press, 1);
         d.event(key(Key::Enter), Phase::Repeat, 1);
@@ -1935,7 +2081,7 @@ mod tests {
                     },
                     View {
                         glyph: true,
-                        first: true,
+                        camera: CameraMode::First,
                         ..Default::default()
                     },
                 ],
