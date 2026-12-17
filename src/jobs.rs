@@ -894,6 +894,10 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     if p.heat == 0 && p.job != "Duel" && t.is_multiple_of(HZ) {
         p.hp = (p.hp + 2).min(100);
     }
+    if garage::control(g, i, action_key) {
+        return;
+    }
+    let p = &mut g.players[i];
     if action_key == 'x' {
         cancel(p);
         return p.say(t, "Free roam");

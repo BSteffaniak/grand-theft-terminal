@@ -47,6 +47,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     view::blocks(g, seat, out);
     terrain::emit(g.players[seat].pos, g.tick, out);
     terrain::works::emit(g, seat, out);
+    errands::emit(g, seat, out);
     urban::furniture::emit(g.players[seat].pos, out);
 }
 #[cfg(feature = "client")]
