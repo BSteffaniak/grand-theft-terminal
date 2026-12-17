@@ -141,7 +141,7 @@ fn launch(tick: u64, id: usize, p: Pos, detail: bool, out: &mut Vec<Block>) {
     part(0., -0.15, 0., 9.2, 0.11, 3.96, NAVY);
     part(0., -0.055, 0., 9.16, 0.11, 4., 0xd4b689);
     part(0., 2.24, 0., 8.72, 0.16, 3.58, paint);
-    part(0., 2.36, 0., 7.92, 0.08, 3.14, IVORY);
+    part(0., 2.36, 0., 7.92, 0.08, 3.16, IVORY);
     let docked = tick % LEG < DWELL;
     let bank = call(id, tick / LEG).inland();
     for side in [-1., 1.] {

@@ -332,7 +332,9 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
                 format!("{name} • K livery/tune • other decks change paint")
             }
             Some((name, _)) => format!("Stop • B paint {name} ${PAINT} • K livery/tune"),
-            None => format!("Quay X−84 Z−36 • B paint/repair • K tune/livery • exit for van hire"),
+            None => {
+                "Quay X−84 Z−36 • B paint/repair • K tune/livery • exit for van hire".to_string()
+            }
         });
     }
     if p.car.is_none()

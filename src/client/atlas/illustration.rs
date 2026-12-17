@@ -18,7 +18,7 @@ pub(super) fn relief(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32) -> Ink {
     }
     let parcel = urban::ground(x, z);
     let paving = parcel.material.color(x, z);
-    let grain = ((x / s) as i32 * 17 ^ (z / (2. * s)) as i32 * 31).rem_euclid(11);
+    let grain = (((x / s) as i32 * 17) ^ ((z / (2. * s)) as i32 * 31)).rem_euclid(11);
     let slope = dx.hypot(dy);
     let light = 86. * (dx + dy) / (0.35 + slope);
     let (base, symbol, density) = match parcel.usage {

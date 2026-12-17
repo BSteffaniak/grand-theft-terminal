@@ -232,7 +232,7 @@ pub fn purpose(p: Pos) -> Option<&'static str> {
     let h = nearby(p)?;
     Some(h.purpose(h.floor(p.y)))
 }
-#[cfg(feature = "client")]
+#[cfg(all(test, feature = "client"))]
 pub fn building_pose(p: Pos) -> Option<(Pos, f32, f32, f32)> {
     nearby(p)
         .filter(|h| h.contains(p, 0.))
