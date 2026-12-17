@@ -1,6 +1,12 @@
 //! Fixed-tick jumps. The walking solver remains authoritative for stairs and lifts.
 use super::*;
 use crate::model::Player;
+mod steel;
+mod train;
+mod wall;
+pub(crate) use steel::escape_blocks;
+#[cfg(test)]
+mod routes;
 const DT: f32 = 1. / 30.;
 const GRAVITY: f32 = 12.;
 const LAUNCH: f32 = 5.9;
@@ -11,8 +17,14 @@ const PULL: f32 = 0.30;
 // would teleport a falling player into a room). Guard rails are vaultable.
 fn outdoor(q: Pos, tick: u64, changes: &Changes) -> Option<f32> {
     let feet = q.y;
-    let top = terrain::outdoor_support(q, true)?;
+    let mut top = terrain::outdoor_support(q, true)?;
+    if let Some(y) = train::top(q, tick) {
+        top = top.max(y);
+    }
     if let Some(h) = nearby(q) {
+        if let Some(deck) = steel::platform(h, q) {
+            top = top.max(deck);
+        }
         let roof = h.y(h.floors);
         let (x, z) = h.metric(q);
         let Rect(_, _, w, d) = h.plate(h.floors - 1);
@@ -31,7 +43,7 @@ fn outdoor(q: Pos, tick: u64, changes: &Changes) -> Option<f32> {
             for f in (0..h.floors).rev() {
                 if h.plate(f).encloses(x, z, -R) {
                     let slab = h.y(f + 1);
-                    return (feet >= slab - 0.01).then_some(slab);
+                    return (feet >= slab - 0.01).then_some(slab.max(top));
                 }
             }
         }
@@ -101,11 +113,42 @@ pub(crate) fn motion_live(
     tick: u64,
     changes: &Changes,
 ) {
+    let was_airborne = p.gait.airborne;
     let launch = pressed && !p.jump_held;
     p.jump_held = pressed;
+    let on_train = train::carry(p, tick);
+    if wall::step(p, dx, dz, pressed, launch)
+        || (!launch && wall::terrace(p, dx, dz, pressed))
+        || train::catch(p, dx, dz, tick)
+    {
+        return;
+    }
     if !p.gait.airborne && !p.perched {
         if !launch {
-            p.pos = walk_live(p.pos, dx, dz, tick, changes);
+            // Brake hard out of a sprint by reversing. Ground actions reuse
+            // the otherwise idle speed as signed time remaining, never as
+            // vertical impulse. Always go through ordinary walking contacts.
+            let (s, c) = p.yaw.sin_cos();
+            if p.vertical_speed == 0.
+                && p.gait.run == crate::model::Gait::STEPS
+                && dx * s + dz * c < -0.08
+                && !inside(p.pos)
+            {
+                p.vertical_speed = -1.;
+                p.drift = [0.23 * s, 0.23 * c];
+            }
+            if crate::people::ground_action(p) {
+                let t = p.vertical_speed;
+                let (x, z) = (p.drift[0], p.drift[1]);
+                p.pos = walk_live(p.pos, x, z, tick, changes);
+                p.drift = [x * 0.94, z * 0.94];
+                p.vertical_speed = t.signum() * (t.abs() - 1. / 15.).max(0.);
+                if p.vertical_speed == 0. {
+                    p.drift = [0.; 2];
+                }
+            } else {
+                p.pos = walk_live(p.pos, dx, dz, tick, changes);
+            }
             return;
         }
         let base = walk_live(p.pos, 0., 0., tick, changes);
@@ -124,17 +167,39 @@ pub(crate) fn motion_live(
             && dx.hypot(dz) > 0.15
             && ledge(p.pos, Pos::new(p.pos.x + dx, p.pos.y, p.pos.z + dz))
                 .is_some_and(|y| (0.35..=0.9).contains(&(y - p.pos.y)));
-        p.vertical_speed = if vault { VAULT } else { LAUNCH };
+        // A sprint off an exposed edge carries across narrow streets;
+        // preserve the flat jump arc used by the marked rooftop courses.
+        let leap = dx.hypot(dz) > 0.18
+            && nearby(p.pos).is_some_and(|h| {
+                let (x, z) = h.metric(p.pos);
+                let next = Pos::new(p.pos.x + dx * 9., p.pos.y, p.pos.z + dz * 9.);
+                let (u, v) = h.metric(next);
+                let plate = h.plate(h.floors - 1);
+                h.on_roof(p.pos) && plate.encloses(x, z, -0.45) && !plate.encloses(u, v, 0.)
+            });
+        p.vertical_speed = if leap {
+            7.2
+        } else if vault {
+            VAULT
+        } else {
+            LAUNCH
+        };
         p.gait.airborne = true;
         p.perched = false;
-        p.drift = [dx, dz];
+        let boost = if leap { 1.8 } else { 1. };
+        p.drift = [dx * boost, dz * boost];
     }
     // Keep horizontal momentum on release. Steering changes it gradually.
     if !p.gait.airborne {
         p.drift = [dx, dz];
     } else if dx != 0. || dz != 0. {
+        let steer = if p.drift[0].hypot(p.drift[1]) > 0.21 {
+            0.025
+        } else {
+            0.22
+        };
         for (v, target) in p.drift.iter_mut().zip([dx, dz]) {
-            *v += 0.22 * (target - *v);
+            *v += steer * (target - *v);
         }
     }
     let floor = |q: Pos| match p.jump_floor {
@@ -155,12 +220,21 @@ pub(crate) fn motion_live(
         if a == 0. && b == 0. {
             continue;
         }
-        let next = Pos::new(
-            (q.x + a).clamp(-5000., 5000.),
-            q.y,
-            (q.z + b).clamp(-4000., 4000.),
-        );
-        if let Some(y) = floor(next)
+        let next = Pos::new(q.x + a, q.y, q.z + b);
+        if on_train
+            && !launch
+            && let Some(y) = train::top(
+                Pos {
+                    y: q.y + 0.03,
+                    ..next
+                },
+                tick,
+            )
+            && (q.y - y).abs() < 0.03
+        {
+            q = Pos { y, ..next };
+            top = y;
+        } else if let Some(y) = floor(next)
             && y <= q.y + 0.01
         {
             q = next;
@@ -207,7 +281,11 @@ pub(crate) fn motion_live(
     }
     if q.y <= top && p.vertical_speed <= 0. {
         q.y = top;
-        let damage = landing_damage(-p.vertical_speed, gap);
+        let roll = dx.hypot(dz) > 0.16
+            && (-13.0..=-7.0).contains(&p.vertical_speed)
+            && p.jump_floor.is_none()
+            && contact_live(q, tick, changes).is_some_and(|y| (q.y - y).abs() < 0.02);
+        let damage = landing_damage(-p.vertical_speed, gap) / if roll { 3 } else { 1 };
         if damage > 0 {
             p.hp -= damage;
             p.say(tick, format!("Hard landing • −{damage} HP"));
@@ -217,6 +295,17 @@ pub(crate) fn motion_live(
         p.jump_floor = None;
         p.drift = [0.; 2];
         p.perched = !contact_live(q, tick, changes).is_some_and(|y| (y - q.y).abs() < 0.02);
+        if roll {
+            p.vertical_speed = 1.;
+            p.drift = [dx, dz];
+        }
+        // Consume an edge on the actual impact tick, not a held takeoff.
+        if launch && was_airborne && p.hp > 0 {
+            p.jump_held = false;
+            p.pos = q;
+            motion_live(p, dx, dz, true, tick, changes);
+            return;
+        }
     } else {
         p.gait.airborne = true;
         p.perched = false;

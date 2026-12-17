@@ -72,8 +72,29 @@ enum Task {
 }
 
 #[derive(Default, Clone, Copy)]
+enum Move {
+    #[default]
+    Normal,
+    Wall,
+    Kick(f32),
+    Slide(f32),
+    Roll(f32),
+}
+
+// Only grounded, unperched players encode action time in the speed field.
+pub(crate) fn ground_action(p: &Player) -> bool {
+    !p.gait.airborne && !p.perched && p.vertical_speed != 0. && p.vertical_speed.abs() <= 1.
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+#[derive(Default, Clone, Copy)]
 struct Motion {
     gait: Gait,
+    action: Move,
     tick: u64,
     task: Task,
     cycle: Option<f32>,
@@ -109,10 +130,33 @@ pub(crate) fn avatar_action(
     duck: f32,
     tick: u64,
 ) {
+    let drift = p.drift[0].hypot(p.drift[1]);
+    let action = if p.perched && p.gait.airborne {
+        Move::Wall
+    } else if p.gait.airborne
+        && p.vertical_speed > 0.
+        && drift > 0.21
+        && p.drift[0] * p.yaw.sin() + p.drift[1] * p.yaw.cos() < -0.1
+    {
+        // A kick leaves the wall backwards, faster than a normal run.
+        // Forward rooftop leaps share the boost but not the push-off pose.
+        Move::Kick(ease((drift - 0.21) / 0.10) * ease(p.vertical_speed / 5.))
+    } else if !ground_action(p) {
+        Move::Normal
+    } else if p.vertical_speed < 0. {
+        Move::Slide(1. + p.vertical_speed)
+    } else {
+        Move::Roll(1. - p.vertical_speed)
+    };
     let phase = f32::from(p.stride) * TAU / 65536.;
-    let yaw = p.yaw + f32::from(p.gait.heading).to_radians();
+    let mut gait = p.gait;
+    if matches!(action, Move::Wall) {
+        gait.heading = 0;
+    }
+    let yaw = p.yaw + f32::from(gait.heading).to_radians();
     let motion = Motion {
-        gait: p.gait,
+        gait,
+        action,
         tick,
         task: match p.job.as_str() {
             "Express" => Task::Mail,
@@ -129,10 +173,11 @@ pub(crate) fn avatar_action(
         },
         // The jump solver resolves the ledge on the final rising tick.
         // Animate the attempt, not a persistent hang on every perched pose.
-        pull: if p.gait.airborne
+        pull: if matches!(action, Move::Normal)
+            && p.gait.airborne
             && p.jump_held
             && p.jump_floor.is_none()
-            && p.drift[0].hypot(p.drift[1]) > 0.01
+            && drift > 0.01
         {
             (1. - p.vertical_speed.abs() / 2.4).clamp(0., 1.)
         } else {
@@ -167,6 +212,7 @@ fn draw(
     near: bool,
 ) {
     let Motion {
+        action,
         gait,
         tick,
         task,
@@ -205,6 +251,24 @@ fn draw(
     let build = 0.93 + ((bits >> 26) & 7) as f32 * 0.026;
     let v = Pos::new;
     let scaled = |p: Pos| v(p.x * scale, p.y * scale, p.z * scale);
+    // Fold before turning over; unfold only after both soles are underneath.
+    let (slide, curl, spin) = match action {
+        Move::Slide(t) => (ease(t / 0.16) * ease((1. - t) / 0.28), 0., 0.),
+        Move::Roll(t) => (
+            0.,
+            ease(t / 0.2) * ease((1. - t) / 0.22),
+            -TAU * ease((t - 0.16) / 0.66),
+        ),
+        _ => (0., 0., 0.),
+    };
+    let fold = slide + curl;
+    let wall = matches!(action, Move::Wall);
+    let kick = if let Move::Kick(push) = action {
+        push
+    } else {
+        0.
+    };
+    let travel = ease(vertical.abs() / 0.8);
     let (weight, run) = gait.blend();
     let (sin, cos) = phase.sin_cos();
     // Don't cycle the limbs in mid-air. Speed distinguishes launch,
@@ -215,13 +279,13 @@ fn draw(
     let tuck = air - brace - 0.55 * rise;
     let stairs = weight * (grade.abs() * 2.5).min(1.);
     let climb = weight * (grade * 2.).clamp(0., 1.);
-    let drive = weight * (1. - air) * (1. - 0.8 * duck);
+    let drive = weight * (1. - fold) * (1. - air) * (1. - 0.8 * duck);
     let (stride, swing) = (drive * sin, drive * cos);
     // Transfer weight onto the planted side. Turn the chest opposite the
     // leading leg, keeping the head facing travel and both feet on their paths.
     // Never use the stopped stride as a clock. Seed neighbours independently;
     // callers without a simulation tick still get a stable resting pose.
-    let idle = (1. - weight) * (1. - air) * (1. - duck);
+    let idle = (1. - fold) * (1. - weight) * (1. - air) * (1. - duck);
     let beat = (tick % 120) as f32 * TAU / 120. + (bits & 31) as f32;
     let breath = idle * beat.sin();
     let glance = idle * ((tick % 270) as f32 * TAU / 270. + (bits >> 8 & 31) as f32).sin();
@@ -230,7 +294,7 @@ fn draw(
     } else {
         -0.036 * swing + 0.023 * glance
     };
-    let look = -f32::from(gait.heading).to_radians();
+    let look = -f32::from(gait.heading).to_radians() * (1. - fold);
     let twist = if pushing {
         0.
     } else {
@@ -238,7 +302,22 @@ fn draw(
     };
     let (s, c) = twist.sin_cos();
     let chest = |x: f32, y: f32, z: f32| v(sway + c * x + s * z, y, c * z - s * x);
-    let mut emit = |shape, color, center, size, pitch, turn| {
+    let start = out.len();
+    let mut bottom = f32::INFINITY;
+    let mut emit = |shape, color, mut center: Pos, size: Pos, mut pitch: f32, turn| {
+        if curl > 0. {
+            // Rotate every attachment in the same local frame. Track the lowest
+            // support as it passes from soles to palms, pack and back to soles.
+            center = along(
+                v(center.x, 0.44, 0.),
+                spin,
+                0.44 - center.y,
+                center.z - 0.31 * curl,
+            );
+            pitch += spin;
+            let (s, c) = pitch.sin_cos();
+            bottom = bottom.min(center.y - 0.5 * (c.abs() * size.y + s.abs() * size.z));
+        }
         let size = scaled(size);
         let mut b = Block::part(feet, scaled(center), size, color, yaw, 0., 0.).shaped(shape);
         b.yaw += turn;
@@ -258,6 +337,11 @@ fn draw(
             + 0.52 * duck
             + 0.22 * pull
     };
+    let lean = if wall {
+        0.24 + 0.10 * travel + 0.045 * vertical.tanh()
+    } else {
+        lean * (1. - fold) - 0.32 * slide + 1.36 * curl - 0.55 * kick
+    };
     let mut targets = [(0., 0., 0.); 2];
     // Scheduled commuters cover a metre in 22 ticks, one cycle in 30.
     // Cancel body scale so shorter walkers don't slide during contact.
@@ -271,7 +355,7 @@ fn draw(
         let bob = sin * sin;
         hip = 0.95 + drive * (-0.1 * bob + run * (0.195 * bob - 0.12));
     }
-    if weight > 0. || gait.airborne {
+    if !wall && (weight > 0. || gait.airborne) {
         let stance = if player { 0.52 - 0.28 * run } else { 0.5 };
         for (i, target) in targets.iter_mut().enumerate() {
             *target = step(
@@ -305,6 +389,36 @@ fn draw(
     }
     hip -= 0.007 * (idle - breath);
     hip -= 0.245 * duck + 0.055 * brace;
+    // Opposite hand and foot recover together. Signed stride reverses the
+    // same 1.5 m stroke on descent; planted grips cancel root travel.
+    let stroke = |side: f32| {
+        let t = (phase / TAU + if side > 0. { 0.25 } else { 0.75 }).rem_euclid(1.);
+        let (reach, lift, _) = step(t, 1.5, 0.5, travel, 0.);
+        (reach, lift)
+    };
+    if wall {
+        hip = 0.91 + 0.025 * travel * cos * cos;
+    } else {
+        hip = hip * (1. - fold) + 0.18 * slide + 0.42 * curl;
+    }
+    for (target, side) in targets.iter_mut().zip([-1., 1.]) {
+        if wall {
+            let (rise, lift) = stroke(-side);
+            *target = (
+                0.29 - lift,
+                0.41 + rise + 0.05 * side * (1. - travel),
+                -0.15,
+            );
+        } else if kick > 0. {
+            target.0 += (0.35 * side - target.0) * kick;
+            target.1 += (0.32 + 0.18 * side - target.1) * kick;
+        } else if fold > 0. {
+            let heel = if side < 0. { 0.84 } else { 0.54 };
+            target.0 = target.0 * (1. - fold) + heel * slide + 0.18 * curl;
+            target.1 = target.1 * (1. - fold) + 0.015 * slide;
+            target.2 = target.2 * (1. - fold) + 0.32 * slide;
+        }
+    }
     // Vary shoulder and hip breadth independently of stature.
     let shoulders = 0.94 + ((bits >> 11) & 7) as f32 * 0.018;
     let width = 0.43 * build * shoulders;
@@ -441,13 +555,24 @@ fn draw(
         - 0.095 * duck
         - 0.055 * (run * drive)
         - if task == Task::Study { 0.24 * idle } else { 0. };
-    let head = neck + 0.137;
+    let nod = nod * (1. - fold) - 1.62 * curl
+        + if wall {
+            0.17 + 0.26 * vertical.tanh()
+        } else {
+            0.
+        };
+    let head = neck + 0.137 * (1. - curl);
+    let head_forward = 0.125 * curl;
     let mut part = |shape, color, center: Pos, size, pitch| {
         let local = v(center.x, center.y - head, center.z - socket.z).rotated(gaze, nod, 0.);
         emit(
             shape,
             color,
-            v(pivot.x + local.x, head + local.y, pivot.z + local.z),
+            v(
+                pivot.x + local.x,
+                head + local.y,
+                pivot.z + local.z + head_forward,
+            ),
             size,
             pitch + nod,
             gaze,
@@ -640,9 +765,17 @@ fn draw(
         let lower = arm + flex + (0.52 - flex) * pull;
         // Resolve the grip before emitting either link. Both hands share a
         // rigid bar even as the shoulder rises over the supporting leg.
-        let (arm, lower) = if pushing {
-            let down = shoulder.y - 1.1;
-            let ahead = 0.39 - shoulder.z;
+        let (arm, lower) = if pushing || wall {
+            // The cart grip follows the forearm. Against the wall solve to
+            // the wrist instead, so the palm can stay flat through the pull.
+            let (y, z, fore) = if wall {
+                let (rise, lift) = stroke(side);
+                (1.80 - 0.41 * travel + rise, 0.453 - lift, 0.259)
+            } else {
+                (1.1, 0.39, 0.335)
+            };
+            let down = shoulder.y - y;
+            let ahead = z - shoulder.z;
             let d = down.hypot(ahead);
             let line = ahead.atan2(down);
             let angle = |a: f32, b: f32| {
@@ -650,7 +783,19 @@ fn draw(
                     .clamp(-1., 1.)
                     .acos()
             };
-            (line - angle(0.303, 0.335), line + angle(0.335, 0.303))
+            (line - angle(0.303, fore), line + angle(fore, 0.303))
+        } else if fold > 0. || kick > 0. {
+            let free = 1. - fold - kick;
+            (
+                arm * free
+                    + (-0.35 + 0.55 * side) * slide
+                    + 0.17 * curl
+                    + (1.23 + 0.28 * side) * kick,
+                lower * free
+                    + (0.28 + 0.86 * side) * slide
+                    + 1.53 * curl
+                    + (1.85 + 0.38 * side) * kick,
+            )
         } else if side > 0. && task == Task::Lunch {
             (0.12 + 0.08 * stride, 1.44 + 0.17 * breath)
         } else if side < 0. && task == Task::Study {
@@ -686,8 +831,9 @@ fn draw(
             v(0.12, 0.305, 0.128),
             lower,
         );
-        let hand = along(wrist, lower, 0.076, 0.);
-        part(limb(Hand), skin, hand, v(0.077, 0.159, 0.093), lower);
+        let palm = if wall { PI } else { lower };
+        let hand = along(wrist, palm, 0.076, 0.);
+        part(limb(Hand), skin, hand, v(0.077, 0.159, 0.093), palm);
         if side > 0. && task == Task::Lunch {
             let cup = v(hand.x - 0.064, hand.y + 0.04, hand.z);
             part(DistantLimb, 0xffc15a, cup, v(0.11, 0.17, 0.11), 0.);
@@ -722,9 +868,14 @@ fn draw(
                     lower,
                 );
             }
-            let mut thumb = along(wrist, lower, 0.064, 0.036);
+            let mut thumb = along(wrist, palm, 0.064, 0.036);
             thumb.x -= side * 0.025;
-            part(Knuckle, skin, thumb, v(0.035, 0.065, 0.039), lower - 0.2);
+            part(Knuckle, skin, thumb, v(0.035, 0.065, 0.039), palm - 0.2);
+        }
+    }
+    if curl > 0. {
+        for b in &mut out[start..] {
+            b.pos.y -= bottom;
         }
     }
 }
@@ -765,6 +916,87 @@ mod tests {
 
     fn first(parts: &[Block], shape: Shape) -> Block {
         *parts.iter().find(|b| b.shape == shape).unwrap()
+    }
+
+    #[test]
+    fn hang_and_climb_hold_the_wall_in_world_space() {
+        use Shape::*;
+        let mut p = Player {
+            perched: true,
+            gait: Gait {
+                airborne: true,
+                heading: 45,
+                ..Default::default()
+            },
+            yaw: FRAC_PI_2,
+            ..Default::default()
+        };
+        let hang = action(&p, 0.);
+        for hand in hang.iter().filter(|b| b.shape == Hand) {
+            assert!((hand.pos.x + hand.size.z * 0.5 - 0.5).abs() < 0.002);
+            assert!(hand.pos.y > first(&hang, Face).pos.y);
+        }
+        p.stride = 16384;
+        assert_eq!(first(&hang, Hand).pos, first(&action(&p, 0.), Hand).pos);
+        for direction in [-1., 1.] {
+            p.pos.y = 0.;
+            p.stride = 16384;
+            p.vertical_speed = direction * 4.;
+            let before = action(&p, 0.);
+            p.stride = if direction > 0. { 24576 } else { 8192 };
+            p.pos.y = direction * 1.5 / 8.;
+            let after = action(&p, 0.);
+            let grip = first(&after, Hand).pos;
+            assert!((grip.y - first(&before, Hand).pos.y).abs() < 1e-4);
+            assert!((grip.x - 0.453).abs() < 1e-4);
+            assert!(first(&before, Sneaker).pos.x < first(&after, Sneaker).pos.x);
+        }
+    }
+
+    #[test]
+    fn wall_kick_pushes_off_then_returns_to_free_flight() {
+        let mut p = Player {
+            vertical_speed: 6.4,
+            drift: [0., -0.34],
+            ..Default::default()
+        };
+        p.gait.airborne = true;
+        let kick = action(&p, 0.);
+        p.drift = [0., -0.2];
+        let jump = action(&p, 0.);
+        assert!(first(&kick, Shape::Jacket).pitch > 0.);
+        assert!(first(&jump, Shape::Jacket).pitch < 0.);
+        assert!(first(&kick, Shape::Hand).pos.z > first(&jump, Shape::Hand).pos.z + 0.3);
+    }
+
+    #[test]
+    fn slides_lead_with_heels_and_rolls_turn_over_without_sinking() {
+        use Shape::*;
+        let mut p = Player::default();
+        let standing = first(&action(&p, 0.), Face).pos;
+        for speed in [-1.1, -1., 0., 1., 1.1] {
+            p.vertical_speed = speed;
+            assert_eq!(first(&action(&p, 0.), Face).pos, standing);
+        }
+        p.vertical_speed = -0.5;
+        let slide = action(&p, 0.);
+        assert!(first(&slide, Face).pos.y < 1.);
+        assert!(first(&slide, Hand).pos.z < -0.4);
+        assert!(first(&slide, Sneaker).pos.z > 0.8);
+        p.vertical_speed = 0.5;
+        let roll = action(&p, 0.);
+        assert!(first(&roll, Face).pos.y < first(&roll, Trousers).pos.y);
+        for i in 1..40 {
+            p.vertical_speed = i as f32 / 40.;
+            let mut bottom = f32::INFINITY;
+            for b in action(&p, 0.) {
+                let (s, c) = b.pitch.sin_cos();
+                bottom = bottom.min(b.pos.y - (s.abs() * b.size.z + c.abs() * b.size.y) * 0.5);
+            }
+            assert!(bottom.abs() < 1e-4);
+        }
+        p.perched = true;
+        assert_eq!(first(&action(&p, 0.), Face).pos, standing);
     }
 
     #[test]

@@ -136,7 +136,8 @@ impl Motion {
             return;
         }
         self.elapsed = (tick - old.tick) as u32;
-        if now.airborne {
+        // The replicated slide/roll already owns the entire landing pose.
+        if now.airborne || crate::people::ground_action(p) {
             self.action = None;
         } else if now.seated != old.seated {
             let (foot, seat) = if now.seated {
@@ -600,6 +601,30 @@ mod tests {
         p.vertical_speed = 0.;
         assert!(draw(17, &p).unwrap().y < standing.y);
         assert_eq!(draw(27, &p), Some(standing));
+    }
+
+    #[test]
+    fn landing_does_not_replace_a_slide_or_roll() {
+        for speed in [-0.5, 0.5] {
+            let mut m = Motion::default();
+            let mut p = Player {
+                vertical_speed: -6.,
+                ..Default::default()
+            };
+            p.gait.airborne = true;
+            let mut blocks = Vec::new();
+            m.animate(1, &p, 0, &mut blocks, 0);
+            p.gait.airborne = false;
+            p.vertical_speed = speed;
+            crate::people::avatar(&mut blocks, &p, 0, true);
+            let expected = blocks.clone();
+            m.animate(2, &p, 0, &mut blocks, 0);
+            assert!(m.action.is_none());
+            assert_eq!(blocks.len(), expected.len());
+            for (a, b) in blocks.iter().zip(expected) {
+                assert_eq!((a.pos, a.pitch), (b.pos, b.pitch));
+            }
+        }
     }
 
     #[test]
