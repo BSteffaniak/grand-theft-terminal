@@ -566,14 +566,14 @@ mod destinations {
             paths.len(),
             terrain::junction_arms(true).len()
         );
-        assert_eq!(paths.len(), 170);
+        assert_eq!(paths.len(), 782);
         let mut rejected = 0;
         eprintln!(
             "B04 outer marked arms={}/{}",
             footways::OUTER.len(),
             terrain::junction_arms(false).len()
         );
-        assert_eq!(footways::OUTER.len(), 216);
+        assert_eq!(footways::OUTER.len(), 4526);
         for &[(x, z), (u, v)] in paths.iter().chain(footways::OUTER.iter()) {
             let a = surface_point(x, z);
             let b = surface_point(u, v);
@@ -602,7 +602,7 @@ mod destinations {
             assert!(legal(&path));
         }
         eprintln!("B04 adjacent unmarked refusals={rejected}");
-        assert!(rejected >= 170);
+        assert!(rejected >= 5306);
     }
 
     #[test]

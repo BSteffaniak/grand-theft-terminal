@@ -54,6 +54,18 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
                 && q.dist(Pos::new(-1185., 0., 1515.)) > 42.
                 && centres.iter().all(|&c| c.dist(q) > 7.)
             {
+                // Set Ridge back onto the level station apron. At the
+                // Glassmakers fork shift both ends half a crossing length
+                // along the approach to keep the landing clear.
+                let line = if (q.x, q.z) == (71.25, 0.) {
+                    [(48., 7.55), (48., -7.55)]
+                } else if q.dist(Pos::new(-4950., 0., -3721.)) < 1. {
+                    let [(x, z), (u, v)] = line;
+                    let shift = |(a, b)| (a + (v - z) * 0.5, b + (x - u) * 0.5);
+                    [shift((x, z)), shift((u, v))]
+                } else {
+                    line
+                };
                 centres.push(q);
                 out.push(line);
             }
@@ -247,7 +259,7 @@ fn landing_sweeps() {
         }
     }
     eprintln!("tables {} bad {bad}", TABLES.len());
-    assert_eq!(TABLES.len(), 319);
+    assert_eq!(TABLES.len(), 960);
     assert_eq!(bad, 0);
 }
 
