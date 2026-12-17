@@ -191,9 +191,9 @@ pub(super) fn collect(
                         9.5
                     };
                     (
-                        mix(0xffd689, district_light(b.pos), 0.35),
+                        mix(0xffb557, district_light(b.pos), 0.21),
                         reach,
-                        0.54 * dark,
+                        (0.54 + 0.23 * f64::from(night)) * dark,
                     )
                 }
             }

@@ -38,9 +38,9 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     let moisture =
         0.5 + 0.26 * (x * 0.021 + z * 0.009).sin() + 0.20 * (z * 0.033 - x * 0.007).cos();
     let meadow = mix(0x879557, 0x426c4e, moisture);
-    let forest = mix(meadow, 0x315b50, smooth((y + moisture * 55. - 30.) / 110.));
-    let alpine = mix(forest, 0x9d996d, smooth((y - 180.) / 220.));
-    let stone = mix(0x736f68, 0xa09688, moisture);
+    let forest = mix(meadow, 0x204742, smooth((y + moisture * 55. - 30.) / 110.));
+    let alpine = mix(forest, 0x797e64, smooth((y - 180.) / 220.));
+    let stone = mix(0x45485c, 0x907967, moisture);
     let rock = mix(
         alpine,
         stone,
@@ -49,7 +49,7 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     mix(
         rock,
         0xeeeef2,
-        smooth((y - 495. + moisture * 64. - slope * 130.) / 100.),
+        smooth((y - 430. + moisture * 84. - slope * 115.) / 100.),
     )
 }
 

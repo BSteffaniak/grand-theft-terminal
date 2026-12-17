@@ -38,6 +38,8 @@ mod horizon;
 mod lighting;
 mod paving;
 pub(crate) mod pose;
+mod reflections;
+mod sky;
 #[cfg(test)]
 use pose::camera;
 
@@ -101,6 +103,7 @@ struct Pass {
     image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
     lights: Vec<PointLight>,
+    surfaces: reflections::Surfaces,
     #[cfg(test)]
     conversion: std::time::Duration,
 }
@@ -125,6 +128,7 @@ impl Default for Pass {
             image_key: None,
             hold: ColorHold::new(4),
             lights: Vec::new(),
+            surfaces: reflections::Surfaces::default(),
             #[cfg(test)]
             conversion: std::time::Duration::ZERO,
         }
@@ -271,7 +275,7 @@ pub fn draw_look(
         ambient: if indoor {
             0.60
         } else {
-            let clear = 0.20 + 0.29 * f64::from(sun);
+            let clear = 0.20 + 0.23 * f64::from(sun);
             clear + (lighting::rain_ambient(sun) - clear) * f64::from(weather.overcast)
         },
         light: DirectionalLight {
@@ -371,6 +375,14 @@ pub fn draw_look(
                 }
             }
         }
+        // Include the puddle tops in the ground depth snapshot. Foreground
+        // silhouettes and raised glints drawn later occlude the reflection.
+        if !indoor {
+            for b in blocks.iter().filter(|b| reflections::plate(b)) {
+                crate::mesh::emit(b, &mut pass.raster, &mut pass.frame, &view, &environment);
+            }
+        }
+        pass.surfaces.prepare(&blocks, &pass.frame, indoor);
         lighting::collect(
             &mut pass.lights,
             &blocks,
@@ -380,6 +392,9 @@ pub fn draw_look(
             p.car.and_then(|id| game.cars.get(id)),
         );
         for b in blocks {
+            if !indoor && reflections::plate(&b) {
+                continue;
+            }
             let pos = point(b.pos);
             let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
             if !view.sphere_visible(pos, scale.length() * 0.5) {
@@ -433,7 +448,7 @@ struct Weather {
     dusk: u32,
     twilight: f32,
     sun: Vec3,
-    drift: f32,
+    drift: (f32, f32),
     front: env::Front,
     overcast: f32,
     drops: bool,
@@ -461,27 +476,27 @@ impl Weather {
         let twilight = smooth(1. - (vertical.abs() as f32 / 0.52));
         let noon = lighting::daylight(day);
         let overcast = smooth((front.cloud - 0.35) / 0.55);
-        let dusk = if east > 0. { 0xffbb89 } else { 0xff9366 };
+        let dusk = if east > 0. { 0xffbb89 } else { 0xff7449 };
         let zenith = mix(
-            mix(mix(0x050920, 0x2067a7, noon), 0x404988, twilight),
-            mix(0x090f20, 0x536779, noon),
+            mix(mix(0x050920, 0x135491, noon), 0x393877, twilight),
+            mix(0x090f20, 0x344d69, noon),
             overcast,
         );
         let horizon = mix(
-            mix(mix(0x14223f, 0xc9e7f3, noon), 0x998eb3, twilight),
+            mix(mix(0x14223f, 0xc9e7f3, noon), 0x917fa3, twilight),
             mix(0x263246, 0xacc2ca, noon),
             overcast,
         );
         let cloud = mix(
             mix(mix(0x1e2e4c, 0xf6f5ee, noon), 0xf5b7ad, twilight),
-            mix(0x1a2437, 0x6a7a89, noon),
+            mix(0x1a2437, 0xa2b2bf, noon),
             overcast,
         );
         let horizon = mix(horizon, accent, 0.13 * (1. - day));
         Self {
             zenith,
             horizon,
-            air: mix(horizon, zenith, 0.36),
+            air: mix(horizon, zenith, 0.54),
             dusk,
             cloud_base: mix(zenith, cloud, 0.32),
             cloud,
@@ -491,7 +506,10 @@ impl Weather {
             overcast,
             drops,
             tick,
-            drift: (tick % 108000) as f32 * std::f32::consts::TAU / 108000.,
+            drift: {
+                let (s, c) = ((tick % 108000) as f32 * std::f32::consts::TAU / 108000.).sin_cos();
+                (s * 8., c * 5.)
+            },
         }
     }
 
@@ -516,46 +534,13 @@ impl Weather {
         let target = eye + depth * ray.y;
         let marine = horizon::marine_density(eye as f32, target as f32);
         let low = d * marine;
-        let near = (0.30 + 0.32 * self.front.rain + 0.58 * self.front.fog).min(0.92) * low
-            / (low + 135. - 100. * self.front.fog);
+        let near = (0.39 + 0.32 * self.front.rain + 0.58 * self.front.fog).min(0.92) * low
+            / (low + 108. - 73. * self.front.fog);
         // Keep some scattering above the inversion, even in clear weather.
         let path = 0.55 * d + 0.45 * low;
         let far = (0.84 + 0.14 * self.front.fog) * path / (path + self.front.visibility);
         let sky = self.skyline(ray.scale(1. / length));
         mix(mix(color, self.air, near), sky, far)
-    }
-
-    // World-space rays keep the sun and broad cloud banks fixed during a pan.
-    fn sky(&self, ray: Vec3) -> u32 {
-        let ray = ray.scale(1. / ray.length());
-        let h = ray.y as f32;
-        let horizon = self.skyline(ray);
-        if h <= 0. {
-            return horizon;
-        }
-        let facing = ray.dot(self.sun).max(0.) as f32;
-        let glow = facing.powi(12) * smooth((self.sun.y as f32 + 0.12) * 8.);
-        let elevation = (h * 1.65).min(1.);
-        let mut sky = mix(horizon, self.zenith, elevation * (2. - elevation));
-        let direct = 1. - self.overcast;
-        sky = mix(sky, 0xffdb9e, glow * (0.15 + 0.59 * self.twilight) * direct);
-        sky = mix(sky, 0xfffbe2, smooth((facing - 0.9986) * 1200.) * direct);
-        let x = ray.x as f32;
-        let z = ray.z as f32;
-        let front = (x * 5. + z * 3. + self.drift).sin();
-        let ripple = (z * 13. - x * 9. + h * 15. + self.drift * 2.).sin();
-        let bank = (h * 22. + front * 1.8 + ripple * 0.55).sin() + 0.48 * front + 0.2 * ripple;
-        let cover = smooth((bank - 0.8 + self.front.cloud * 1.5) * 1.7) * smooth(h * 11.);
-        // Shaded cores and a thinner sunlit fringe use the same continuous
-        // field as coverage, without extra high-frequency noise in glyphs.
-        let core = smooth((bank + self.front.cloud * 1.5 - 1.15) * 0.9);
-        let body = mix(self.cloud, self.cloud_base, core * 0.85);
-        let rim = mix(body, 0xfff2d0, glow * (1. - core) * 0.8 * direct);
-        mix(
-            mix(sky, rim, cover * (0.66 + 0.18 * front)),
-            horizon,
-            self.front.fog * 0.75,
-        )
     }
 }
 
@@ -636,6 +621,13 @@ impl Pass {
         let dx = lens.cx.max(f64::from(pixels.width) - lens.cx) / lens.fx;
         let dy = lens.cy.max(f64::from(pixels.height) - lens.cy) / lens.fy;
         let clear_depth = 12. / (1. + dx * dx + dy * dy).sqrt();
+        let reflective = self.surfaces.active();
+        let reflection_view = reflections::ReflectionView {
+            lens,
+            frame,
+            lights: &self.lights,
+            weather: &weather,
+        };
         let pixel = |x: u16, py: u16| {
             let ray = || {
                 lens.basis
@@ -645,13 +637,18 @@ impl Pass {
             };
             if let Some(depth) = frame.depth(x, py) {
                 let c = frame.pixel(x, py).unwrap();
-                if depth <= clear_depth && night_sun.is_none() {
+                if depth <= clear_depth && night_sun.is_none() && !reflective {
                     return c;
                 }
                 let mut color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
                 let ray = ray();
                 if let Some(sun) = night_sun {
                     color = lighting::night_shadows(color, sun, depth, ray.y);
+                }
+                if reflective {
+                    color = self
+                        .surfaces
+                        .shade(&reflection_view, [x, py], ray, depth, color);
                 }
                 if depth > clear_depth {
                     color = weather.haze(color, depth, ray, lens.camera.eye.y);
@@ -1469,5 +1466,62 @@ mod tests {
                 buffer.get(Point::new(w / 4, h / 2)).unwrap().style
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "write focused BMUX terminal captures"]
+fn light_studies() {
+    use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+    let area = Rect::new(0, 0, 240, 72);
+    std::fs::create_dir_all("target/light").unwrap();
+    for (name, x, z, height, yaw, pitch, tick) in [
+        ("dawn", 0., 240., 64., 1.9, 0.17, 0),
+        ("sunset", -1800., -3450., 56., -1.92, 0.19, 328500),
+        ("ridge", -4466., 3344., 10., -0.653, 0.12, 157500),
+        ("day", 0., 80., 35., 0., 0.06, 170100),
+        ("water", 4752., 199., 2., 0.7, -0.14, 170100),
+        ("tide", 4802., 191., 2., -1.18, -0.08, 328500),
+        ("wet", 25., 87.6, 0., -1.9, -0.07, 1801000),
+        ("night", 0., 108., 0., 0., 0.02, 436500),
+        ("storm", 0., 80., 35., 0., 0.09, 172300),
+        ("curb", 2., 67., 0., 0.63, 0.12, 170100),
+    ] {
+        PASSES.with_borrow_mut(Vec::clear);
+        let mut g = crate::fresh(1);
+        g.tick = tick;
+        g.players[0].pos = Pos::new(x, world::height(x, z) + height, z);
+        g.players[0].yaw = yaw;
+        let mut buf = Buffer::empty(area);
+        draw_look(
+            &mut PaintCx::new(&mut Frame::new(&mut buf)),
+            area,
+            &g,
+            0,
+            false,
+            true,
+            Look {
+                pitch,
+                ..Look::default()
+            },
+        );
+        let mut data = format!("P6\n{} {}\n255\n", area.width, area.height * 2).into_bytes();
+        for y in 0..area.height * 2 {
+            for x in 0..area.width {
+                let cell = buf.get(Point::new(x, y / 2)).unwrap();
+                let c = if y % 2 == 0 && cell.symbol.as_str() == "▀" {
+                    cell.style.fg
+                } else {
+                    cell.style.bg
+                }
+                .unwrap()
+                .rgb()
+                .unwrap();
+                data.extend_from_slice(&[c.r, c.g, c.b]);
+            }
+        }
+        println!("{name}: {:?}", env::front(tick, x, z));
+        std::fs::write(format!("target/light/{name}.ppm"), data).unwrap();
     }
 }
