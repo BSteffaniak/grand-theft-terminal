@@ -261,6 +261,7 @@ mod tests {
             w,
             d,
             ceiling: 3.,
+            collection: Collection::Joinery,
             style: Style {
                 idiom: Idiom::Academic,
                 wall: 0,

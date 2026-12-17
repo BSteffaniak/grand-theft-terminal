@@ -1,9 +1,49 @@
 //! Historic floors are unscaled metres, front toward -Z. Keep the sliding
 //! doors, stair circuit, lift approach and service interlock in the shell's frame.
 mod cliffs;
-use super::{House, Rect, STOREY, neighborhood};
+use super::{House, Rect, STOREY, Style, neighborhood};
 use crate::model::{Block, Pos, Shape};
 pub(super) use cliffs::Foyer;
+
+/// A single commission per address, independent of floor, room plan and
+/// neighbourhood. Keep the local plaster and slab colours as a through line
+/// to the street; change the fitted materials, not the building shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Collection {
+    Joinery,
+    Streamline,
+    Foundry,
+    Conservatory,
+}
+
+impl Collection {
+    pub(super) fn at(h: House) -> Self {
+        // Purpose, core side and floor plans already use low bits of the
+        // parcel seed. Mix before taking high bits to avoid matching them.
+        match h.seed.wrapping_mul(0x85eb_ca6b) >> 30 {
+            0 => Self::Joinery,
+            1 => Self::Streamline,
+            2 => Self::Foundry,
+            _ => Self::Conservatory,
+        }
+    }
+
+    pub(super) fn palette(self, s: Style) -> Style {
+        let [trim, wood, accent, ceiling] = match self {
+            Self::Joinery => [0x482e2c, 0x8b4a2e, 0xe5b351, 0xffe3b1],
+            Self::Streamline => [0x183b5c, 0xe7e2cd, 0x369fd0, 0xe6f6ff],
+            Self::Foundry => [0x27343e, 0x975535, 0xf47838, 0x9eaeb0],
+            Self::Conservatory => [0x255444, 0xd3aa73, 0x83ae46, 0xf5f4ce],
+        };
+        Style {
+            trim,
+            wood,
+            accent,
+            ceiling,
+            ..s
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {

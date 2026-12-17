@@ -1,5 +1,15 @@
 //! Feet and clearance queries for measured building sections.
 use super::*;
+
+#[cfg(test)]
+mod skin_tests;
+mod skins;
+
+pub(super) fn enclosures(h: House, eye: Pos, out: &mut Vec<Block>) {
+    if h.modern() && h.landmark().is_none() && h.floors > 1 {
+        skins::emit(h, eye, out);
+    }
+}
 impl Rect {
     pub(super) fn encloses(self, x: f32, z: f32, margin: f32) -> bool {
         (x - self.0).abs() < self.2 * 0.5 - margin && (z - self.1).abs() < self.3 * 0.5 - margin

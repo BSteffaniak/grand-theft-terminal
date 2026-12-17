@@ -275,6 +275,67 @@ impl<F: FnMut(Fixture)> Wing<F> {
                 Shape::Bevel,
             ),
         }
+        // The largest machine reaches z + 0.375. Use only the rear 55 mm
+        // for the tool wall, splash guard, inspection bridge or stepped screens.
+        let s = self.style;
+        let rear = z + 0.405;
+        match self.collection {
+            Collection::Joinery => {
+                self.part(
+                    Rect(x - 0.34, rear, 1.34, 0.055),
+                    top,
+                    1.16,
+                    s.wood,
+                    Shape::Box,
+                );
+                self.part(
+                    Rect(x - 0.34, rear, 1.34, 0.055),
+                    top + 1.16,
+                    0.16,
+                    s.trim,
+                    Shape::Hip,
+                );
+            }
+            Collection::Streamline => {
+                self.part(Rect(x, rear, 2., 0.05), top, 0.57, s.accent, Shape::Glass)
+            }
+            Collection::Foundry => {
+                for dx in [-0.95, 0.95] {
+                    self.part(
+                        Rect(x + dx, rear, 0.12, 0.055),
+                        top,
+                        1.21,
+                        s.trim,
+                        Shape::Box,
+                    );
+                }
+                self.part(
+                    Rect(x, rear, 2.06, 0.055),
+                    top + 1.21,
+                    0.12,
+                    s.accent,
+                    Shape::Box,
+                );
+                self.part(
+                    Rect(x, z + 0.19, 0.76, 0.39),
+                    top + 1.13,
+                    0.08,
+                    LINEN,
+                    Shape::Bevel,
+                );
+            }
+            Collection::Conservatory => {
+                for (dx, h) in [(-0.68, 0.47), (0., 0.72), (0.68, 0.98)] {
+                    self.part(
+                        Rect(x + dx, rear, 0.62, 0.05),
+                        top,
+                        h,
+                        s.accent,
+                        Shape::Bevel,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -302,6 +363,7 @@ mod tests {
                 w: 6.,
                 d: 12.,
                 ceiling: 2.87,
+                collection: Collection::Joinery,
                 style: sites()[0].style(),
             };
             wing.display(Trade::for_shop(purpose), 2., 3., false);

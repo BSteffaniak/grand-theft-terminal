@@ -125,6 +125,7 @@ mod tests {
             w,
             d,
             ceiling: 3.,
+            collection: Collection::Joinery,
             style: Style {
                 idiom: Idiom::Garden,
                 wall: 0,
