@@ -2,7 +2,7 @@
 
 Coordinates are metres, Y up. The surveys in `data/terrain-*.in` are Rust array expressions compiled into the binary. There is no random terrain pass or startup file dependency. Edit a row, rebuild and run `cargo test --offline world -- --nocapture` and `cargo test --offline journey`.
 
-`terrain-town.in`, `terrain-suburbs.in`, `terrain-routes.in`, `terrain-country.in` and Lantern Drive form one connected network of 112 routes (154.6 km). The 80 m cells index nearby objects; they do not generate roads. The road index measures distance to finite segments, not imaginary extensions. `terrain-mountains.in` and `terrain-scarps.in` describe the high country. The 40 m terrain sample spans −91 to 704 m; roads use lower passes (maximum sampled centreline grade 6.96%). Except for fixed historical addresses, buildings turn toward the road and blend into level foundations.
+`terrain-town.in`, `terrain-suburbs.in`, `terrain-routes.in`, `terrain-country.in` and Lantern Drive form one connected network of 112 routes (154.6 km). The 80 m cells index nearby objects; they do not generate roads. The road index measures distance to finite segments, not imaginary extensions. `terrain-mountains.in` and `terrain-scarps.in` describe the high country. The 40 m terrain survey spans −92.3 to 800.9 m, with a maximum rise of 107.1 m over 40 m. The road survey samples centreline elevations from −5.1 to 143.1 m and a maximum grade of 6.963%. Except for fixed historical addresses, buildings turn toward the road and blend into level foundations.
 
 ## Roadside cliff stops
 
@@ -27,4 +27,4 @@ Start at **(-480, 80)** facing +Z on the Salt Exchange approach. Turn east with 
 
 ## Scope
 
-This is an analytic heightfield plus one layered bridge, not a general triangle/support-ID system. It does not add water simulation, tunnels, split-level buildings, grade-separated road routing or fully simulated hydrology. Decorative facade and roof details are not individually collidable. The bridge deck and rails follow the same sampled profile, including the eased ramp ends. The renderer's mesh resolution, traffic, minimap and rail geometry are separate concerns; tests here do not measure their visual agreement, suspension contact error or frame time.
+The analytic heightfield uses separate support layers for bridges and the Stonecut tunnel, not a general triangle/support-ID system. At (4708, 414), the summit road crosses above the tunnel, which has 5.0 m of measured headroom. It does not add water simulation, split-level buildings, general grade-separated road routing or fully simulated hydrology. Decorative facade and roof details are not individually collidable. The bridge deck and rails follow the same sampled profile, including the eased ramp ends. The renderer's mesh resolution, traffic, minimap and rail geometry are separate concerns; tests here do not measure their visual agreement, suspension contact error or frame time.
