@@ -3,6 +3,8 @@ use crate::{model::Player, places};
 use life::Activity::*;
 use std::collections::BTreeSet;
 
+mod rounds;
+
 fn at(day: u64, m: u64) -> u64 {
     (day * 1440 + m - u64::from(env::minutes(0))) * 450
 }

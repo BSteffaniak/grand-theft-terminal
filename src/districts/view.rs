@@ -25,12 +25,13 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
     let first = out.len();
     people::person(out, v.p, v.yaw, v.id, phase, v.moving, r < 22. || v.seated);
     if v.id == life::REPAIRER {
-        // Leather apron and a bright moving tool over the parts tray.
+        // Keep the tool still in transit, then work over the parts tray.
+        let stroke = if v.moving { 0. } else { 0.07 * phase.sin() };
         for (offset, size, paint) in [
             (Pos::new(0., 0.92, 0.19), Pos::new(0.41, 0.62, 0.05), WOOD),
             (Pos::new(0., 0.94, 0.4), Pos::new(0.49, 0.08, 0.27), DARK),
             (
-                Pos::new(0.12, 1.1 + 0.07 * phase.sin(), 0.39),
+                Pos::new(0.12, 1.1 + stroke, 0.39),
                 Pos::new(0.08, 0.23, 0.08),
                 BRASS,
             ),
@@ -194,7 +195,54 @@ pub(super) fn actor(program: &Program, v: Visit, eye: Pos, out: &mut Vec<Block>)
             0.,
         ));
     }
-    if v.goods {
+    if v.goods && v.id == life::BAKER && (720..750).contains(&program.time.minute) {
+        // Fold the paper for the walk; open it at the reading spot.
+        let width = if v.moving { 0.25 } else { 0.55 };
+        let mut sheet = Block::part(
+            v.p,
+            Pos::new(0., 1.18, 0.39),
+            Pos::new(width, 0.37, 0.025),
+            LINEN,
+            v.yaw,
+            0.,
+            0.,
+        );
+        sheet.pitch = -0.35;
+        out.push(sheet);
+        if r < 22. {
+            out.push(Block::part(
+                v.p,
+                Pos::new(0., 1.3, 0.37),
+                Pos::new(width * 0.85, 0.06, 0.03),
+                DARK,
+                v.yaw,
+                0.,
+                0.,
+            ));
+        }
+    } else if v.goods && v.id == life::BAKER && program.time.minute < 930 {
+        out.push(Block::part(
+            v.p,
+            Pos::new(0., 1.02, 0.38),
+            Pos::new(0.54, 0.05, 0.32),
+            DARK,
+            v.yaw,
+            0.,
+            0.,
+        ));
+        out.push(
+            Block::part(
+                v.p,
+                Pos::new(0., 1.13, 0.38),
+                Pos::new(0.43, 0.17, 0.24),
+                0xdfa255,
+                v.yaw,
+                0.,
+                0.,
+            )
+            .shaped(Shape::Bevel),
+        );
+    } else if v.goods {
         out.push(Block::part(
             v.p,
             Pos::new(0.35, 0.68, 0.08),
@@ -445,7 +493,12 @@ pub(super) fn street(p: &Program, eye: Pos, out: &mut Vec<Block>) {
                     }
                     put(side * 8., 1.62, 4.53, 0.12, 0.12, 2.02, LINEN);
                     if side > 0. && !p.raining() {
-                        put(11. * lift - 5.5, 0.2, 5.48, 0.33, 0.33, 0.33, BRASS);
+                        let ball = if a == Games {
+                            p.pass_x()
+                        } else {
+                            11. * lift - 5.5
+                        };
+                        put(ball, 0.2, 5.48, 0.33, 0.33, 0.33, BRASS);
                     }
                 } else if site.kind != Campus {
                     for j in 0..5 {

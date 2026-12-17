@@ -1,6 +1,8 @@
 //! Station-row households, distinct from reserved rail passengers. Each wave
-//! shares a timetable across seven rows. Only expand a pair into bodies at the
-//! observer's row; neither expansion nor room occlusion changes occupancy.
+//! shares a timetable across seven rows. Expand only nearby walks and occupied
+//! rooms; neither expansion nor room occlusion changes the roster.
+mod destinations;
+
 use super::{Block, Pos, WALK_TICKS, Walker, ground, trip};
 use crate::{env, model::Game, places};
 use std::cell::Cell;
@@ -41,6 +43,8 @@ struct Group {
     outing: bool,
     // Route progress in ticks from home, and whether facing homeward.
     street: Option<(u32, bool)>,
+    // Ticks from/to the corner for the two destination sessions.
+    session: Option<(u32, u32)>,
     // Elapsed and remaining ticks at the court, excluding approach walks.
     dwell: Option<(u32, u32)>,
 }
@@ -58,6 +62,7 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
         activity,
         outing: false,
         street: None,
+        session: None,
         dwell: None,
     };
     let outside = |activity, at, back| Group {
@@ -65,6 +70,7 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
         activity,
         outing: false,
         street: Some((at, back)),
+        session: None,
         dwell: None,
     };
     let court = |activity, elapsed, left, walk| Group {
@@ -138,7 +144,15 @@ fn schedule(pair: Pair, now: u32, weekend: bool) -> Group {
             court(Lunch, elapsed, left, CORNER - COURT)
         }
     } else {
-        inside(destination)
+        let (from, to) = if now < lunch * MINUTE {
+            (start + CORNER, lunch * MINUTE)
+        } else {
+            ((lunch + 25) * MINUTE, finish)
+        };
+        Group {
+            session: Some((now - from, to - now)),
+            ..inside(destination)
+        }
     }
 }
 
@@ -229,7 +243,7 @@ fn promote(tick: u64, row: i32, cut: u32) -> Row {
         EXPANSIONS.set(EXPANSIONS.get() + 1);
         // Match people::street::household::transfers on both sides of the
         // corner. A change of route owner must not change the viewer's LOD.
-        let transfer = !group.outing && matches!((row, group.pair), (1, Students) | (-1, Staff));
+        let transfer = !group.outing && destinations::household(row, group.pair);
         let poses = [-0.55, 0.55].map(|side| {
             let door = x + 24. + side;
             let lane = 10. - side;
@@ -299,6 +313,7 @@ fn local(g: &Game, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, b
 
 pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     let tick = g.tick;
+    destinations::blocks(tick, eye, out);
     local(g, eye, |id, activity, w, p, near, transfer| {
         if p.z > 15.5 {
             let door = ground((p.x / 480.).round() * 480. + 24., 18.);

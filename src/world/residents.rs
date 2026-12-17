@@ -70,6 +70,17 @@ impl Role {
         }
     }
 
+    // Third fixture top and minimum stop time. Alternate supply rounds
+    // with the usual work loop, or linger at a table/seat between visits.
+    fn extra_stop(self) -> (f32, u64) {
+        match self {
+            Self::Tenant | Self::Visitor => (0.5, 240),
+            Self::Scholar | Self::Staff => (0.75, 160),
+            Self::Clerk | Self::Housekeeping => (1.4, 65),
+            Self::Medic | Self::Porter => (0.9, 50),
+        }
+    }
+
     // Preferred fixture tops (metres), ticks per half-metre and dwell times.
     // E.g. housekeeping goes bed to trolley, clerks counter to shelving.
     fn pattern(self) -> ([f32; 2], u64, [u64; 2]) {
@@ -171,6 +182,7 @@ struct Walk {
     role: Role,
     path: Vec<Pos>,
     facing: [f32; 2],
+    alternate: Option<(Vec<Pos>, f32)>,
     // Optional branch from fixture A through the actual ground-floor entry.
     errand: Vec<Pos>,
 }
@@ -188,25 +200,39 @@ impl Walk {
             return None;
         }
         let weekend = crate::places::day(tick) % 7 >= 5;
-        Some(match self.role {
+        // Most shifts get two rounds: e.g. morning and evening walks,
+        // deliveries or breaks. Leave room to return before shift end.
+        let rounds = match self.role {
             Role::Staff | Role::Scholar if weekend => return None,
-            Role::Scholar => 960,
-            Role::Staff => 720,
-            Role::Porter => 830,
-            Role::Clerk => 600,
-            Role::Tenant if weekend => 510,
-            Role::Tenant => 450,
-            Role::Visitor => 1080,
-            Role::Medic | Role::Housekeeping => 690,
-        })
+            Role::Scholar => [630, 960],
+            Role::Staff => [720, 930],
+            Role::Porter => [480, 830],
+            Role::Clerk => [600, 1020],
+            Role::Tenant => [if weekend { 500 } else { 450 }, 1140],
+            Role::Visitor => [780, 1080],
+            Role::Medic => [690, 1170],
+            Role::Housekeeping => [690, 870],
+        };
+        let now = u64::from(crate::env::minutes(tick));
+        rounds.into_iter().rev().find(|&m| m <= now)
+    }
+
+    fn period(&self) -> u64 {
+        let (_, step, [a, b]) = self.role.pattern();
+        let cycle = |path: &[Pos], dwell| a + dwell + 2 * (path.len() - 1) as u64 * step;
+        cycle(&self.path, b)
+            + self
+                .alternate
+                .as_ref()
+                .map_or(0, |(path, _)| cycle(path, self.role.extra_stop().1))
     }
 
     fn scheduled(&self, tick: u64) -> (Pos, f32, bool) {
         let Some(minute) = self.errand_minute(tick) else {
             return self.pose(tick);
         };
-        let (_, step, [a, b]) = self.role.pattern();
-        let period = a + b + 2 * (self.path.len() - 1) as u64 * step;
+        let step = self.role.pattern().1;
+        let period = self.period();
         let start = (minute + u64::from(self.id % 8)) * 450;
         let now = u64::from(crate::env::minutes(tick)) * 450 + tick % 450;
         // Branch only at the next fixture-A dwell. Rejoin on the same
@@ -220,7 +246,12 @@ impl Walk {
             return self.pose(tick);
         };
         let leg = (self.errand.len() - 1) as u64 * step;
-        let duration = (2 * leg + 450).div_ceil(period) * period;
+        let pause = match self.role {
+            Role::Tenant | Role::Visitor | Role::Scholar => 1350,
+            Role::Staff if minute == 720 => 1800,
+            _ => 450,
+        };
+        let duration = (2 * leg + pause).div_ceil(period) * period;
         if t >= duration {
             return self.pose(tick);
         }
@@ -243,15 +274,24 @@ impl Walk {
 
     fn pose(&self, tick: u64) -> (Pos, f32, bool) {
         let (_, step, [a, b]) = self.role.pattern();
-        let last = self.path.len() - 1;
+        let period = self.period();
+        let mut t = (tick % period + self.id as u64) % period;
+        let primary = a + b + 2 * (self.path.len() - 1) as u64 * step;
+        let (path, facing, b) = if let Some((path, facing)) = &self.alternate
+            && t >= primary
+        {
+            t -= primary;
+            (path, *facing, self.role.extra_stop().1)
+        } else {
+            (&self.path, self.facing[1], b)
+        };
+        let last = path.len() - 1;
         let leg = last as u64 * step;
-        let period = a + b + 2 * leg;
-        let t = (tick % period + self.id as u64) % period;
         if t < a {
             return (self.path[0], self.facing[0], false);
         }
         if (a + leg..a + leg + b).contains(&t) {
-            return (self.path[last], self.facing[1], false);
+            return (path[last], facing, false);
         }
         let (u, reverse) = if t < a + leg {
             (t - a, false)
@@ -260,9 +300,9 @@ impl Walk {
         };
         let i = (u / step) as usize;
         let (p, q) = if reverse {
-            (self.path[last - i], self.path[last - i - 1])
+            (path[last - i], path[last - i - 1])
         } else {
-            (self.path[i], self.path[i + 1])
+            (path[i], path[i + 1])
         };
         let k = (u % step) as f32 / step as f32;
         let (dx, dz) = (q.x - p.x, q.z - p.z);
@@ -296,14 +336,41 @@ fn errand(h: House, grid: &Grid, parent: &[usize], origin: usize) -> Option<Vec<
     for n in -1..=5 {
         let p = *path.last()?;
         let q = h.point(entry, h.y(0), front - STEP * n as f32);
-        let next = walk(p, q.x - p.x, q.z - p.z, 0);
-        let back = walk(next, p.x - next.x, p.z - next.z, 0);
-        if next.dist(q) > 0.005 || back.dist(p) > 0.005 || (back.y - p.y).abs() > 0.05 {
-            return None;
-        }
-        path.push(next);
+        path.push(checked_step(p, q)?);
     }
     Some(path)
+}
+
+fn checked_step(p: Pos, q: Pos) -> Option<Pos> {
+    let next = walk(p, q.x - p.x, q.z - p.z, 0);
+    let back = walk(next, p.x - next.x, p.z - next.z, 0);
+    (next.dist(q) <= 0.005 && back.dist(p) <= 0.005 && (back.y - p.y).abs() <= 0.05).then_some(next)
+}
+
+// Only probe the winning route, once at cache fill. Turn along the frontage
+// towards the longer side, retaining the original approach if obstructed.
+fn frontage(h: House, w: &mut Walk) {
+    let entry = h.layout().entry;
+    let side = if entry > 0. { -STEP } else { STEP };
+    let steps = match w.role {
+        Role::Tenant | Role::Visitor | Role::Scholar => 8,
+        _ => 4,
+    };
+    for i in 1..=steps {
+        let x = entry + side * i as f32;
+        if x.abs() > h.w() * 0.5 - STEP {
+            break;
+        }
+        let p = *w.errand.last().unwrap();
+        let q = h.point(x, p.y, -h.d() * 0.5 - 5. * STEP);
+        let Some(next) = checked_step(p, q) else {
+            break;
+        };
+        if (next.y - p.y).abs() > 0.05 {
+            break;
+        }
+        w.errand.push(next);
+    }
 }
 
 fn routes(h: House, f: i32) -> Vec<Walk> {
@@ -389,20 +456,42 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
         else {
             continue;
         };
-        let mut path = Vec::new();
-        let mut i = b.cell;
-        loop {
-            let (u, v) = grid.point(i);
-            path.push(h.point(u, h.y(f), v));
-            if i == a.cell {
-                break;
+        let trace = |mut i: usize| {
+            let mut path = Vec::new();
+            loop {
+                let (u, v) = grid.point(i);
+                path.push(h.point(u, h.y(f), v));
+                if i == a.cell {
+                    break;
+                }
+                if path.len() == 64 {
+                    return None;
+                }
+                i = parent[i];
             }
-            i = parent[i];
-        }
-        if path.len() < 4 || path.len() > 64 {
-            continue;
-        }
-        path.reverse();
+            path.reverse();
+            Some(path)
+        };
+        let Some(path) = trace(b.cell) else { continue };
+        // Borrow a third fixture without consuming another slot's primary
+        // destinations. Both excursions use the same flood and return to A.
+        let (bx, bz) = grid.point(b.cell);
+        let (top, _) = role.extra_stop();
+        let alternate = stops
+            .iter()
+            .filter(|s| {
+                let (u, v) = grid.point(s.cell);
+                s.fixture != a.fixture
+                    && s.fixture != b.fixture
+                    && parent[s.cell] != usize::MAX
+                    && (u - x).abs() + (v - z).abs() >= 3. * STEP
+                    && (u - bx).abs() + (v - bz).abs() >= 3. * STEP
+            })
+            .min_by_key(|s| {
+                let (u, v) = grid.point(s.cell);
+                (100. * ((u - x).abs() + (v - z).abs() + 6. * (s.top - top).abs())) as u32
+            })
+            .and_then(|s| trace(s.cell).map(|p| (p, s.facing)));
         let mut errand_path = Vec::new();
         // Prefer a staff lunch trip, retaining the first reachable route as
         // a fallback when no staff fixture connects to the entrance.
@@ -417,12 +506,16 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
         }
         walks.push(Walk {
             errand: errand_path,
+            alternate,
             id,
             role,
             path,
             facing: [a.facing, b.facing],
         });
         stops.retain(|s| s.fixture != a.fixture && s.fixture != b.fixture);
+    }
+    if let Some(i) = entry_walk {
+        frontage(h, &mut walks[i]);
     }
     walks
 }
@@ -546,19 +639,85 @@ mod tests {
     }
 
     #[test]
+    fn extra_fixture_is_reached_faced_and_left_on_the_same_floor() {
+        let (h, w) = sites()
+            .iter()
+            .find_map(|&h| {
+                routes(h, 0)
+                    .into_iter()
+                    .find(|w| w.alternate.is_some())
+                    .map(|w| (h, w))
+            })
+            .expect("no third fixture on any landmark floor");
+        let (path, facing) = w.alternate.as_ref().unwrap();
+        assert_eq!(path[0], w.path[0]);
+        assert!(path.len() <= 64);
+        let stop = *path.last().unwrap();
+        assert!(stop.dist(*w.path.last().unwrap()) > 1.);
+        let mut paused = 0;
+        let mut prev = w.pose(0).0;
+        for tick in 1..=w.period() {
+            let (p, yaw, moving) = w.pose(tick);
+            assert!(prev.dist(p) <= STEP / w.role.pattern().1 as f32 + 0.001);
+            if !moving && p == stop {
+                assert_eq!(yaw, *facing);
+                assert_eq!(support(h, p, tick), Some(h.y(0)));
+                paused += 1;
+            }
+            prev = p;
+        }
+        assert_eq!(paused, w.role.extra_stop().1);
+        assert_eq!(prev, w.pose(0).0);
+    }
+
+    #[test]
+    fn frontage_walk_turns_outside_and_stays_on_supported_ground() {
+        let (h, w) = sites()
+            .iter()
+            .find_map(|&h| {
+                let entry = h.layout().entry;
+                routes(h, 0)
+                    .into_iter()
+                    .find(|w| {
+                        w.errand
+                            .last()
+                            .is_some_and(|&p| (h.metric(p).0 - entry).abs() > 0.4)
+                    })
+                    .map(|w| (h, w))
+            })
+            .expect("no reachable frontage");
+        let end = *w.errand.last().unwrap();
+        assert!(!h.contains(end, 0.));
+        assert!((contact(end, 0).unwrap() - end.y).abs() < 0.05);
+        let mut arrivals = 0;
+        let mut waiting = false;
+        for tick in (0..1440 * 450).step_by(100) {
+            let (p, _, moving) = w.scheduled(tick);
+            let outside = p == end && !moving;
+            if outside && !waiting {
+                assert!(w.present(tick));
+                arrivals += 1;
+            }
+            waiting = outside;
+        }
+        assert_eq!(arrivals, 2);
+    }
+
+    #[test]
     fn staff_lunch_is_visible_and_continuous_until_rejoining() {
         let mut w = Walk {
             id: 7,
             role: Role::Staff,
             path: (0..4).map(|i| Pos::new(i as f32 * STEP, 0., 0.)).collect(),
             facing: [0.; 2],
+            alternate: None,
             errand: vec![Pos::default(), Pos::new(0., 0., STEP)],
         };
         let noon = (720 - 350) * 450;
         let mut last = w.scheduled(noon - 1).0;
         let mut reached = false;
         let mut resumed = false;
-        for tick in noon..noon + 12 * 450 {
+        for tick in noon..noon + 15 * 450 {
             assert!(w.present(tick));
             let p = w.scheduled(tick).0;
             assert!(p.dist(last) <= STEP / 11. + 0.001, "jump at {tick}");
@@ -610,7 +769,7 @@ mod tests {
             }
             last = p;
         }
-        assert_eq!(crossings, 2);
+        assert_eq!(crossings, 4);
     }
 
     #[test]
@@ -627,8 +786,8 @@ mod tests {
         assert!(!walks.is_empty() && walks.len() <= MAX_PEOPLE);
         let mut g = Game::default();
         for w in walks {
-            let (_, step, [a, b]) = w.role.pattern();
-            let period = a + b + 2 * step * (w.path.len() - 1) as u64;
+            let step = w.role.pattern().1;
+            let period = w.period();
             let mut prev = w.pose(0).0;
             for tick in 1..=period {
                 let p = w.pose(tick).0;

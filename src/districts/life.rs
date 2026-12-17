@@ -1,5 +1,7 @@
 use super::*;
 mod procession;
+mod rounds;
+pub(super) const BAKER: u32 = 315_000;
 
 const MINUTE: u64 = 450;
 const COMMUTE: u32 = 1808; // 90.4 m at 20 ticks/metre
@@ -338,7 +340,6 @@ impl Program {
         let (start, end) = self.batch();
         let elapsed = (self.time.now - start).saturating_sub(slot * 22);
         let remaining = end.saturating_sub(self.time.now + slot * 22);
-        let i = slot as f32;
         let side = if slot.is_multiple_of(2) { 1. } else { -1. };
         let eating =
             matches!(a, Dinner | Lunch) && matches!(self.site.kind, Lantern | Marble | Italy);
@@ -366,19 +367,21 @@ impl Program {
             start / 450
         };
         let id = 400_000 + self.site.kind as u32 * 15_000 + cohort * 10 + slot;
+        if matches!(a, Trade | Games) {
+            return self.frontage_round(slot, id, elapsed, remaining, wet);
+        }
         if let Some(v) = self.procession(slot, id, elapsed, remaining, wet) {
             return v;
         }
         let busker = a == Fair && slot == 1;
-        // The same reserved lane serves a quick browse before a purchase,
-        // the cleaners' repeated passes and a longer study/meal stop. Keep
+        // The same reserved lane serves the cleaners' repeated passes
+        // and a longer study/meal stop. Keep
         // the cross-aisle clear until this party has filed in, and restore
         // the departure pose before anyone needs it on the return walk.
         let dwell = elapsed.min(remaining).saturating_sub(500);
         let cycle = match a {
             Sweep | Clean => 150,
             Load | Build => 240,
-            Trade if dwell < 300 => 300,
             _ => 0,
         };
         let pass = if cycle > 0 {
@@ -449,12 +452,6 @@ impl Program {
                     moving = true;
                 }
             }
-            if a == Games {
-                let phase = (self.tick % 180) as f32 * TAU / 180. + i;
-                let stride = (dwell as f32 / 30.).min(1.) * (1. - wet);
-                pos = self.site.point(u, v + phase.sin() * 0.65 * stride);
-                moving = stride > 0.;
-            }
         }
         moving |= a != Study && wet > 0. && wet < 1.;
         Visit {
@@ -465,7 +462,7 @@ impl Program {
             goods: !busker
                 && match a {
                     Load | Build => pass > 0.5,
-                    Trade | Dinner | Fair => remaining < elapsed,
+                    Dinner | Fair => remaining < elapsed,
                     _ => false,
                 },
             performs: busker && !moving,
@@ -481,11 +478,12 @@ impl Program {
         if self.site.kind == Workshop && self.activity() == Trade {
             // Staff the west face of the long motor bench. Leave the
             // centre aisle free for customers entering from the apron.
+            let (d, yaw, moving) = self.bench_round();
             return Some(Visit {
                 id: REPAIRER,
-                p: self.site.point(1.55, -4.25),
-                yaw: -FRAC_PI_2,
-                moving: false,
+                p: self.site.point(1.55, d),
+                yaw,
+                moving,
                 goods: false,
                 performs: false,
                 sweeping: false,
@@ -510,10 +508,13 @@ impl Program {
         } else {
             leave - now
         };
+        if x == 0. && since.min(until) >= 100 {
+            return Some(self.bread_round(since, until));
+        }
         let route = [(x, -1.2), (x, -4.25), (x + 1.8, -4.25)];
         let (u, d, yaw, moving) = path(&route, since.min(until) as f32 / 20., since > until);
         Some(Visit {
-            id: 315_000,
+            id: BAKER,
             p: self.site.point(u, d),
             yaw: if moving { yaw } else { PI },
             moving,
@@ -545,10 +546,13 @@ impl Program {
         if ticks > length && (!lunch || back) {
             return None;
         }
+        if lunch && !back && ticks > LUNCH {
+            return Some(self.paper_break(ticks - LUNCH));
+        }
         let distance = if back { length - ticks } else { ticks };
         let (x, d, yaw, moving) = path(route, distance as f32 / 20., back);
         Some(Visit {
-            id: 315_000,
+            id: BAKER,
             p: self.site.point(x, d),
             yaw,
             moving,
