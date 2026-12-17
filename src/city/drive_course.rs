@@ -1,8 +1,42 @@
-//! Repeatable rain course through the protected Lantern saddle. No artificial
+//! Repeatable driving courses on the city map. No artificial
 //! road strips, terrain overrides, waypoint warps or skipped wall checks.
 use super::*;
 use crate::model::Player;
 use crate::world::urban::Finish;
+
+#[path = "drive_course/avoidance.rs"]
+mod avoidance;
+#[path = "drive_course/crest.rs"]
+mod crest;
+#[path = "drive_course/hairpin.rs"]
+mod hairpin;
+#[path = "drive_course/parking.rs"]
+mod parking;
+
+fn course(pos: Pos, yaw: f32, speed: f32, tick: u64) -> Game {
+    let mut car = Car {
+        pos,
+        yaw,
+        speed,
+        ..Default::default()
+    };
+    settle(&mut car, 0);
+    Game {
+        tick,
+        players: vec![Player {
+            pos,
+            car: Some(0),
+            ..Default::default()
+        }],
+        cars: vec![car],
+        ..Default::default()
+    }
+}
+
+fn drive(g: &mut Game, cmd: Input) {
+    step(g, &[cmd], &[]);
+    g.tick += 1;
+}
 
 fn stake(name: &str, x: f32, z: f32) -> Pos {
     let (_, route) = world::road_routes().find(|(n, _)| *n == name).unwrap();
@@ -21,28 +55,11 @@ fn saddle() {
     assert!(b.y > a.y + 1.);
     for (a, b, direction) in [(a, b, 1.), (a, b, -1.), (b, a, 1.), (b, a, -1.)] {
         let yaw = (b.x - a.x).atan2(b.z - a.z) + if direction < 0. { PI } else { 0. };
-        let mut g = Game {
-            tick: 3500,
-            players: vec![
-                Player {
-                    pos: a,
-                    car: Some(0),
-                    ..Default::default()
-                },
-                Player {
-                    pos: b,
-                    ..Default::default()
-                },
-            ],
-            cars: vec![Car {
-                pos: a,
-                yaw,
-                speed: direction * 6.,
-                ..Default::default()
-            }],
+        let mut g = course(a, yaw, direction * 6., 3500);
+        g.players.push(Player {
+            pos: b,
             ..Default::default()
-        };
-        settle(&mut g.cars[0], 0);
+        });
         let mut stage = 0;
         let mut split = false;
         let mut crest = a.y;
@@ -73,8 +90,7 @@ fn saddle() {
                 }
             };
             let prev = c.speed;
-            step(&mut g, &[cmd], &[]);
-            g.tick += 1;
+            drive(&mut g, cmd);
             let c = &g.cars[0];
             let grass = supports(c, spec(0), |p| patch(p, g.tick))
                 .iter()
