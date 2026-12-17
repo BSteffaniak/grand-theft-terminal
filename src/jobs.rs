@@ -510,7 +510,7 @@ fn cycle(g: &mut Game, i: usize) {
     } else if p.job == "Relay" && paired {
         p.say(
             g.tick,
-            "Skyhook relay • Crew partner • both on foot • F at gate",
+            "Relay • F regular • K Skyhook with Crew on foot at gate",
         );
     } else if p.job == "Relay" {
         p.say(g.tick, "Relay • F public • pair in Crew for Skyhook relay");
@@ -963,11 +963,6 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
         'f' if p.job == common::RACE && p.car.is_none() && p.pos.dist(common::start()) > 12. => {
             parkour::start(g, i)
         }
-        'f' if p.job == "Relay"
-            && crew::partner(g, i).is_some_and(|s| g.players[s].job == "Crew") =>
-        {
-            tandem::start(g, i)
-        }
         'f' if street_race::active(&p.job) => street_race::interact(g, i),
         'f' if parkour::active(&p.job) => parkour::interact(g, i),
         'f' if flags::active(&p.job) => flags::interact(g, i),
@@ -983,6 +978,13 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
         }
         'f' => action(g, i),
         'b' => garage(g, i, true),
+        'k' if p.job == "Relay"
+            && p.car.is_none()
+            && p.goal.is_some_and(|a| near(p.pos, a, 8.))
+            && crew::partner(g, i).is_some_and(|s| g.players[s].job == "Crew") =>
+        {
+            tandem::start(g, i)
+        }
         'k' if p.job == rounds::MARKET => business::start(g, i),
         'k' if p.job == rounds::ROOF => explore::start(g, i),
         'k' if p.job == "Crew" && pair => crew::invite(g, i),
@@ -1058,7 +1060,9 @@ pub fn prompt(g: &Game, i: usize) -> String {
             "Lantern Drive" if p.car.is_none() && !near(p.pos, a, 8.) => {
                 "F Thorn race • pilot by car"
             }
-            "Relay" if crew::partner(g, i).is_some() => "F Skyhook • both on foot + Crew",
+            "Relay" if crew::partner(g, i).is_some() => {
+                "F regular • K Skyhook at gate on foot + Crew"
+            }
             "Taxi" | "Circuit" | "Lantern Drive" if p.car.is_none() => "Need car",
             j if pop(j) => "F Prism ≤16m",
             "Exchange" => "F + Crew",

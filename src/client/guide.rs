@@ -134,7 +134,7 @@ impl Page {
                     None => "Meet on a through street.".into(),
                 },
                 keys("Both on foot within 8m: J to Crew, K invite, K accept."),
-                keys("One stays Crew. Other: J to Relay, F with both at gate."),
+                keys("One stays Crew. Other: J to Relay. At gate: K Skyhook, F regular."),
                 keys("F toss. Partner: Space on signal. F finish together."),
             ],
             Home => vec![

@@ -189,7 +189,12 @@ mod tests {
                 break;
             }
         }
-        act(&mut g, 0, 'f');
+        let mut regular = g.clone();
+        act(&mut regular, 0, 'f');
+        assert_eq!(regular.players[0].job, "Exchange");
+        assert_eq!(regular.players[1].job, "Crew");
+
+        act(&mut g, 0, 'k');
         assert_eq!(g.players[0].job, RUN);
         assert_eq!(g.players[1].job, "Crew");
         assert_eq!(g.players[1].goal, g.players[0].goal);

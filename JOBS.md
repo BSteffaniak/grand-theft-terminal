@@ -1,6 +1,6 @@
 # Street jobs and pixel play
 
-**J** cycles offers and replaces the current job. Step away from bus relief bays first. **X** leaves a job, pair or duel without clearing heat. **F** handles nearby objectives or arcade abilities. **K** normally calls the garage, but has special uses on Crew, Market setup and Roof to quay. On a shared keyboard player two uses **I / N / U / Y** respectively, **Enter** for E, **O** for B and **P** for H. Yellow gates are goals; green marks home. Get off transit and step down from perches to interact. The clock keeps running.
+**J** cycles offers and replaces the current job. Step away from bus relief bays first. **X** leaves a job, pair or duel without clearing heat. **F** handles nearby objectives or arcade abilities. **K** normally calls the garage, but has special uses on Crew, paired Relay, Market setup and Roof to quay. On a shared keyboard player two uses **I / N / U / Y** respectively, **Enter** for E, **O** for B and **P** for H. Yellow gates are goals; green marks home. Get off transit and step down from perches to interact. The clock keeps running.
 
 Downtown jobs use intersections and turn back at the edge of the street grid. Outside downtown, look for the nearest surveyed road. Local jobs follow its bends and reverse direction if a leg won't fit before the end. Yellow gates face along the road. Street deeds use the surveyed roadside; [First Rise apartments](INTERIORS.md#first-rise-homes) have fixed entries. Rail mail and Lantern Drive keep their fixed station and landmark stops.
 
@@ -13,19 +13,19 @@ Downtown jobs use intersections and turn back at the edge of the street grid. Ou
 | Rail mail | Collect at the nearest Ridge station within 180s. Deliver one stop away in 240s by any mode. Allow time for the walk and check door prompts; a forecast doesn't guarantee a seat. At either terminal the route turns inward. | $315 |
 | Crew | Escort a finisher within 12m while off the train. F restores up to 30 HP to the most injured eligible teammate within 8m, once per 5s. | Half base per helper, plus $40 once for the finisher |
 | Pixel Pop | Pop three floating candy pixels within 35s. Get within 16m and press F for each. | $120 |
-| Relay | At the second gate press F with a Crew player nearby. They receive the last leg and a fresh 90s. You become Crew; escort them to share the payout. | $360 at finish only |
+| Relay | F starts regular Relay even when paired. At the second gate press F with a Crew player nearby. They receive the last leg and a fresh 90s. You become Crew; escort them to share the payout. | $360 at finish only |
 | Lantern Drive | Reach the pilot start (−480, 80) within 600s. Press F in a car, then drive through the 13 ordered terrain gates to (480, 160) within 300s. Exiting ends the run. | $900 under 180s, otherwise $700 |
 | Court volley / Park sprint | At Switchback Common (−80, 400), F to start. Return three on gold (west, east, centre), or sprint north and back with F at the turn and finish in 10s (16:00–18:00). | $65 / $95 per player daily, then practice |
 | Duel | Available only with server PvP. Both players must select Duel, stand on foot without heat, clear of their own home by more than 8 m and more than 35 m from spawn. X opts out; reconnecting does not restore consent. | +1 score for a win, no cash |
 
 ## Alternate events
 
-Use **J** to select the parent offer, then **F** on foot as follows. No entry fees.
+Use **J** to select the parent offer, then **F** on foot (**K** for Skyhook). No entry fees.
 
 - **Thorn Run:** Choose Lantern Drive more than 8 m from its start (−480, 80). Press **F**, then take a car to Garden Crescent (0, −160). Face south and press **F** again. Follow nine gates to (960, −880) within 195s for $400; beat the cyan ghost's 148s for $550 instead.
 - **Chimney Dash:** Choose Park sprint and press **F** more than 12 m from Switchback Common (−80, 400). Take the First Rise west stairs to the roof. **F** at the stripe (18, 30) starts 20s. Run east and jump through gold, land, jump north onto the rail, step south onto gold, then jump south between the stacks. $120 daily, then practice.
 - **Ridge Street flags:** Choose Boost and press **F**. Cross X240 before signing to change sides: Sparks (192, 3) west, Kites (288, 3) east. Lose heat, then **F** at home to sign, **F** at the rival base to retrieve your flag and **F** back home to plant. Stay on foot. Start at 55s for $95; each reputation point cuts 3s and each positive point adds $15.
-- **Skyhook:** [Pair in Crew](#crew-escort-or-carry-a-second-load) on a through street. One stays Crew; the other selects Relay. Both approach the start within 8 m. Runner presses **F** to start and **F** to toss with both within 4 m of the exchange. Stay there. Receiver releases jump, waits for “Jump now”, then taps **Space** (seat two: `\`). Allow 90s per running leg and 5s for the handoff. With both within 6 m of the finish, receiver presses **F** ($360 base plus $40 escort bonus; passer gets $180).
+- **Skyhook:** [Pair in Crew](#crew-escort-or-carry-a-second-load) on a through street. One stays Crew; the other selects Relay. Both approach the start on foot within 8 m. Runner presses **K** to start Skyhook (**F** starts regular Relay), then **F** to toss with both within 4 m of the exchange. Stay there. Receiver releases jump, waits for “Jump now”, then taps **Space** (seat two: `\`). Allow 90s per running leg and 5s for the handoff. With both within 6 m of the finish, receiver presses **F** ($360 base plus $40 escort bonus; passer gets $180).
 
 ## Crew: escort or carry a second load
 
