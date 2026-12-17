@@ -1,0 +1,310 @@
+//! Public sports grounds. Local +Z is downcourt and X points right.
+use crate::model::{Block, Game, Input, Pos, Shape};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sport {
+    Basketball,
+    Bowling,
+    Pool,
+    Darts,
+    Golf,
+    Tennis,
+    Volleyball,
+    Fishing,
+    Arcade,
+    Kart,
+    Skate,
+    Bmx,
+}
+
+// Zeroed at entry; age 0 on first update; best persists per sport, higher wins.
+#[derive(Default, Clone, Copy)]
+struct Play {
+    v: [i32; 24],
+    age: i32,
+    best: i32,
+    // Local avatar coordinates and heading (initially zero).
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+}
+mod aim;
+mod court;
+mod fishing;
+mod kart;
+mod park;
+mod roll;
+
+// Stable save IDs are one-based indices. The flat east Ridge apron leaves
+// an open promenade between the lanes and the larger tracks. Head Creek's
+// south bank faces north into the controlled reach above the mill.
+struct Site {
+    sport: Sport,
+    name: &'static str,
+    x: f32,
+    z: f32,
+    step: fn(Sport, &mut Play, Input),
+    hint: fn(Sport, &Play) -> String,
+    draw: fn(Sport, Option<&Play>, &mut Vec<Block>),
+}
+macro_rules! site {
+    ($s:ident,$module:ident,$name:literal,$x:expr,$z:expr) => {
+        Site {
+            sport: Sport::$s,
+            name: $name,
+            x: $x,
+            z: $z,
+            step: $module::step,
+            hint: $module::hint,
+            draw: $module::draw,
+        }
+    };
+}
+const SITES: &[Site] = &[
+    site!(Basketball, aim, "Basketball", 1024., 71.),
+    site!(Bowling, roll, "Bowling", 1036., 71.),
+    site!(Pool, roll, "Pool", 1048., 71.),
+    site!(Darts, aim, "Darts", 1060., 71.),
+    site!(Golf, roll, "Mini golf", 1072., 71.),
+    site!(Tennis, court, "Tennis", 1100., 71.),
+    site!(Volleyball, court, "Volleyball", 1116., 71.),
+    site!(Fishing, fishing, "Head Creek fishing", 4508., 227.),
+    site!(Arcade, aim, "Slipgate arcade", 1084., 71.),
+    site!(Kart, kart, "Go-karts", 1025., 25.),
+    site!(Skate, park, "Skateboard", 1116., 25.),
+    site!(Bmx, park, "BMX", 1177., 25.),
+];
+impl Site {
+    fn start(&self) -> Pos {
+        Pos::new(self.x, 0., self.z)
+    }
+    fn record(&self, score: i32) -> String {
+        if self.sport == Sport::Kart {
+            kart::record(score)
+        } else if self.sport == Sport::Fishing {
+            format!("{score} cm")
+        } else {
+            score.to_string()
+        }
+    }
+}
+fn nearby(g: &Game, i: usize) -> Option<usize> {
+    let p = g.players.get(i)?;
+    if p.car.is_some() || p.train.is_some() || p.gait.airborne || p.perched || p.pos.y.abs() > 0.65
+    {
+        return None;
+    }
+    SITES.iter().position(|s| p.pos.dist(s.start()) <= 2.4)
+}
+fn get(g: &Game, key: &str) -> i32 {
+    g.changes.get(key).copied().unwrap_or(0)
+}
+fn active(g: &Game, i: usize) -> Option<usize> {
+    let id = get(g, &format!("service/rec/{i}"));
+    (1..=SITES.len() as i32)
+        .contains(&id)
+        .then(|| id as usize - 1)
+}
+pub fn mounted(g: &Game, i: usize) -> bool {
+    active(g, i).is_some()
+}
+fn owner(g: &Game, id: usize) -> Option<usize> {
+    (0..g.players.len()).find(|&i| active(g, i) == Some(id))
+}
+fn best(g: &Game, i: usize, id: usize) -> i32 {
+    get(g, &format!("service/pb/{i}/{id}"))
+}
+// Local pose stays at full precision across save/load, independent of the
+// network's quantized player coordinates. No timer depends on wall time.
+fn load(g: &Game, i: usize, id: usize) -> Play {
+    let field = |n: usize| get(g, &format!("service/rec/{i}/{n}"));
+    let float = |n| f32::from_bits(field(n) as u32);
+    Play {
+        v: std::array::from_fn(field),
+        age: field(24),
+        x: float(25),
+        y: float(26),
+        z: float(27),
+        yaw: float(28),
+        best: best(g, i, id),
+    }
+}
+fn save(g: &mut Game, i: usize, p: Play) {
+    let pose = [p.x, p.y, p.z, p.yaw].map(|v| v.to_bits() as i32);
+    for (n, v) in p.v.into_iter().chain([p.age]).chain(pose).enumerate() {
+        let key = format!("service/rec/{i}/{n}");
+        if v == 0 {
+            g.changes.remove(&key);
+        } else {
+            g.changes.insert(key, v);
+        }
+    }
+}
+pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
+    let (id, mut p, cmd) = if let Some(id) = active(g, i) {
+        if input.action == 'e' || input.action == 'x' {
+            g.changes.remove(&format!("service/rec/{i}"));
+            save(g, i, Play::default());
+            g.players[i].pos = SITES[id].start();
+            return true;
+        }
+        (id, load(g, i, id), input)
+    } else {
+        if input.action != 'e' {
+            return false;
+        }
+        let Some(id) = nearby(g, i) else { return false };
+        if owner(g, id).is_some() {
+            return true;
+        }
+        g.changes.insert(format!("service/rec/{i}"), id as i32 + 1);
+        g.players[i].until = g.tick;
+        (
+            id,
+            Play {
+                best: best(g, i, id),
+                ..Play::default()
+            },
+            Input::default(),
+        )
+    };
+    let site = &SITES[id];
+    let previous = p.best;
+    (site.step)(site.sport, &mut p, cmd);
+    p.age = (p.age + 1) % 10_000_000;
+    if p.best > previous {
+        g.changes.insert(format!("service/pb/{i}/{id}"), p.best);
+    }
+    save(g, i, p);
+    let player = &mut g.players[i];
+    player.pos = Pos::new(site.x + p.x, p.y, site.z + p.z);
+    player.yaw = p.yaw;
+    true
+}
+pub fn prompt(g: &Game, i: usize) -> Option<String> {
+    if let Some(id) = active(g, i) {
+        let site = &SITES[id];
+        let p = load(g, i, id);
+        let mut text = (site.hint)(site.sport, &p);
+        if p.best > 0 {
+            text.push_str(&format!(" · PB {}", site.record(p.best)));
+        }
+        return Some(text + " · E exit");
+    }
+    let id = nearby(g, i)?;
+    let site = &SITES[id];
+    let cue = if owner(g, id).is_some() {
+        "In play"
+    } else {
+        "E play"
+    };
+    let score = best(g, i, id);
+    let pb = if score > 0 {
+        format!(" · PB {}", site.record(score))
+    } else {
+        String::new()
+    };
+    Some(format!("{cue} · {}{pb}", site.name))
+}
+pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    let eye = g.players[seat].pos;
+    for (id, site) in SITES.iter().enumerate() {
+        let distance = eye.dist(site.start());
+        let reach = match site.sport {
+            Sport::Kart => 94.,
+            Sport::Bmx | Sport::Skate => 76.,
+            _ => 48.,
+        };
+        if distance > reach {
+            continue;
+        }
+        let play = owner(g, id).map(|i| load(g, i, id));
+        let start = out.len();
+        (site.draw)(site.sport, play.as_ref(), out);
+        // The same luminous chevron marks the interaction point everywhere.
+        if play.is_none() {
+            for sign in [-1., 1.] {
+                let mut stripe = Block::new(
+                    Pos::new(sign * 0.37, 0.07, -0.34),
+                    0.88,
+                    0.05,
+                    0.19,
+                    0xffca43,
+                );
+                stripe.yaw = sign * 0.5;
+                out.push(stripe);
+            }
+        }
+        for b in &mut out[start..] {
+            b.pos.x += site.x;
+            b.pos.z += site.z;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_site_is_grounded_exclusive_and_releases_controls() {
+        for site in SITES {
+            let start = site.start();
+            assert!(
+                crate::world::height(start.x, start.z).abs() < 0.1,
+                "{}",
+                site.name
+            );
+            assert!(!crate::world::solid(start), "{}", site.name);
+            let mut g = Game::default();
+            g.players = vec![
+                crate::model::Player {
+                    pos: start,
+                    ..Default::default()
+                };
+                2
+            ];
+            let e = Input {
+                action: 'e',
+                ..Default::default()
+            };
+            assert!(prompt(&g, 0).unwrap().contains(site.name));
+            assert!(!ride(&mut g, 0, Input::default()));
+            assert!(ride(&mut g, 0, e));
+            assert!(mounted(&g, 0));
+            assert!(ride(&mut g, 1, e));
+            assert!(!mounted(&g, 1));
+            assert!(prompt(&g, 0).unwrap().contains("exit"));
+            let mut out = vec![];
+            blocks(&g, 0, &mut out);
+            assert!(!out.is_empty());
+            assert!(ride(&mut g, 0, e));
+            assert_eq!(g.players[0].pos, start);
+            assert!(g.changes.is_empty());
+        }
+    }
+    #[test]
+    fn dart_record_survives_exit_but_is_not_shared() {
+        let mut g = Game::default();
+        g.players = vec![
+            crate::model::Player {
+                pos: SITES[3].start(),
+                ..Default::default()
+            };
+            2
+        ];
+        for action in ['e', 'f'].into_iter().chain(['\0'; 27]).chain(['e']) {
+            assert!(ride(
+                &mut g,
+                0,
+                Input {
+                    action,
+                    ..Default::default()
+                }
+            ));
+        }
+        assert!(best(&g, 0, 3) > 0);
+        assert_eq!(best(&g, 1, 3), 0);
+        assert_eq!(g.changes.len(), 1);
+    }
+}
