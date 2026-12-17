@@ -117,8 +117,11 @@ fn player_eye() {
     capture(&mut key, "showcase-streets", DAY, 2, &streets);
 
     // Westward at 18:00 from real stair-served roofs, never a free camera.
-    let skyline = [24., 424., 504., 984.].map(|x| {
-        let mut view = street(x - 6., 27., -1.28, 0.09);
+    // Face down the avenue from the front corners, clear of the stair
+    // housings and rooftop plant. Keep feet on the walkable roof deck.
+    // Finish by turning south from the market to frame the tower across the avenue.
+    let skyline = [(24., -2.15), (424., -1.86), (504., -1.63), (504., -2.58)].map(|(x, yaw)| {
+        let mut view = street(x - 10.5, 19.4, yaw, 0.19);
         view.feet.y = world::roof(view.feet).expect("avenue rooftop");
         assert!(world::AtlasFloor::at(view.feet).unwrap().roof);
         assert!(world::walk(view.feet, -0.1, 0., DUSK).dist(view.feet) > 0.09);
