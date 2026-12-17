@@ -1,6 +1,14 @@
-//! One paid walk per landmark and player. Stops are standing positions beside
-//! the joinery in grand_rooms, in metres from the centre of each plate.
+//! Outdoor wind atlas and one paid walk per landmark and player.
+//! Indoor stops stand beside the joinery in grand_rooms, in metres from
+//! the centre of each plate.
 use super::*;
+
+mod sights;
+
+/// Call from world::blocks alongside terrain::works::emit.
+pub(super) fn emit(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    sights::emit(g, seat, out);
+}
 
 struct Stop(i32, f32, f32, &'static str);
 
@@ -106,17 +114,25 @@ fn visit(g: &Game, i: usize) -> Option<Visit> {
     })
 }
 
+const COMPASS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+
+fn bearing(p: Pos, goal: Pos) -> &'static str {
+    let angle = (goal.x - p.x).atan2(goal.z - p.z);
+    let sector = (angle / std::f32::consts::FRAC_PI_4).round() as i32;
+    COMPASS[sector.rem_euclid(8) as usize]
+}
+
 pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
-    let v = visit(g, i)?;
+    let Some(v) = visit(g, i) else {
+        return sights::prompt(g, i);
+    };
     let Stop(f, _, _, task) = v.stops[v.step];
     let progress = format!("{}/{}", v.step + 1, v.stops.len());
     if v.here {
         return Some(format!("E {task} • {progress} • ${}", v.pay));
     }
     let p = g.players[i].pos;
-    let angle = (v.goal.x - p.x).atan2(v.goal.z - p.z);
-    let sector = (angle / std::f32::consts::FRAC_PI_4).round() as i32;
-    let dir = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][sector.rem_euclid(8) as usize];
+    let dir = bearing(p, v.goal);
     let via = if v.via_lift { "lift " } else { "" };
     Some(format!(
         "{progress} {task} • F{} {via}{dir}{:.0}m • E Lights",
@@ -127,7 +143,7 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
 
 pub(super) fn interact(g: &mut Game, i: usize) -> bool {
     let Some(v) = visit(g, i).filter(|v| v.here) else {
-        return false;
+        return sights::interact(g, i);
     };
     let next = v.step + 1;
     g.changes.insert(v.key, next as i32);
