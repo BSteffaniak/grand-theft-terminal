@@ -78,7 +78,7 @@ pub(super) fn waterfront(eye: Pos, tick: u64, out: &mut Vec<Block>) {
     // the Pier Kitchen awning; nothing hangs into the serving queue.
     let range = eye.dist(Pos::new(4768., 0., 285.));
     if range < 84. {
-        let mut add = |x, y, z, w, h, d, tint, shape| {
+        let mut add = |x: f32, y, z: f32, w, h, d, tint, shape| {
             out.push(Block::new(Pos::new(4768. + x, y, 285. + z), w, h, d, tint).shaped(shape));
         };
         add(0., 3.29, 0., 4.6, 0.2, 0.6, ENAMEL, Shape::Box);
@@ -163,7 +163,7 @@ pub(super) fn waterfront(eye: Pos, tick: u64, out: &mut Vec<Block>) {
     if eye.dist(Pos::new(4731., 0., 270.5)) < 60. {
         let sea = crate::ferry::fleet(tick).next().expect("port fleet").y - 0.4;
         for (z, signal) in [(268., CORAL), (273., BRASS)] {
-            let mut add = |x, y, dz, w, h, d, c| {
+            let mut add = |x, y, dz: f32, w, h, d, c| {
                 out.push(Block::new(Pos::new(x, sea + y, z + dz), w, h, d, c))
             };
             add(4731.52, 3.58, 0., 1., 0.64, 0.05, signal);

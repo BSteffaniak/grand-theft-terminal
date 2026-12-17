@@ -222,7 +222,7 @@ pub(super) fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
         // Local offsets match world::interiors::historic_bay. Flush finishes
         // leave the narrow washroom and sleeping alcove approaches intact.
-        let mut add = |x, y, z, w, h, d, color| {
+        let mut add = |x: f32, y, z: f32, w, h, d, color| {
             out.push(Block::new(
                 Pos::new(24. + x, home.y + y, 27. + z),
                 w,
