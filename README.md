@@ -39,6 +39,48 @@ Try the [four alternate events](JOBS.md#alternate-events), [Copper Quay garage](
 
 In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Terminal key-release support and keyboard rollover affect which simultaneous keys work. The table assumes a shared keyboard. In [native split-screen](NATIVE.md), try **F9** on each keyboard. Only use solo bindings on both if the title confirms pairing; **F8** restores shared controls.
 
+### Flight and parachuting
+
+Take the stairs to the **First Rise roof (24, 27)** and press **E** at the H to board a Kite helicopter. **R** lifts, **Q** descends, **A/D** turn and **W/S** fly forward/back. Release W/S to hover. **F** cycles the destination shown with a compass bearing and distance. Look for strips near **Meridian (960, −720)**, **Redstone (−6800, 800)** and **Sunhaven (3200, −6100)**. The exact sites vary with terrain. At each strip the Petrel plane starts 14 m west of the H, facing north. Hold **W** for takeoff, steer with **A/D**, climb with **R**, descend with **Q** and slow with **S**. Below flying speed the plane sinks.
+
+Land and stop before pressing **E** to get out. At least 12 m above the surface, **E** instead switches to a wingsuit. Use **W** for a faster, steeper glide or **S** to slow down. Press **E** again for the parachute; it opens automatically below 9 m. Steer to clear ground. **X** returns you to base in any flight mode.
+
+### Ocean, boats and wrecks
+
+At **Sunhaven East (5241, −6500)** or **South Sound (3200, −8383)**, follow the bearings to the jet ski or sailboat. At the berth, **E** launches and **F** stores or retrieves the craft. Use **W/S** for forward/reverse and **A/D** to steer. Sail across the wind for speed. **Space** brakes away from the wake. On the ski, accelerate past 8 m/s and tap **Space** on the white wake to jump.
+
+Head straight offshore to the buoy 185 m from the station. **E** docks near your berth or anchors offshore. Swim with the walking controls, hold **Space** to dive and release to rise. At the seabed, press **E** when prompted to recover the *Amber Star* or *Petrel* log ($150 each, once per seat). Surface beside the boat and press **E** to reboard. If you drive into the ocean, press **E** in the shallows to escape before the car floods.
+
+### Recreation
+
+Walk up to an open activity and press **E** to play. **E** or **X** exits. Each seat keeps its own best results.
+
+| Where (X, Z) | How to play |
+|---|---|
+| Basketball (1024, 71) and darts (1060, 71) | **A/D** aim and **F** shoots at five basketball spots. For three darts use **WASD** to aim and **F** to throw. |
+| Bowling, pool and mini golf (X1036, 1048, 1072 at Z71) | **A/D** aim, **W/S** adjust power, **F** shoots. **Q/R** slide across the lane in bowling or fine-tune aim in pool and golf. |
+| Slipgate arcade (1084, 71) | **A/D** dodge red obstacles. **F** phases through danger when charged. |
+| Tennis (1100, 71) and volleyball (1116, 71) | First to five. **WASD** move, **A/D + F** serve and aim. Press **F** after the bounce in tennis; in volleyball dig before the drop, then move under the set and spike. |
+| Go-karts (1025, 25) | **W** accelerates, **S** brakes or reverses, **A/D** steer, **F** resets the run. |
+| Skateboard (1116, 25) and BMX (1177, 25) | **W/S** go/brake, **A/D** carve. Tap **F** at a lip or rail, then **F** or **A/D + F** in the air for tricks. Balance a grind with **A/D**, hop off with **F**. |
+| Head Creek fishing (4508, 227) | Lead the shoal with **A/D**, press **F** to cast near 12 m, then **F** at **DIP!** to hook. Pulse **W** to reel while keeping tension between 1 and 99. |
+
+### Street encounters
+
+These events follow the city clock without taking a job slot. On foot, follow **E** prompts at each step. At **(46, −4.7)** unload the spare at the trunk and fit it at the front wheel. At **(4.7, −46)** open the kit at the trunk and bandage the walker by the hood. Another player can finish what you started. Watch for the duck crossing beacon, a blocked storm drain in rain, a red car to report, lanterns to light, parade flags to cheer and a juggler’s gold ball to catch when low.
+
+For the **Ridge sprint**, stop your car facing east beside the coupe at **(184, −2.4)** during red. Staging is automatic. Hold until green, then drive 100 m east in the right lane for a shot at $120. At the car meet, use **E** on foot to admire three paint jobs.
+
+### Municipal machinery
+
+The motor pool starts along **Z248, X−40 to −10**. Press **E** to drive or park, **W/S** to move, **A/D** to steer and **Space** to brake. Stop before pressing **F** to operate the equipment. From west to east:
+
+- Back the wrecker or flatbed up to an empty parked car to winch it. Leave room behind you to unload.
+- Line up the pallet lift with its load, lower the dozer blade to push rubble, or hitch the tractor to the hay wagon. **F** again sets down, raises or releases the attachment.
+- Take the shuttle to the indicated orange post along X10 (Z264, 352 and 440). Press **F** to open the doors and collect fares.
+
+The **Slipway tender (5230, −6494)** handles the Sunhaven jet ski. Use **F** to recover it or launch it in the shallows.
+
 ### City services
 
 At an active district court, stand on amber for two seconds, cross to mint and stay for the displayed time. Try Marble Arch lunch at 12:30 or weekend Garden Belt sports at 14:20. The place is shared; a completed turn pays once per player per day. For a night ride back from Jade Arcade, cross to the gold taxi sign at (40, 87.4). Press **E** for Meridian West or hold **W** and press **E** for First Rise West ($6).
@@ -53,7 +95,13 @@ At a free origin bay, **J** starts a one-leg relief shift; hold **W** while pres
 
 Open **M** for the atlas. **Q** cycles Transit → Ground → Deck → Below. Transit combines levels. Zoom in to compare individual parcels, the deck over a road or rail cut, and the tracks or garage below. A blank patch on one layer doesn't mean there’s nothing above or below it. Live markers depend on the selected level and view.
 
-**R** cycles Bus → Rail → Ferry → Walk → Changes → Off. In the first four modes, **A/D** (←/→) select a stop, platform, pier or walking destination. Walk starts with Ridge shortcuts and continues through surveyed doorways; changing modes resets that seat’s target. Close the atlas for street directions. **3** toggles access guidance (second seat: **[** layer, **]** mode, **8** access). Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing. At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from a relief shift, try these [job options](JOBS.md) before collecting anything:
+**R** cycles Bus → Rail → Ferry → Walk → Plan → Changes → Roads → Off. **A/D** (←/→) select the previous/next destination. Changing modes resets that seat’s trip target. Close the atlas for street directions. **3** toggles access guidance (second seat: **[** layer, **]** mode, **8** access).
+
+- **Bus, Rail, Ferry and Walk** select stops, platforms, piers or walking destinations. Walk includes Ridge shortcuts, surveyed doors and activities.
+- **Plan** combines walking and scheduled rides. From no selection, try **A** for activities or **D** for stops and doors. Step-free guidance checks a bounded path on public ground, including marked crossings. An unverified bearing is not a safe route. Watch the lights and traffic before crossing.
+- **Changes** shows live incidents and closures. **Roads** gives driving directions along connected surveyed roads. From no selection press **A** for Sunhaven or **D** for Redstone. Join a surveyed road if prompted; not every crossing is a junction.
+
+At Basin Steps (4780, 263), use **E** to board or leave a ferry. Away from a relief shift, try these [job options](JOBS.md) before collecting anything:
 
 - **J** to Market setup, then **K** for Roll cart. Buy trays at the Jade 1 Lantern Court stop and sell them at First Rise. Local ice deliveries can boost your sale.
 - **J** to Roof to quay, then **K** for Postcard hunt. Try the market entrance and roof in different weather.
@@ -98,6 +146,8 @@ For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass a
 ### Try the hills
 
 Take a car to **X−480 Z80** and head north onto [Lantern Drive](TERRAIN.md). The optional [Lantern Drive job](JOBS.md) guides you through the bends. Try cutting across an open verge, braking on mixed surfaces and returning to asphalt. Drive with **W/S** (forward/reverse; the opposite direction brakes first), steer with **A/D**, and use **Space** for the rear handbrake. The wheels spin and load independently. Watch the body pitch under braking and lean over uneven ground. Braking and turning compete for grip, especially on wet bends and grades. Slow before turning and leave room for the suspension to settle after a crest. Different cars can turn at different radii; repainting doesn't change handling. Walls, guardrails and open rail cuts still block travel.
+
+**Driving presets:** Stop completely, release **W/S**, then press **Space + A + R** together (handbrake + steer left + strafe right; seat two: `\` + **←** + `]`). Release and repeat to cycle **Street → Sport → Drift → Simulation**. Street is the default and helps catch slides most. Sport turns in faster with less help. Drift allows more steering lock at speed and more slip. Simulation uses the original steering response without yaw assistance. The setting follows the driver, not the car.
 
 Press **5** to look around, scroll to zoom and **Esc** to release. On foot A/D now strafe; while driving they steer independently of the camera. Ordinary terminals report absolute positions, so try **Z** for continuous turning at a screen edge. See [mouse modes](src/client/MOUSE.md). For true relative motion on supported desktops, run `cargo run --release --locked --features native -- play --native` and click inside the [native BMUX window](NATIVE.md).
 
