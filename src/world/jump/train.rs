@@ -208,7 +208,9 @@ mod tests {
         let p = &mut g.players[0];
         assert!((p.pos.x - start.x - 3.1).abs() < 0.01);
         let mut t = g.tick;
-        while t < 1050 {
+        // Ride past the first frontage and jump at the crest, before
+        // the next historic block intrudes across the whole running line.
+        while t < 1020 {
             t += 1;
             motion(p, 0., 0., false, t);
             assert!(
@@ -222,6 +224,16 @@ mod tests {
         let local = Pos::new(p.pos.x - origin.x, p.pos.y - origin.y, p.pos.z - origin.z)
             .unrotated(yaw, pitch, 0.);
         assert!((local.z - 3.1).abs() < 0.04, "{local:?}");
+        // A rider who stays aboard must be stopped outside the next
+        // building, not carried through its wall by the moving support.
+        let mut rider = p.clone();
+        for tick in t + 1..=1060 {
+            motion(&mut rider, 0., 0., false, tick);
+            assert!(!inside(rider.pos), "{tick}: {:?}", rider.pos);
+            if rider.gait.airborne {
+                break;
+            }
+        }
         motion(p, 0., 0.2, true, t + 1);
         assert!(p.gait.airborne && !p.perched && !carry(p, t + 2, &g.changes));
     }
