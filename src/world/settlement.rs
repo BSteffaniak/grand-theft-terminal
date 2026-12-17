@@ -86,8 +86,8 @@ fn plot(h: House) -> (Pos, f32, f32) {
     }
 }
 fn overlaps(a: House, b: House) -> bool {
-    let (pa, aw, ad) = plot(a);
-    let (pb, bw, bd) = plot(b);
+    let (pa, aw, ad) = a.fitting_plot(plot);
+    let (pb, bw, bd) = b.fitting_plot(plot);
     [a.yaw, b.yaw].into_iter().all(|angle| {
         let span = |h: House, w: f32, d: f32| {
             let (s, c) = (angle - h.yaw).sin_cos();
@@ -359,6 +359,13 @@ impl Region {
                 // rise under the house into a two-metre strip at the door.
                 let landing = h.point(h.layout().entry, 0., -h.d() * 0.5 - h.sz * 2.6);
                 h.c.y = terrain::grade(landing.x, landing.z);
+            }
+        }
+        // Fit the measured rows after shrinking the commuter plots so the
+        // new alleys neither displace addresses nor inherit garden setbacks.
+        if include_infill {
+            for h in infill::houses() {
+                r.add(h);
             }
         }
         parcels::populate(&mut r, &routes);

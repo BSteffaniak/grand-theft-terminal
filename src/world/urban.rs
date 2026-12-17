@@ -293,7 +293,7 @@ impl Plot {
                 claim(1, Approach, Walk)
             };
         }
-        if self.bypass(u, front) {
+        if h.public_alley(side, end) || self.bypass(u, front) {
             return claim(2, Passage, Stone);
         }
         // Widen the public end of a deep setback into a small arrival square.
