@@ -1,4 +1,7 @@
 //! Extra structures only. The short city span is still emitted by view.
+mod roads;
+pub(super) use roads::{flyover_section, flyovers};
+
 use super::layers::{Kind, SPANS, Span};
 use crate::model::{Block, Pos};
 
@@ -494,6 +497,7 @@ fn approach_panels_meet_fill_and_track_wheel_grade() {
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    roads::emit(eye, out);
     for span in SPANS.into_iter().chain([super::hillside::RIDGE]) {
         let range = (eye.x - span.x).hypot(eye.z - span.z) - span.end();
         if range < 1200. {
