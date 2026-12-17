@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 mod approaches;
 mod errands;
 mod life;
+mod reaction;
+pub(crate) use reaction::look;
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -187,6 +189,7 @@ fn verge(kind: Kind, name: &'static str, x: f32, z: f32, paint: u32) -> Option<S
 }
 
 pub fn advance(g: &mut Game) {
+    reaction::advance(g);
     life::dispatch(g);
     errands::advance(g);
     walks::advance(g);
@@ -217,10 +220,14 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     } else {
         program.cue()
     };
+    let watch = reaction::cue(program.watch);
     if let Some(task) = errands::hint(g, i, &program) {
-        return Some(format!("{task} · {} · {cue}", site.name));
+        return Some(format!("{task} · {} · {cue}{watch}", site.name));
     }
-    let mut text = format!("{} · {} · {} outside{}", site.name, cue, group, weather);
+    let mut text = format!(
+        "{} · {} · {} outside{weather}{watch}",
+        site.name, cue, group
+    );
     if let Some(walk) = walks::hint(g, i) {
         text.push_str(" · ");
         text.push_str(&walk);
@@ -260,6 +267,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         return;
     };
     let eye = player.pos;
+    reaction::draw(g, eye, out);
     approaches::country(eye, out);
     turns::draw(eye, out);
     walks::draw(g, seat, out);
@@ -276,7 +284,16 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             }
         }
         if distance < 76. {
-            program.visitors(|visit| view::actor(&program, visit, eye, out));
+            program.visitors(|mut visit| {
+                if !visit.seated
+                    && let Some(yaw) = look(g, visit.p)
+                    && !world::inside(visit.p)
+                {
+                    visit.yaw = yaw;
+                    visit.performs = false;
+                }
+                view::actor(&program, visit, eye, out)
+            });
             if let Some(visit) = program.indoor() {
                 view::actor(&program, visit, eye, out);
             }

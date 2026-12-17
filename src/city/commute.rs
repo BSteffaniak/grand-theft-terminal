@@ -6,6 +6,7 @@ use crate::{
     transit::{LEG, passenger, ridge_event},
 };
 
+mod obstructions;
 mod population;
 
 const DAY: u64 = 1440 * 450; // starts at 05:50, exactly 360 service slots
@@ -186,6 +187,7 @@ pub(super) fn sale(id: u64) -> u64 {
     2 * LEG + TO_SHOP + 852 + id * 212
 }
 pub(super) fn trade(g: &mut Game) {
+    obstructions::advance(g);
     let now = g.tick % DAY;
     const DROP: u64 = 2 * LEG + TO_SHOP;
     let delta = if now == DROP {
@@ -218,7 +220,7 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             continue;
         }
         let loc = s.location(g.tick);
-        let (p, w) = match loc {
+        let (p, mut w) = match loc {
             Location::Home | Location::Work => {
                 let work = matches!(loc, Location::Work);
                 let p = ground(s.station(work) + 23.5 + s.slot as f32, 21.);
@@ -268,14 +270,11 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             continue;
         }
         let id = s.id();
-        pedestrian(
-            out,
-            p,
-            w,
-            id,
-            g.tick,
-            matches!(loc, Location::Street(_) | Location::Waiting(_)) && p.z.abs() < 18.,
-        );
+        let outside = matches!(loc, Location::Street(_) | Location::Waiting(_)) && p.z.abs() < 18.;
+        if outside && let Some(yaw) = crate::districts::look(g, p) {
+            w.yaw = yaw;
+        }
+        pedestrian(out, p, w, id, g.tick, outside);
         let now = g.tick % DAY;
         if s.slot == 1
             && !matches!(loc, Location::Home)

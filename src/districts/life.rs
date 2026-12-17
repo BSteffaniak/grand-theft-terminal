@@ -168,6 +168,7 @@ pub(super) struct Program {
     pub stock: i32,
     pub stage: i32,
     pub collected: bool,
+    pub watch: i32,
     window: Window,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,6 +217,7 @@ impl Program {
             tick: g.tick,
             stage,
             stock,
+            watch: reaction::watch(g, site),
             collected: done(COLLECTION),
             window,
         }
@@ -358,6 +360,7 @@ impl Program {
         let edge = self.tick / 90 * 90;
         let old = rain(edge.saturating_sub(90));
         let wet = old + (rain(edge) - old) * (self.tick % 90) as f32 / 90.;
+        let wet = wet.max(reaction::shelter(self.watch));
         let cohort = if self.site.kind == School && a == Pickup && slot < 8 {
             // Both morning classes return in order, with one escort each.
             470 + (start - self.window.start) / 450

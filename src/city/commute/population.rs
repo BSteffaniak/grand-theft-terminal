@@ -231,12 +231,35 @@ thread_local! {
     static EXPANSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
+// Sweepers can be six metres beyond the court. Move a limit along the
+// same path at walking speed; intersecting it with the regular pass keeps
+// the return continuous even if the shower ends mid-pass.
+fn sweep(tick: u64, x: f32, progress: u32, back: bool) -> (u32, bool, bool) {
+    const END: u32 = COURT + 6 * STEP;
+    const SPAN: u64 = (END - STEP) as u64;
+    let edge = tick / SPAN * SPAN;
+    let wet = |t| env::rain_at(t, x + 17., 10.);
+    let phase = (tick - edge) as u32;
+    let (limit, inward, moving) = match (wet(edge.saturating_sub(SPAN)), wet(edge)) {
+        (false, false) => return (progress, back, true),
+        (true, true) => (STEP, false, false),
+        (false, true) => (END - phase, true, true),
+        (true, false) => (STEP + phase, false, true),
+    };
+    if progress < limit {
+        (progress, back, true)
+    } else {
+        (limit, inward, moving)
+    }
+}
+
 fn promote(tick: u64, row: i32, cut: u32) -> Row {
     let x = row as f32 * 480.;
     wave(tick, row.rem_euclid(3)).map(|group| {
         let (progress, back) = group.street?;
         let (progress, back, moving) = match group.dwell {
             Some((elapsed, left)) => retreat(tick, x, cut, elapsed, left),
+            None if group.pair == Cleaners => sweep(tick, x, progress, back),
             None => (progress, back, true),
         };
         #[cfg(test)]
@@ -305,6 +328,14 @@ fn local(g: &Game, eye: Pos, mut visit: impl FnMut(u32, Activity, Walker, Pos, b
             let distance = eye.dist(p);
             let height = (eye.y - p.y).abs();
             if distance <= range && (height < 12. || (group.transfer && height == 12.)) {
+                // The same tick may be rendered with different fleet snapshots.
+                // React after reading the cached timetable, not inside it.
+                let mut w = w;
+                if p.z < 18.
+                    && let Some(yaw) = crate::districts::look(g, p)
+                {
+                    w.yaw = yaw;
+                }
                 visit(id, group.activity, w, p, distance < detail, group.transfer);
             }
         }
@@ -347,7 +378,7 @@ pub(super) fn blocks(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 0.,
                 0.,
             )),
-            Sweep => {
+            Sweep if p.z < 18. => {
                 let swing = (tick % 60) as f32 * PI / 30.;
                 let yaw = w.yaw + swing.sin() * 0.5;
                 out.push(Block::part(
@@ -409,6 +440,24 @@ mod tests {
             seen.push((id, p));
         });
         seen.try_into().unwrap()
+    }
+
+    #[test]
+    fn cleaners_shelter_and_rejoin_the_same_pass_without_jumps() {
+        let mut previous = None;
+        let mut indoors = false;
+        let mut resumed = false;
+        for t in at(1260)..at(1380) {
+            let group = promote(t, 0, 0)[2].unwrap();
+            let (w, p) = group.poses[0];
+            if let Some(q) = previous {
+                assert!(p.dist(q) < 0.047);
+            }
+            previous = Some(p);
+            indoors |= !w.walking && p.z >= 19. && env::rain_at(t, 17., 10.);
+            resumed |= indoors && p.z < 11. && group.activity == Sweep;
+        }
+        assert!(resumed);
     }
 
     #[test]
