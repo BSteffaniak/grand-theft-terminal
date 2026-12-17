@@ -167,6 +167,7 @@ impl Motion {
             pos: p.pos,
             yaw: p.yaw,
             stride: p.stride,
+            job: p.job.clone(),
             gait: p.gait,
             perched: p.perched,
             train: p.train,

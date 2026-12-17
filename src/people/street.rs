@@ -1,6 +1,6 @@
 //! Extensions to the district forecourts. Read the existing dispatch receipts;
 //! no new clock, per-camera state or second collection/construction simulation.
-use super::{Block, Pos, TAU, person};
+use super::{Block, Motion, Pos, TAU, Task, draw as draw_body};
 use crate::{districts, env, model::Game, places, world};
 
 mod household;
@@ -71,6 +71,19 @@ impl Front {
         ));
     }
 }
+fn street_motion(tick: u64, moving: bool, task: Task, cycle: f32) -> Motion {
+    let mut motion = Motion {
+        tick,
+        task,
+        cycle: Some(cycle),
+        ..Default::default()
+    };
+    if moving {
+        motion.gait.weight = crate::model::Gait::STEPS;
+    }
+    motion
+}
+
 fn day(g: &Game) -> i32 {
     places::day(g.tick).clamp(0, i32::MAX / 32 - 1)
 }
@@ -364,13 +377,32 @@ fn guild(g: &Game, out: &mut Vec<Block>) {
             );
         }
         let p = site.point(u, d - 0.72);
-        person(
+        // Handle is 39 cm ahead of the worker, with uprights down to the deck.
+        for offset in [-0.26, 0.26] {
+            site.put(
+                out,
+                [u + offset, 0.67, d - 0.33],
+                [0.045, 0.86, 0.045],
+                STEEL,
+            );
+        }
+        // Anchor the handle to the same ground sample as the hands.
+        out.push(Block::part(
+            p,
+            Pos::new(0., 1.1, 0.39),
+            Pos::new(0.67, 0.044, 0.044),
+            STEEL,
+            site.yaw + std::f32::consts::PI,
+            0.,
+            0.,
+        ));
+        draw_body(
             out,
             p,
             site.yaw + std::f32::consts::PI,
             316_000 + u32::from(side > 0.),
-            (g.tick % 30) as f32 * TAU / 30.,
-            progress > 0.,
+            (g.tick % 450) as f32 * TAU / 60.,
+            street_motion(g.tick, progress > 0., Task::Push, 1.),
             true,
         );
     }

@@ -60,9 +60,23 @@ pub(crate) fn avatar(out: &mut Vec<Block>, p: &Player, seat: usize, near: bool) 
     avatar_action(out, p, seat, near, 0., 0);
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Task {
+    #[default]
+    Free,
+    Push,
+    Study,
+    Lunch,
+    Cold,
+    Mail,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Motion {
     gait: Gait,
+    tick: u64,
+    task: Task,
+    cycle: Option<f32>,
     duck: f32,
     vertical: f32,
     grade: f32,
@@ -99,6 +113,13 @@ pub(crate) fn avatar_action(
     let yaw = p.yaw + f32::from(p.gait.heading).to_radians();
     let motion = Motion {
         gait: p.gait,
+        tick,
+        task: match p.job.as_str() {
+            "Express" => Task::Mail,
+            "Cold drop" => Task::Cold,
+            _ => Task::Free,
+        },
+        cycle: None,
         duck: duck.clamp(0., 1.),
         vertical: p.vertical_speed,
         grade: if near {
@@ -128,6 +149,9 @@ fn step(t: f32, length: f32, stance: f32, weight: f32, run: f32) -> (f32, f32, f
     let u = ((t - half) / (1. - stance)).clamp(0., 1.);
     let reach = length * (u * u * (3. - 2. * u) - t);
     let arc = (PI * u).sin().max(0.);
+    // Ease vertical and angular velocities to zero at toe-off and touchdown.
+    // Use the same envelope so the tilted toe never outruns its clearance.
+    let arc = arc * arc * (2. - arc);
     let lift = arc * (0.135 + run * (0.27 + 0.075 * (TAU * u).sin()));
     let pitch = arc * (0.55 - u) * (-0.65 - run * 1.65);
     (weight * reach, weight * lift, weight * pitch)
@@ -144,6 +168,9 @@ fn draw(
 ) {
     let Motion {
         gait,
+        tick,
+        task,
+        cycle,
         duck,
         vertical,
         grade,
@@ -167,9 +194,10 @@ fn draw(
     } else {
         CLOTH[(bits >> 19) % CLOTH.len()]
     };
-    let coat = !player && bits & 3 == 1;
-    let bag = bits & 12 == 4 || player;
-    let scale = if player {
+    let pushing = task == Task::Push;
+    let coat = !player && !pushing && bits & 3 == 1;
+    let bag = !pushing && (bits & 12 == 4 || player || matches!(task, Task::Study | Task::Cold));
+    let scale = if player || pushing {
         1.0
     } else {
         0.94 + ((bits >> 22) & 15) as f32 * 0.007
@@ -191,9 +219,23 @@ fn draw(
     let (stride, swing) = (drive * sin, drive * cos);
     // Transfer weight onto the planted side. Turn the chest opposite the
     // leading leg, keeping the head facing travel and both feet on their paths.
-    let sway = -0.036 * swing;
+    // Never use the stopped stride as a clock. Seed neighbours independently;
+    // callers without a simulation tick still get a stable resting pose.
+    let idle = (1. - weight) * (1. - air) * (1. - duck);
+    let beat = (tick % 120) as f32 * TAU / 120. + (bits & 31) as f32;
+    let breath = idle * beat.sin();
+    let glance = idle * ((tick % 270) as f32 * TAU / 270. + (bits >> 8 & 31) as f32).sin();
+    let sway = if pushing {
+        0.
+    } else {
+        -0.036 * swing + 0.023 * glance
+    };
     let look = -f32::from(gait.heading).to_radians();
-    let twist = (0.17 + 0.11 * run) * stride + 0.36 * look;
+    let twist = if pushing {
+        0.
+    } else {
+        (0.17 + 0.11 * run) * stride + 0.36 * look + 0.065 * glance
+    };
     let (s, c) = twist.sin_cos();
     let chest = |x: f32, y: f32, z: f32| v(sway + c * x + s * z, y, c * z - s * x);
     let mut emit = |shape, color, center, size, pitch, turn| {
@@ -205,19 +247,24 @@ fn draw(
     };
     let mut part = |shape, color, center, size, pitch| emit(shape, color, center, size, pitch, 0.);
     let mut hip = 0.95 - 0.062 * stride * stride;
-    let lean = drive * (0.038 + 0.125 * run)
-        + 0.16 * climb
-        + 0.18 * rise
-        + 0.10 * tuck
-        + 0.52 * duck
-        + 0.22 * pull;
+    let lean = if pushing {
+        0.13
+    } else {
+        0.014 * breath
+            + drive * (0.038 + 0.125 * run)
+            + 0.16 * climb
+            + 0.18 * rise
+            + 0.10 * tuck
+            + 0.52 * duck
+            + 0.22 * pull
+    };
     let mut targets = [(0., 0., 0.); 2];
     // Scheduled commuters cover a metre in 22 ticks, one cycle in 30.
     // Cancel body scale so shorter walkers don't slide during contact.
     let length = if player {
         gait.cycle()
     } else {
-        30. / (22. * scale)
+        cycle.unwrap_or(30. / 22.) / scale
     };
     if player {
         // Walk vaults over the support leg; running compresses it then rebounds.
@@ -256,6 +303,7 @@ fn draw(
             hip = hip.min(0.08 + lift + (0.878_f32.powi(2) - reach * reach).max(0.).sqrt());
         }
     }
+    hip -= 0.007 * (idle - breath);
     hip -= 0.245 * duck + 0.055 * brace;
     // Vary shoulder and hip breadth independently of stature.
     let shoulders = 0.94 + ((bits >> 11) & 7) as f32 * 0.018;
@@ -299,9 +347,14 @@ fn draw(
     }
     // The pack and its pocket ride on the same rotating frame as the jacket.
     if bag {
+        let cargo = match task {
+            Task::Cold => 0x65cedb,
+            Task::Mail => 0xe89732,
+            _ => 0x253044,
+        };
         torso(
             Satchel,
-            0x253044,
+            cargo,
             spine(0., 0.282, -0.178),
             v(0.298, 0.395, 0.192),
             -lean,
@@ -309,7 +362,11 @@ fn draw(
         if near {
             torso(
                 Satchel,
-                top,
+                if matches!(task, Task::Mail | Task::Cold) {
+                    cargo
+                } else {
+                    top
+                },
                 spine(0., 0.215, -0.268),
                 v(0.23, 0.186, 0.084),
                 -lean,
@@ -324,6 +381,27 @@ fn draw(
         }
     }
     if near {
+        // Reflective workwear and the insulated carrier's white cross.
+        if pushing || task == Task::Cold {
+            for depth in [-0.142, 0.142] {
+                torso(
+                    Sole,
+                    0xe6f36b,
+                    spine(0., 0.29, depth),
+                    v(width * 0.92, 0.065, 0.035),
+                    -lean,
+                );
+            }
+        }
+        if task == Task::Cold {
+            torso(
+                Sole,
+                trim,
+                spine(0., 0.23, -0.308),
+                v(0.036, 0.14, 0.015),
+                -lean,
+            );
+        }
         // Sloped shoulder caps cover the sleeve socket through arm rotation.
         for side in [-1., 1.] {
             torso(
@@ -358,15 +436,20 @@ fn draw(
     let socket = spine(0., 0.565, 0.);
     let neck = socket.y;
     let pivot = chest(0., neck, socket.z);
-    let gaze = look * 0.84;
+    let gaze = look * 0.84 + glance * if player || pushing { 0.07 } else { 0.29 };
+    let nod = 0.043 * breath
+        - 0.095 * duck
+        - 0.055 * (run * drive)
+        - if task == Task::Study { 0.24 * idle } else { 0. };
+    let head = neck + 0.137;
     let mut part = |shape, color, center: Pos, size, pitch| {
-        let local = v(center.x, center.y, center.z - socket.z).rotated(gaze, 0., 0.);
+        let local = v(center.x, center.y - head, center.z - socket.z).rotated(gaze, nod, 0.);
         emit(
             shape,
             color,
-            v(pivot.x + local.x, local.y, pivot.z + local.z),
+            v(pivot.x + local.x, head + local.y, pivot.z + local.z),
             size,
-            pitch,
+            pitch + nod,
             gaze,
         );
     };
@@ -377,7 +460,6 @@ fn draw(
         v(0.128, 0.16, 0.13),
         0.,
     );
-    let head = neck + 0.137;
     let z = socket.z + 0.018;
     part(Face, skin, v(0., head, z), v(0.185, 0.253, 0.213), 0.);
     part(
@@ -442,9 +524,28 @@ fn draw(
             v(0.047, 0.009, 0.009),
             0.,
         );
-    }
-    for side in [-1., 1.] {
-        if near {
+        let blink = ((tick % 137 + (bits % 137) as u64) % 137) as f32;
+        let open = if tick == 0 {
+            1.
+        } else {
+            ((blink - 2.).abs() * 0.5).min(1.)
+        };
+        let smile = if bits & 8 == 0 { 0.006 } else { 0.001 };
+        for side in [-1., 1.] {
+            part(
+                Knuckle,
+                0x81473e,
+                v(side * 0.024, head - 0.069 + smile, z + 0.099),
+                v(0.015, 0.01, 0.012),
+                0.,
+            );
+            part(
+                Knuckle,
+                0xffefd9,
+                v(side * 0.039, head, z + 0.105),
+                v(0.033, 0.003 + 0.015 * open, 0.012),
+                0.,
+            );
             part(
                 Knuckle,
                 skin,
@@ -455,14 +556,18 @@ fn draw(
             part(
                 Knuckle,
                 0x241f26,
-                v(side * 0.039, head, z + 0.105),
-                v(0.018, 0.017, 0.012),
+                v(side * 0.038 + 0.005 * glance, head, z + 0.111),
+                v(0.016, 0.004 + 0.013 * open, 0.01),
                 0.,
             );
             part(
                 Knuckle,
                 hair,
-                v(side * 0.039, head + 0.021, z + 0.103),
+                v(
+                    side * 0.039,
+                    head + 0.023 + side * 0.006 * breath - 0.005 * run * drive,
+                    z + 0.104,
+                ),
                 v(0.039, 0.009, 0.012),
                 0.,
             );
@@ -525,7 +630,7 @@ fn draw(
         let reach = duck.max(climb * (0.52 - 0.46 * side * stride));
         let arm = swing_arm + (0.96 - swing_arm) * reach;
         let arm = arm + (1.76 + 0.14 * side - arm) * pull;
-        let elbow = along(shoulder, arm, 0.303, 0.);
+
         let flex = 0.24
             + 0.13 * swing.abs()
             + pump * (1.14 - 0.17 * side * stride)
@@ -533,6 +638,36 @@ fn draw(
             + 0.44 * rise;
         let flex = flex + (0.73 - flex) * reach;
         let lower = arm + flex + (0.52 - flex) * pull;
+        // Resolve the grip before emitting either link. Both hands share a
+        // rigid bar even as the shoulder rises over the supporting leg.
+        let (arm, lower) = if pushing {
+            let down = shoulder.y - 1.1;
+            let ahead = 0.39 - shoulder.z;
+            let d = down.hypot(ahead);
+            let line = ahead.atan2(down);
+            let angle = |a: f32, b: f32| {
+                ((a * a + d * d - b * b) / (2. * a * d))
+                    .clamp(-1., 1.)
+                    .acos()
+            };
+            (line - angle(0.303, 0.335), line + angle(0.335, 0.303))
+        } else if side > 0. && task == Task::Lunch {
+            (0.12 + 0.08 * stride, 1.44 + 0.17 * breath)
+        } else if side < 0. && task == Task::Study {
+            (0.18 + 0.13 * stride, 1.82 + 0.16 * breath)
+        } else {
+            // Relax one arm, occasionally lifting the other in conversation.
+            let emphasis = if side > 0. && !player && bits & 4 == 0 {
+                idle * (0.5 + 0.5 * beat.cos()).powi(3)
+            } else {
+                0.
+            };
+            (
+                arm + 0.45 * emphasis + side * 0.06 * breath,
+                lower + 1.62 * emphasis - side * 0.09 * breath,
+            )
+        };
+        let elbow = along(shoulder, arm, 0.303, 0.);
         let wrist = along(elbow, lower, 0.259, 0.);
         let short = !coat && !player && bits & 64 != 0;
         let sleeve = if player { trim } else { top };
@@ -553,6 +688,29 @@ fn draw(
         );
         let hand = along(wrist, lower, 0.076, 0.);
         part(limb(Hand), skin, hand, v(0.077, 0.159, 0.093), lower);
+        if side > 0. && task == Task::Lunch {
+            let cup = v(hand.x - 0.064, hand.y + 0.04, hand.z);
+            part(DistantLimb, 0xffc15a, cup, v(0.11, 0.17, 0.11), 0.);
+            part(
+                DistantLimb,
+                0xffedcf,
+                along(cup, 0., -0.086, 0.),
+                v(0.125, 0.02, 0.125),
+                0.,
+            );
+        } else if side < 0. && task == Task::Study {
+            let book = v(hand.x + 0.092, hand.y, hand.z);
+            part(Sole, 0x325688, book, v(0.18, 0.24, 0.044), -0.56);
+            if near {
+                part(
+                    Sole,
+                    0xffedcf,
+                    along(book, -0.56, 0., -0.023),
+                    v(0.157, 0.218, 0.013),
+                    -0.56,
+                );
+            }
+        }
         if near {
             part(Knuckle, fore, elbow, v(0.113, 0.116, 0.122), lower);
             if !short {
@@ -745,6 +903,93 @@ mod tests {
             assert!(limb(Shape::Forearm).pitch - limb(Shape::Sleeve).pitch > 1.);
             assert!(limb(Shape::Hand).pos.z * side < -0.12);
             assert!(limb(Shape::Sneaker).pos.z * side > 0.4);
+        }
+    }
+
+    #[test]
+    fn breathing_and_glances_leave_both_feet_fixed() {
+        let p = Player::default();
+        let sample = |tick| {
+            let mut parts = Vec::new();
+            avatar_action(&mut parts, &p, 0, true, 0., tick);
+            parts
+        };
+        let a = sample(10);
+        let b = sample(40);
+        let feet = |parts: &[Block]| {
+            parts
+                .iter()
+                .filter(|b| b.shape == Shape::Sneaker)
+                .map(|b| b.pos)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(feet(&a), feet(&b));
+        assert_ne!(first(&a, Shape::Face).pitch, first(&b, Shape::Face).pitch);
+        assert_ne!(first(&a, Shape::Face).yaw, first(&b, Shape::Face).yaw);
+        assert_eq!(
+            first(&a, Shape::Face).pos,
+            first(&sample(10), Shape::Face).pos
+        );
+    }
+
+    #[test]
+    fn collection_crew_grips_bar_through_stride_and_plants_at_cart_speed() {
+        let mut anchor = None;
+        for frame in -15..=44 {
+            let z = frame as f32 / 60.;
+            let mut parts = Vec::new();
+            draw(
+                &mut parts,
+                Pos::new(0., 0., z),
+                0.,
+                316_000,
+                z * TAU,
+                Motion {
+                    gait: Gait {
+                        weight: Gait::STEPS,
+                        ..Default::default()
+                    },
+                    task: Task::Push,
+                    cycle: Some(1.),
+                    ..Default::default()
+                },
+                true,
+            );
+            let hands: Vec<_> = parts.iter().filter(|b| b.shape == Shape::Hand).collect();
+            assert_eq!(hands.len(), 2);
+            for hand in hands {
+                assert!((hand.pos.y - 1.1).abs() < 1e-5);
+                assert!((hand.pos.z - z - 0.39).abs() < 1e-5);
+            }
+            if frame <= 15 {
+                let shoe = first(&parts, Shape::Sneaker);
+                let planted: Pos = *anchor.get_or_insert(shoe.pos);
+                assert!((shoe.pos.z - planted.z).abs() < 1e-5);
+                assert!((shoe.pos.y - 0.077).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn active_delivery_changes_pack_not_seat_or_gait() {
+        let normal = action(&Player::default(), 0.);
+        for (job, color) in [("Cold drop", 0x65cedb), ("Express", 0xe89732)] {
+            let parts = action(
+                &Player {
+                    job: job.into(),
+                    ..Default::default()
+                },
+                0.,
+            );
+            assert_eq!(first(&parts, Shape::Satchel).color, color);
+            assert_eq!(
+                first(&parts, Shape::Jacket).color,
+                first(&normal, Shape::Jacket).color
+            );
+            assert_eq!(
+                first(&parts, Shape::Sneaker).pos,
+                first(&normal, Shape::Sneaker).pos
+            );
         }
     }
 

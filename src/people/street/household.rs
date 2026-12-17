@@ -171,7 +171,20 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
             continue;
         }
         let phase = (g.tick % 30) as f32 * TAU / 30. + (r.id % 2) as f32 * PI;
-        person(out, p, r.yaw, r.id, phase, r.moving, eye.dist(p) < 20.);
+        let task = match r.at {
+            Place::Class => Task::Study,
+            Place::Meal if r.d > 0. => Task::Lunch,
+            _ => Task::Free,
+        };
+        draw_body(
+            out,
+            p,
+            r.yaw,
+            r.id,
+            phase,
+            street_motion(g.tick, r.moving, task, 30. / 20.),
+            eye.dist(p) < 20.,
+        );
         if r.at == Place::Walk && r.d > 0. && env::rain_at(g.tick, p.x, p.z) {
             out.push(
                 Block::part(
@@ -185,16 +198,6 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
                 )
                 .shaped(crate::model::Shape::Dome),
             );
-        } else if r.at == Place::Meal && r.d > 0. {
-            out.push(Block::part(
-                p,
-                Pos::new(0.31, 0.86, 0.1),
-                Pos::new(0.19, 0.21, 0.27),
-                GOLD,
-                r.yaw,
-                0.,
-                0.,
-            ));
         }
     }
 }
@@ -313,7 +316,16 @@ pub(super) fn transfers(tick: u64, eye: Pos, out: &mut Vec<Block>) {
                 continue;
             }
             let phase = (tick % 30) as f32 * TAU / 30. + (id % 31) as f32;
-            person(out, p, yaw, id, phase, moving, d < 22.);
+            let task = if leg.staff { Task::Cold } else { Task::Study };
+            draw_body(
+                out,
+                p,
+                yaw,
+                id,
+                phase,
+                street_motion(tick, moving, task, 30. / STEP as f32),
+                d < 22.,
+            );
         }
     }
 }
