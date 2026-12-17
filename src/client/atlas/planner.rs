@@ -108,6 +108,7 @@ impl Survey {
         } else {
             ferry::planner::walk(a, b)
                 .or_else(|| buses::access::platform(a, b))
+                .and_then(|path| regional::detour(path, &self.closed))
                 .unwrap_or_else(|| live_route(g, a, b, !self.stairs, &self.closed))
         };
         let mut walk = Walk::new(a, path);
@@ -279,6 +280,8 @@ struct Navigator {
     approach: Vec<Pos>,
     last_tick: u64,
     walking_to: Option<Place>,
+    // A diversion can invalidate a transfer even while the pavement is clear.
+    relief: bool,
 }
 thread_local! {
     static NAV: RefCell<[Navigator; 2]> = RefCell::new(Default::default());
@@ -329,6 +332,7 @@ pub(super) fn street(g: &Game, id: usize, local: usize, v: View) -> Option<Strin
         let goal = destination(g, v, site.or_else(|| player.home.map(|q| ("Home", q))));
         if n.walking_to == goal
             && !n.approach.is_empty()
+            && n.relief == diverted(g.tick)
             && n.survey.stairs == v.stairs
             && n.survey.closed == closures(g)
             && n.survey.changes == regional::changes(g)
@@ -370,11 +374,12 @@ impl Navigator {
         let p = player.pos;
         let access = if v.stairs { "Walk" } else { "Step-free" };
         self.walking_to = None;
+        self.relief = diverted(g.tick);
         let mut result = Journey {
             target: None,
             path: vec![],
             marks: vec![],
-            lines: vec![format!("Plan · {access} · choose a stop, door or site")],
+            lines: vec![format!("Plan · {access} · ← activities · → stops & doors")],
             hint: "A/D or ←/→ destination".into(),
         };
         let Some(goal) = destination(g, v, site.or_else(|| player.home.map(|q| ("Home", q))))
@@ -449,6 +454,7 @@ impl Navigator {
             (eta - g.tick).div_ceil(30)
         );
         let mut first = true;
+        let mut next_leg = None;
         let mut cue = None;
         for step in path {
             let (name, a) = finder.place(step.from);
@@ -472,6 +478,7 @@ impl Navigator {
                     } else {
                         format!("{} · {} → {end}", r.cue, r.line)
                     };
+                    next_leg = Some(format!("{} → {end}", r.line));
                     cue = Some(prompt);
                     result.target = Some(if aboard.is_some() { b } else { a });
                     first = false;
@@ -498,7 +505,13 @@ impl Navigator {
             }
         }
         result.marks.push((goal.1, '*'));
-        result.lines = vec![text];
+        // On pocket maps the full chronology may wrap off the board.
+        // Keep the destination and next service before any later transfers.
+        if let Some(leg) = next_leg {
+            result.lines = vec![format!("{} | {leg}", goal.0), text];
+        } else {
+            result.lines = vec![text];
+        }
         self.walking_to = Some(goal);
         self.approach = result.path.clone();
         result.hint = if !result.path.is_empty() {
@@ -624,6 +637,23 @@ mod tests {
         assert!(trip.hint.starts_with("No Step-free"), "{}", trip.hint);
     }
     #[test]
+    fn activity_shortcuts_share_walk_and_plan_gates() {
+        let g = crate::fresh(1);
+        assert!(regional::activities().len() >= 10);
+        for (index, &(name, gate)) in regional::activities().iter().enumerate() {
+            let v = View {
+                stop: count() - index,
+                guide: Guide::Plan,
+                ..Default::default()
+            };
+            let walk = regional::walk_target(&g, Guide::Walk.destinations() - index);
+            assert_eq!(destination(&g, v, None), walk);
+            if name != "Boxcar Row" {
+                assert_eq!(walk, Some((name, gate)));
+            }
+        }
+    }
+    #[test]
     fn ride_from_salt_to_the_basin() {
         let mut g = crate::fresh(1);
         g.players[0].pos = Pos::new(0., 0., 6.);
@@ -631,6 +661,26 @@ mod tests {
         let trip = journey(&g, 0, 0, v, None, 80, 24).unwrap();
         assert!(trip.lines.join(" ").contains("Ridge E"));
         assert!(trip.lines.join(" ").contains("Ferry"));
+        // Concurrent street warning and stacked closure must neither
+        // suppress this interchange nor mask a closure at the actual gate.
+        g.changes
+            .insert("service/street/closure/47800/70/2630".into(), 600);
+        g.changes
+            .insert("service/street/closure/40/0/400".into(), 90);
+        let tiny = journey(&g, 0, 0, v, None, 24, 8).unwrap();
+        assert!(tiny.lines.join(" ").contains("Ridge E"), "{:?}", tiny.lines);
+        let gate = "service/street/closure/47800/0/2630";
+        g.changes.insert(gate.into(), 600);
+        assert!(
+            street_hint(&g, 0, 0, v)
+                .unwrap()
+                .starts_with("No Step-free")
+        );
+        g.changes.remove(gate);
+        assert_eq!(
+            trip.lines,
+            journey(&g, 0, 0, v, None, 80, 24).unwrap().lines
+        );
     }
 
     #[test]

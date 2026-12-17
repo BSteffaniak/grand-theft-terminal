@@ -3,6 +3,42 @@
 use super::*;
 use std::{cell::RefCell, collections::VecDeque};
 
+/// Activity shortcuts for both Walk and Plan. Extend with (name, public
+/// approach) pairs, not indoor objectives or building centres. The client
+/// caches this catalogue, so resolve moving gates separately at selection.
+/// First entry is one left press from the default selection.
+pub(crate) fn atlas_activities() -> Vec<(&'static str, Pos)> {
+    let mut places = Vec::new();
+    // The stamp tour and the four outlying stops. Use the actual building's
+    // frontage (including yaw), never a straight bearing through its walls.
+    for (x, z) in [
+        (24., 27.),
+        (504., 27.),
+        (-456., 27.),
+        (-936., 27.),
+        (-2856., 27.),
+        (1464., 27.),
+        (-1896., -933.),
+        (-456., -933.),
+        (984., -933.),
+        (1944., -933.),
+        (-4487., 3371.),
+        (2301., 3325.),
+        (-3852., -3102.),
+        (-44., -3510.),
+    ] {
+        if let Some(f) = AtlasFloor::at(Pos::new(x, height(x, z), z)) {
+            let name = if x == 504. {
+                "Rooftop Market"
+            } else {
+                f.h.purpose(0)
+            };
+            places.push((name, f.entry()));
+        }
+    }
+    places
+}
+
 type Point = (f32, f32);
 #[derive(Clone, Copy)]
 pub struct AtlasFloor {
@@ -89,6 +125,23 @@ impl AtlasFloor {
             return self.point(flank, front);
         }
         self.point(entry, front)
+    }
+    /// Roof materials and successive setbacks for the outdoor survey. Keep
+    /// the visible terraces in local metres, independent of camera detail.
+    pub(crate) fn skyline_plan(self) -> (u32, Vec<(i32, f32, f32)>) {
+        let mut tiers = Vec::new();
+        for f in (0..self.h.floors).rev() {
+            let Rect(_, _, w, d) = self.h.plate(f);
+            if tiers
+                .last()
+                .is_none_or(|&(_, a, b)| (a, b) != (w / 2., d / 2.))
+            {
+                tiers.push((f + 1, w / 2., d / 2.));
+            }
+        }
+        let stock = self.h.style();
+        let tint = ((stock.wall & 0xfefefe) >> 1) + ((stock.accent & 0xfefefe) >> 1);
+        (tint, tiers)
     }
     pub fn court(self) -> Option<(f32, f32, f32, f32)> {
         self.h.layout().court.map(|Rect(x, z, w, d)| (x, z, w, d))
@@ -468,6 +521,16 @@ impl AtlasFloor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skyline_uses_the_last_occupied_level_of_each_tier() {
+        let h = sites()
+            .iter()
+            .find(|h| h.landmark() == Some(Landmark::Crown))
+            .unwrap();
+        let (_, tiers) = AtlasFloor::at(h.c).unwrap().skyline_plan();
+        assert_eq!(tiers, [(56, 20.5, 16.), (38, 27.5, 21.5), (3, 42.5, 32.5)]);
+    }
 
     #[test]
     fn landmark_sections_match_occupied_plates() {

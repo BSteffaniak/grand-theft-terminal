@@ -39,8 +39,19 @@ static DOORS: LazyLock<Vec<Place>> = LazyLock::new(|| {
     doors
 });
 
+pub(super) fn activities() -> &'static [Place] {
+    static PLACES: LazyLock<Vec<Place>> = LazyLock::new(world::atlas_activities);
+    &PLACES
+}
+
 pub(super) fn door(n: usize) -> Option<Place> {
-    DOORS.get(n.checked_sub(1)?).copied()
+    DOORS.get(n.checked_sub(1)?).copied().or_else(|| {
+        // Reverse the tail: left from zero goes straight to activities,
+        // leaving every existing forward door and transit index intact.
+        activities()
+            .get(count(Guide::Walk).checked_sub(n)?)
+            .copied()
+    })
 }
 
 pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
@@ -55,7 +66,7 @@ pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
 
 pub(super) fn count(mode: Guide) -> usize {
     match mode {
-        Guide::Walk => DOORS.len(),
+        Guide::Walk => DOORS.len() + activities().len(),
         Guide::Plan => planner::count(),
         Guide::Bus => buses::atlas::stops(0).count(),
         Guide::Rail => transit::stations().count() * 2,
@@ -196,38 +207,82 @@ fn onward(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     Some(start)
 }
 
-fn bypass(path: &[Pos], c: Pos) -> Option<Vec<Pos>> {
-    let first = path.iter().position(|p| p.dist(c) < 8.)?;
-    let last = path.iter().rposition(|p| p.dist(c) < 8.)?;
-    let (a, b) = (path[first], path[last]);
-    if a.dist(c) < 4. || b.dist(c) < 4. {
+// Merge overlapping approaches along the route, not by snapshot key. A
+// splice between adjacent cordons could otherwise start inside the next
+// one. Only the parts between the surveyed anchors may change.
+pub(super) fn detour(path: Vec<Pos>, closed: &[Pos]) -> Option<Vec<Pos>> {
+    let clear = |leg: &[Pos]| !closed.iter().any(|&c| blocked(leg, c));
+    if clear(&path) {
+        return Some(path);
+    }
+    if !clear(&path[..1]) || !clear(&path[path.len() - 1..]) {
         return None;
     }
-    let yaw = (b.x - a.x).atan2(b.z - a.z);
-    let (s, k) = yaw.sin_cos();
-    for d in [-5., 5., -11., 11.] {
-        let mut result = path[..=first].to_vec();
-        for along in [-4., 4.] {
-            let x = c.x + d * k + along * s;
-            let z = c.z - d * s + along * k;
-            let q = Pos::new(x, world::height(x, z), z);
-            let Some(leg) = urban::accessible_walk(*result.last()?, q) else {
-                break;
-            };
-            if blocked(&leg, c) {
-                break;
+    let mut spans = Vec::new();
+    for &c in closed {
+        if !blocked(&path, c) {
+            continue;
+        }
+        let near = |p: &Pos| p.dist(c) < 8. && (p.y - c.y).abs() < 1.8;
+        let first = path.iter().position(near)?;
+        let last = path.iter().rposition(near)?;
+        spans.push((first, last, c));
+    }
+    spans.sort_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then_with(|| a.2.x.total_cmp(&b.2.x))
+            .then_with(|| a.2.z.total_cmp(&b.2.z))
+            .then_with(|| a.2.y.total_cmp(&b.2.y))
+    });
+    let mut spans = spans.into_iter().peekable();
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some((first, mut last, enter)) = spans.next() {
+        let mut leave = enter;
+        while let Some(&(_, end, c)) = spans.peek().filter(|s| s.0 <= last) {
+            if end > last {
+                last = end;
+                leave = c;
             }
-            result.extend(leg.into_iter().skip(1));
-            if let Some(tail) = urban::accessible_walk(q, b)
-                && !blocked(&tail, c)
-            {
-                result.extend(tail.into_iter().skip(1));
-                result.extend_from_slice(&path[last + 1..]);
-                return Some(result);
+            spans.next();
+        }
+        let (a, b) = (path[first], path[last]);
+        let (s, k) = (b.x - a.x).atan2(b.z - a.z).sin_cos();
+        out.extend_from_slice(&path[cursor..=first]);
+        let anchor = out.len();
+        let mut joined = false;
+        for d in [-5., 5., -11., 11.] {
+            out.truncate(anchor);
+            for (c, along) in [(enter, -4.), (leave, 4.)] {
+                let x = c.x + d * k + along * s;
+                let z = c.z - d * s + along * k;
+                let q = Pos::new(x, world::height(x, z), z);
+                if !clear(&[q]) {
+                    break;
+                }
+                let Some(leg) = urban::accessible_walk(*out.last()?, q).filter(|leg| clear(leg))
+                else {
+                    break;
+                };
+                out.extend(leg.into_iter().skip(1));
+                if let Some(tail) = urban::accessible_walk(q, b).filter(|leg| clear(leg)) {
+                    out.extend(tail.into_iter().skip(1));
+                    joined = true;
+                    break;
+                }
+            }
+            if joined {
+                break;
             }
         }
+        if !joined {
+            return None;
+        }
+        cursor = last + 1;
     }
-    None
+    out.extend_from_slice(&path[cursor..]);
+    clear(&out).then_some(out)
 }
 
 pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
@@ -245,7 +300,7 @@ pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
         if let Some(trip) = trips.iter().find(|t| t.key == key) {
             return trip.points.clone();
         }
-        let mut points = if a.dist(b) > 150. {
+        let points = if a.dist(b) > 150. {
             onward(a, b).or_else(|| urban::accessible_walk(a, b))
         } else {
             urban::accessible_walk(a, b).or_else(|| onward(a, b))
@@ -267,16 +322,8 @@ pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
                 path
             })
         })
+        .and_then(|points| detour(points, closed))
         .unwrap_or_default();
-        for &c in closed {
-            if blocked(&points, c) {
-                points = bypass(&points, c).unwrap_or_default();
-            }
-        }
-        // A second detour must not re-enter a cordon passed earlier.
-        if closed.iter().any(|&c| blocked(&points, c)) {
-            points.clear();
-        }
         if trips.len() >= 6 {
             trips.remove(0);
         }
@@ -1186,6 +1233,25 @@ mod tests {
         g.changes
             .insert("service/street/closure/0/0/710".into(), 100);
         assert!(street_hint(&g, 0, 0, v).unwrap().contains("replan"));
+    }
+
+    #[test]
+    fn overlapping_warnings_bypass_together_and_restore() {
+        let a = Pos::new(7.7, 0., 32.);
+        let b = Pos::new(7.7, 0., 48.);
+        let normal = regional(a, b, &[]);
+        let west = Pos::new(4., 0., 39.);
+        let east = Pos::new(4., 0., 41.);
+        let overpass = Pos { y: 7., ..a };
+        assert!(blocked(&normal, west) && blocked(&normal, east));
+        let path = regional(a, b, &[east, west, overpass]);
+        assert_eq!(path.first(), Some(&a));
+        assert_eq!(path.last(), Some(&b));
+        assert!(!blocked(&path, west) && !blocked(&path, east));
+        replay(&path);
+        assert_eq!(path, regional(a, b, &[west, east]));
+        assert!(regional(a, b, &[a, west, east]).is_empty());
+        assert_eq!(normal, regional(a, b, &[overpass]));
     }
 
     #[test]

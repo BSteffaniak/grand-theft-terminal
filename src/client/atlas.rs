@@ -1,4 +1,5 @@
 //! North-up survey. Static plates include a panning margin; live marks never enter the cache.
+mod illustration;
 mod levels;
 use levels::{Column, surface};
 mod planner;
@@ -113,45 +114,21 @@ fn project(p: Pos, s: i32) -> XY {
         (-p.z / (2 * s) as f32).round() as i32,
     )
 }
-fn relief(x: f32, z: f32, h: f32, dx: f32, dz: f32) -> Ink {
-    if x.abs() > 5000. || z.abs() > 4000. {
-        return Ink {
-            ch: ' ',
-            fg: INK,
-            bg: INK,
-        };
-    }
-    let urban = world::downtown(x, z);
-    let steep = dx.hypot(dz) > 0.095;
-    let woods = !urban
-        && PARKS
-            .iter()
-            .any(|&(w, s, e, n)| x > w && x < e && z > s && z < n);
-    let (base, symbol, fg) = if urban {
-        ([36., 55., 67.], ' ', PAPER)
-    } else if steep {
-        ([107., 87., 72.], '∧', Rgb(221, 192, 151))
-    } else if woods {
-        ([26., 76., 62.], '♠', Rgb(78, 149, 102))
-    } else if h < 0. {
-        ([35., 75., 79.], ' ', MINT)
-    } else {
-        ([53., 85., 66.], ' ', PAPER)
-    };
-    // Low north-west sun; tint high slopes toward ochre. Keep terrain darker than routes.
-    let light = ((dx + dz) * 150.).clamp(-35., 38.);
-    let altitude = (h / 290.).clamp(-0.55, 1.);
-    let channel =
-        |i: usize| (base[i] + light + altitude * [48., 24., 8.][i]).clamp(12., 156.) as u8;
-    let texture = ((x as i32).wrapping_mul(31) ^ (z as i32).wrapping_mul(17)).rem_euclid(7);
-    Ink {
-        ch: if texture < 2 { symbol } else { ' ' },
-        fg,
-        bg: Rgb(channel(0), channel(1), channel(2)),
-    }
-}
-// The survey's named park boundaries, not a pseudo-random biome layer.
 const PARKS: &[(f32, f32, f32, f32)] = &include!("../../data/terrain-parks.in");
+const PARK_NAMES: [&str; PARKS.len()] = [
+    "Switchback Common",
+    "Lantern Saddle",
+    "Winter Gardens",
+    "Lower Orchard",
+    "Salt Meadow",
+    "Heron Fields",
+    "Breakwater Dunes",
+    "West Bluff",
+    "Fern Woods",
+    "Reservoir Approach",
+    "Overlook",
+    "Circuit Infield",
+];
 impl Plate {
     fn at(&mut self, (x, y): XY) -> Option<&mut Tile> {
         if !(0..self.w).contains(&x) || !(0..self.h).contains(&y) {
@@ -198,12 +175,13 @@ impl Plate {
                     0.
                 };
                 if row >= 0 {
-                    let ink = relief(
+                    let ink = illustration::relief(
                         x,
                         z,
                         height,
                         (height - west) / s,
                         (height - *north) / (2. * s),
+                        s,
                     );
                     plate.tiles.push(Tile {
                         ink,
@@ -222,68 +200,46 @@ impl Plate {
         let sites = world::landmarks();
         // Query even if only a wing enters the panning margin.
         if scale <= 20 {
-            world::buildings(
-                x0 - 84.,
-                z0 - 84.,
-                x1 + 84.,
-                z1 + 84.,
-                |p, floors, purpose| {
-                    let (x, y) = plate.xy(p);
-                    let tone = if floors >= 7 {
-                        Rgb(200, 144, 120)
-                    } else {
-                        Rgb(148, 107, 95)
-                    };
-                    let Some((center, yaw, sx, sz)) = world::building_pose(p) else {
-                        return;
-                    };
-                    let landmark = sites.iter().any(|site| site.1 == center);
-                    let court = if landmark {
-                        world::AtlasFloor::at(center).and_then(|f| f.court())
-                    } else {
-                        None
-                    };
-                    let (half_x, half_z) = (12. * sx, 9. * sz);
-                    let (sin, cos) = yaw.sin_cos();
-                    let rx = ((half_x * cos.abs() + half_z * sin.abs()) / s).ceil() as i32;
-                    let ry = ((half_x * sin.abs() + half_z * cos.abs()) / (2. * s)).ceil() as i32;
-                    for j in -ry..=ry {
-                        for i in -rx..=rx {
-                            let offset = Pos::new(
-                                (left + x + i) as f32 * s - center.x,
-                                0.,
-                                -(top + y + j) as f32 * 2. * s - center.z,
-                            )
-                            .unrotated(yaw, 0., 0.);
-                            if (i != 0 || j != 0)
-                                && (offset.x.abs() > half_x || offset.z.abs() > half_z)
-                            {
-                                continue;
-                            }
-                            if court.is_some_and(|(cx, cz, w, d)| {
-                                (offset.x - cx).abs() < w / 2. && (offset.z - cz).abs() < d / 2.
-                            }) {
-                                continue;
-                            }
-                            if let Some(t) = plate.at((x + i, y + j)) {
-                                t.ink = Ink {
-                                    ch: if i == 0 && j == 0 { '▪' } else { '░' },
-                                    fg: ROOF,
-                                    bg: tone,
-                                };
-                            }
-                        }
+            world::buildings(x0 - 84., z0 - 84., x1 + 84., z1 + 84., |p, _, purpose| {
+                if let Some(floor) = world::AtlasFloor::at(p) {
+                    plate.footprint(floor, purpose);
+                }
+            });
+        }
+        if scale >= 5 {
+            for (&(w, s, e, n), text) in PARKS.iter().zip(PARK_NAMES) {
+                let at = plate.xy(Pos::new((w + e) / 2., 0., (s + n) / 2.));
+                if plate.at(at).is_some() {
+                    plate.labels.push(Label {
+                        at,
+                        text,
+                        color: MINT,
+                        rank: 3,
+                    });
+                }
+            }
+        }
+        if scale <= 40 {
+            for &(text, q) in regional::activities() {
+                let at = plate.xy(q);
+                if let Some(t) = plate.at(at) {
+                    // Keep the public approach visible when its name won't fit.
+                    if scale <= 5 {
+                        t.ink = Ink {
+                            ch: 'X',
+                            fg: GOLD,
+                            bg: INK,
+                        };
+                        t.fixed = true;
                     }
-                    if scale <= 5 && !landmark && !purpose.is_empty() {
-                        plate.labels.push(Label {
-                            at: (x, y),
-                            text: purpose,
-                            color: ROOF,
-                            rank: 3,
-                        });
-                    }
-                },
-            );
+                    plate.labels.push(Label {
+                        at,
+                        text,
+                        color: GOLD,
+                        rank: 1,
+                    });
+                }
+            }
         }
         for (name, center, ..) in sites {
             let at = plate.xy(center);
@@ -442,13 +398,15 @@ impl Plate {
                 }
             };
             for (pt, bit) in [(a, out), (next, back)] {
+                let overview = self.scale >= 40;
                 if let Some(t) = self.at(pt) {
                     t.links |= bit;
                     t.fixed = true;
+                    // Let the terrain show through regional centrelines.
                     t.ink = Ink {
                         ch: LINES[t.links as usize],
-                        fg: ROAD,
-                        bg: Rgb(95, 66, 48),
+                        fg: if overview { Rgb(240, 199, 128) } else { ROAD },
+                        bg: if overview { t.ink.bg } else { Rgb(95, 66, 48) },
                     };
                 }
             }
@@ -497,106 +455,8 @@ pub(super) fn map(
     let (w, h, s) = (i32::from(r.width), i32::from(r.height), i32::from(scale));
     let (x, y) = project(p.pos, s);
     let (left, top) = (x - w / 2, y - h / 2);
-    CACHE.with_borrow_mut(|cache| {
-        let entry = &mut cache[local];
-        if !entry
-            .as_ref()
-            .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
-        {
-            *entry = Some(Plate::for_layer(left, top, w, h, s, layer));
-        }
-        let plate = entry.as_ref().unwrap();
-        let (ox, oy) = (left - plate.left, top - plate.top);
-        for j in 0..h {
-            for i in 0..w {
-                plate.tiles[((j + oy) * plate.w + i + ox) as usize]
-                    .ink
-                    .paint(cx, r.x + i as u16, r.y + j as u16);
-            }
-        }
-        // At region scale the rail markers would crowd the labels. At street
-        // scale restrict live rolling stock to the existing rail ink.
-        if layer == Layer::Survey && s <= 10 && w >= 32 {
-            for train in 0..transit::TRAIN_COUNT {
-                let q = transit::train_pos(g.tick, train);
-                let (u, v) = project(q, s);
-                let (i, j) = (u - left, v - top);
-                if !(0..w).contains(&i) || !(0..h).contains(&j) {
-                    continue;
-                }
-                // Never overwrite a station or its name with a platform-side train.
-                let track = plate.tiles[((j + oy) * plate.w + i + ox) as usize].ink;
-                if matches!(track.ch, '═' | '║') {
-                    Ink {
-                        ch: '◆',
-                        fg: INK,
-                        bg: track.fg,
-                    }
-                    .paint(cx, r.x + i as u16, r.y + j as u16);
-                }
-            }
-        }
-        if w >= 32 && h >= 8 {
-            let mut taken = Vec::<(i32, i32, i32)>::new();
-            let budget = ((w * h) / 100).clamp(3, 48) as usize;
-            for l in &plate.labels {
-                let (x, y) = (l.at.0 - ox, l.at.1 - oy);
-                if x < 0 || x >= w || y < 0 || y >= h {
-                    continue;
-                }
-                let n = l.text.chars().count() as i32;
-                for (start, row) in [
-                    (x - n / 2, y - 1),
-                    (x - n / 2, y + 1),
-                    (x + 2, y),
-                    (x - n - 1, y),
-                ]
-                .into_iter()
-                .chain((2..=if l.rank == 0 { 5 } else { 2 }).flat_map(|d| {
-                    [y - d, y + d]
-                        .into_iter()
-                        .flat_map(move |row| [(x - n / 2, row), (x - n, row), (x, row)])
-                })) {
-                    let end = start + n;
-                    if start < 1
-                        || end >= w
-                        || row < 0
-                        || row >= h
-                        || (row == h / 2 && start <= w / 2 && end >= w / 2)
-                        || taken.iter().any(|&(a, b, j)| {
-                            (j - row).abs() <= 1 && start <= b + 2 && end >= a - 2
-                        })
-                    {
-                        continue;
-                    }
-                    let offset = ((row + oy) * plate.w + ox) as usize;
-                    if plate.tiles[offset + start as usize..offset + end as usize]
-                        .iter()
-                        .any(|t| t.fixed)
-                    {
-                        continue;
-                    }
-                    for (i, ch) in l.text.chars().enumerate() {
-                        Ink {
-                            ch,
-                            fg: l.color,
-                            bg: INK,
-                        }
-                        .paint(
-                            cx,
-                            r.x + start as u16 + i as u16,
-                            r.y + row as u16,
-                        );
-                    }
-                    taken.push((start, end, row));
-                    break;
-                }
-                if taken.len() >= budget {
-                    break;
-                }
-            }
-        }
-    });
+    let mut marks = Vec::new();
+    let mut occupied = vec![false; (w * h) as usize];
     // Test the source column, never the clipped edge or rounded cell centre.
     let mut mark = |q: Pos, ch: char, color: Color| {
         let (qx, qy) = project(q, s);
@@ -610,12 +470,18 @@ pub(super) fn map(
             j = h / 2 + (dy * factor).round() as i32;
         }
         if (0..w).contains(&i) && (0..h).contains(&j) && layer.shows(q) {
-            Ink {
-                ch,
-                fg: INK,
-                bg: color,
+            let cell = (j * w + i) as usize;
+            if !occupied[cell] || ch != '·' {
+                marks.push((
+                    (i, j),
+                    Ink {
+                        ch,
+                        fg: INK,
+                        bg: color,
+                    },
+                ));
+                occupied[cell] = true;
             }
-            .paint(cx, r.x + i as u16, r.y + j as u16);
         }
     };
     if layer == Layer::Below && s <= 10 {
@@ -668,7 +534,12 @@ pub(super) fn map(
     }
     if let Some(a) = guide {
         for &(q, ch) in &a.marks {
-            mark(q, ch, GOLD);
+            // The clipped edge always belongs to the current instruction,
+            // not to the final destination beyond a transfer.
+            let (u, v) = project(q, s);
+            if ch != '*' || ((left..left + w).contains(&u) && (top..top + h).contains(&v)) {
+                mark(q, ch, GOLD);
+            }
         }
     }
     for (i, q) in g.players.iter().enumerate() {
@@ -687,6 +558,121 @@ pub(super) fn map(
         mark(q, '*', GOLD);
     }
     mark(p.pos, ARROWS[compass(p.yaw)], PAPER);
+    CACHE.with_borrow_mut(|cache| {
+        let entry = &mut cache[local];
+        if !entry
+            .as_ref()
+            .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
+        {
+            *entry = Some(Plate::for_layer(left, top, w, h, s, layer));
+        }
+        let plate = entry.as_ref().unwrap();
+        let (ox, oy) = (left - plate.left, top - plate.top);
+        for j in 0..h {
+            for i in 0..w {
+                plate.tiles[((j + oy) * plate.w + i + ox) as usize]
+                    .ink
+                    .paint(cx, r.x + i as u16, r.y + j as u16);
+            }
+        }
+        // At region scale the rail markers would crowd the labels. At street
+        // scale restrict live rolling stock to the existing rail ink.
+        if layer == Layer::Survey && s <= 10 && w >= 32 {
+            for train in 0..transit::TRAIN_COUNT {
+                let q = transit::train_pos(g.tick, train);
+                let (u, v) = project(q, s);
+                let (i, j) = (u - left, v - top);
+                if !(0..w).contains(&i) || !(0..h).contains(&j) {
+                    continue;
+                }
+                // Never overwrite a station or its name with a platform-side train.
+                let track = plate.tiles[((j + oy) * plate.w + i + ox) as usize].ink;
+                if matches!(track.ch, '═' | '║') {
+                    Ink {
+                        ch: '◆',
+                        fg: INK,
+                        bg: track.fg,
+                    }
+                    .paint(cx, r.x + i as u16, r.y + j as u16);
+                }
+            }
+        }
+        if w >= 12 && h >= 3 {
+            let mut taken = Vec::<(i32, i32, i32)>::new();
+            let budget = ((w * h) / 100).clamp(1, 48) as usize;
+            let mut printed = Vec::new();
+            for l in &plate.labels {
+                let (x, y) = (l.at.0 - ox, l.at.1 - oy);
+                if x < 0 || x >= w || y < 0 || y >= h {
+                    continue;
+                }
+                if printed.contains(&l.text) {
+                    continue;
+                }
+                let n = l.text.chars().count() as i32;
+                for (start, row) in [
+                    (x - n / 2, y - 1),
+                    (x - n / 2, y + 1),
+                    (x + 2, y),
+                    (x - n - 1, y),
+                    ((x - n / 2).clamp(1, (w - n - 1).max(1)), y - 1),
+                    ((x - n / 2).clamp(1, (w - n - 1).max(1)), y + 1),
+                ]
+                .into_iter()
+                .chain((2..=if l.rank == 0 { 5 } else { 2 }).flat_map(|d| {
+                    [y - d, y + d]
+                        .into_iter()
+                        .flat_map(move |row| [(x - n / 2, row), (x - n, row), (x, row)])
+                })) {
+                    let end = start + n;
+                    if start < 1
+                        || end >= w
+                        || row < 0
+                        || row >= h
+                        || (row == h / 2 && start <= w / 2 && end >= w / 2)
+                        || taken.iter().any(|&(a, b, j)| {
+                            (j - row).abs() <= 1 && start <= b + 2 && end >= a - 2
+                        })
+                    {
+                        continue;
+                    }
+                    if occupied[(row * w + start) as usize..(row * w + end) as usize]
+                        .contains(&true)
+                    {
+                        continue;
+                    }
+                    let offset = ((row + oy) * plate.w + ox) as usize;
+                    if plate.tiles[offset + start as usize..offset + end as usize]
+                        .iter()
+                        .any(|t| t.fixed)
+                    {
+                        continue;
+                    }
+                    for (i, ch) in l.text.chars().enumerate() {
+                        Ink {
+                            ch,
+                            fg: l.color,
+                            bg: INK,
+                        }
+                        .paint(
+                            cx,
+                            r.x + start as u16 + i as u16,
+                            r.y + row as u16,
+                        );
+                    }
+                    printed.push(l.text);
+                    taken.push((start, end, row));
+                    break;
+                }
+                if taken.len() >= budget {
+                    break;
+                }
+            }
+        }
+    });
+    for ((i, j), ink) in marks {
+        ink.paint(cx, r.x + i as u16, r.y + j as u16);
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1269,8 +1255,13 @@ pub(super) fn journey(
     let closed = closures(g);
     if v.guide == Guide::Plan {
         let mut trip = planner::map_trip(g, id, local, v, site);
+        let board = if w < 36 || h <= 9 {
+            trip.lines.first()
+        } else {
+            trip.lines.last()
+        };
         trip.lines = wrap(
-            &super::seat_text(&trip.lines.join(" "), v.legend(local)),
+            &super::seat_text(board.map_or("", String::as_str), v.legend(local)),
             w,
             h,
         );
@@ -1339,7 +1330,8 @@ pub(super) fn journey(
             }
             Guide::Walk => (
                 site.map(|s| s.1),
-                site.map_or("Select street entrance or job", |s| s.0).into(),
+                site.map_or("← activities · → street entrances", |s| s.0)
+                    .into(),
             ),
             Guide::Changes => {
                 let (target, board, hint) = changes_board(g, id, local, v, closed.len());
@@ -1455,17 +1447,26 @@ pub(super) fn journey(
     })
 }
 fn wrap(board: &str, w: u16, h: u16) -> Vec<String> {
+    let width = usize::from(w.saturating_sub(1));
+    if width == 0 {
+        return Vec::new();
+    }
     let mut lines = vec![String::new()];
     for word in board.split_whitespace() {
         let used = lines.last().unwrap().chars().count();
-        if used > 0 && used + word.chars().count() + 1 > usize::from(w.saturating_sub(1)) {
+        if used > 0 && used + word.chars().count() + 1 > width {
             lines.push(String::new());
         }
         let line = lines.last_mut().unwrap();
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word);
+        if word.chars().count() > width {
+            line.extend(word.chars().take(width - 1));
+            line.push('…');
+        } else {
+            line.push_str(word);
+        }
     }
     lines.truncate(usize::from(h.saturating_sub(6)));
     lines
@@ -2102,6 +2103,53 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn shaded_land_uses_and_roof_terraces() {
+        let sample = |x, z, dx| illustration::relief(x, z, world::height(x, z), dx, 0., 2.).bg;
+        let park = sample(-80., 400., 0.);
+        let bed = sample(4750., 240., 0.);
+        assert!(matches!(park,Rgb(r,g,b) if g>r && g>b));
+        assert!(matches!(bed,Rgb(r,g,b) if b>r && b>g));
+        assert_ne!(sample(-80., 400., 0.3), sample(-80., 400., -0.3));
+        let (_, center, ..) = world::landmarks()
+            .into_iter()
+            .find(|l| l.0 == "Tidal Crown")
+            .unwrap();
+        let f = world::AtlasFloor::at(center).unwrap();
+        let (x, y) = project(center, 2);
+        let mut plate = Plate::new(x - 30, y - 16, 60, 32, 2);
+        let mut roof = |u| {
+            let at = plate.xy(f.point(u, 0.));
+            let ink = plate.at(at).unwrap().ink;
+            assert_eq!(ink.fg, ROOF);
+            ink.bg
+        };
+        let colors = [roof(8.), roof(24.), roof(34.)];
+        assert!(colors[0] != colors[1] && colors[1] != colors[2]);
+    }
+
+    #[test]
+    fn pocket_board_and_activity_labels_survive_clipping() {
+        assert_eq!(wrap("Conservatory → quay", 8, 8), ["Conser…", "→ quay"]);
+        assert!(wrap("North", 1, 8).is_empty());
+        let plate = Plate::new(0, -10, 24, 12, 2);
+        assert!(
+            plate
+                .labels
+                .iter()
+                .any(|l| l.text == "First Rise Bakery" && l.rank == 1)
+        );
+        let mut selected = [detail(Layer::Survey, Guide::Plan); 2];
+        let mut g2 = crate::fresh(2);
+        g2.players[0].pos = Pos::new(24., 0., 14.);
+        selected[0].stop = Guide::Plan.destinations();
+        selected[1].stop = Guide::Plan.destinations() - 1;
+        g2.players[1].pos = Pos::new(504., 0., 14.);
+        let [a, b] = split_maps(&g2, Rect::new(0, 0, 48, 8), selected);
+        assert!(a[4..6].join(" ").contains("First Rise Bakery"), "{a:?}");
+        assert!(b[4..6].join(" ").contains("Rooftop Market"), "{b:?}");
+    }
+
     #[test]
     fn capture_survey() {
         let mut g = crate::fresh(1);
