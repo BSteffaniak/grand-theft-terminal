@@ -420,6 +420,7 @@ enum Audience {
     All,
     Light,
     Car(usize),
+    Rider(usize),
 }
 
 struct VisibleWorld<'a> {
@@ -439,6 +440,7 @@ impl Serialize for VisibleWorld<'_> {
                             Audience::All => true,
                             Audience::Light => mask.lights.contains(key),
                             Audience::Car(i) => mask.car(*i),
+                            Audience::Rider(i) => mask.player(*i),
                         })
                         .then_some((key, value))
                 }),
@@ -455,12 +457,25 @@ impl<'a> Publication<'a> {
             .changes
             .iter()
             .filter_map(|(key, &value)| {
-                let audience = if let Some(id) = key.strip_prefix("service/wheels/") {
+                let audience = if let Some(id) = key
+                    .strip_prefix("service/wheels/")
+                    .or_else(|| key.strip_prefix("service/stripe/"))
+                    .or_else(|| key.strip_prefix("service/tune/"))
+                {
                     let i = id.parse::<usize>().ok()?;
                     if i >= game.cars.len() {
                         return None;
                     }
                     Audience::Car(i)
+                } else if let Some(trial) = key.strip_prefix("service/street/trial/") {
+                    // Station occupancy stays global via street/rider. Spectators
+                    // only need animation channels for riders they can see.
+                    let (seat, field) = trial.split_once('/')?;
+                    let i = seat.parse::<usize>().ok()?;
+                    if i >= game.players.len() || !matches!(field, "speed" | "bank" | "spin") {
+                        return None;
+                    }
+                    Audience::Rider(i)
                 } else if key.starts_with("light/") {
                     Audience::Light
                 } else if key.starts_with("service/") || key == "city/first-rise/stock" {
@@ -542,8 +557,12 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
         if let Some((key, value)) = game.changes.get_key_value(&format!("lift/panel/{i}")) {
             changes.insert(key, value);
         }
-        for scope in ["jobs", "places"] {
-            let prefix = format!("{scope}:{i}:");
+        // Never put progress or personal bests into the shared delta base.
+        for prefix in [
+            format!("jobs:{i}:"),
+            format!("places:{i}:"),
+            format!("service/street/trial/{i}/"),
+        ] {
             for (k, v) in game
                 .changes
                 .range::<str, _>((
@@ -552,7 +571,14 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
                 ))
                 .take_while(|(k, _)| k.starts_with(&prefix))
             {
-                changes.insert(k, v);
+                if !prefix.starts_with("service/")
+                    || matches!(
+                        &k[prefix.len()..],
+                        "time" | "gate" | "jade-best" | "mill-best"
+                    )
+                {
+                    changes.insert(k, v);
+                }
             }
         }
     }
@@ -602,6 +628,8 @@ pub fn serve(addr: &str, dir: &Path, game: Game, options: HostOptions) -> io::Re
     )
 }
 
+#[cfg(test)]
+mod play;
 #[cfg(test)]
 mod population;
 #[cfg(test)]
@@ -671,7 +699,7 @@ fn advance_host(game: &mut Game, inputs: &[Input]) -> bool {
     let before: Vec<_> = game
         .players
         .iter()
-        .map(|p| (p.cash, p.car, p.train, p.hp, p.pos))
+        .map(|p| (p.cash, p.car, p.train, p.hp, p.pos, p.home))
         .collect();
     const WALK: &str = "service/street/walk";
     let interactions = inputs.iter().any(|cmd| cmd.action == 'e').then(|| {
@@ -680,10 +708,32 @@ fn advance_host(game: &mut Game, inputs: &[Input]) -> bool {
             .collect::<Vec<_>>();
         (game.changes.get(WALK).copied(), state)
     });
+    // Free decal/tune removal and Quay repairs change no balance. Compare
+    // only on B, not on the steady-state drive path or a menu selection.
+    let garage = |g: &Game, i: usize| {
+        let n = g.players[i].car?;
+        Some(
+            [
+                format!("service/stripe/{n}"),
+                format!("service/tune/{n}"),
+                format!("jobs:{i}:wear:{n}"),
+            ]
+            .map(|key| g.changes.get(&key).copied()),
+        )
+    };
+    let purchases: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, cmd)| cmd.action == 'b')
+        .map(|(i, _)| (i, garage(game, i)))
+        .collect();
     crate::advance(game, inputs);
-    for (i, (cash, car, train, hp, pos)) in before.into_iter().enumerate() {
+    if purchases.into_iter().any(|(i, old)| garage(game, i) != old) {
+        return true;
+    }
+    for (i, (cash, car, train, hp, pos, home)) in before.into_iter().enumerate() {
         let p = &game.players[i];
-        if p.cash != cash {
+        if p.cash != cash || p.home != home {
             return true;
         }
         if inputs.get(i).is_some_and(|cmd| cmd.action == 'e') {
