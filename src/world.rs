@@ -44,6 +44,7 @@ pub use atlas::*;
 #[cfg(test)]
 mod survey;
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    jump::escape_blocks(g.players[seat].pos, out);
     view::blocks(g, seat, out);
     terrain::emit(g.players[seat].pos, g.tick, out);
     terrain::works::emit(g, seat, out);

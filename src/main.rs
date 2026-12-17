@@ -201,6 +201,9 @@ fn prompt(g: &Game, i: usize) -> String {
         return hint;
     }
     let p = &g.players[i];
+    if p.perched && p.gait.airborne {
+        return "Hold Space · W climb · S descend · Q/R traverse · release to drop".into();
+    }
     if p.gait.airborne {
         return if p.vertical_speed > 0. {
             "Jumping"
