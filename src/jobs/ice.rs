@@ -6,6 +6,7 @@ pub(super) const PICKUP: &str = "Ice run";
 pub(super) const DROP: &str = "Cold drop";
 const DUE: u64 = 55 * HZ;
 const MELT: u64 = 120 * HZ;
+const VISIT: u64 = 60 * HZ;
 const SHELF: i32 = 4;
 const PLANT: i32 = 6;
 
@@ -20,16 +21,104 @@ fn stock(g: &Game, point: Pos, source: bool) -> (String, i32) {
     let k = format!("service/ice/{kind}/{}", district(point));
     let initial = if source { PLANT } else { 0 };
     let count = g.changes.get(&k).copied().unwrap_or(initial);
+    if !source {
+        return (k, count.clamp(0, SHELF));
+    }
     let now = batch(g);
     let last = g.changes.get(&format!("{k}/batch")).copied().unwrap_or(now);
     let cycles = now.saturating_sub(last).clamp(0, PLANT);
-    let left = if source {
-        count.clamp(0, PLANT).saturating_add(cycles * 3).min(PLANT)
-    } else {
-        (count.clamp(0, SHELF) - cycles).max(0)
-    };
-    (k, left)
+    (k, (count.clamp(0, PLANT) + cycles * 3).min(PLANT))
 }
+
+// The first drop establishes a public counter per district, not per runner.
+// Later drops share that shelf without moving an approaching customer.
+fn counter(g: &Game, k: &str) -> Option<Pos> {
+    let coord = |axis| {
+        g.changes
+            .get(&format!("{k}/{axis}"))
+            .map(|&v| f32::from_bits(v as u32))
+    };
+    Some(Pos::new(coord("x")?, coord("y")?, coord("z")?))
+}
+
+// Resolve before player transactions. No retroactive sales on a calendar jump;
+// a missed visit (heat or empty shelf) is final even if restocked this tick.
+fn arrivals(g: &mut Game) {
+    if g.tick == 0 || !g.tick.is_multiple_of(VISIT) {
+        return;
+    }
+    let now = batch(g);
+    const PREFIX: &str = "service/ice/market/";
+    let markets: Vec<_> = g
+        .changes
+        .range(PREFIX.to_owned()..)
+        .take_while(|(k, _)| k.starts_with(PREFIX))
+        .filter(|(k, _)| !k[PREFIX.len()..].contains('/'))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in markets {
+        let receipt = format!("{k}/visit");
+        if g.changes
+            .get(&receipt)
+            .is_some_and(|v| v.saturating_abs() >= now)
+        {
+            continue;
+        }
+        let scared = counter(g, &k).is_some_and(|at| {
+            g.players
+                .iter()
+                .any(|p| p.heat > 0 && p.train.is_none() && near(p.pos, at, 16.))
+        });
+        let left = g.changes[&k].clamp(0, SHELF);
+        let sold = !scared && left > 0;
+        if sold {
+            record(g, k, left - 1);
+        }
+        g.changes.insert(receipt, if sold { now } else { -now });
+    }
+}
+
+fn customer(g: &Game, eye: Pos, out: &mut Vec<Block>) {
+    let phase = g.tick % VISIT;
+    let arriving = phase >= VISIT - 4 * HZ;
+    if !arriving && (phase > 4 * HZ || g.tick < VISIT) {
+        return;
+    }
+    let k = format!("service/ice/market/{}", district(eye));
+    let Some(at) = counter(g, &k).filter(|&at| near(eye, at, 60.)) else {
+        return;
+    };
+    let visit = batch(g).saturating_add(i32::from(arriving));
+    let receipt = g.changes.get(&format!("{k}/visit")).copied().unwrap_or(0);
+    if !arriving && receipt.saturating_abs() != visit {
+        return;
+    }
+    let steps = if arriving { VISIT - phase } else { phase };
+    let feet = super::street(at.x, at.z - 1. - steps as f32 / HZ as f32 * 1.5);
+    let yaw = if arriving { 0. } else { std::f32::consts::PI };
+    let gait = (g.tick % HZ) as f32 * std::f32::consts::TAU / HZ as f32;
+    crate::people::person(
+        out,
+        feet,
+        yaw,
+        370_000 + visit as u32 % 100,
+        gait,
+        true,
+        true,
+    );
+    if !arriving && receipt == visit {
+        out.push(Block::part(
+            feet,
+            Pos::new(0.34, 0.94, 0.16),
+            Pos::new(0.14, 0.23, 0.14),
+            0x83e8ff,
+            yaw,
+            0.,
+            0.,
+        ));
+    }
+}
+
 // A cart can sell an iced drink with each tray. Both automatic customers
 // and player sales draw down the same district stock.
 pub(super) fn drinks(g: &Game, shop: Pos, trays: i32) -> i32 {
@@ -44,7 +133,7 @@ pub(super) fn serve(g: &mut Game, shop: Pos, trays: i32) -> i32 {
     sold
 }
 fn batch(g: &Game) -> i32 {
-    (g.tick / (60 * HZ)).min(i32::MAX as u64) as i32
+    (g.tick / VISIT).min(i32::MAX as u64) as i32
 }
 fn record(g: &mut Game, k: String, amount: i32) {
     let now = batch(g);
@@ -107,6 +196,9 @@ pub(super) fn abandon(g: &mut Game, i: usize) {
     }
 }
 pub(super) fn advance(g: &mut Game, i: usize) {
+    if i == 0 {
+        arrivals(g);
+    }
     let p = &g.players[i];
     if p.job != DROP {
         return;
@@ -135,6 +227,9 @@ pub(super) fn dismount(g: &mut Game, i: usize) {
     }
 }
 fn load(g: &mut Game, i: usize, a: Pos, b: Pos, start: u64, second: bool) {
+    if g.players[i].heat > 0 {
+        return g.players[i].say(g.tick, "Lose heat before loading ice");
+    }
     let (k, left) = stock(g, a, true);
     let units = capacity(g, i).min(left);
     if units > 1 && garage::worn(g, i).is_some() {
@@ -227,6 +322,9 @@ pub(super) fn collect(g: &mut Game, i: usize) -> bool {
 }
 
 pub(super) fn deliver(g: &mut Game, i: usize, b: Pos, elapsed: u64) {
+    if g.players[i].heat > 0 {
+        return g.players[i].say(g.tick, "Lose heat before selling ice");
+    }
     let (k, shelf) = stock(g, b, false);
     let loaded = cargo(g, i);
     let late = elapsed >= DUE / HZ;
@@ -240,6 +338,16 @@ pub(super) fn deliver(g: &mut Game, i: usize, b: Pos, elapsed: u64) {
     } else {
         (if elapsed < 25 { 145 } else { 100 }) + (accepted - 1) * 70
     };
+    if counter(g, &k).is_none() {
+        for (axis, v) in [("x", b.x), ("y", b.y), ("z", b.z)] {
+            g.changes.insert(format!("{k}/{axis}"), v.to_bits() as i32);
+        }
+    }
+    // A new stand cannot sell to a customer who already arrived.
+    if g.tick.is_multiple_of(VISIT) {
+        let now = batch(g);
+        g.changes.entry(format!("{k}/visit")).or_insert(-now);
+    }
     record(g, k, shelf + accepted);
     if loaded > 1 {
         garage::haul(g, i);
@@ -282,7 +390,9 @@ pub(super) fn deliver(g: &mut Game, i: usize, b: Pos, elapsed: u64) {
 pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
     let p = &g.players[i];
     let age = g.tick.saturating_sub(p.job_start) / HZ;
-    let task = if p.job == PICKUP {
+    let task = if p.heat > 0 {
+        format!("Ice • lose heat • {age}s elapsed")
+    } else if p.job == PICKUP {
         let available = stock(g, a, true).1;
         format!(
             "Ice {}s • F load {}/{} • car 2–3",
@@ -297,8 +407,9 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         } else {
             ("late", 120u64.saturating_sub(age))
         };
+        let next = (VISIT - g.tick % VISIT).div_ceil(HZ);
         format!(
-            "Ice ×{} {label} {left}s • F sell • room {room}",
+            "Ice ×{} {label} {left}s • F sell • room {room} • buyer {next}s",
             usable(g, i)
         )
     };
@@ -311,6 +422,7 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
 }
 pub(super) fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {
     let p = &g.players[i];
+    customer(g, p.pos, out);
     if p.job != DROP || p.train.is_some() {
         return;
     }

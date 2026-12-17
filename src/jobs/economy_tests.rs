@@ -382,3 +382,84 @@ fn branches_reachable_with_public_menu_and_keys() {
         assert!(g.players[0].job.is_empty());
     }
 }
+
+#[test]
+fn customer_arrives_once_before_cart_sales_even_with_two_seats_and_reload() {
+    let (mut g, b) = split_order(false);
+    for i in 0..2 {
+        g.players[i].pos = b;
+        act(&mut g, i, 'f');
+    }
+    g.tick = 60 * HZ - 2;
+    crate::advance(&mut g, &[]);
+    let mut approach = Vec::new();
+    ice::blocks(&g, 0, &mut approach);
+    assert!(!approach.is_empty());
+    assert_eq!(ice::drinks(&g, b, 2), 2);
+    crate::advance(&mut g, &[]);
+    assert_eq!(g.changes[&market(b)], 1);
+    let mut g = reload(&g);
+    act(&mut g, 0, '\0');
+    let mut departure = Vec::new();
+    ice::blocks(&g, 1, &mut departure);
+    assert!(departure.iter().any(|block| block.color == 0x83e8ff));
+    assert_eq!(ice::serve(&mut g, crate::places::bakery(), 2), 1);
+    assert_eq!(g.changes[&market(b)], 0);
+    g.tick = 120 * HZ - 1;
+    crate::advance(&mut g, &[]);
+    departure.clear();
+    ice::blocks(&g, 0, &mut departure);
+    assert!(!departure.is_empty());
+    assert!(!departure.iter().any(|block| block.color == 0x83e8ff));
+    assert!(g.players.iter().all(|p| p.cash == 145 && p.score == 1));
+}
+
+#[test]
+fn local_heat_blocks_handoff_and_scared_customer_does_not_retry() {
+    let mut g = street_game(2);
+    let b = load(&mut g, 0);
+    g.players[0].pos = b;
+    g.players[0].heat = 1;
+    act(&mut g, 0, 'f');
+    assert_eq!(g.players[0].job, ice::DROP);
+    assert_eq!(g.changes["jobs:0:ice:cases"], 1);
+    assert_eq!(g.players[0].cash, 0);
+    assert_eq!(ice::drinks(&g, b, 1), 0);
+    g.players[0].heat = 0;
+    act(&mut g, 0, 'f');
+    g.players[1].pos = b;
+    g.players[1].heat = 1;
+    g.tick = 60 * HZ;
+    act(&mut g, 0, '\0');
+    let mut g = reload(&g);
+    g.players[1].pos = street(0., 0.);
+    act(&mut g, 0, '\0');
+    assert_eq!(ice::drinks(&g, b, 1), 1);
+    g.tick += 60 * HZ;
+    act(&mut g, 0, '\0');
+    assert_eq!(ice::drinks(&g, b, 1), 0);
+    assert_eq!(g.players[0].cash, 145);
+}
+
+#[test]
+fn arriving_customer_takes_last_drink_before_roll_cart_checkout() {
+    let mut g = street_game(1);
+    let b = load(&mut g, 0);
+    g.players[0].pos = b;
+    act(&mut g, 0, 'f');
+    g.players[0].cash = 350;
+    select(&mut g, 0, rounds::MARKET);
+    act(&mut g, 0, 'k');
+    g.players[0].pos = crate::buses::lantern();
+    act(&mut g, 0, 'f');
+    act(&mut g, 0, 'f');
+    g.players[0].pos = crate::places::bakery();
+    g.tick = 60 * HZ - 1;
+    assert!(prompt(&g, 0).contains("1 iced"));
+    g.tick += 1;
+    act(&mut g, 0, 'f');
+    assert!(g.players[0].msg.contains("0 iced"));
+    assert_eq!(g.players[0].cash, 350 - 240 - 30 + 110);
+    assert_eq!(g.changes[crate::places::STOCK], 2);
+    assert_eq!(g.changes[&market(b)], 0);
+}
