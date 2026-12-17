@@ -1,6 +1,8 @@
 //! One-frame tenpin, three-ball clearance and a bank-shot putting green.
 use super::*;
-use Sport::{Bowling, Golf, Pool};
+#[cfg(test)]
+use Sport::Golf;
+use Sport::{Bowling, Pool};
 
 // Eleven bodies (ball + full pin rack), each with one millimetre pair for
 // position and another for velocity in mm/s. Zero position is off the field.
@@ -412,7 +414,7 @@ pub(super) fn draw(s: Sport, play: Option<&Play>, out: &mut Vec<Block>) {
             0.1
         }
     };
-    for (i, pair) in p.v[..POWER].chunks_exact(2).enumerate() {
+    for (i, pair) in p.v[..POWER].as_chunks::<2>().0.iter().enumerate() {
         if pair[0] == 0 {
             continue;
         }

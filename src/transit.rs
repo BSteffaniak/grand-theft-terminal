@@ -3,7 +3,7 @@ mod alignment;
 pub mod branch;
 pub mod roof;
 mod support;
-pub use support::{rail_clearance, rail_deck, rail_solid, rail_support};
+pub use support::{rail_clearance, rail_solid, rail_support};
 mod connections;
 pub(crate) use connections::{east_ridge_board, ridge_connection};
 mod line;

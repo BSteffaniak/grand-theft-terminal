@@ -557,7 +557,10 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     let h = nearby(p)?;
     let level = h.floor(p.y) + 1;
     Some(match a {
-        Action::Directory(name) => format!("E Directory • {name}"),
+        Action::Directory(name) => match settlement::address_at(p) {
+            Some((street, number)) => format!("E Directory • {name} • {number} {street}"),
+            None => format!("E Directory • {name}"),
+        },
         Action::Light(_) if h.modern() => format!("E Lights • F{level} • {}", h.purpose(level - 1)),
         Action::Counter(..) => unreachable!(),
         Action::Forecast => "E Read the local weather report".into(),

@@ -281,14 +281,16 @@ mod tests {
                 site.name
             );
             assert!(!crate::world::solid(start), "{}", site.name);
-            let mut g = Game::default();
-            g.players = vec![
-                crate::model::Player {
-                    pos: start,
-                    ..Default::default()
-                };
-                2
-            ];
+            let mut g = Game {
+                players: vec![
+                    crate::model::Player {
+                        pos: start,
+                        ..Default::default()
+                    };
+                    2
+                ],
+                ..Default::default()
+            };
             let e = Input {
                 action: 'e',
                 ..Default::default()
@@ -352,14 +354,16 @@ mod tests {
     }
     #[test]
     fn dart_record_survives_exit_but_is_not_shared() {
-        let mut g = Game::default();
-        g.players = vec![
-            crate::model::Player {
-                pos: SITES[3].start(),
-                ..Default::default()
-            };
-            2
-        ];
+        let mut g = Game {
+            players: vec![
+                crate::model::Player {
+                    pos: SITES[3].start(),
+                    ..Default::default()
+                };
+                2
+            ],
+            ..Default::default()
+        };
         for action in ['e', 'f'].into_iter().chain(['\0'; 27]).chain(['e']) {
             assert!(ride(
                 &mut g,

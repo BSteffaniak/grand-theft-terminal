@@ -89,7 +89,7 @@ fn phase(tick: u64, period: u64) -> f32 {
 // receipts expire; no timer, seat ownership or job to cancel on departure.
 const PAID: i32 = -1;
 pub(super) fn advance(g: &mut Game) {
-    if g.tick % ENCORE == 0 {
+    if g.tick.is_multiple_of(ENCORE) {
         g.changes
             .retain(|k, v| *v != PAID || !k.starts_with(PREFIX));
     }

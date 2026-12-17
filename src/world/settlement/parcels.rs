@@ -53,7 +53,7 @@ fn frontage(p: Pos, nx: f32, nz: f32, seed: u32) -> Option<House> {
     let cottage = suburb && seed % 5 < 3;
     let floors = match id {
         _ if cottage => 1,
-        _ if suburb => 2 + (seed % 7 == 0) as i32,
+        _ if suburb => 2 + (seed.is_multiple_of(7)) as i32,
         0 if distance < 390. => 11 + (seed % 17) as i32,
         0 if distance < 870. => 4 + (seed % 6) as i32,
         1 if (365. ..730.).contains(&distance) => 6 + (seed % 8) as i32,
