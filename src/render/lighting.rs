@@ -83,7 +83,7 @@ pub(super) fn rain_ambient(sun: f32) -> f64 {
 
 // Outdoor geometry only, before haze. Keep black anchored and taper
 // by the brightest channel so saturated lights and paint stay untouched.
-pub(super) fn night_shadows(color: u32, sun: f32) -> u32 {
+pub(super) fn night_shadows(color: u32, sun: f32, depth: f64, ray_y: f64) -> u32 {
     #[cfg(test)]
     if PRE_LIFT.get() {
         return color;
@@ -92,8 +92,13 @@ pub(super) fn night_shadows(color: u32, sun: f32) -> u32 {
     if peak >= 96 || sun >= 0.5 {
         return color;
     }
-    let lift = (peak as f32 * 0.5).min(12.) * smooth((96 - peak) as f32 / 64.);
-    // Equal offsets preserve channel differences; peak + 12 cannot overflow.
+    // Give low surfaces a foreground gradient before haze takes over at 12 m.
+    // Use height below the eye, not screen row: pitching up must not light walls.
+    let low = smooth(((-ray_y * depth - 0.5) / 0.8) as f32);
+    let near = smooth(((12. - depth) / 10.) as f32);
+    let lift =
+        (peak as f32 * 0.5).min(12.) * smooth((96 - peak) as f32 / 64.) * (1. + 0.75 * low * near);
+    // Equal offsets preserve channel differences; peak + 21 cannot overflow.
     color + 0x010101 * (f64::from(lift) * wet_night(sun)).round() as u32
 }
 
@@ -454,11 +459,22 @@ mod tests {
     #[test]
     fn night_shadows_keep_black_highlights_and_daylight() {
         for color in [0, 0x600000, 0x006000, 0x000060, 0xffedbb, 0xffffff] {
-            assert_eq!(night_shadows(color, 0.), color);
+            assert_eq!(night_shadows(color, 0., 2., -0.8), color);
         }
-        assert_eq!(night_shadows(0x101820, 0.), 0x1c242c);
-        assert_eq!(night_shadows(0x101820, 0.25), 0x161e26);
-        assert_eq!(night_shadows(0x101820, 0.5), 0x101820);
+        let level = |sun| night_shadows(0x101820, sun, 3., 0.);
+        assert_eq!(level(0.), 0x1c242c);
+        assert_eq!(level(0.25), 0x161e26);
+        assert_eq!(level(0.5), 0x101820);
+    }
+
+    #[test]
+    fn low_night_gradient_survives_half_block_quantization() {
+        let road = |d, sun| night_shadows(0x101820, sun, d, -1.6 / d) & 0xfcfcfc;
+        let [near, mid, far] = [2., 7., 12.].map(|d| road(d, 0.));
+        assert!(near > mid && mid > far);
+        assert_eq!(far, 0x1c242c);
+        assert_eq!(road(2., 1.), 0x101820);
+        assert_eq!(night_shadows(0x101820, 0., 2., 0.5), far);
     }
 
     #[test]

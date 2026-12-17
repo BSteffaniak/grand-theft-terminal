@@ -607,6 +607,12 @@ fn rain_sample(x: u32, row: u32) -> u32 {
     (seed ^ (seed >> 16)).wrapping_mul(0x7feb352d) >> 24
 }
 
+// Keep the two-tone streak readable without turning every night drop into a lamp.
+fn rain_streak(base: u32, tip: bool, night: f32) -> u32 {
+    let alpha = if tip { 0.56 } else { 0.33 };
+    mix(base, 0xbcd6f2, alpha * (1. - 0.45 * night))
+}
+
 impl Pass {
     fn paint(
         &mut self,
@@ -643,11 +649,12 @@ impl Pass {
                     return c;
                 }
                 let mut color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                let ray = ray();
                 if let Some(sun) = night_sun {
-                    color = lighting::night_shadows(color, sun);
+                    color = lighting::night_shadows(color, sun, depth, ray.y);
                 }
                 if depth > clear_depth {
-                    color = weather.haze(color, depth, ray(), lens.camera.eye.y);
+                    color = weather.haze(color, depth, ray, lens.camera.eye.y);
                 }
                 rgb(color).rgb().unwrap()
             } else {
@@ -661,6 +668,8 @@ impl Pass {
             .basis
             .right
             .dot(Vec3::new(east.into(), 0., -f64::from(south))) as f32;
+        let night = night_sun.map_or(0., |sun| smooth(1. - 2. * sun));
+        let rain_ink = rgb(mix(0xaccde8, 0x708ca8, night));
         let density = (weather.front.rain * 6.).ceil() as u32;
         let drop_at = |x: u16, row: u16| {
             let t = (weather.tick / 2) as u32;
@@ -685,9 +694,7 @@ impl Pass {
                     let left = streak.min(scale - 1);
                     if x % scale == if wind > 0. { scale - 1 - left } else { left } {
                         let base = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                        return rgb(mix(base, 0xbcd6f2, if step < scale { 0.33 } else { 0.56 }))
-                            .rgb()
-                            .unwrap();
+                        return rgb(rain_streak(base, step >= scale, night)).rgb().unwrap();
                     }
                 }
                 c
@@ -712,7 +719,7 @@ impl Pass {
                     if drop {
                         (
                             if wind > 0. { "\\" } else { "/" },
-                            Style::new().fg(rgb(0xaccde8)).bg(rgb(0x202e42)),
+                            Style::new().fg(rain_ink).bg(rgb(0x202e42)),
                         )
                     } else if self.frame.depth(x, y).is_none()
                         && self.frame.depth(x, y + 1).is_none()
@@ -727,8 +734,8 @@ impl Pass {
                     }
                 } else {
                     if drop {
-                        a = mix(a, 0xbcd6f2, 0.33);
-                        b = mix(b, 0xbcd6f2, 0.56);
+                        a = rain_streak(a, false, night);
+                        b = rain_streak(b, true, night);
                     }
                     let upper = banded(a, 0xfcfcfc);
                     let lower = banded(b, 0xfcfcfc);
@@ -1168,7 +1175,7 @@ mod tests {
                     .map(|x| output.get(Point::new(x, 10)).unwrap().style)
                     .collect();
                 assert!(row.windows(2).any(|pair| pair[0] != pair[1]));
-                assert!(row.iter().all(|style| style.fg != Some(rgb(0xaccde8))));
+                assert!(row.iter().all(|style| style.bg != Some(rgb(0x202e42))));
             }
         }
     }
@@ -1238,6 +1245,19 @@ mod tests {
     }
 
     #[test]
+    fn rain_keeps_a_distinct_tip_with_less_night_glare() {
+        let road = 0x1c242c;
+        for (tip, alpha) in [(false, 0.33), (true, 0.56)] {
+            let day = rain_streak(road, tip, 0.);
+            assert_eq!(day, mix(road, 0xbcd6f2, alpha));
+            let night = rain_streak(road, tip, 1.);
+            assert!(road < night && night < day);
+        }
+        let green = |tip| (rain_streak(road, tip, 1.) >> 8) & 0xfc;
+        assert!(green(true) >= green(false) + 16);
+    }
+
+    #[test]
     fn rain_does_not_repeat_along_short_diagonals() {
         let mut drops = 0;
         let mut pairs = [0; 9];
@@ -1284,7 +1304,7 @@ mod tests {
                 let mut line = String::new();
                 for x in 0..area.width {
                     let cell = output.get(Point::new(x, y)).unwrap();
-                    drops += usize::from(cell.style.fg == Some(rgb(0xaccde8)));
+                    drops += usize::from(cell.style.bg == Some(rgb(0x202e42)));
                     symbols.insert(cell.symbol.as_str());
                     line.push_str(cell.symbol.as_str());
                 }
