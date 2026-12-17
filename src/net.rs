@@ -344,13 +344,13 @@ type Pose = (
     crate::model::Gait,
 );
 #[derive(Serialize, Deserialize)]
-struct Public {
+struct Public<W = BTreeMap<String, i32>> {
     tick: u64,
     pvp: bool,
     poses: Vec<Pose>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     perched: Vec<usize>,
-    world: BTreeMap<String, i32>,
+    world: W,
 }
 struct Observation {
     public: Arc<Vec<u8>>,
@@ -403,71 +403,139 @@ fn public_frame(game: &Game) -> io::Result<Arc<Vec<u8>>> {
     encode_public(game, None)
 }
 
+#[cfg(test)]
 fn encode_public(game: &Game, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
-    let public = Public {
-        tick: game.tick,
-        pvp: game.pvp,
-        poses: game
-            .players
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if visible.is_none_or(|m| m.player(i)) {
-                    (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait)
-                } else {
-                    (HIDDEN, 0., None, None, 0, false, Default::default())
-                }
-            })
-            .collect(),
-        perched: game
-            .players
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                (p.perched && visible.is_none_or(|mask| mask.player(i))).then_some(i)
-            })
-            .collect(),
-        world: game
+    Publication::new(game)?.encode(visible)
+}
+
+// Borrow only this tick's public candidates. Classify wheel keys once, but
+// decide visibility for each mask, never for the union of waiting peers.
+struct Publication<'a> {
+    game: &'a Game,
+    world: Vec<(&'a str, i32, Audience)>,
+    hidden_car: Vec<u8>,
+}
+
+enum Audience {
+    All,
+    Light,
+    Car(usize),
+}
+
+struct VisibleWorld<'a> {
+    entries: &'a [(&'a str, i32, Audience)],
+    mask: Option<&'a interest::Mask>,
+}
+
+impl Serialize for VisibleWorld<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Filtering in BTreeMap order preserves the exact delta baseline.
+        serializer.collect_map(
+            self.entries
+                .iter()
+                .filter_map(|&(key, value, ref audience)| {
+                    self.mask
+                        .is_none_or(|mask| match audience {
+                            Audience::All => true,
+                            Audience::Light => mask.lights.contains(key),
+                            Audience::Car(i) => mask.car(*i),
+                        })
+                        .then_some((key, value))
+                }),
+        )
+    }
+}
+
+impl<'a> Publication<'a> {
+    fn new(game: &'a Game) -> io::Result<Self> {
+        if game.cars.len() > (SNAPSHOT - 4) / CAR_BYTES {
+            return Err(invalid());
+        }
+        let world = game
             .changes
             .iter()
-            .filter(|(k, _)| {
-                // Wheel offsets describe a specific fleet record, not a global service.
-                if let Some(id) = k.strip_prefix("service/wheels/") {
-                    return id
-                        .parse::<usize>()
-                        .is_ok_and(|i| i < game.cars.len() && visible.is_none_or(|m| m.car(i)));
-                }
-                (k.starts_with("light/") && visible.is_none_or(|m| m.lights.contains(k.as_str())))
-                    || k.starts_with("service/")
-                    || k.as_str() == "city/first-rise/stock"
+            .filter_map(|(key, &value)| {
+                let audience = if let Some(id) = key.strip_prefix("service/wheels/") {
+                    let i = id.parse::<usize>().ok()?;
+                    if i >= game.cars.len() {
+                        return None;
+                    }
+                    Audience::Car(i)
+                } else if key.starts_with("light/") {
+                    Audience::Light
+                } else if key.starts_with("service/") || key == "city/first-rise/stock" {
+                    Audience::All
+                } else {
+                    return None;
+                };
+                Some((key.as_str(), value, audience))
             })
-            .map(|(k, v)| (k.clone(), *v))
-            .collect(),
-    };
-    if game.cars.len() > (SNAPSHOT - 4) / CAR_BYTES {
-        return Err(invalid());
-    }
-    let mut body = Vec::with_capacity(4 + CAR_BYTES * game.cars.len());
-    body.extend((game.cars.len() as u32).to_be_bytes());
-    let hidden = Car {
-        pos: HIDDEN,
-        ..Default::default()
-    };
-    for (i, car) in game.cars.iter().enumerate() {
+            .collect();
+        let mut hidden_car = Vec::with_capacity(CAR_BYTES);
         write_car(
-            &mut body,
-            if visible.is_none_or(|m| m.car(i)) {
-                car
-            } else {
-                &hidden
+            &mut hidden_car,
+            &Car {
+                pos: HIDDEN,
+                ..Default::default()
             },
         )?;
+        Ok(Self {
+            game,
+            world,
+            hidden_car,
+        })
     }
-    body.extend(encode(&public, SNAPSHOT - body.len())?);
-    Ok(Arc::new(body))
+
+    fn encode(&self, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
+        let game = self.game;
+        let public = Public {
+            tick: game.tick,
+            pvp: game.pvp,
+            poses: game
+                .players
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    if visible.is_none_or(|m| m.player(i)) {
+                        (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait)
+                    } else {
+                        (HIDDEN, 0., None, None, 0, false, Default::default())
+                    }
+                })
+                .collect(),
+            perched: game
+                .players
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    (p.perched && visible.is_none_or(|mask| mask.player(i))).then_some(i)
+                })
+                .collect(),
+            world: VisibleWorld {
+                entries: &self.world,
+                mask: visible,
+            },
+        };
+        // Reserve room for typical pose JSON as well as the binary prefix so
+        // the first JSON token doesn't force a reallocation of the whole fleet.
+        let capacity =
+            4 + CAR_BYTES * game.cars.len() + 128 * game.players.len().min(MAX_CAP) + 512;
+        let mut body = Vec::with_capacity(capacity.min(SNAPSHOT));
+        body.extend((game.cars.len() as u32).to_be_bytes());
+        for (i, car) in game.cars.iter().enumerate() {
+            if visible.is_none_or(|m| m.car(i)) {
+                write_car(&mut body, car)?;
+            } else {
+                body.extend_from_slice(&self.hidden_car);
+            }
+        }
+        append_json(&mut body, &public, SNAPSHOT)?;
+        Ok(Arc::new(body))
+    }
 }
+
 fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result<Observation> {
-    let mut players = Vec::new();
+    let mut players = Vec::with_capacity(seats.len());
     let mut changes = BTreeMap::new();
     for &i in seats {
         players.push((i, &game.players[i]));
@@ -478,22 +546,27 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
             let prefix = format!("{scope}:{i}:");
             for (k, v) in game
                 .changes
-                .range(prefix.clone()..)
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
                 .take_while(|(k, _)| k.starts_with(&prefix))
             {
                 changes.insert(k, v);
             }
         }
     }
-    let private = encode(&(players, changes), SNAPSHOT - public.len())?;
+    let limit = SNAPSHOT - public.len();
+    let mut private = Vec::with_capacity((512 * seats.len()).min(limit));
+    append_json(&mut private, &(players, changes), limit)?;
     Ok(Observation { public, private })
 }
 
-fn encode(view: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
-    struct Frame(Vec<u8>, usize);
-    impl Write for Frame {
+fn append_json(body: &mut Vec<u8>, view: &impl Serialize, limit: usize) -> io::Result<()> {
+    struct Frame<'a>(&'a mut Vec<u8>, usize);
+    impl Write for Frame<'_> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.1 - self.0.len() {
+            if bytes.len() > self.1.saturating_sub(self.0.len()) {
                 return Err(io::Error::other("world exceeds GTT snapshot limit"));
             }
             self.0.write(bytes)
@@ -502,9 +575,8 @@ fn encode(view: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
             Ok(())
         }
     }
-    let mut frame = Frame(Vec::new(), limit);
-    serde_json::to_writer(&mut frame, view)?;
-    Ok(frame.0)
+    serde_json::to_writer(Frame(body, limit), view)?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -756,13 +828,14 @@ fn host_loop(
         let stride = u64::from(publication_stride(peers.len()));
         if game.tick.is_multiple_of(stride) && peers.iter().any(|p| p.waiting) {
             // Share only identical visibility sets, and only within this tick.
+            let publication = Publication::new(&game)?;
             let mut frames = BTreeMap::new();
             for peer in peers.iter_mut().filter(|p| p.waiting) {
                 let mask = interest::Interest::new(&game, &peer.seats).mask(&game);
                 let public = match frames.entry(mask) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let public = encode_public(&game, Some(entry.key()))?;
+                        let public = publication.encode(Some(entry.key()))?;
                         entry.insert(public)
                     }
                 };
@@ -1769,6 +1842,76 @@ mod tests {
         client::{Remote, identity},
         *,
     };
+
+    #[test]
+    fn publication_keeps_v9_bytes_separate_across_masks() -> io::Result<()> {
+        let mut game = Game {
+            players: vec![Default::default(); 2],
+            cars: vec![Car::default(); 2],
+            ..Default::default()
+        };
+        game.players[1].pos.x = 1000.;
+        game.players[1].perched = true;
+        game.cars[1].pos.x = 1000.;
+        game.cars[1].speed = 17.;
+        for key in [
+            "city/first-rise/stock",
+            "service/street/walk",
+            "service/wheels/0",
+            "service/wheels/1",
+            "service/wheels/2",
+            "service/wheels/bad",
+            "light/0/0/1/0",
+            "light/1000/0/1/0",
+            "jobs:0:hidden",
+            "net:v1:hidden",
+        ] {
+            game.changes.insert(key.into(), 42);
+        }
+        let publication = Publication::new(&game)?;
+        assert_eq!(publication.world.len(), 6);
+        for seat in [0, 1, 0] {
+            let mask = interest::Interest::new(&game, &[seat]).mask(&game);
+            let mut expected = 2u32.to_be_bytes().to_vec();
+            let hidden = Car {
+                pos: HIDDEN,
+                ..Default::default()
+            };
+            for (i, car) in game.cars.iter().enumerate() {
+                write_car(&mut expected, if i == seat { car } else { &hidden })?;
+            }
+            let mut poses: Vec<Pose> =
+                vec![(HIDDEN, 0., None, None, 0, false, Default::default()); 2];
+            let p = &game.players[seat];
+            poses[seat] = (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait);
+            let public: Public = Public {
+                tick: game.tick,
+                pvp: game.pvp,
+                poses,
+                perched: if seat == 1 { vec![1] } else { vec![] },
+                world: BTreeMap::from([
+                    ("city/first-rise/stock".into(), 42),
+                    ("service/street/walk".into(), 42),
+                    (format!("service/wheels/{seat}"), 42),
+                    (format!("light/{}/0/1/0", seat * 1000), 42),
+                ]),
+            };
+            expected.extend(serde_json::to_vec(&public)?);
+            assert_eq!(publication.encode(Some(&mask))?.as_slice(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_limit_counts_existing_binary_prefix() -> io::Result<()> {
+        let mut body = vec![0; 4 + CAR_BYTES];
+        let limit = body.len() + 2;
+        append_json(&mut body, &42, limit)?;
+        assert_eq!(body.len(), limit);
+        assert!(append_json(&mut body, &0, limit).is_err());
+        assert_eq!(body.len(), limit);
+        Ok(())
+    }
 
     #[test]
     fn missed_interactions_do_not_checkpoint_motion_or_feedback() {
