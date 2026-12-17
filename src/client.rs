@@ -1226,7 +1226,11 @@ fn draw(
                 let footer = if v.confirm.is_some() {
                     format!("{} again · {cancel} cancel", key('e'))
                 } else if instructions.is_some() {
-                    if g.tick < p.until && !p.msg.is_empty() && !p.msg.starts_with("PORT MERIDIAN")
+                    if p.msg.starts_with("PORT MERIDIAN") && g.tick < p.until {
+                        format!("{reminder}  ·  {prompt}")
+                    } else if g.tick < p.until
+                        && !p.msg.is_empty()
+                        && !p.msg.starts_with("PORT MERIDIAN")
                     {
                         format!("{}  ·  {prompt}", seat_text(&p.msg, legend))
                     } else if floor.is_some() && crate::world::prompt(g, id).is_none() {

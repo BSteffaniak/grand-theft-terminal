@@ -378,8 +378,8 @@ struct Parcels {
 }
 static LAND: LazyLock<Parcels> = LazyLock::new(|| {
     let mut land = Parcels::default();
-    for i in -63..63 {
-        for j in -50..50 {
+    for i in settlement::CELLS {
+        for j in settlement::CELLS {
             for &h in settlement::lots(i, j) {
                 let p = Plot::new(h);
                 let margin = if p.district == "Docklands" || p.developed {

@@ -99,7 +99,7 @@ fn zone(x: f32, z: f32) -> usize {
     }
 }
 pub fn district(p: Pos) -> &'static str {
-    DISTRICTS[zone(p.x, p.z)]
+    settlement::district_at(p).unwrap_or(DISTRICTS[zone(p.x, p.z)])
 }
 
 mod interiors;
@@ -126,6 +126,9 @@ pub fn neighborhood_centers() -> &'static [(&'static str, f32, f32)] {
     ]
 }
 pub fn neighborhood(p: Pos) -> &'static str {
+    if let Some(name) = settlement::zoning(p) {
+        return name;
+    }
     let (x, z) = (p.x, p.z);
     if p.y > 70. && x.hypot(z) > 1500. {
         return "Hill Country";
@@ -220,8 +223,9 @@ pub fn buildings(
     z1: f32,
     mut visit: impl FnMut(Pos, i32, &'static str),
 ) {
-    for i in cell(x0).max(-62)..=cell(x1).min(61) {
-        for j in cell(z0).max(-50)..=cell(z1).min(49) {
+    let cells = settlement::CELLS;
+    for i in cell(x0).max(cells.start)..=cell(x1).min(cells.end - 1) {
+        for j in cell(z0).max(cells.start)..=cell(z1).min(cells.end - 1) {
             houses(i, j, |h| {
                 if (x0..=x1).contains(&h.c.x) && (z0..=z1).contains(&h.c.z) {
                     visit(h.c, h.floors, h.purpose(0));
@@ -696,8 +700,8 @@ pub fn validate() -> Result<(), String> {
     if sites().len() != 6 {
         return Err(format!("missing commissions: {} of 6", sites().len()));
     }
-    for i in -62..62 {
-        for j in -50..50 {
+    for i in settlement::CELLS {
+        for j in settlement::CELLS {
             let mut good = true;
             houses(i, j, |h| {
                 let Pos { x, y, z } = h.c;
