@@ -290,6 +290,7 @@ pub(crate) fn local(p: Pos, r: f32) -> impl Iterator<Item = &'static Fixture> {
         .flatten()
         .filter(move |f| f.foot.dist(p) < r)
 }
+#[cfg(test)]
 pub(in crate::world) fn top(p: Pos) -> Option<f32> {
     local(p, 1.8)
         .find(|f| f.hits(p))
