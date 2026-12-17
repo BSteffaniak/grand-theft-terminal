@@ -220,11 +220,15 @@ fn brine_share_pays_on_a_different_shift_only() {
 #[test]
 fn rail_mail_on_foot() {
     let mut trip = pickup();
+    // The Ridge viaduct bends north across the old straight approach.
+    // Cross at the flush station aprons and use the south side between them.
+    trip.walk_to(0., -7.);
     for x in (30..=480).step_by(30) {
-        trip.walk_to(x as f32, 6.);
+        trip.walk_to(x as f32, -7.);
         let p = &trip.game.players[0];
         assert!(p.car.is_none() && p.train.is_none());
     }
+    trip.walk_to(480., 6.);
     deliver(trip);
 }
 
@@ -239,8 +243,16 @@ fn rail_mail_by_car() {
         if car.pos.x >= 478. {
             break;
         }
-        // Look ahead along the flat station approach to correct tyre drift.
-        let heading = 12_f32.atan2(9. - car.pos.z);
+        // Cross the tracks on the level aprons, before the rising deck and
+        // after its descent. Follow the south lane clear of the curved piers.
+        let (x, z) = if car.pos.x < 48. {
+            (48., -7.)
+        } else if car.pos.x < 428. {
+            (car.pos.x + 12., -7.)
+        } else {
+            (470., 8.)
+        };
+        let heading = (x - car.pos.x).max(12.).atan2(z - car.pos.z);
         trip.step(Input {
             forward: if car.speed < 14. { 1. } else { 0. },
             turn: (heading - car.yaw).clamp(-1., 1.),

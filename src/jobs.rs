@@ -102,7 +102,7 @@ fn closest_road(p: Pos) -> RoadPoint {
             let d = (p.x - a.x).powi(2) + (p.z - a.z).powi(2);
             if d < dist {
                 let sample = RoadPoint { route, index };
-                if d == 0. && !solid(sample.ground()) {
+                if d == 0. {
                     return sample;
                 }
                 best = Some(sample);
@@ -110,7 +110,13 @@ fn closest_road(p: Pos) -> RoadPoint {
             }
         }
     }
-    let at = best.expect("the road survey includes Lantern Drive");
+    best.expect("the road survey includes Lantern Drive")
+}
+// A low viaduct can obstruct the nearest stake without moving the junction.
+// Only a pickup needs a clear standing place; keep leg origins and headings
+// anchored to the survey even when the centreline is blocked.
+fn pickup_road(p: Pos) -> RoadPoint {
+    let at = closest_road(p);
     if !solid(at.ground()) {
         return at;
     }
@@ -486,7 +492,7 @@ fn cycle(g: &mut Game, i: usize) {
         rounds::HARBOR => Some(crate::ferry::landing()),
         "Crew" | "Duel" | "Boost" => None,
         "Pixel Pop" => Some(leg(p.pos, 10.)),
-        _ => Some(closest_road(p.pos).ground()),
+        _ => Some(pickup_road(p.pos).ground()),
     };
     if p.job == rounds::MARKET {
         p.say(g.tick, "Market setup • K run roll cart • J next");
