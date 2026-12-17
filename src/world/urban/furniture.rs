@@ -1090,6 +1090,35 @@ fn curb_lantern_shelter_and_jade_rack_clearance() {
     }
 }
 
+// Test the street layer separately from the passenger camera, boarding
+// prompts and timetable. Use the surveyed exit, not the nominal stop stake.
+#[cfg(feature = "client")]
+#[test]
+fn curb_jade_and_east_market_walks_clear_both_ways() {
+    let at = walks::surface_point;
+    let salt = crate::buses::atlas::stop(at(25., 87.6));
+    let routes: &[&[Pos]] = &[
+        &[crate::buses::lantern(), at(-135., 112.), at(-135., 139.)],
+        &[salt, at(7.6, 87.6), at(7.6, 15.), at(24., 15.)],
+        &[
+            crate::places::market_entrance(),
+            at(480., 16.),
+            at(480., 6.),
+        ],
+    ];
+    for route in routes {
+        for pair in route.windows(2) {
+            for (a, b) in [(pair[0], pair[1]), (pair[1], pair[0])] {
+                let end = walk(a, b.x - a.x, b.z - a.z, 0);
+                assert!(
+                    end.dist(b) < 0.01 && (end.y - b.y).abs() < 0.01,
+                    "{a:?} to {b:?} stopped at {end:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn service_covers_follow_grade_and_keep_the_old_solid_envelopes() {
     for (kind, former) in [(Hydrant, Post), (Cabinet, BinBox), (Fountain, Flowers)] {
