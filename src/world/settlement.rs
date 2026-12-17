@@ -3,6 +3,15 @@
 use super::*;
 use std::sync::OnceLock;
 
+mod parcels;
+mod redstone;
+mod registry;
+mod sunhaven;
+mod towns;
+pub use parcels::address_at;
+use registry::Street;
+pub use registry::{CENTERS, CITY_RADIUS, TOWN_RADIUS, district_at, local_streets, zoning};
+
 const SITES: [(f32, f32, f32, f32, f32, i32); 6] = include!("../../data/landmark-sites.in");
 const FORECOURT: f32 = 18.;
 const MARGIN: f32 = 8.;
@@ -44,17 +53,22 @@ impl House {
     }
 }
 
-const WIDTH: usize = 126;
+// One extra sector for rotated plots straddling either map edge.
+pub(super) const CELLS: std::ops::Range<i32> = -126..126;
+const WIDTH: usize = (CELLS.end - CELLS.start) as usize;
 fn index(i: i32, j: i32) -> Option<usize> {
-    ((-63..63).contains(&i) && (-50..50).contains(&j))
-        .then(|| (j + 50) as usize * WIDTH + (i + 63) as usize)
+    (CELLS.contains(&i) && CELLS.contains(&j))
+        .then(|| (j - CELLS.start) as usize * WIDTH + (i - CELLS.start) as usize)
 }
 #[derive(Default)]
 struct Sector {
     lots: Vec<House>,
     overlap: Vec<House>,
 }
-struct Region(Vec<Sector>);
+struct Region(
+    Vec<Sector>,
+    std::collections::BTreeMap<u32, (&'static str, u32)>,
+);
 // Separating axes of both plots, including a setback for eaves and the
 // foundation transition. Close row houses are possible on parallel streets.
 // Plot centre and half extents. A landmark's extra land is in front, not
@@ -105,10 +119,10 @@ fn density(p: Pos) -> f32 {
 }
 
 impl Region {
-    fn add(&mut self, h: House) {
+    fn add(&mut self, h: House) -> bool {
         let p = h.c;
         let Some(n) = index(cell(p.x), cell(p.z)) else {
-            return;
+            return false;
         };
         // Search and register the same rotated envelope. A compound can
         // intersect another plot without either containing the other's centre.
@@ -127,19 +141,23 @@ impl Region {
             .clone()
             .any(|k| self.0[k].overlap.iter().any(|other| overlaps(*other, h)))
         {
-            return;
+            return false;
         }
         self.0[n].lots.push(h);
         for k in cells {
             self.0[k].overlap.push(h);
         }
+        true
     }
     fn compile() -> Self {
         Self::with_infill(true)
     }
 
     fn with_infill(include_infill: bool) -> Self {
-        let mut r = Self((0..WIDTH * 100).map(|_| Sector::default()).collect());
+        let mut r = Self(
+            (0..WIDTH * WIDTH).map(|_| Sector::default()).collect(),
+            Default::default(),
+        );
         // Original frontages keep their room keys and station approaches.
         for i in -7..=8 {
             if let Some(h) = house(i, 0, 0) {
@@ -189,12 +207,16 @@ impl Region {
                 seed: 0xfff0_0000 + id as u32,
             });
         }
+        let routes: std::collections::BTreeMap<_, _> = road_routes().collect();
+        // The original four surveys have 112 routes. Appended highways
+        // must not compete with their second-pass infill for legacy keys.
+        const ORIGINAL_ROUTES: usize = 112;
         // Return for narrow infill sites between the larger anchor lots.
         for infill in [false, true] {
             if infill && !include_infill {
                 break;
             }
-            for (name, points) in road_routes() {
+            for (name, points) in road_routes().take(ORIGINAL_ROUTES) {
                 let mut hash = name.bytes().fold(2166136261u32, |h, b| {
                     (h ^ u32::from(b)).wrapping_mul(16777619)
                 });
@@ -339,14 +361,18 @@ impl Region {
                 h.c.y = terrain::grade(landing.x, landing.z);
             }
         }
+        parcels::populate(&mut r, &routes);
         r
     }
 }
 
-fn sector(i: i32, j: i32) -> Option<&'static Sector> {
+fn region() -> &'static Region {
     static REGION: OnceLock<Region> = OnceLock::new();
+    REGION.get_or_init(Region::compile)
+}
+fn sector(i: i32, j: i32) -> Option<&'static Sector> {
     let n = index(i, j)?;
-    Some(&REGION.get_or_init(Region::compile).0[n])
+    Some(&region().0[n])
 }
 pub(super) fn lots(i: i32, j: i32) -> &'static [House] {
     sector(i, j).map_or(&[], |s| &s.lots)
