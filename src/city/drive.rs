@@ -51,7 +51,7 @@ fn tuned(g: &Game, id: usize) -> Spec {
 }
 
 impl Spec {
-    fn width(self) -> f32 {
+    const fn width(self) -> f32 {
         (self.track + 0.14).max(0.36)
     }
     fn arm(self, i: usize) -> (f32, f32) {
@@ -79,7 +79,14 @@ impl Spec {
         self.mass * (self.length * self.length + self.width().powi(2)) / 3.
     }
     fn lock_at(self, v: f32) -> f32 {
-        self.lock / (1. + 0.008 * v * v)
+        // Street retains rack travel at road speed. Simulation (including
+        // pilots) keeps the original speed-sensitive steering stops.
+        let falloff = if self.mode == Mode::Street {
+            0.006
+        } else {
+            0.008
+        };
+        self.lock / (1. + falloff * v * v)
     }
 }
 #[derive(Clone, Copy)]
@@ -288,6 +295,7 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
     let (mut fx, mut fz, mut torque, mut nose, mut side) = (0., 0., 0., 0., 0.);
     let mut grip = 0.;
     let mut spin = 0.;
+    let lateral_grip = handling::cornering(s, c.speed, input.handbrake);
     for (i, q) in w.iter().enumerate() {
         let (x, z) = s.arm(i);
         let normal = loads[i];
@@ -395,8 +403,10 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         let remaining = (budget * budget - thrust * thrust).max(0.).sqrt();
         // Cap low-speed correction at the impulse that removes slip. This
         // matters for the coarser traffic step as well as parking manoeuvres.
-        let limit = remaining.min(across.abs() / (4. * dt));
-        let lateral = if skid { reserve } else { corner }.clamp(-limit, limit);
+        // Stretch only the lateral axis of the friction ellipse. No extra
+        // acceleration, stopping power or traction on unloaded wheels.
+        let limit = (remaining * lateral_grip).min(across.abs() / (4. * dt));
+        let lateral = if skid { reserve } else { corner * lateral_grip }.clamp(-limit, limit);
         let right = lateral * rx + thrust * tx;
         let forward = thrust * tz + lateral * rz;
         fx += right;
@@ -637,7 +647,7 @@ fn lanes() -> &'static Lanes {
 fn seed_candidate(fleet: &[Car], p: Pos, yaw: f32, traffic: bool) -> Option<Car> {
     let d = world::road_distance(p.x, p.z);
     if (!traffic && life::reserved(p))
-        || d > 6.05
+        || d > 6.01
         || (!traffic && d < 4.8)
         || (traffic && d > 3.)
         || fleet.iter().any(|c| c.pos.dist(p) < 9.)
@@ -652,8 +662,9 @@ fn seed_candidate(fleet: &[Car], p: Pos, yaw: f32, traffic: bool) -> Option<Car>
         color: PAINT[fleet.len() * 3 % 8],
         ..Default::default()
     };
-    if [-1., 0., 1.].iter().any(|&x| {
-        [-2.5, 0., 2.5]
+    let s = spec(fleet.len());
+    if [-s.width(), 0., s.width()].iter().any(|&x| {
+        [-s.length, 0., s.length]
             .iter()
             .any(|&z| blocked(point(&car, x, 0.6, z)))
     }) {
@@ -803,10 +814,13 @@ struct Hit {
     nz: f32,
     depth: f32,
 }
+// A rotated corner can reach the full half-diagonal along either axis.
+// Compute one fleet-wide bound at compile time for the hot pair loop.
+const PAIR_REACH: f32 = catalog::pair_reach();
 fn contact(a: &Car, sa: Spec, b: &Car, sb: Spec) -> Option<Hit> {
     let dx = a.pos.x - b.pos.x;
     let dz = a.pos.z - b.pos.z;
-    if dx.abs() > 5.5 || dz.abs() > 5.5 || (a.pos.y - b.pos.y).abs() > 1.8 {
+    if dx.abs() > PAIR_REACH || dz.abs() > PAIR_REACH || (a.pos.y - b.pos.y).abs() > 1.8 {
         return None;
     }
     let (u, v) = a.yaw.sin_cos();
@@ -836,6 +850,22 @@ fn contact(a: &Car, sa: Spec, b: &Car, sb: Spec) -> Option<Hit> {
     }
     Some(best)
 }
+#[test]
+fn long_vans_contact_beyond_the_old_pair_cutoff() {
+    let s = spec(55);
+    for yaw in [0., PI / 2.] {
+        let a = Car {
+            yaw,
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.pos = point(&a, 0., 0., 5.55);
+        assert!(contact(&a, s, &b, s).is_some());
+        b.pos = point(&a, 0., 0., 2. * s.length + 0.01);
+        assert!(contact(&a, s, &b, s).is_none());
+    }
+}
+
 fn impulse(c: &mut Car, s: Spec, h: Hit, arm: f32, j: f32) {
     let (sn, cs) = c.yaw.sin_cos();
     c.speed += j * (sn * h.nx + cs * h.nz) / s.mass;
@@ -1256,7 +1286,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                 }
             }
             for (j, b) in g.cars.iter_mut().enumerate() {
-                if j == id || (b.pos.x - car.pos.x).abs() > 5.5 {
+                if j == id || (b.pos.x - car.pos.x).abs() > PAIR_REACH {
                     continue;
                 }
                 if let Some(h) = contact(&car, s, b, spec(j)) {

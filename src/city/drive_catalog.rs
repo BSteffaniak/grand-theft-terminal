@@ -28,6 +28,22 @@ pub(super) struct Model {
     pub accent: u32,
 }
 
+pub(super) const fn pair_reach() -> f32 {
+    let mut radius_squared = 0.0_f32;
+    let mut i = 0;
+    while i < FLEET.len() {
+        let s = FLEET[i].spec;
+        radius_squared = radius_squared.max(s.length * s.length + s.width() * s.width());
+        i += 1;
+    }
+    // Round up in decimetres, never down at a grazing contact.
+    let mut reach = 1;
+    while (reach * reach) as f32 <= 400. * radius_squared {
+        reach += 1;
+    }
+    reach as f32 / 10.
+}
+
 pub(super) fn model(id: usize) -> Model {
     FLEET[id % FLEET.len()]
 }
@@ -133,7 +149,7 @@ const FLEET: [Model; 72] = {
         entry("Mirage Reed",    Sport,   [1290., 214., 0.15], [1.31, 2.16, 0.82], [0.55, 1.23, 0.44, 1.13], [1.28, -0.29, 0.99], 0x55d589),
         entry("Vane Sprint",    Bike,    [ 265., 103., 0.00], [0.72, 1.06, 0.00], [0.51, 1.23, 0.54, 0.43], [1.14,  0.02, 0.46], 0xfe335f),
         entry("Postmark XL",    Van,     [2380., 151., 0.45], [1.79, 2.79, 0.88], [0.45, 0.92, 0.88, 2.13], [2.39, -0.10, 2.21], 0xd3edff),
-        entry("Halo Vector",    Super,   [1660., 496., 0.39], [1.46, 2.39, 0.92], [0.44, 1.35, 0.41, 1.41], [1.23,  0.11, 1.13], 0xed952c),
+        entry("Halo Vector",    Super,   [1660., 496., 0.39], [1.46, 2.39, 0.92], [0.56, 1.35, 0.41, 1.41], [1.23,  0.11, 1.13], 0xed952c),
         entry("Tarmac Flea",    Rally,   [1145., 181., 0.50], [1.21, 1.95, 0.81], [0.62, 1.24, 0.46, 1.04], [1.37, -0.11, 1.08], 0x2cd7cf),
         entry("Gravel Baron",   Truck,   [2255., 245., 0.28], [1.69, 2.66, 0.90], [0.50, 1.04, 0.76, 2.04], [1.95,  0.46, 1.19], 0x997563),
         entry("Marble Court",   Luxury,  [2185., 344., 0.40], [1.64, 2.71, 0.89], [0.47, 1.14, 0.52, 1.72], [1.55, -0.26, 1.66], 0xdbc699),

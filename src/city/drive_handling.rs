@@ -10,13 +10,22 @@ pub(super) enum Mode {
     Simulation,
 }
 
+// Add cornering reserve progressively above parking speed. Let the driver
+// break the rear loose with the handbrake, then catch it on release.
+pub(super) fn cornering(s: Spec, speed: f32, handbrake: bool) -> f32 {
+    if s.mode != Mode::Street || handbrake {
+        return 1.;
+    }
+    1. + 0.28 * ((speed - 8.) / 19.).clamp(0., 1.)
+}
+
 pub(super) fn steer(c: &mut Car, s: Spec, input: Input, dt: f32) {
     let lock = s.lock_at(c.speed);
     let turn = (input.turn + input.strafe).clamp(-1., 1.);
     // Rates in fractions of the available rack per second. Keep the physical
     // stops for parking, but leave more countersteer in reserve for drifting.
     let (initial, extra_lock) = match s.mode {
-        Mode::Street => (8., 1.),
+        Mode::Street => (10., 1.),
         Mode::Sport => (12., 1.1),
         Mode::Drift => (14., 1.45),
         Mode::Simulation => {
@@ -114,6 +123,68 @@ mod tests {
         assert!(c.steer < 0. && c.steer > -tap);
         steer(&mut c, s, Input::default(), DT);
         assert_eq!(c.steer, 0.);
+    }
+
+    #[test]
+    fn held_player_turn_beats_the_original_rack() {
+        // Real seat selection, full digital throttle and steering, no speed
+        // resets. Compare initial bite, sustained heading and actual path.
+        for speed in [18., 25., 30.] {
+            let run = |simulation: bool| {
+                let mut game = Game::default();
+                game.players.push(crate::model::Player {
+                    car: Some(0),
+                    ..Default::default()
+                });
+                game.cars.push(Car {
+                    speed,
+                    ..Default::default()
+                });
+                if simulation {
+                    game.changes.insert("drive/mode/0".into(), 3);
+                }
+                let s = tuned(&game, 0);
+                assert_eq!(
+                    s.mode,
+                    if simulation {
+                        Mode::Simulation
+                    } else {
+                        Mode::Street
+                    }
+                );
+                let c = &mut game.cars[0];
+                let mut d = Dynamics::new(c);
+                let input = Input {
+                    forward: 1.,
+                    turn: 1.,
+                    ..Default::default()
+                };
+                let road = [Patch {
+                    y: 0.,
+                    mu: 1.,
+                    drag: 0.14,
+                }; 4];
+                let mut bite = 0.;
+                for tick in 1..=30 {
+                    let n = substeps(c);
+                    for _ in 0..n {
+                        advance(c, &mut d, s, input, road, DT / n as f32);
+                    }
+                    if tick == 6 {
+                        bite = c.yaw_rate;
+                    }
+                }
+                [bite, c.yaw.to_degrees(), c.pos.x, c.speed, c.yaw_rate]
+            };
+            let old = run(true);
+            let street = run(false);
+            eprintln!(
+                "W+D {speed} m/s [yaw rate at 200ms, heading deg, right m, speed, yaw rate at 1s] Simulation {old:.3?} Street {street:.3?}"
+            );
+            assert!(street[0] > 1.10 * old[0]);
+            assert!(street[1] > 1.10 * old[1] && street[2] > 1.10 * old[2]);
+            assert!(street[3] > 0.95 * old[3] && street[4] > 1.08 * old[4]);
+        }
     }
 
     #[test]
