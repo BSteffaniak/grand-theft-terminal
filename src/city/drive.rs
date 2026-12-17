@@ -1192,9 +1192,9 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
 }
 
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
-    controls::update(g, inputs);
-    let paths = driver_paths(g, inputs, trains);
-    resolve(g, inputs, trains, paths);
+    let inputs = controls::update(g, inputs);
+    let paths = driver_paths(g, &inputs, trains);
+    resolve(g, &inputs, trains, paths);
 }
 
 fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option<Path>>) {

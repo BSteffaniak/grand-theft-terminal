@@ -1,6 +1,7 @@
 //! Seat preferences stay with the driver. Bodywork and signals follow the
 //! vehicle handle and travel in the existing public service snapshot.
 use super::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const MODES: [Mode; 4] = [Mode::Street, Mode::Sport, Mode::Drift, Mode::Simulation];
@@ -27,7 +28,8 @@ fn door(changes: &mut BTreeMap<String, i32>, id: usize) {
     }
 }
 
-pub(super) fn update(g: &mut Game, inputs: &[Input]) {
+pub(super) fn update<'a>(g: &mut Game, inputs: &'a [Input]) -> Cow<'a, [Input]> {
+    let mut inputs = Cow::Borrowed(inputs);
     // Only active hinges have timers. Don't scan unrelated job or terrain state.
     let mut expired = Vec::new();
     for (key, ticks) in g
@@ -72,7 +74,15 @@ pub(super) fn update(g: &mut Game, inputs: &[Input]) {
         };
         let c = &g.cars[n];
         let cmd = inputs.get(i).copied().unwrap_or_default();
-        let braking = cmd.handbrake || cmd.forward * c.speed < 0.;
+        // Boarding parks the car before the tyre step. Keep that brake for
+        // the transfer tick so uneven axle heights cannot roll it off a curb.
+        // Never suppress a launch or infer boarding from a restored seat alone.
+        let boarding =
+            changed && cmd.action == 'e' && cmd.forward == 0. && c.speed == 0. && c.lateral == 0.;
+        if boarding {
+            inputs.to_mut()[i].handbrake = true;
+        }
+        let braking = boarding || cmd.handbrake || cmd.forward * c.speed < 0.;
         let key = format!("service/brake/{n}");
         if braking {
             g.changes.insert(key, 1);
@@ -105,4 +115,5 @@ pub(super) fn update(g: &mut Game, inputs: &[Input]) {
             p.say(g.tick, msg);
         }
     }
+    inputs
 }
