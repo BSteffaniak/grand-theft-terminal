@@ -20,7 +20,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Jump on foot / handbrake driving | Space | `\` |
 | Capture / release mouse | 5 | 0 |
 | Cell-edge turning | Z | − |
-| Interact, board, exit or enter car | E | Enter |
+| Interact, board, mount or exit | E | Enter |
 | Job action / arcade ability | F | U |
 | Cycle jobs / cancel | J / X | I / N |
 | Buy / service car, garage / job option, property | B / K / H | O / Y / P |
@@ -29,7 +29,15 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 | Contrast / calm map mode | 1 / 2 | 6 / 7 |
 | Lift vs stairs guidance / swap turn & strafe | 3 / 4 | 8 / 9 |
 
-In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Use forward/back to scroll the phone. Terminal key-release support and keyboard rollover affect which simultaneous keys work. The table assumes a shared keyboard. In [native split-screen](NATIVE.md), try **F9** on each keyboard. Only use solo bindings on both if the title confirms pairing; **F8** restores shared controls.
+### Phone guide and free rides
+
+Press **Tab** for the phone, **Q/R** for previous/next card and **W/S** to scroll (seat two: **Backspace**, **[ / ]**, **↑ / ↓**). Each seat gets live bearings without changing jobs or pins. To follow a Nearby place, note its tap count, open **M**, cycle **R** to Walk and from no selection tap **A** that many times (seat two: **.**, **]**, **←**).
+
+On foot, press **E** at the **Jade motorcycle (52, 74.8)** or **Mill Creek motorboat (4479, 240)**. The first throttle input starts the clock. **W/S** accelerate/reverse, **A/D** steer, **Space** brakes. Follow gold gates in order. Gold pays $120 within 24s on the bike or 22s on the boat; silver pays $60 up to 40s or 36s respectively. Keep riding after finishing or timing out. **E** dismounts the bike in place or returns you to shore.
+
+Try the [four alternate events](JOBS.md#alternate-events), [Copper Quay garage](JOBS.md#vehicles-recovery-and-home), [First Rise flats](INTERIORS.md#first-rise-homes) or [Wind Atlas](JOBS.md#wind-atlas). Coordinates are (X, Z); north increases Z.
+
+In solo local play (terminal or native), open the phone and use **A/D** to choose a 1, 5, 15, 30 or 60 minute wait, then **C** to advance. The default is one hour. This runs ordinary simulation ticks, not a faster physics clock. Terminal key-release support and keyboard rollover affect which simultaneous keys work. The table assumes a shared keyboard. In [native split-screen](NATIVE.md), try **F9** on each keyboard. Only use solo bindings on both if the title confirms pairing; **F8** restores shared controls.
 
 ### City services
 
@@ -168,4 +176,4 @@ The three explicit benchmarks are opt-in. The loopback test creates hundreds of 
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Interiors and stair landings vary with use and available space, but plans and furnishings repeat. Households and businesses follow scheduled routines rather than a full economic simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The current 1,601 addresses include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

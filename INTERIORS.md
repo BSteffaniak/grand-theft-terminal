@@ -2,6 +2,12 @@
 
 Start in the sixth-floor apartment above First Rise. Follow the cue out of the room and turn toward the east lift. For the stairs instead, press **3** and follow the cue west. This changes the directions, not your position. **F1 is street level**. Leave through the front at (24, 18).
 
+## First Rise homes
+
+From (24, 18), take the east lift or west stairs to **F2 ($750)** or **F4 ($950)**. Walk to the rear entry (24, 30). On foot with no job or heat, press **F** (seat two: **U**) to buy an unclaimed flat and set your respawn at (24, 33). At an owned entry, **F** selects that home or, if already selected, restores a previous street home when offered. Switching doesn't sell the flat. **H** (seat two: **P**) restores full health at your selected home; **E** operates lights.
+
+Stand still beside the bed (26, 33) without heat or a duel for an extra 6 HP/s. Your [paired Crew partner](JOBS.md#crew-escort-or-carry-a-second-load) can rest here without changing their spawn. As owner, clear your job and press **F** at the bed for a $120 quilt (18 HP/s instead), or at the desk (22, 34) for a $65 harbour print.
+
 ## Read the floor plan
 
 Open **M**, cycle **Q** to Transit and **R** to Off, then tap **W** to zoom all the way in. The plan shows the floor you're on, not a stack of selectable floors. The rear of the building is up; check the compass before following a bearing. **S** zooms back out to the north-up street map.
@@ -36,7 +42,7 @@ With trips off, use **A/D** in the atlas (seat two: **←/→**) to cycle throug
 
 ## Ordinary streets
 
-Compare the roof edges, entrance canopies and window surrounds on two sides of a block. Walk in and compare the floor inlays and ceiling beams upstairs with the shop below. Look for stepped produce bins, fish displays on ice, hanging cloth at a tailor's and different prep benches behind counters. These details help identify a trade; they aren't all solid, for sale or usable. Check the prompt before pressing **E**.
+Look for open terraces above the district rooflines. Compare the roof edges, entrance canopies and window surrounds on two sides of a block. Walk in and compare the floor inlays and ceiling beams upstairs with the shop below. Look for stepped produce bins, fish displays on ice, hanging cloth at a tailor's and different prep benches behind counters. These details help identify a trade; they aren't all solid, for sale or usable. Check the prompt before pressing **E**.
 
 A level stretch with continuing rails may be a **landing**, not the next floor. Keep walking until you reach the corridor. Ordinary shops and houses use straight flights; flats and clinics can have two flights per storey, offices and campuses up to three where space permits. Historic buildings and landmarks have their own arrangements. Don't assume every stair is west or that a single-storey hall has a lift.
 
