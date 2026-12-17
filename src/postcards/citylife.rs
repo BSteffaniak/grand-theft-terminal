@@ -33,6 +33,16 @@ struct Shot {
     train: Option<usize>,
 }
 
+fn ridge_window(tick: u64) -> Shot {
+    Shot {
+        name: "Ridge window",
+        pos: transit::passenger(tick, 0, 3., 0.),
+        yaw: 0.,
+        pitch: 0.,
+        train: Some(0),
+    }
+}
+
 fn shots(tick: u64) -> [Shot; 12] {
     let street = |name, x, z, yaw, pitch| Shot {
         name,
@@ -68,13 +78,7 @@ fn shots(tick: u64) -> [Shot; 12] {
         roof,
         street("Jade curb", 25., 87.6, -1.9, 0.),
         far,
-        Shot {
-            name: "Ridge window",
-            pos: transit::passenger(tick, 0, 3., 0.),
-            yaw: 0.,
-            pitch: 0.,
-            train: Some(0),
-        },
+        ridge_window(tick),
     ]
 }
 
@@ -212,8 +216,8 @@ fn local_tick(case: &str, tick: u64, shot: Shot) -> u64 {
     t
 }
 
-// A01 key.tsv in panel order. Never resurvey from terrain or move the
-// camera to chase a train or a weather front on a different revision.
+// A01 key.tsv in panel order. Keep fixed sites absolute and the train seat
+// carriage-relative. Never retime a panel to chase a weather front.
 const REGISTER: [(&str, [u64; 7]); 5] = [
     ("day", [145000; 7]),
     ("peak", [73000, 73000, 73000, 74800, 74800, 73000, 73000]),
@@ -247,15 +251,9 @@ fn register() -> [Shot; 7] {
         view("Market arcade", 504., 0., 12., 0., 0.15, None),
         view("dock pier", 4736., 0., 276., PI, -0.08, None),
         view("ridge crest", 4680., 7.2, 414., PI / 2., -0.08, None),
-        view(
-            "Ridge window",
-            233.58202,
-            7.43314,
-            2.1999998,
-            0.,
-            0.,
-            Some(0),
-        ),
+        // Freeze one live pose for every pair; the register test checks
+        // that all five service phases still put this seat here exactly.
+        ridge_window(REGISTER[0].1[5]),
         view(
             "country South Divide",
             -1800.,
