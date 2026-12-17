@@ -19,15 +19,26 @@ fn key(i: usize, item: &str) -> String {
 fn stock(g: &Game, point: Pos, source: bool) -> (String, i32) {
     let kind = if source { "works" } else { "market" };
     let k = format!("service/ice/{kind}/{}", district(point));
-    let initial = if source { PLANT } else { 0 };
-    let count = g.changes.get(&k).copied().unwrap_or(initial);
-    if !source {
-        return (k, count.clamp(0, SHELF));
-    }
+    let count = if source {
+        supply(g, &k, PLANT, 3)
+    } else {
+        g.changes.get(&k).copied().unwrap_or(0).clamp(0, SHELF)
+    };
+    (k, count)
+}
+
+// Lantern and the works share a clock, not an inventory. Only transactions
+// commit the batch, so drawing a prompt never changes the next refill.
+pub(super) fn supply(g: &Game, k: &str, cap: i32, refill: i32) -> i32 {
+    let count = g.changes.get(k).copied().unwrap_or(cap).clamp(0, cap);
     let now = batch(g);
     let last = g.changes.get(&format!("{k}/batch")).copied().unwrap_or(now);
-    let cycles = now.saturating_sub(last).clamp(0, PLANT);
-    (k, (count.clamp(0, PLANT) + cycles * 3).min(PLANT))
+    let cycles = now.saturating_sub(last).clamp(0, cap);
+    (count + cycles * refill).min(cap)
+}
+
+pub(super) fn refill_in(g: &Game) -> u64 {
+    (VISIT - g.tick % VISIT).div_ceil(HZ)
 }
 
 // The first drop establishes a public counter per district, not per runner.
@@ -135,7 +146,7 @@ pub(super) fn serve(g: &mut Game, shop: Pos, trays: i32) -> i32 {
 fn batch(g: &Game) -> i32 {
     (g.tick / VISIT).min(i32::MAX as u64) as i32
 }
-fn record(g: &mut Game, k: String, amount: i32) {
+pub(super) fn record(g: &mut Game, k: String, amount: i32) {
     let now = batch(g);
     g.changes.insert(format!("{k}/batch"), now);
     g.changes.insert(k, amount);
@@ -236,7 +247,8 @@ fn load(g: &mut Game, i: usize, a: Pos, b: Pos, start: u64, second: bool) {
         return g.players[i].say(g.tick, "Stop • B repair or carry one on foot");
     }
     if units == 0 {
-        return g.players[i].say(g.tick, "Ice works empty • refill each minute");
+        let next = refill_in(g);
+        return g.players[i].say(g.tick, format!("Ice works empty • +3 in {next}s"));
     }
     if stock(g, b, false).1 == SHELF {
         return g.players[i].say(
@@ -395,10 +407,11 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
     } else if p.job == PICKUP {
         let available = stock(g, a, true).1;
         format!(
-            "Ice {}s • F load {}/{} • car 2–3",
+            "Ice {}s • F load {}/{} • refill {}s • car 2–3",
             90u64.saturating_sub(age),
             capacity(g, i).min(available),
-            available
+            available,
+            refill_in(g)
         )
     } else {
         let room = SHELF - stock(g, a, false).1;
@@ -407,7 +420,7 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
         } else {
             ("late", 120u64.saturating_sub(age))
         };
-        let next = (VISIT - g.tick % VISIT).div_ceil(HZ);
+        let next = refill_in(g);
         format!(
             "Ice ×{} {label} {left}s • F sell • room {room} • buyer {next}s",
             usable(g, i)
@@ -422,6 +435,7 @@ pub(super) fn prompt(g: &Game, i: usize, a: Pos) -> String {
 }
 pub(super) fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {
     let p = &g.players[i];
+    super::business::blocks(g, i, out);
     customer(g, p.pos, out);
     if p.job != DROP || p.train.is_some() {
         return;
