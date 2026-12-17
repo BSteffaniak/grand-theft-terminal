@@ -3,6 +3,7 @@
 mod atlas;
 mod bindings;
 mod confirm;
+mod guide;
 mod mouse;
 #[cfg(feature = "native")]
 #[path = "native_ui.rs"]
@@ -57,6 +58,7 @@ struct View {
     calm: bool,
     stairs: bool,
     swap: bool,
+    phone_page: guide::Page,
     scroll: usize,
     wait: Option<crate::env::SoloWait>,
     confirm: Option<(usize, u64)>,
@@ -154,6 +156,7 @@ impl Controls {
             panel
         };
         self.view.confirm = None;
+        self.view.phone_page = guide::Page::default();
         self.view.scroll = 0;
         self.view.atlas_zoom = 0;
         self.held.fill(0);
@@ -223,6 +226,10 @@ impl Controls {
                 && let Some(wait) = &mut self.view.wait
             {
                 wait.cycle(i == 3);
+            } else if self.view.panel == Panel::Phone && matches!(i, 4 | 5) && phase == Phase::Press
+            {
+                self.view.phone_page.cycle(i == 5);
+                self.view.scroll = 0;
             } else if self.view.panel == Panel::Phone && i < 2 {
                 self.view.scroll = if i == 0 {
                     self.view.scroll.saturating_sub(1)
@@ -1137,7 +1144,10 @@ fn draw(
                 INK,
             );
         }
-        Panel::Phone => phone(cx, area, g, id, local, accent, v),
+        Panel::Phone => {
+            header = v.phone_page.header(legend, id, heading);
+            phone(cx, area, g, id, local, accent, v);
+        }
         Panel::Map => {
             let plan = floor.filter(|_| {
                 v.atlas_zoom == 0 && v.guide == atlas::Guide::Off && v.layer == atlas::Layer::Survey
@@ -1287,17 +1297,8 @@ fn draw(
     }
 }
 
-fn phone(
-    cx: &mut PaintCx<'_, '_>,
-    area: Rect,
-    g: &Game,
-    id: usize,
-    local: usize,
-    accent: Color,
-    v: View,
-) {
+fn phone_help(g: &Game, id: usize, local: Legend, v: View) -> Vec<String> {
     let p = &g.players[id];
-    let (w, h) = (area.width, area.height);
     let (station, station_name) = crate::transit::stations()
         .min_by(|(a, _), (b, _)| p.pos.dist(*a).total_cmp(&p.pos.dist(*b)))
         .expect("rail network");
@@ -1315,12 +1316,16 @@ fn phone(
         .home
         .map(|q| bearing(p.pos, q))
         .unwrap_or_else(|| "no deed".into());
-    let local = v.legend(local);
     let key = |c| label(local, Key::Char(c));
     let cancel = label(local, Key::Escape);
     let on = |flag| if flag { "on" } else { "off" };
-    let rows = [
+    vec![
         format!("MERIDIAN  /  P{}   ${}   HP {}", id + 1, p.cash, p.hp),
+        format!(
+            "{} nearby, rides & events · {} Wind Atlas",
+            key('r'),
+            key('q')
+        ),
         if v.native {
             format!(
                 "{} jump/brake · arrows look (solo/paired)",
@@ -1395,34 +1400,32 @@ fn phone(
         format!("CITY   {} visited  ·  score {}", p.visited.len(), p.score),
         format!("INBOX  {}", seat_text(&p.msg, local)),
         seat_text(&crate::prompt(g, id), local),
-    ];
-    let mut lines = Vec::new();
-    let width = usize::from(w - 2);
-    for (i, row) in rows.iter().enumerate() {
-        let fg = match i {
-            0 => accent,
-            1..=3 => GOLD,
-            _ => PAPER,
-        };
-        let mut part = String::new();
-        for word in row.split_whitespace() {
-            if !part.is_empty() && part.chars().count() + 1 + word.chars().count() > width {
-                lines.push((std::mem::take(&mut part), fg));
-            }
-            if !part.is_empty() {
-                part.push(' ');
-            }
-            part.push_str(word);
-        }
-        lines.push((part, fg));
-    }
+    ]
+}
+
+fn phone(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    g: &Game,
+    id: usize,
+    local: usize,
+    accent: Color,
+    v: View,
+) {
+    let (w, h) = (area.width, area.height);
+    let local = v.legend(local);
+    let key = |c| label(local, Key::Char(c));
+    let cancel = label(local, Key::Escape);
+    let rows = v.phone_page.rows(g, id, local, v);
+    let width = usize::from((w - 2).min(60));
+    let lines = guide::wrap(&rows, width);
     let start = 1 + h.saturating_sub(lines.len() as u16 + 2) / 2;
     let overflow = lines.len().saturating_sub(usize::from(h - 2));
     let scroll = v.scroll.min(overflow);
     for y in 1..h - 1 {
         bar(cx, w, y, "", PAPER, INK);
     }
-    for (i, (line, fg)) in lines
+    for (i, (line, row)) in lines
         .iter()
         .skip(scroll)
         .take(usize::from(h - 2))
@@ -1430,17 +1433,21 @@ fn phone(
     {
         text(
             cx,
-            1 + w.saturating_sub(60) / 2,
+            (w - width as u16) / 2,
             start + i as u16,
             line,
-            *fg,
+            match *row {
+                0 => accent,
+                1 => GOLD,
+                _ => PAPER,
+            },
             INK,
         );
     }
     let back = if overflow == 0 {
         format!("{cancel} back · world live")
     } else {
-        format!("{}/{} scroll · {cancel} back", key('w'), key('s'))
+        format!("{}/{} scroll {cancel} back", key('w'), key('s'))
     };
     bar(cx, w, h - 1, &back, PAPER, SLATE);
 }
