@@ -47,7 +47,9 @@ fn shots(tick: u64) -> [Shot; 12] {
         let d = depth * 0.5 + 9.;
         street(name, c.x - s * d, c.z - k * d, yaw, 0.15)
     };
-    let mut roof = street("market roof", 504., 19., PI, -0.12);
+    // Look past the produce counter from inside the terrace. At z=19
+    // the counter was behind us and the near parapet filled the foreground.
+    let mut roof = street("market roof", 504., 26., 2.8, -0.16);
     roof.pos.y = world::roof(roof.pos).expect("market");
     let mut deck = street("deck", -8., 120., PI / 2., 0.);
     deck.pos.y = world::drive_height(-8., 120., deck.pos.y + 5.);
@@ -61,7 +63,8 @@ fn shots(tick: u64) -> [Shot; 12] {
         street("Salt Exchange", 0., 13., PI, 0.),
         front(3),
         deck,
-        street("underpass", 0., 119., 0., 0.38),
+        // Sight along the girders to the abutment, not straight out of the span.
+        street("underpass", -3., 118., 0.83, 0.35),
         roof,
         street("Jade curb", 25., 87.6, -1.9, 0.),
         far,
