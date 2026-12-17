@@ -67,7 +67,7 @@ fn home_switch_and_free_garage_removal_commit_before_publication() {
 #[test]
 fn hidden_fleet_and_trial_changes_do_not_touch_public_baseline() -> io::Result<()> {
     let mut g = fixture();
-    let mask = interest::Interest::new(&g, &[1]).mask(&g);
+    let mask = Publication::new(&g)?.mask(&[1]);
     let old = encode_public(&g, Some(&mask))?;
     for key in [
         STRIPE,
@@ -88,7 +88,7 @@ fn hidden_fleet_and_trial_changes_do_not_touch_public_baseline() -> io::Result<(
         g.changes.insert(key.into(), 2);
     }
     assert_eq!(old, encode_public(&g, Some(&mask))?);
-    let near = interest::Interest::new(&g, &[4]).mask(&g);
+    let near = Publication::new(&g)?.mask(&[4]);
     let body = encode_public(&g, Some(&near))?;
     let public: Public = serde_json::from_slice(&body[4 + CAR_BYTES..])?;
     assert_eq!(public.world["service/street/trial/0/bank"], 2);

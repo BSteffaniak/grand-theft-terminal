@@ -413,12 +413,13 @@ fn encode_public(game: &Game, visible: Option<&interest::Mask>) -> io::Result<Ar
 struct Publication<'a> {
     game: &'a Game,
     world: Vec<(&'a str, i32, Audience)>,
+    sites: Vec<Pos>,
     hidden_car: Vec<u8>,
 }
 
 enum Audience {
     All,
-    Light,
+    Site(usize),
     Car(usize),
     Rider(usize),
 }
@@ -438,7 +439,7 @@ impl Serialize for VisibleWorld<'_> {
                     self.mask
                         .is_none_or(|mask| match audience {
                             Audience::All => true,
-                            Audience::Light => mask.lights.contains(key),
+                            Audience::Site(i) => mask.sites[*i],
                             Audience::Car(i) => mask.car(*i),
                             Audience::Rider(i) => mask.player(*i),
                         })
@@ -453,6 +454,9 @@ impl<'a> Publication<'a> {
         if game.cars.len() > (SNAPSHOT - 4) / CAR_BYTES {
             return Err(invalid());
         }
+        // Parse coordinates once per publication. Masks use the same ordered
+        // site indices, without copying keys for every waiting connection.
+        let mut sites = Vec::new();
         let world = game
             .changes
             .iter()
@@ -461,12 +465,28 @@ impl<'a> Publication<'a> {
                     .strip_prefix("service/wheels/")
                     .or_else(|| key.strip_prefix("service/stripe/"))
                     .or_else(|| key.strip_prefix("service/tune/"))
+                    .or_else(|| key.strip_prefix("service/brake/"))
+                    .or_else(|| key.strip_prefix("service/door/"))
+                    .or_else(|| key.strip_prefix("service/damage/"))
                 {
                     let i = id.parse::<usize>().ok()?;
                     if i >= game.cars.len() {
                         return None;
                     }
                     Audience::Car(i)
+                } else if let Some(flight) = key.strip_prefix("flight:") {
+                    let (seat, field) = flight.split_once(':')?;
+                    let i = seat.parse::<usize>().ok()?;
+                    if i >= game.players.len() {
+                        return None;
+                    }
+                    // A distant aircraft still occupies its home berth. Navigation
+                    // belongs only to its pilot; motion follows pose visibility.
+                    match field {
+                        "mode" | "origin" => Audience::All,
+                        "speed" => Audience::Rider(i),
+                        _ => return None,
+                    }
                 } else if let Some(trial) = key.strip_prefix("service/street/trial/") {
                     // Station occupancy stays global via street/rider. Spectators
                     // only need animation channels for riders they can see.
@@ -476,8 +496,31 @@ impl<'a> Publication<'a> {
                         return None;
                     }
                     Audience::Rider(i)
-                } else if key.starts_with("light/") {
-                    Audience::Light
+                } else if let Some(rec) = key.strip_prefix("service/rec/") {
+                    // Occupancy is global; only spectators in range need the
+                    // up to 29 live simulation fields for the active player.
+                    let (seat, field) = rec.split_once('/').unzip();
+                    let i = seat.unwrap_or(rec).parse::<usize>().ok()?;
+                    if i >= game.players.len() {
+                        return None;
+                    }
+                    match field {
+                        None => Audience::All,
+                        Some(n) if n.parse::<usize>().ok()? < 29 => Audience::Rider(i),
+                        _ => return None,
+                    }
+                } else if key.starts_with("service/pb/")
+                    || key.starts_with("service/marine/log/")
+                    || key.starts_with("service/enc/arts/")
+                {
+                    // Seat-specific discoveries and show progress are private.
+                    return None;
+                } else if key.starts_with("light/")
+                    || key.starts_with("service/district/gallery/")
+                    || key.starts_with("service/impact/")
+                {
+                    sites.push(interest::site(key)?);
+                    Audience::Site(sites.len() - 1)
                 } else if key.starts_with("service/") || key == "city/first-rise/stock" {
                     Audience::All
                 } else {
@@ -497,8 +540,13 @@ impl<'a> Publication<'a> {
         Ok(Self {
             game,
             world,
+            sites,
             hidden_car,
         })
+    }
+
+    fn mask(&self, seats: &[usize]) -> interest::Mask {
+        interest::Interest::new(self.game, seats).mask(&self.sites)
     }
 
     fn encode(&self, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
@@ -554,13 +602,26 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
     let mut changes = BTreeMap::new();
     for &i in seats {
         players.push((i, &game.players[i]));
-        if let Some((key, value)) = game.changes.get_key_value(&format!("lift/panel/{i}")) {
+        for prefix in [
+            "lift/panel/",
+            "drive/mode/",
+            "service/marine/log/",
+            "service/enc/arts/jade/",
+            "service/enc/arts/duo/",
+            "service/enc/arts/ridge/",
+        ] {
+            if let Some((key, value)) = game.changes.get_key_value(&format!("{prefix}{i}")) {
+                changes.insert(key, value);
+            }
+        }
+        if let Some((key, value)) = game.changes.get_key_value(&format!("flight:{i}:nav")) {
             changes.insert(key, value);
         }
         // Never put progress or personal bests into the shared delta base.
         for prefix in [
             format!("jobs:{i}:"),
             format!("places:{i}:"),
+            format!("service/pb/{i}/"),
             format!("service/street/trial/{i}/"),
         ] {
             for (k, v) in game
@@ -571,7 +632,7 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
                 ))
                 .take_while(|(k, _)| k.starts_with(&prefix))
             {
-                if !prefix.starts_with("service/")
+                if !prefix.starts_with("service/street/trial/")
                     || matches!(
                         &k[prefix.len()..],
                         "time" | "gate" | "jade-best" | "mill-best"
@@ -881,7 +942,7 @@ fn host_loop(
             let publication = Publication::new(&game)?;
             let mut frames = BTreeMap::new();
             for peer in peers.iter_mut().filter(|p| p.waiting) {
-                let mask = interest::Interest::new(&game, &peer.seats).mask(&game);
+                let mask = publication.mask(&peer.seats);
                 let public = match frames.entry(mask) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1921,7 +1982,7 @@ mod tests {
         let publication = Publication::new(&game)?;
         assert_eq!(publication.world.len(), 6);
         for seat in [0, 1, 0] {
-            let mask = interest::Interest::new(&game, &[seat]).mask(&game);
+            let mask = publication.mask(&[seat]);
             let mut expected = 2u32.to_be_bytes().to_vec();
             let hidden = Car {
                 pos: HIDDEN,
@@ -2232,7 +2293,7 @@ mod tests {
             } else {
                 game.changes.remove("jobs:2:partner");
             }
-            let mask = interest::Interest::new(&game, &[0, 1]).mask(&game);
+            let mask = Publication::new(&game)?.mask(&[0, 1]);
             let frame = observation(&game, &[0, 1], encode_public(&game, Some(&mask))?)?;
             let mut wire = Vec::new();
             send(

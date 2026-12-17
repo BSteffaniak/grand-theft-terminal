@@ -11,7 +11,10 @@ fn supported(game: &Game, i: usize) -> bool {
     changes.contains_key(&format!("service/ferry/{i}"))
         || changes.contains_key(&format!("service/street/rider/{i}"))
         || changes.contains_key(&format!("places:{i}:jade"))
+        || changes.contains_key(&format!("service/rec/{i}"))
+        || changes.contains_key(&format!("flight:{i}:mode"))
         || changes.get("service/bus/relief/driver") == Some(&(i as i32 + 1))
+        || changes.get("service/copperhead/driver") == Some(&(i as i32))
         || changes.get("service/lookout/rider") == Some(&(i as i32 + 1))
 }
 
@@ -220,6 +223,22 @@ mod tests {
         );
         assert_eq!(latest.cars[1].pos.z, 4.);
         assert_eq!(latest.players[1].pos.z, 4.);
+    }
+
+    #[test]
+    fn aircraft_and_branch_driver_snap_on_boarding_and_exit() {
+        let mut old = frame();
+        old.changes.insert("flight:0:mode".into(), 2);
+        let mut latest = frame();
+        latest.tick += 1;
+        latest.changes.insert("service/copperhead/driver".into(), 1);
+        for p in &mut latest.players {
+            p.pos.x = 1.;
+        }
+        blend(&mut latest, &old, &[], 0.5);
+        assert_eq!(latest.players[0].pos.x, 1.);
+        assert_eq!(latest.players[1].pos.x, 1.);
+        assert_eq!(latest.players[2].pos.x, 0.5);
     }
 
     #[test]

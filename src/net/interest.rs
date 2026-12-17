@@ -112,47 +112,43 @@ impl Interest {
         })
     }
 
-    pub(super) fn mask(self, game: &Game) -> Mask {
-        use std::ops::Bound::{Included, Unbounded};
-        // Seek directly to the light namespace instead of scanning every
-        // seat's private changes for each connection.
-        let lights = game
-            .changes
-            .range::<str, _>((Included("light/"), Unbounded))
-            .map(|(key, _)| key)
-            .take_while(|key| key.starts_with("light/"))
-            .filter(|k| self.light(k))
-            .cloned()
-            .collect();
+    pub(super) fn mask(self, sites: &[Pos]) -> Mask {
+        let sites = sites.iter().map(|&p| self.near(p)).collect();
         Mask {
             cars: self.cars,
             players: self.players,
-            lights,
+            sites,
         }
     }
+}
 
-    pub(super) fn light(&self, key: &str) -> bool {
-        let Some(coords) = key.strip_prefix("light/") else {
-            return false;
-        };
-        let mut fields = coords.split('/');
-        let mut coordinate = || fields.next()?.parse::<f32>().ok();
-        let (Some(x), Some(z)) = (coordinate(), coordinate()) else {
-            return false;
-        };
-        let mut number = || fields.next()?.parse::<i32>().ok();
-        self.near(Pos::new(x, 0., z))
-            && number().is_some()
-            && number().is_some()
-            && fields.next().is_none()
+pub(super) fn site(key: &str) -> Option<Pos> {
+    // Fixture strikes are keyed by centimetres, not metres.
+    if let Some(coords) = key.strip_prefix("service/impact/") {
+        let (x, z) = coords.split_once('/')?;
+        return Some(Pos::new(
+            x.parse::<i32>().ok()? as f32 / 100.,
+            0.,
+            z.parse::<i32>().ok()? as f32 / 100.,
+        ));
     }
+    let light = key.strip_prefix("light/");
+    let coords = light.or_else(|| key.strip_prefix("service/district/gallery/"))?;
+    let mut fields = coords.split('/');
+    let x: f32 = fields.next()?.parse().ok()?;
+    let z: f32 = fields.next()?.parse().ok()?;
+    if light.is_some() {
+        fields.next()?.parse::<i32>().ok()?;
+        fields.next()?.parse::<i32>().ok()?;
+    }
+    (fields.next().is_none() && x.is_finite() && z.is_finite()).then_some(Pos::new(x, 0., z))
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Mask {
     cars: Vec<bool>,
     players: Vec<bool>,
-    pub(super) lights: std::collections::BTreeSet<String>,
+    pub(super) sites: Vec<bool>,
 }
 
 impl Mask {
@@ -166,6 +162,7 @@ impl Mask {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Publication;
     use super::*;
     use crate::model::{Car, Player};
 
@@ -194,9 +191,10 @@ mod tests {
         ]) {
             game.changes.insert(key.into(), 1);
         }
-        let mask = Interest::new(&game, &[0]).mask(&game);
-        assert_eq!(mask.lights, visible.map(String::from).into_iter().collect());
-        assert!(Interest::new(&game, &[]).mask(&game).lights.is_empty());
+        let publication = Publication::new(&game).unwrap();
+        assert_eq!(publication.sites.len(), 3);
+        assert_eq!(publication.mask(&[0]).sites, [true, true, false]);
+        assert_eq!(publication.mask(&[]).sites, [false; 3]);
     }
 
     #[test]
@@ -215,22 +213,23 @@ mod tests {
         g.players[1].goal = Some(at(3000.).pos);
         g.players[2].car = Some(3);
         g.players[2].home = Some(at(0.).pos);
-        let solo = Interest::new(&g, &[0]).mask(&g);
+        let solo = Interest::new(&g, &[0]).mask(&[]);
         assert!(!solo.player(1) && !solo.car(1) && !solo.player(4));
         let pair = Interest::new(&g, &[0, 1]);
-        let mask = pair.mask(&g);
+        let mask = pair.mask(&[]);
         assert!([0, 1, 2, 4].into_iter().all(|i| mask.player(i)));
         assert!((0..4).all(|i| mask.car(i)));
         assert!(!mask.player(3) && !mask.car(4));
         let pair = Interest::new(&g, &[0, 1]);
-        assert!(pair.light("light/-1500.5/0/1/0") && pair.light("light/1500/220/2/1"));
+        let nearby = |key| site(key).is_some_and(|p| pair.near(p));
+        assert!(nearby("light/-1500.5/0/1/0") && nearby("light/1500/220/2/1"));
         for key in [
             "light/0/0/0/0",
             "light/1500/900/0/0",
             "light/1500/0",
             "places:1:jade",
         ] {
-            assert!(!pair.light(key));
+            assert!(!nearby(key));
         }
     }
 
@@ -250,7 +249,7 @@ mod tests {
             game.changes.insert("service/wheels/6".into(), phase);
             game.players[2].pos.x = x;
             game.cars[6].pos = game.players[2].pos;
-            let mask = Interest::new(&game, &[0, 1]).mask(&game);
+            let mask = Publication::new(&game)?.mask(&[0, 1]);
             let frame = observation(&game, &[0, 1], encode_public(&game, Some(&mask))?)?;
             if x == 1500. {
                 game.changes.insert("service/wheels/6".into(), -1);
@@ -285,6 +284,108 @@ mod tests {
     }
 
     #[test]
+    fn far_split_round_trip_keeps_both_regions_and_private_activity() -> std::io::Result<()> {
+        use super::super::{HIDDEN, SNAPSHOT, client, delta, observation, send};
+        let mut game = Game {
+            players: vec![Player::default(); 5],
+            cars: vec![Car::default(); 3],
+            ..Game::default()
+        };
+        let west = Pos::new(-14300.25, 812., 9200.5);
+        let east = Pos::new(12700., -12., -11300.);
+        for (p, pos) in game.players.iter_mut().zip([west, east, west, east]) {
+            p.pos = pos;
+        }
+        game.cars[0].pos = west;
+        game.cars[1].pos = east;
+        let nearby = [
+            "light/-14300.25/9200.5/1/0",
+            "light/12700/-11300/2/1",
+            "service/rec/2",
+            "service/rec/2/28",
+            "service/rec/4",
+            "service/impact/-1430025/920050",
+            "service/district/gallery/12700/-11300",
+            "service/damage/0",
+            "service/door/1",
+            "service/brake/1",
+            "flight:2:mode",
+            "flight:2:speed",
+            "service/marine/0/seat",
+        ];
+        let distant = [
+            "light/0/0/1/1",
+            "service/rec/4/24",
+            "service/rec/2/29",
+            "service/impact/0/0",
+            "service/district/gallery/0/0",
+            "service/damage/2",
+            "service/door/2",
+            "service/brake/2",
+            "flight:4:speed",
+        ];
+        for key in nearby.into_iter().chain(distant) {
+            game.changes.insert(key.into(), 1);
+        }
+        let private = [
+            "service/pb/1/3",
+            "drive/mode/0",
+            "service/marine/log/1",
+            "service/enc/arts/jade/1",
+            "flight:0:nav",
+        ];
+        let other = [
+            "service/pb/2/3",
+            "drive/mode/2",
+            "service/marine/log/3",
+            "service/enc/arts/duo/2",
+            "flight:2:nav",
+        ];
+        let mut base = None;
+        for tick in 1..=2 {
+            game.tick = tick;
+            for key in private.into_iter().chain(other) {
+                game.changes.insert(key.into(), tick as i32);
+            }
+            let publication = Publication::new(&game)?;
+            let mask = publication.mask(&[0, 1]);
+            let frame = observation(&game, &[0, 1], publication.encode(Some(&mask))?)?;
+            let public =
+                std::str::from_utf8(&frame.public[4 + 3 * super::super::CAR_BYTES..]).unwrap();
+            for key in private.into_iter().chain(other) {
+                assert!(!public.contains(key));
+            }
+            let mut wire = Vec::new();
+            let body = delta::encode(base.as_deref(), &frame.public)?;
+            if tick == 2 {
+                assert_eq!(body[0], delta::DELTA);
+            }
+            send(&mut wire, &body, SNAPSHOT + 1)?;
+            send(&mut wire, &frame.private, SNAPSHOT)?;
+            let (view, seats) = client::snapshot(&mut std::io::Cursor::new(wire), &mut base)?;
+            assert_eq!(seats, [0, 1]);
+            assert_eq!(
+                view.players.iter().map(|p| p.pos).collect::<Vec<_>>(),
+                [west, east, west, east, HIDDEN]
+            );
+            assert_eq!(
+                view.cars.iter().map(|c| c.pos).collect::<Vec<_>>(),
+                [west, east, HIDDEN]
+            );
+            for key in nearby {
+                assert_eq!(view.changes[key], 1);
+            }
+            for key in private {
+                assert_eq!(view.changes[key], tick as i32);
+            }
+            for key in distant.into_iter().chain(other) {
+                assert!(!view.changes.contains_key(key));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_cabins_override_distance_but_not_other_services() {
         // Separate poses deliberately so proximity cannot make the test pass.
         let mut g = Game {
@@ -292,7 +393,7 @@ mod tests {
             ..Game::default()
         };
         let check = |g: &Game| {
-            let view = Interest::new(g, &[0]).mask(g);
+            let view = Interest::new(g, &[0]).mask(&[]);
             assert!(view.player(1) && !view.player(2));
         };
         for (p, train) in g.players.iter_mut().zip([0, 0, 1]) {
