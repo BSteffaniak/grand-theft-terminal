@@ -152,7 +152,7 @@ pub(crate) fn motion_live(
                 p.pos = walk_live(p.pos, dx, dz, tick, changes);
                 // Only actual forward travel primes a braking slide. A
                 // sustained backpedal (including Chimney Dash) never does.
-                p.drift = if (p.pos.x - old.x) * s + (p.pos.z - old.z) * c > 0.15 {
+                p.drift = if !pressed && (p.pos.x - old.x) * s + (p.pos.z - old.z) * c > 0.15 {
                     [p.pos.x - old.x, p.pos.z - old.z]
                 } else {
                     [0.; 2]
