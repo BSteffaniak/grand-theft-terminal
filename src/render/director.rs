@@ -181,9 +181,12 @@ pub(super) fn lens(
             look.zoom *= 1.22;
         }
         CameraMode::Photo => look.zoom *= 1.25,
-        CameraMode::Chase if action => {
-            // Expose the landing, keeping the same swept boom and ceiling tests.
-            look.pitch -= 0.21 + (-p.vertical_speed * 0.018).clamp(0., 0.13);
+        CameraMode::Chase if action && look.pitch.abs() < 0.35 => {
+            // Fade the automatic landing view out as the player aims. Stacking
+            // it on a manual overhead orbit shortens the boom's horizontal
+            // reach even above an unobstructed deck.
+            let assist = 1. - smooth(look.pitch.abs() / 0.35);
+            look.pitch -= assist * (0.21 + (-p.vertical_speed * 0.018).clamp(0., 0.13));
             // A low wall behind a jumper can force an abrupt first-person cut.
             // Try a steeper sight line before the normal collision sweep. Never
             // discard a parapet: the final pose still checks all geometry.
@@ -204,8 +207,9 @@ pub(super) fn lens(
                     .fold(1_f32, f32::min)
             };
             let room = clearance(look.pitch);
-            if room < 0.75 && clearance(look.pitch - 0.38) > room + 0.2 {
-                look.pitch -= 0.38;
+            let lift = assist * 0.38;
+            if room < 0.75 && clearance(look.pitch - lift) > room + 0.2 {
+                look.pitch -= lift;
             }
         }
         CameraMode::Chase => {

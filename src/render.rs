@@ -1121,6 +1121,52 @@ mod tests {
     }
 
     #[test]
+    fn camera_modes_draw_distinct_street_views_in_both_styles() {
+        use CameraMode::*;
+        let mut g = crate::fresh(1);
+        g.tick = 170100;
+        let area = Rect::new(0, 0, 80, 24);
+        for glyph in [false, true] {
+            PASSES.with_borrow_mut(Vec::clear);
+            let mut views = Vec::new();
+            for mode in [Chase, First, Cockpit, Hood, Photo, Replay] {
+                let p = &mut g.players[0];
+                p.pos = Pos::new(3., world::height(3., 42.), 42.);
+                p.car = matches!(mode, Cockpit | Hood | Photo | Replay).then_some(1);
+                if p.car.is_some() {
+                    g.cars[1].pos = p.pos;
+                    g.cars[1].yaw = p.yaw;
+                } else {
+                    g.cars[1].pos = Pos::new(30., 0., 42.);
+                }
+                g.tick += 1;
+                let mut buffer = Buffer::empty(area);
+                draw_mode(
+                    &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                    area,
+                    &g,
+                    0,
+                    glyph,
+                    mode,
+                    Look::default(),
+                );
+                PASSES.with_borrow(|passes| {
+                    let frame = &passes[0].frame;
+                    let digest = frame.digest();
+                    assert!(!views.contains(&digest), "duplicate {mode:?}");
+                    views.push(digest);
+                    if matches!(mode, Cockpit | Hood) {
+                        assert!(
+                            frame.depth(40, 24).is_none_or(|d| d > 1.),
+                            "{mode:?} obstructed"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn banked_van_can_be_orbited_in_both_styles() {
         let mut game = crate::fresh(1);
         let p = &mut game.players[0];
@@ -1217,7 +1263,10 @@ mod tests {
     fn shelter_and_first_person() {
         let mut game = crate::fresh(2);
         game.tick = 2000;
-        game.players[0].pos = Pos::new(120., 0., 0.);
+        // The railway now curves away from (120, 0). Use the surveyed
+        // lower street under the stacked road deck, with a nearby observer.
+        game.players[0].pos = Pos::new(0., 0., 120.);
+        game.players[1].pos = Pos::new(-3., 0., 120.);
         let (blocks, start) = scene::with_avatar(&game, 0);
         let p = &game.players[0];
         assert!(env::rain_at(game.tick, p.pos.x, p.pos.z));
@@ -1317,7 +1366,7 @@ mod tests {
         for (tick, x, z, wet) in [
             (1400, 3., 42., true),
             (1400, 243., 42., false),
-            (2000, 120., 0., false),
+            (2000, 0., 120., false),
         ] {
             game.tick = tick;
             game.players[0].pos = Pos::new(x, 0., z);
