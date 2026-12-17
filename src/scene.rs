@@ -39,7 +39,7 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let draw = |out: &mut Vec<Block>, id: usize| {
         let p = &g.players[id];
         let d = eye.dist(p.pos);
-        if p.car.is_none() && d <= 140. {
+        if p.car.is_none() && d <= 140. && !crate::city::motor_rider(g, id) {
             crate::people::avatar_action(out, p, id, d < 24., 0., g.tick);
         }
     };
