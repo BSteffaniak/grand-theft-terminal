@@ -34,22 +34,11 @@ fn rolling(x: f32, z: f32) -> f32 {
 
 // Local grids extend to 600 m. Leave another street of gentle terrain
 // beyond the last lots, then blend back into the surrounding relief.
-const TOWNS: [(f32, f32); 10] = [
-    (-7300., 3650.),
-    (4300., 6000.),
-    (-2350., 5450.),
-    (1700., 5150.),
-    (-7120., -1950.),
-    (-4800., 5400.),
-    (-220., 6750.),
-    (-5500., -3550.),
-    (330., -7300.),
-    (500., -4930.),
-];
+use crate::world::settlement::CENTERS;
 
 fn wilderness(x: f32, z: f32) -> f32 {
     let mut distance = 1020_f32;
-    for (a, b) in TOWNS {
+    for &(_, a, b) in &CENTERS[2..] {
         if (a - x).abs() < distance && (b - z).abs() < distance {
             distance = distance.min((x - a).hypot(z - b));
         }

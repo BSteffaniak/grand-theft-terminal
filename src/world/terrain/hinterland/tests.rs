@@ -37,7 +37,7 @@ fn city_discs_town_stakes_and_supports() {
             assert_eq!(grade(x + a, z + b), y);
         }
     }
-    for (x, z) in TOWNS {
+    for &(_, x, z) in &CENTERS[2..] {
         assert!((grade(x, z) - 48.).abs() <= 4.);
         assert!((grade(x + 1., z) - grade(x, z)).abs() < 0.03);
     }
