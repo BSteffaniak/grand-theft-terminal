@@ -33,6 +33,7 @@ fn regional_address_census() {
         seen.len()
     );
     legacy.sort_unstable();
+    assert_eq!(legacy.as_slice(), TITLES.as_slice());
     // Sorted address keys from the original 112-route survey before
     // moving any frontage. A count alone misses replacement lots.
     let fingerprint = legacy

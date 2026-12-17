@@ -74,6 +74,32 @@ fn reserved_addresses_and_services() {
         "historical door inventory changed"
     );
     assert_eq!(counts, [20, 7, 4, 251, 1361]);
+    // Compare both surveys without blessing a new aggregate hash. Check the
+    // exact destination of every road easement and every regraded landing
+    // before reconstructing its original centimetres for the A04 signature.
+    // Rail, services, reservation masks and every other coordinate stay live.
+    let moves: [(u32, [i32; 3], [i32; 3], &str); 13] = include!("../world/settlement/crossings.in");
+    let grades: [(u32, i32, i32); 463] = include!("../world/settlement/grades.in");
+    let mut changed = std::collections::BTreeSet::new();
+    let mut doors: std::collections::BTreeMap<_, _> = rows
+        .iter_mut()
+        .filter_map(|(_, name, point)| {
+            Some((name.strip_prefix("door/")?.parse::<u32>().unwrap(), point))
+        })
+        .collect();
+    assert_eq!(doors.len(), keys.len());
+    for (id, old, new, road) in moves {
+        assert!(changed.insert(id));
+        let point = doors.get_mut(&id).unwrap();
+        assert_eq!(**point, new, "{road} easement {id:08x}");
+        **point = old;
+    }
+    for (id, old, new) in grades {
+        assert!(changed.insert(id));
+        let point = doors.get_mut(&id).unwrap();
+        assert_eq!(point[1], new, "approach grade {id:08x}");
+        point[1] = old;
+    }
     assert_eq!(signature(&rows), 18_145_347_738_528_871_517);
 }
 

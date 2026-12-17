@@ -59,8 +59,9 @@ impl Survey {
 // Otherwise a rejected house frees a plot for a later proposal and changes
 // the identity of the entire row. Only the expanded roads can trigger this.
 pub(super) fn ease_crossings(r: &mut Region) {
+    const CROSSINGS: &[(u32, [i32; 3], [i32; 3], &str); 13] = &include!("crossings.in");
     let mut affected = std::collections::BTreeMap::new();
-    for (_, road) in road_routes().skip(ORIGINAL) {
+    for (name, road) in road_routes().skip(ORIGINAL) {
         for &p in road {
             if p.x.abs() > 5000. || p.z.abs() > 4000. {
                 continue;
@@ -69,7 +70,13 @@ pub(super) fn ease_crossings(r: &mut Region) {
                 for j in cell(p.z - 32.)..=cell(p.z + 32.) {
                     for &h in &r.0[index(i, j).unwrap()].lots {
                         if h.distance_to_edge(p) < 9. && h.modern() && h.landmark().is_none() {
-                            affected.insert(h.seed, h);
+                            // A new road may not silently acquire another title.
+                            if CROSSINGS
+                                .iter()
+                                .any(|&(id, _, _, road)| h.seed == id && name == road)
+                            {
+                                affected.insert(h.seed, h);
+                            }
                         }
                     }
                 }

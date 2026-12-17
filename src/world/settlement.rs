@@ -20,6 +20,7 @@ pub fn address_at(p: Pos) -> Option<(&'static str, u32)> {
     region().1.get(&h.seed).copied()
 }
 
+const TITLES: &[u32; 1601] = &include!("settlement/titles.in");
 const SITES: [(f32, f32, f32, f32, f32, i32); 6] = include!("../../data/landmark-sites.in");
 const FORECOURT: f32 = 18.;
 const MARGIN: f32 = 8.;
@@ -256,9 +257,9 @@ impl Region {
                         } else {
                             hash.rotate_left(17)
                         };
-                        if (seed & 255) as f32 > 53. + 202. * density
-                            && terrain::grade(a.x, a.z) < 100.
-                        {
+                        // The 3cf8319 deeds are fixed. Highway regrading changes
+                        // the landing datum, not which road stations were sold.
+                        if TITLES.binary_search(&seed).is_err() {
                             continue;
                         }
                         let (nx, nz) = (side * (a.z - b.z) / len, side * (b.x - a.x) / len);
@@ -319,22 +320,7 @@ impl Region {
                         }) {
                             continue;
                         }
-                        // A level bench, not a house embedded in a sheer slope.
-                        let sound = [
-                            (-13., -11.),
-                            (13., -11.),
-                            (-13., 10.),
-                            (13., 10.),
-                            (0., -18.),
-                        ]
-                        .into_iter()
-                        .all(|(u, v)| {
-                            let q = h.at(u, y, v);
-                            (terrain::grade(q.x, q.z) - y).abs() < 3.8
-                        });
-                        if sound && h.landmark().is_none() {
-                            r.add(h);
-                        }
+                        r.add(h);
                     }
                 }
             }
