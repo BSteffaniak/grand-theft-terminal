@@ -23,7 +23,16 @@ fn reserved_addresses_and_services() {
         counts[mask] += 1;
         rows.push((mask, id, [p.x, p.y, p.z].map(|v| (v * 100.).round() as i32)));
     };
+    // A04 predates the numbered regional towns and the 0xd70a downtown
+    // infill series. New plots must neither count as losses nor replace a
+    // missing original. All 1,601 original thresholds are inside this box
+    // (survey 3cf8319: |x| <= 4824, |z| <= 3725.67 metres).
+    let mut keys = Vec::new();
     for (id, door) in world::urban::door_inventory() {
+        if id >> 16 == 0xd70a || door.x.abs() > 4900. || door.z.abs() > 3900. {
+            continue;
+        }
+        keys.push(id);
         record(format!("door/{id}"), door);
     }
     for (i, (stop, name)) in transit::stations().enumerate() {
@@ -40,6 +49,12 @@ fn reserved_addresses_and_services() {
         record(format!("order/{name}"), p);
     }
     rows.sort_unstable();
+    // Distinguish erased/replaced titles from a moved landing. This is
+    // the same sorted key fingerprint as regional_address_census.
+    keys.sort_unstable();
+    let titles = keys
+        .iter()
+        .fold(0u64, |h, &n| h.wrapping_mul(16777619) ^ u64::from(n));
     let signature = |rows: &[_]| {
         serde_json::to_vec(rows)
             .unwrap()
@@ -53,6 +68,11 @@ fn reserved_addresses_and_services() {
         signature(&rows)
     );
     assert_ne!(signature(&rows), signature(&rows[1..]));
+    assert_eq!(
+        (keys.len(), titles),
+        (1601, 0xca9b_6bed_1696_32fe),
+        "historical door inventory changed"
+    );
     assert_eq!(counts, [20, 7, 4, 251, 1361]);
     assert_eq!(signature(&rows), 18_145_347_738_528_871_517);
 }

@@ -112,6 +112,12 @@ fn action(g: &Game, i: usize) -> Option<Action> {
         if !show.close(p.pos, 3.) {
             continue;
         }
+        // The duo's moving catch radius reaches into the Meridian Post
+        // and washroom queues. Keep the fixed street interaction available
+        // there, for both the displayed prompt and the subsequent E press.
+        if matches!(show, Juggler) && crate::city::street_prompt(g, i).is_some() {
+            continue;
+        }
         let key = show.key(i);
         let seen = g.changes.get(&key).copied().unwrap_or(0);
         if seen == PAID {
