@@ -753,6 +753,11 @@ impl Building<'_> {
         let nz = (d / 12.).ceil() as i32;
         for side in [-1, 1] {
             let on = g.changes.get(&h.light(f, side)) == Some(&1);
+            // Small, unlit ceiling housings are lost through distant windows.
+            // Keep the actual light state visible and retain the full grid indoors.
+            if !on && range > 14. {
+                continue;
+            }
             for i in 0..nx {
                 for j in 0..nz {
                     let u = x + w * ((i as f32 + 0.5) / nx as f32 - 0.5);

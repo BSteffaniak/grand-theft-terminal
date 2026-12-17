@@ -8,7 +8,15 @@ pub(super) const DETAIL: f32 = 1050.;
 const REACH: f32 = 3400.;
 
 pub(super) fn detail_radius(h: House) -> f32 {
-    (340. + h.floors as f32 * 52.).min(DETAIL)
+    if h.modern() {
+        // Beyond the street elevations, only the pavilion changes at this
+        // handoff. Its span scales with the lot, not the tower height. Keep
+        // the 392 m minimum and give wide roofs more time in full section.
+        // Both skyline traversal and the cache use this same centre radius.
+        (392. + 6. * (h.w().max(h.d()) - 24.).max(0.)).min(DETAIL)
+    } else {
+        (340. + h.floors as f32 * 52.).min(DETAIL)
+    }
 }
 
 // The last landmark sections are view-independent beyond the tower fins
@@ -256,6 +264,29 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
                 out.push(cut);
             }
         }
+    }
+}
+
+#[test]
+fn ordinary_pavilion_lod_tracks_span_instead_of_storeys() {
+    let lot = House {
+        c: Pos::new(410., 0., 95.),
+        yaw: 0.5,
+        sx: 1.,
+        sz: 1.,
+        floors: 2,
+        seed: 22,
+    };
+    let tower = House { floors: 27, ..lot };
+    let wide = House { sx: 1.6, ..tower };
+    assert_eq!(detail_radius(lot), detail_radius(tower));
+    assert!(detail_radius(wide) > detail_radius(tower));
+    let mut parts = Vec::new();
+    for h in [lot, tower, wide] {
+        let m = mass(h, &mut parts);
+        assert_eq!(m.start, detail_radius(h));
+        assert!((392. ..500.).contains(&m.start));
+        assert!(m.roof.is_some());
     }
 }
 

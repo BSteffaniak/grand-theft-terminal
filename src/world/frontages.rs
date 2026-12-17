@@ -260,7 +260,9 @@ impl Street<'_> {
                 }
             }
         }
-        if self.range > 82. {
+        // Past the next street, keep the porch and large stack rather than
+        // fitting decorative piers on top of the occupied shell's real ones.
+        if self.range >= 58. {
             return;
         }
         let fascia = match self.family {
@@ -472,7 +474,7 @@ impl Street<'_> {
             self.style.accent,
         );
         let dressed = if front { self.stack() } else { None };
-        if self.range >= 110. {
+        if self.range >= 65. {
             return;
         }
         if top > bottom {
@@ -560,7 +562,7 @@ impl Street<'_> {
             [0.47, 0.3, d + 0.62],
             self.style.accent,
         );
-        if self.range > 85. {
+        if self.range > 55. {
             return;
         }
         let (n, bay, pier) = self.grid(d - 0.44);
