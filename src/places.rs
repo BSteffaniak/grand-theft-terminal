@@ -1,5 +1,7 @@
 //! Street counters are flush with the existing frontage. Indoor merchandise
 //! sits on world::rooms furniture; no new solids or alternative walk mesh.
+mod apartments;
+
 use crate::env::{minutes, rain_at};
 use crate::model::*;
 use crate::world::{district, height};
@@ -186,6 +188,9 @@ pub(crate) fn share_prompt(g: &Game, i: usize) -> Option<String> {
     offer(g, i).map(|_| format!("F buy co-op share ${SHARE} • +${DIVIDEND} per other L shift"))
 }
 pub(crate) fn invest(g: &mut Game, i: usize) -> bool {
+    if apartments::interact(g, i) {
+        return true;
+    }
     let Some(n) = offer(g, i) else {
         return false;
     };
@@ -269,7 +274,13 @@ pub(crate) fn market_entrance() -> Pos {
     Pos::new(b.x, b.y, b.z - 11.)
 }
 
+// The contextual prompt precedes indoor E prompts. Apartment purchases still
+// dispatch through free-roam invest, never through the food inventory.
 pub fn breakfast(g: &Game, i: usize) -> Option<String> {
+    apartments::prompt(g, i).or_else(|| counter(g, i))
+}
+
+fn counter(g: &Game, i: usize) -> Option<String> {
     let p = &g.players[i];
     if !p.job.is_empty() || p.car.is_some() || p.train.is_some() || !TOUR[0].near(p.pos) {
         return None;
@@ -283,7 +294,7 @@ pub fn breakfast(g: &Game, i: usize) -> Option<String> {
 }
 
 pub fn buy_breakfast(g: &mut Game, i: usize) -> bool {
-    if breakfast(g, i).is_none() {
+    if counter(g, i).is_none() {
         return false;
     }
     let p = &mut g.players[i];
@@ -306,6 +317,7 @@ pub fn buy_breakfast(g: &mut Game, i: usize) -> bool {
 
 pub fn visit(g: &mut Game, i: usize) {
     crate::world::clear_panel(g, i);
+    apartments::rest(g, i);
     let p = &g.players[i];
     let here = if p.car.is_none() && p.train.is_none() {
         TOUR.iter().enumerate().find(|(_, a)| a.near(p.pos))
@@ -380,7 +392,7 @@ pub fn guide(g: &Game, i: usize) -> String {
     let b = a.base();
     if matches!(a.crown, Oven | Observatory) && b.dist(p.pos) < 16. && (t.y - p.pos.y).abs() > 0.5 {
         if matches!(a.crown, Oven) {
-            return format!("{name}: lift down to F1");
+            return format!("{name}: lift down to F1 • flats F2/F4 rear");
         }
         if (p.pos.x - b.x).abs() < 12. && (p.pos.z - b.z).abs() < 9. {
             return format!("{name}: east lift F{}, west stairs to roof", a.floors());
@@ -407,6 +419,7 @@ pub fn guide(g: &Game, i: usize) -> String {
 }
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
+    apartments::blocks(g, seat, out);
     let eye = g.players[seat].pos;
     let radius = if crate::world::inside(eye) {
         110.
