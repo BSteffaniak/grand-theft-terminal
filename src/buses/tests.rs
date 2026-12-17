@@ -938,6 +938,24 @@ fn connections_check_the_walk_not_only_the_bay() {
 }
 
 #[test]
+fn jade_exit_restores_each_riders_walking_heading() {
+    let mut g = game(2);
+    let headings = [std::f32::consts::PI, 0.67];
+    for (i, yaw) in headings.into_iter().enumerate() {
+        g.players[i].yaw = yaw;
+        assert!(ride(&mut g, i, action('e')));
+        assert_ne!(g.players[i].yaw, yaw);
+    }
+    g.tick = ROUTES[0].calls[0][0].end;
+    for (i, yaw) in headings.into_iter().enumerate() {
+        assert_eq!(prompt(&g, i).as_deref(), Some("E leave · Lantern Court"));
+        assert!(ride(&mut g, i, action('e')));
+        assert_eq!(g.players[i].yaw, yaw);
+        assert!(!g.changes.contains_key(&field(i, "street_yaw")));
+    }
+}
+
+#[test]
 fn aisle_camera_keeps_manual_look_through_a_terminal_turn() {
     let mut g = game(1);
     let r = &ROUTES[0];

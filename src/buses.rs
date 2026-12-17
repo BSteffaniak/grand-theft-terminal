@@ -388,6 +388,13 @@ fn cancel(g: &mut Game, i: usize) {
 fn leave(g: &mut Game, i: usize, id: usize, r: &Route, k: usize) {
     let p = r.stops[k].p;
     g.players[i].pos = p;
+    // Older saves have no street heading; keep their current view.
+    if let Some(yaw) = g.changes.remove(&field(i, "street_yaw")) {
+        let yaw = f32::from_bits(yaw as u32);
+        if yaw.is_finite() {
+            g.players[i].yaw = yaw;
+        }
+    }
     g.players[i].drift = [0.; 2];
     g.changes.remove(&key(i));
     for f in ["x", "z", "bell", "seat"] {
@@ -511,9 +518,10 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     }
     let live = r.live(g, id, c);
     let pose = r.pose(live, t);
-    // Carry the passenger's look direction around bends and terminal loops,
-    // without undoing manual look input or storing camera state in the save.
+    // The aisle camera follows turns independently of the walking heading.
     if aboard.is_none() {
+        g.changes
+            .insert(field(i, "street_yaw"), g.players[i].yaw.to_bits() as i32);
         g.players[i].yaw = pose.yaw.rem_euclid(std::f32::consts::TAU);
     } else if t > c.close {
         let previous = r.horizontal(live, t - 1).1;
