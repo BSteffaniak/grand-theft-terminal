@@ -390,6 +390,16 @@ mod tests {
             crate::advance(&mut g, &[]);
         }
         press(&mut g, 'e');
+        // The coach rotates riders around bends. Face north again before
+        // following the world-axis walking route from the stop.
+        let yaw = g.players[0].yaw;
+        crate::advance(
+            &mut g,
+            &[Input {
+                look_yaw: -yaw.sin().atan2(yaw.cos()),
+                ..Input::default()
+            }],
+        );
         for (x, z) in [
             (7.6, 87.6),
             (7.6, 75.),
