@@ -872,7 +872,104 @@ fn collide(a: &mut Car, sa: Spec, b: &mut Car, sb: Spec, h: Hit) {
     b.pos.z -= h.nz * correction / sb.mass;
 }
 fn blocked(p: Pos) -> bool {
-    world::solid(p)
+    world::solid(p) || crate::impact::rigid(p)
+}
+
+// Sweep only the accepted motion, including one-step distant traffic. The
+// ordinary wall probes can straddle a trunk; project its centre onto the
+// actual body instead. Do not run this from speculative driver_paths.
+fn street_impact(g: &mut Game, old: &Car, car: &mut Car, s: Spec, d: &mut Dynamics) -> bool {
+    let radius = s.length.hypot(s.width());
+    let travel = old.pos.dist(car.pos);
+    let reach = travel + radius + 1.4;
+    let nearby = || world::urban::furniture::local(old.pos, reach);
+    if nearby().next().is_none() {
+        return false;
+    }
+    let turn = (car.yaw - old.yaw + PI).rem_euclid(TAU) - PI;
+    // Bound corner travel below half the narrowest pole, including rotation
+    // through north. Keep the accepted destination unless a rigid body stops it.
+    let distance = travel.hypot(car.pos.y - old.pos.y) + radius * turn.abs();
+    let steps = (distance / 0.14).ceil().clamp(1., 64.) as usize;
+    let mut probe = car.clone();
+    let mut safe = old.pos;
+    let mut safe_yaw = old.yaw;
+    let mut changed = false;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        probe.pos = Pos::new(
+            old.pos.x + (car.pos.x - old.pos.x) * t,
+            old.pos.y + (car.pos.y - old.pos.y) * t,
+            old.pos.z + (car.pos.z - old.pos.z) * t,
+        );
+        probe.yaw = old.yaw + turn * t;
+        let mut loose = false;
+        for f in nearby() {
+            let (w, h, depth) = f.size();
+            let dy = probe.pos.y - f.foot.y;
+            if dy + 1.45 < 0. || dy + 0.1 > h {
+                continue;
+            }
+            let offset = Pos::new(f.foot.x - probe.pos.x, 0., f.foot.z - probe.pos.z)
+                .unrotated(probe.yaw, 0., 0.);
+            if f.material().is_some() {
+                // A rotated fence can touch a corner even when its centre's
+                // nearest point misses. Check both sets of separating axes;
+                // bikes in particular are narrower than the default chassis.
+                let (sin, cos) = (probe.yaw - f.yaw).sin_cos();
+                let (a, b) = (sin.abs(), cos.abs());
+                let local = offset.rotated(probe.yaw - f.yaw, 0., 0.);
+                loose |= offset.x.abs() <= s.width() + (w * b + depth * a) * 0.5
+                    && offset.z.abs() <= s.length + (w * a + depth * b) * 0.5
+                    && local.x.abs() <= w * 0.5 + s.width() * b + s.length * a
+                    && local.z.abs() <= depth * 0.5 + s.width() * a + s.length * b;
+                continue;
+            }
+            let x = offset.x.clamp(-s.width(), s.width());
+            let z = offset.z.clamp(-s.length, s.length);
+            let edge = Pos::new(x - offset.x, 0., z - offset.z).rotated(probe.yaw, 0., 0.);
+            let q = edge.unrotated(f.yaw, 0., 0.);
+            if q.x.abs() > w * 0.5 + 0.08 || q.z.abs() > depth * 0.5 + 0.08 {
+                continue;
+            }
+            let p = Pos::new(f.foot.x + edge.x, probe.pos.y + 0.62, f.foot.z + edge.z);
+            if !crate::impact::rigid(p) {
+                continue;
+            }
+            let len = edge.x.hypot(edge.z);
+            if len < 0.0001 {
+                continue;
+            }
+            let hit = Hit {
+                nx: edge.x / len,
+                nz: edge.z / len,
+                depth: 0.,
+            };
+            let arm = (p.z - probe.pos.z) * hit.nx - (p.x - probe.pos.x) * hit.nz;
+            let closing = -velocity(&probe, hit, arm);
+            if closing <= 0. {
+                continue;
+            }
+            let j = 1.05 * closing / (1. / s.mass + arm * arm / s.inertia());
+            impulse(&mut probe, s, hit, arm, j);
+            d.impact = d.impact.max(j / s.mass);
+            probe.pos = safe;
+            probe.yaw = safe_yaw;
+            *car = probe;
+            return true;
+        }
+        if loose && crate::impact::collide(&mut g.changes, g.tick, &mut probe, s.length, s.mass) {
+            changed = true;
+        }
+        safe = probe.pos;
+        safe_yaw = probe.yaw;
+    }
+    if changed {
+        car.speed = probe.speed;
+        car.lateral = probe.lateral;
+        car.yaw_rate = probe.yaw_rate;
+    }
+    changed
 }
 fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos], blocked: impl Fn(Pos) -> bool) -> f32 {
     let train = rail_conflict(c, trains);
@@ -1125,10 +1222,14 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         };
         let mut predicted = paths.get_mut(id).and_then(Option::take);
         for k in 0..steps {
+            let old = car.clone();
             if let Some(path) = predicted.as_ref() {
                 (car, d, input) = path[k].clone();
             } else {
                 road.substep(&mut car, &mut d, &mut input);
+            }
+            if street_impact(g, &old, &mut car, s, &mut d) {
+                predicted = None;
             }
             // Guided services hold their reservation. Resolve wheel traffic
             // against their actual oriented bodies, including across a reload.
@@ -1182,6 +1283,65 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
             p.pos = c.pos;
             p.yaw = c.yaw;
         }
+    }
+}
+
+#[cfg(test)]
+mod impact_tests {
+    use super::*;
+
+    fn sweep(x: f32, z: f32, y: f32) -> (Game, Car) {
+        let mut g = Game::default();
+        let old = Car {
+            pos: Pos::new(x, y, z - 3.),
+            speed: 30.,
+            ..Default::default()
+        };
+        let mut car = old.clone();
+        car.pos.z = z + 3.;
+        let mut d = Dynamics::new(&car);
+        let hit = street_impact(&mut g, &old, &mut car, spec(0), &mut d);
+        assert_eq!(hit, y < world::height(x, z) + 1.);
+        (g, car)
+    }
+
+    #[test]
+    fn crossed_planter_yields_but_an_overpass_does_not_touch_it() {
+        let y = world::height(22., 11.);
+        let (g, car) = sweep(22., 11., y);
+        assert!((27.0..30.).contains(&car.speed));
+        assert_eq!(car.pos.z, 14.);
+        assert!(crate::impact::top(Pos::new(22., y, 11.), &g.changes).is_none());
+        let (high, car) = sweep(22., 11., y + 6.);
+        assert!(high.changes.is_empty());
+        assert_eq!(car.speed, 30.);
+    }
+
+    #[test]
+    fn trunk_between_bumper_probes_stops_the_sweep() {
+        let (g, car) = sweep(14.46, 11., world::height(14., 11.));
+        assert!(g.changes.is_empty());
+        assert!(car.pos.z < 9. && car.speed < 10.);
+    }
+
+    #[test]
+    fn committed_hit_discards_stale_prediction() {
+        let y = world::height(22., 11.);
+        let mut g = Game::default();
+        let mut car = Car {
+            pos: Pos::new(22., y, 8.5),
+            speed: 10.,
+            ..Default::default()
+        };
+        g.cars.push(car.clone());
+        let mut path = Vec::new();
+        for i in 0..substeps(&car) {
+            car.pos.z = if i == 0 { 8.6 } else { 50. };
+            path.push((car.clone(), Dynamics::new(&car), Input::default()));
+        }
+        resolve(&mut g, &[], &[], vec![Some(path)]);
+        assert!(g.cars[0].pos.z < 10.);
+        assert!(crate::impact::top(Pos::new(22., y, 11.), &g.changes).is_none());
     }
 }
 
