@@ -541,7 +541,18 @@ impl Program {
             930..=934 => (930, true, false),
             _ => return None,
         };
-        let travel = [(80., -1.2), (80., 4.), (0., 4.), (0., -1.2)];
+        // Stay on the building side of the Ridge viaduct (its north edge
+        // reaches z=14.35). Step out to the original apron at world x=54,
+        // west of the climb. Splitting the outward leg keeps both threshold
+        // times and the 90.4 m round-trip leg unchanged in old snapshots.
+        let travel = [
+            (80., -1.2),
+            (80., 2.5),
+            (30., 2.5),
+            (30., 4.),
+            (0., 4.),
+            (0., -1.2),
+        ];
         let break_path = [(0., -1.2), (0., 3.), (-5., 3.)];
         let route: &[(f32, f32)] = if lunch { &break_path } else { &travel };
         let length = if lunch { LUNCH } else { COMMUTE };
