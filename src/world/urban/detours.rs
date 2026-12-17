@@ -54,11 +54,17 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
                 && q.dist(Pos::new(-1185., 0., 1515.)) > 42.
                 && centres.iter().all(|&c| c.dist(q) > 7.)
             {
-                // Set Ridge back onto the level station apron. At the
-                // Glassmakers fork shift both ends half a crossing length
-                // along the approach to keep the landing clear.
+                // Cross Ridge on the flat station apron or under the high
+                // spans, not under the low ends of the viaduct. Move Kiln's
+                // crossing north of the descending deck.
                 let line = if (q.x, q.z) == (71.25, 0.) {
                     [(48., 7.55), (48., -7.55)]
+                } else if (q.x, q.z) == (88.75, 0.) {
+                    [(134., 7.55), (134., -7.55)]
+                } else if (q.x, q.z) == (375.125, 0.) {
+                    [(334., 7.55), (334., -7.55)]
+                } else if q.dist(Pos::new(392., 0., 9.5)) < 1. {
+                    [(383.3, 22.), (398.4, 22.9)]
                 } else if q.dist(Pos::new(-4950., 0., -3721.)) < 1. {
                     let [(x, z), (u, v)] = line;
                     let shift = |(a, b)| (a + (v - z) * 0.5, b + (x - u) * 0.5);
