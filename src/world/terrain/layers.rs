@@ -1,6 +1,7 @@
 //! A span is a second support, never a replacement for bare terrain.
 //! Local u follows the centreline, v runs across it. All dimensions in metres.
 use super::{Pos, garage, height, port};
+use crate::transit::{rail_clearance, rail_solid, rail_support, trench};
 use crate::world::R;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,33 +250,35 @@ pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
     section(x, z, 0.)
         .filter(|s| !s.foot_only && y >= s.top - 0.65)
         .map(|s| s.top)
+        .or_else(|| rail_support(Pos::new(x, y, z)))
 }
 
 pub(super) fn blocked(p: Pos) -> bool {
     if let Some(court) = garage::section(p.x, p.z) {
         return court.blocked(p.y, 0.08);
     }
+    // Body probes run 62 cm above the wheels. Only the train level can
+    // enter the excavation; an adjacent street cannot drive over the void.
+    if rail_clearance(p).is_some_and(|gap| gap < 1.88) {
+        return true;
+    }
+    let on_track = || rail_support(Pos { y: p.y - 0.62, ..p }).is_some();
     // The driving solver samples at most every 24 cm at ordinary speeds;
     // expand the thin parapet for body probes so a corner cannot skip it.
     if let Some(s) = section(p.x, p.z, 0.06) {
         if s.foot_only {
-            return true;
+            // Mill Creek's pedestrian span crosses the excavation. Its
+            // foot-only restriction is not a wall through the rail bed.
+            return !on_track() || p.y + 1.88 > s.soffit;
         }
-        // These are body points, not wheel contacts. A step allowance here
-        // opens a horizontal slot in both the slab and its abutments.
         if p.y >= s.top {
             return s.rail > 0. && p.y <= s.top + s.rail;
         }
-        if s.fill || p.y >= s.soffit {
-            return true;
-        }
-        // A low masonry haunch is not a driveable lane. The vehicle
-        // solver sends waist-height probes, not a second roof probe.
-        if s.soffit - height(p.x, p.z) < 2.5 {
+        if s.fill || p.y >= s.soffit || s.soffit - height(p.x, p.z) < 2.5 {
             return true;
         }
     }
-    port::vehicle_blocked(p.x, p.z) || crate::transit::trench(p.x, p.z)
+    port::vehicle_blocked(p.x, p.z) || (trench(p.x, p.z) && !on_track())
 }
 
 pub(in crate::world) const BODY: f32 = 1.85;
@@ -288,6 +291,9 @@ pub(in crate::world) fn ceiling(p: Pos) -> Option<f32> {
     section(p.x, p.z, R)
         .filter(|s| !s.fill && p.y < s.soffit)
         .map(|s| s.soffit - BODY)
+        .into_iter()
+        .chain(rail_clearance(p).map(|gap| p.y + gap - BODY))
+        .min_by(f32::total_cmp)
 }
 
 /// None means no legal contact. A jump may land on a parapet, never pass
@@ -296,6 +302,7 @@ pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
     if let Some(court) = garage::section(p.x, p.z) {
         return court.support(p.y, airborne);
     }
+    let rail = rail_support(p);
     if let Some(s) = section(p.x, p.z, R) {
         let step = if airborne { 0.01 } else { 0.3 };
         if p.y >= s.top - step {
@@ -304,14 +311,24 @@ pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
             }
             return Some(s.top + s.rail);
         }
-        if s.fill || p.y + BODY > s.soffit + 0.0001 {
+        if (s.fill && !(s.foot_only && rail.is_some())) || p.y + BODY > s.soffit + 0.0001 {
             return None;
         }
     }
     if let Some(y) = port::landing(p.x, p.z) {
         return Some(y);
     }
-    if crate::transit::trench(p.x, p.z) || (!airborne && port::deep(p.x, p.z)) {
+    // Keep flush station aprons and curb landings at pavement height.
+    // On separated levels retain a pedestrian's deck when leaving a car.
+    if let Some(y) = rail
+        && (y - height(p.x, p.z)).abs() > 0.3
+    {
+        return Some(y);
+    }
+    if rail_solid(Pos { y: p.y + 0.6, ..p }) {
+        return None;
+    }
+    if trench(p.x, p.z) || (!airborne && port::deep(p.x, p.z)) {
         return None;
     }
     if let Some(h) = port::fixture(p.x, p.z, R) {

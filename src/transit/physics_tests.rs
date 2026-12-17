@@ -208,3 +208,74 @@ fn straight_snapshot_recovers_offset_on_new_viaduct() {
         "{q:?}"
     );
 }
+
+#[test]
+fn live_car_follows_curved_viaduct_and_both_tunnel_portals() {
+    use crate::model::{Car, Player};
+    use crate::world::{drive_height, solid};
+    let line = Line::Ridge;
+    // Start after the last opposing train has passed; finish before the
+    // next arrival. Only the initial pose is set; drive via the live solver.
+    for start in [0., 480.] {
+        let pos = line.world(start + 30., line.head(start + 30.), 0.);
+        let mut g = Game {
+            tick: 1570,
+            players: vec![Player {
+                pos,
+                car: Some(0),
+                hp: 100,
+                ..Default::default()
+            }],
+            cars: vec![Car {
+                pos,
+                yaw: std::f32::consts::FRAC_PI_2,
+                speed: 20.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut peak = 0f32;
+        for _ in 0..1400 {
+            let c = &g.cars[0];
+            let p = c.pos;
+            let (x, side) = line.local(p);
+            assert!(
+                side.abs() < 1.5 && (p.y - line.head(x)).abs() < 0.25,
+                "lost track {p:?}, side {side}, head {}",
+                line.head(x)
+            );
+            peak = peak.max(p.y.abs());
+            if x > start + 450. {
+                break;
+            }
+            let q = line.world(x + 10., 0., 0.);
+            let error = (q.x - p.x).atan2(q.z - p.z) - c.yaw;
+            let input = Input {
+                forward: (20. - c.speed).clamp(-1., 1.),
+                turn: (2.4 * error.sin()).clamp(-1., 1.),
+                ..Default::default()
+            };
+            crate::city::tick(&mut g, &[input]);
+            g.tick += 1;
+            let next = g.cars[0].pos;
+            assert!(
+                p.dist(next) < 1. && (next.y - p.y).abs() < 0.2,
+                "snap {p:?} to {next:?}"
+            );
+        }
+        let end = g.cars[0].pos;
+        assert!(
+            peak > 6. && end.x >= start + 450.,
+            "stopped at {end:?}, peak {peak}"
+        );
+    }
+    for x in [240., 720., 2568.] {
+        let p = line.world(x, line.head(x), 0.);
+        assert_eq!(drive_height(p.x, p.z, p.y), p.y);
+        assert!(!solid(Pos { y: p.y + 0.62, ..p }));
+    }
+    let tunnel = line.world(720., 0., 0.);
+    assert_eq!(drive_height(tunnel.x, tunnel.z, 0.), 0.);
+    assert!(solid(Pos { y: -0.3, ..tunnel }));
+    assert!(solid(line.world(720., -3., 5.)));
+}
