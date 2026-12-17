@@ -36,9 +36,8 @@ mod kart;
 mod park;
 mod roll;
 
-// Stable save IDs are one-based indices. The flat east Ridge apron leaves
-// an open promenade between the lanes and the larger tracks. Head Creek's
-// south bank faces north into the controlled reach above the mill.
+// Stable save IDs are one-based indices. The reserved mill apron between
+// the arch and the freight road keeps courts clear of settlement infill.
 struct Site {
     sport: Sport,
     name: &'static str,
@@ -62,18 +61,18 @@ macro_rules! site {
     };
 }
 const SITES: &[Site] = &[
-    site!(Basketball, aim, "Basketball", 1024., 71.),
-    site!(Bowling, roll, "Bowling", 1036., 71.),
-    site!(Pool, roll, "Pool", 1048., 71.),
-    site!(Darts, aim, "Darts", 1060., 71.),
-    site!(Golf, roll, "Mini golf", 1072., 71.),
-    site!(Tennis, court, "Tennis", 1100., 71.),
-    site!(Volleyball, court, "Volleyball", 1116., 71.),
+    site!(Basketball, aim, "Basketball", 4560., 192.),
+    site!(Bowling, roll, "Bowling", 4572., 192.),
+    site!(Pool, roll, "Pool", 4584., 192.),
+    site!(Darts, aim, "Darts", 4596., 192.),
+    site!(Golf, roll, "Mini golf", 4608., 192.),
+    site!(Tennis, court, "Tennis", 4636., 192.),
+    site!(Volleyball, court, "Volleyball", 4652., 192.),
     site!(Fishing, fishing, "Head Creek fishing", 4508., 227.),
-    site!(Arcade, aim, "Slipgate arcade", 1084., 71.),
-    site!(Kart, kart, "Go-karts", 1025., 25.),
-    site!(Skate, park, "Skateboard", 1116., 25.),
-    site!(Bmx, park, "BMX", 1177., 25.),
+    site!(Arcade, aim, "Slipgate arcade", 4620., 192.),
+    site!(Kart, kart, "Go-karts", 4562., 148.),
+    site!(Skate, park, "Skateboard", 4612., 148.),
+    site!(Bmx, park, "BMX", 4640., 148.),
 ];
 impl Site {
     fn start(&self) -> Pos {
@@ -95,7 +94,19 @@ fn nearby(g: &Game, i: usize) -> Option<usize> {
     {
         return None;
     }
-    SITES.iter().position(|s| p.pos.dist(s.start()) <= 2.4)
+    let id = SITES.iter().position(|s| p.pos.dist(s.start()) <= 2.4)?;
+    // Interaction runs before the street and public transport dismounts.
+    for key in [
+        format!("service/street/rider/{i}"),
+        format!("service/ferry/{i}"),
+        format!("places:{i}:bus:seat"),
+        format!("places:{i}:jade"),
+    ] {
+        if g.changes.contains_key(&key) {
+            return None;
+        }
+    }
+    Some(id)
 }
 fn get(g: &Game, key: &str) -> i32 {
     g.changes.get(key).copied().unwrap_or(0)
@@ -219,7 +230,8 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         if distance > reach {
             continue;
         }
-        let play = owner(g, id).map(|i| load(g, i, id));
+        let participant = owner(g, id);
+        let play = participant.map(|i| load(g, i, id));
         let start = out.len();
         (site.draw)(site.sport, play.as_ref(), out);
         // The same luminous chevron marks the interaction point everywhere.
@@ -239,6 +251,19 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         for b in &mut out[start..] {
             b.pos.x += site.x;
             b.pos.z += site.z;
+        }
+        // Mounted seats are skipped by scene's pedestrian pass. A low stance
+        // keeps the athlete below the first-person lens and reaching forward.
+        if let Some(i) = participant {
+            let start = out.len();
+            let player = &g.players[i];
+            crate::people::avatar_action(out, player, i, true, 1., g.tick);
+            if site.sport == Sport::Kart {
+                for b in &mut out[start..] {
+                    b.pos.y = player.pos.y + 0.22 + (b.pos.y - player.pos.y) * 0.72;
+                    b.size.y *= 0.72;
+                }
+            }
         }
     }
 }
@@ -281,6 +306,48 @@ mod tests {
             assert!(ride(&mut g, 0, e));
             assert_eq!(g.players[0].pos, start);
             assert!(g.changes.is_empty());
+        }
+    }
+    #[test]
+    fn main_loop_routes_play_instead_of_street_actions() {
+        let mut g = crate::fresh(1);
+        let enter = Input {
+            action: 'e',
+            ..Default::default()
+        };
+        for (id, site) in SITES.iter().enumerate() {
+            g.players[0].pos = site.start();
+            assert!(
+                crate::prompt(&g, 0).contains(site.name),
+                "{}: {}",
+                site.name,
+                crate::prompt(&g, 0)
+            );
+            crate::advance(&mut g, &[enter]);
+            assert_eq!(active(&g, 0), Some(id), "{}", site.name);
+            let mut reference = load(&g, 0, id);
+            for action in ['\0', 'f', '\0'] {
+                let input = Input {
+                    action,
+                    turn: 1.,
+                    forward: 1.,
+                    ..Default::default()
+                };
+                (site.step)(site.sport, &mut reference, input);
+                reference.age += 1;
+                crate::advance(&mut g, &[input]);
+                assert_eq!(load(&g, 0, id).v, reference.v, "{}", site.name);
+                assert_eq!(
+                    g.players[0].pos,
+                    Pos::new(site.x + reference.x, reference.y, site.z + reference.z),
+                    "{}",
+                    site.name
+                );
+                assert_eq!(g.players[0].yaw, reference.yaw);
+            }
+            crate::advance(&mut g, &[enter]);
+            assert!(!mounted(&g, 0));
+            assert!(g.players[0].job.is_empty());
         }
     }
     #[test]
