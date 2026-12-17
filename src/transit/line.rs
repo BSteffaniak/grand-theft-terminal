@@ -78,13 +78,13 @@ impl Line {
     pub fn terminal(self, x: f32) -> bool {
         x == self.start() || x == self.end()
     }
-    pub fn transfer(self, x: f32) -> &'static str {
+    pub fn transfer(self, x: f32) -> Option<(Self, f32, &'static str)> {
         match (self, self.index(x)) {
-            (Self::Ridge, 9) => " | North line 32m N",
-            (Self::North, 2) => " | Ridge 32m S",
-            (Self::North, 0) => " | Coast 32m S",
-            (Self::Coast, 3) => " | North line 32m N",
-            _ => "",
+            (Self::Ridge, 9) => Some((Self::North, 32., "N")),
+            (Self::North, 2) => Some((Self::Ridge, -480., "S")),
+            (Self::North, 0) => Some((Self::Coast, -480., "S")),
+            (Self::Coast, 3) => Some((Self::North, -928., "N")),
+            _ => None,
         }
     }
     pub fn local(self, p: Pos) -> (f32, f32) {

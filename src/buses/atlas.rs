@@ -190,21 +190,35 @@ pub fn onboard(g: &Game, seat: usize) -> Option<String> {
     let r = route(id)?;
     let c = r.live(g, id, r.call(id, g.tick)?);
     let next = r.stops[r.next(c.k)].name;
-    let action = if g.tick % DAY < c.close {
-        format!("E leave {}", r.stops[c.k].name)
+    let t = g.tick % DAY;
+    let action = if t < c.close {
+        format!(
+            "E leave {} · doors {}s",
+            r.stops[c.k].name,
+            (c.close - t).div_ceil(30)
+        )
     } else if read(g, seat, "bell") > 0 {
         "Requested · E at stop".into()
     } else {
         "E request".into()
     };
-    let destination = if c.last { "Last stop" } else { next };
+    let destination = if c.last {
+        "Last stop".to_owned()
+    } else {
+        format!("{next} in {}s", (c.end - t).div_ceil(30))
+    };
+    let warning = if exit_only(g, r, c) {
+        " · Exit only · bay closed"
+    } else {
+        ""
+    };
     Some(format!(
-        "{action} → {destination} · {}/{} +{}s · {}{}",
+        "{action}{warning} → {destination}{} · {}/{} +{}s · {}",
+        movement_hint(r, c, g.tick),
         load(g, id),
         CAPACITY,
         c.delay / 30,
-        r.name,
-        movement_hint(r, c, g.tick)
+        r.name
     ))
 }
 

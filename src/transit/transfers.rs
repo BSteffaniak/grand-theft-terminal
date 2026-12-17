@@ -183,3 +183,75 @@ fn each_new_berth_has_a_train_platform_and_return_service() {
         }
     }
 }
+
+#[test]
+fn switchback_forecast_uses_approach_walk_and_real_capacity() {
+    let mut g = Game {
+        players: vec![Player {
+            pos: Line::Ridge.platform(0., -1.),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(use_door(&mut g));
+    g.tick = LEG - 5 * HZ;
+    let hint = prompt(&g, 0).unwrap();
+    assert!(
+        hint.contains("Arriving: Switchback in 5s") && hint.contains("S Missed · ~65s"),
+        "{hint}"
+    );
+    let (south, _, _) = forecast(&g, Line::North, 32., -1., 2 * LEG, None).unwrap();
+    g.players.extend(vec![
+        Player {
+            train: Some(south.id),
+            ..Default::default()
+        };
+        CAPACITY
+    ]);
+    assert!(prompt(&g, 0).unwrap().contains("S Full · ~125s"));
+    g.tick = LEG;
+    assert!(use_door(&mut g));
+    assert!(g.players[0].msg.contains("S Full · ~120s"));
+    walk_to(&mut g, -474., 32.);
+    g.tick = 2 * LEG;
+    assert!(!use_door(&mut g));
+    g.tick = 3 * LEG;
+    assert!(use_door(&mut g));
+    assert_ne!(g.players[0].train, Some(south.id));
+}
+
+#[test]
+fn platform_closure_blocks_only_new_boardings_on_its_own_level_and_side() {
+    let mut g = Game {
+        players: vec![
+            Player {
+                pos: Line::Ridge.platform(0., 1.),
+                ..Default::default()
+            };
+            2
+        ],
+        ..Default::default()
+    };
+    assert!(use_door(&mut g));
+    let cut = "service/street/closure/0/0/60";
+    g.changes.insert(cut.into(), 90);
+    assert!(prompt(&g, 0).unwrap().contains("exit only"));
+    assert!(use_door(&mut g));
+    assert!(!use_door(&mut g));
+    assert!(prompt(&g, 0).unwrap().contains("Boarding suspended"));
+    #[cfg(feature = "client")]
+    assert!(planner::rides(&g, 0, Some(21), 1).is_empty());
+    g.players[1].pos = Line::Ridge.platform(0., -1.);
+    assert!(ride(
+        &mut g,
+        1,
+        Input {
+            action: 'e',
+            ..Default::default()
+        }
+    ));
+    g.changes.remove(cut);
+    g.changes
+        .insert("service/street/closure/0/40/60".into(), 90);
+    assert!(use_door(&mut g));
+}

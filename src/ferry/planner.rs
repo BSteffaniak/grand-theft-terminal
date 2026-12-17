@@ -22,6 +22,9 @@ pub(crate) fn rides(g: &Game, seat: usize, from: Option<usize>, ready: u64) -> V
             let Some(&stop) = STOPS.get(i) else {
                 return vec![];
             };
+            if closed(g, stop) {
+                return vec![];
+            }
             if ready % LEG >= DWELL {
                 reason = "Missed";
             } else if stop == Steps && alongside(stop, ready).is_none() {
@@ -126,26 +129,20 @@ pub(crate) fn walk(a: Pos, b: Pos) -> Option<Vec<Pos>> {
     let bay = crate::buses::quay_bay();
     // The estuary widens: keep inland under Harbor crossing. Round the
     // freight fill at x=4824 and the buffer stops for the far platform.
+    let ridge = ridge_path();
     let links: [&[Pos]; 6] = [
         &[steps, p(steps.x, PROMENADE_Z), p(west.x, PROMENADE_Z), west],
         &[steps, p(steps.x, 292.), p(mouth.x, 292.), mouth],
         &[west, p(west.x, 292.), p(mouth.x, 292.), mouth],
         &[quay, p(bay.x, quay.z), bay],
+        &ridge,
         &[
             quay,
-            p(quay.x, 120.),
-            p(4824., 120.),
-            p(4824., 60.),
-            p(4800., 60.),
-            p(4800., 6.),
-        ],
-        &[
-            quay,
-            p(quay.x, 120.),
-            p(4824., 120.),
-            p(4824., 60.),
-            p(4800., 60.),
-            p(4800., 6.),
+            ridge[1],
+            ridge[2],
+            ridge[3],
+            ridge[4],
+            ridge[5],
             p(4815., 6.),
             p(4815., -6.),
             p(4800., -6.),

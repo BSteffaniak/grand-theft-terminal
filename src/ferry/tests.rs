@@ -419,9 +419,17 @@ fn crane_quay_to_east_ridge_and_back() {
     g.tick = 2 * LEG;
     assert!(ride(&mut g, 0, e()));
     assert!(prompt(&g, 0).unwrap().contains("train 100s"));
-    assert!(ridge_connection(0).contains("train 120s"));
-    assert!(ridge_connection(911).contains("train 90s"));
-    assert!(ridge_connection(1250).contains("train 139s"));
+    for (tick, seconds) in [(0, 120), (911, 90), (1250, 139)] {
+        let snapshot = Game {
+            tick,
+            ..Default::default()
+        };
+        assert!(ridge_connection(&snapshot).contains(&format!("train {seconds}s")));
+    }
+    let cut = "service/street/closure/48240/0/900";
+    g.changes.insert(cut.into(), 90);
+    assert!(prompt(&g, 0).unwrap().contains("East Ridge walk closed"));
+    g.changes.remove(cut);
     let mut p = g.players[0].pos;
     // Detour around the east end of the freight viaduct's solid approach.
     for (x, z) in [
@@ -554,6 +562,102 @@ fn clearance_and_step_free_landings() {
                         assert!(soffit > 2.6, "{x} {z}: {soffit}");
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn street_closure_stops_boarding_but_keeps_exit_lit() {
+    let mut g = game(Steps, 2);
+    assert!(ride(&mut g, 0, e()));
+    g.changes
+        .insert("service/street/closure/47800/0/2630".into(), 90);
+    assert!(prompt(&g, 0).unwrap().contains("exit only"));
+    assert!(prompt(&g, 1).unwrap().contains("suspended"));
+    assert!(ride(&mut g, 1, e()));
+    assert_eq!(ticket(&g, 1), None);
+    #[cfg(feature = "client")]
+    assert!(planner::rides(&g, 1, Some(0), 1).is_empty());
+    let mut scene = vec![];
+    blocks(&g, 0, &mut scene);
+    assert!(
+        scene
+            .iter()
+            .any(|b| b.color == 0xff5946 && b.pos.y == 3.5 && b.pos.dist(landing()) < 2.)
+    );
+    assert!(
+        scene
+            .iter()
+            .any(|b| b.color == 0x60ffc2 && b.pos.x == landing().x && b.pos.z < Steps.edge().z)
+    );
+    assert!(ride(&mut g, 0, e()));
+    assert_eq!(g.players[0].pos, landing());
+    g.changes.remove("service/street/closure/47800/0/2630");
+    assert!(ride(&mut g, 1, e()));
+    assert_eq!(ticket(&g, 1), Some(0));
+}
+
+#[test]
+fn avoid_blocked_promenade_and_full_incoming_launch() {
+    let mut g = game(Steps, SEATS + 1);
+    g.tick = 6 * LEG + DWELL;
+    assert!(prompt(&g, 0).unwrap().contains("West Pier"));
+    let key = "service/street/closure/47580/0/2820";
+    g.changes.insert(key.into(), 90);
+    assert!(!prompt(&g, 0).unwrap().contains("West Pier"));
+    g.changes.remove(key);
+    let id = alongside(Relief, 7 * LEG).unwrap();
+    for i in 0..SEATS {
+        g.changes.insert(super::key(i), (id * SEATS + i) as i32);
+    }
+    let text = prompt(&g, SEATS).unwrap();
+    assert!(
+        text.contains("Basin Steps") && !text.contains("West Pier"),
+        "{text}"
+    );
+}
+
+#[test]
+fn approach_and_arrival_follow_the_booked_diversion() {
+    for (slot, reason) in [(7, "maintenance"), (36, "flood tide")] {
+        let mut g = game(Mouth, 1);
+        g.tick = (slot - 1) * LEG;
+        assert!(ride(&mut g, 0, e()));
+        g.tick += APPROACH;
+        assert!(ride(&mut g, 0, Input::default()));
+        assert!(g.players[0].msg.contains(reason));
+        let text = prompt(&g, 0).unwrap();
+        assert!(text.contains("West Pier") && text.contains("5s") && text.contains(reason));
+        g.tick = slot * LEG;
+        assert!(ride(&mut g, 0, Input::default()));
+        assert!(g.players[0].msg.contains("West Pier · E leave"));
+        assert!(prompt(&g, 0).unwrap().contains("closes 8s"));
+        g.tick += DWELL;
+        assert!(ride(&mut g, 0, e()));
+        assert!(ticket(&g, 0).is_some());
+        assert!(g.players[0].msg.contains("Crane Quay"));
+    }
+}
+
+#[test]
+fn deck_gates_follow_the_bank_then_lock_at_cast_off() {
+    for stop in [Steps, Works, Mouth, Relief] {
+        let mut g = game(stop, 1);
+        let at = if stop == Relief { 7 * LEG } else { 0 };
+        let id = alongside(stop, at).unwrap();
+        for elapsed in [DWELL - 1, DWELL] {
+            g.tick = at + elapsed;
+            let mut scene = vec![];
+            blocks(&g, 0, &mut scene);
+            let p = boat(id, g.tick);
+            for side in [-1., 1.] {
+                let locked = scene.iter().any(|b| {
+                    b.color == 0xe4ac51
+                        && b.pos.x == p.x
+                        && (b.pos.z - p.z - side * 1.92).abs() < 0.001
+                });
+                assert_eq!(locked, elapsed == DWELL || side != stop.inland());
             }
         }
     }

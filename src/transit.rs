@@ -1,7 +1,7 @@
 //! All three services share the host clock, boarding rules and carriage geometry.
 mod alignment;
 mod connections;
-pub(crate) use connections::ridge_connection;
+pub(crate) use connections::{east_ridge_board, ridge_connection};
 mod line;
 #[cfg(feature = "client")]
 pub(crate) mod planner;
@@ -264,6 +264,10 @@ fn next_opening(g: &Game, r: Run) -> String {
 
 fn boarding(g: &Game, i: usize, r: Run, remaining: u64) -> Result<(), &'static str> {
     let p = g.players[i].pos;
+    let gate = r.line.platform(r.x, r.line.local(p).1.signum());
+    if connections::disrupted(g, gate, gate) {
+        return Err("Boarding suspended · street closure");
+    }
     if remaining > r.departure() {
         return Err("Wait");
     }
@@ -294,7 +298,18 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
             "left"
         };
         return Some(if dwelling {
-            let doors = if r.open() { "E exit" } else { "Closed" };
+            let gate = r.line.platform(r.x, r.dir);
+            let doors = if !r.open() {
+                "Closed".into()
+            } else {
+                let seconds = (r.departure() - HZ - r.elapsed).div_ceil(HZ);
+                let alert = if connections::disrupted(g, gate, gate) {
+                    " · exit only"
+                } else {
+                    ""
+                };
+                format!("E exit {seconds}s{alert}")
+            };
             format!(
                 "{} | {doors} | {} to {} in {}s{} | {} · doors {side}{}",
                 r.line.name(r.x),
@@ -306,12 +321,30 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
                 r.onward(g)
             )
         } else {
+            let left = LEG - r.elapsed;
+            let arrival = Run::at(g.tick + left, id);
+            let phase = if left <= 8 * HZ {
+                "Arriving"
+            } else if left <= 18 * HZ {
+                "Braking"
+            } else {
+                "Next"
+            };
+            let gate = arrival.line.platform(arrival.x, arrival.dir);
+            let alert = if connections::disrupted(g, gate, gate) {
+                " · exit only"
+            } else if r.line.terminal(stop) {
+                " · turns back"
+            } else {
+                ""
+            };
             format!(
-                "{} | {} in {}s | doors {side} | {}",
+                "{} {} | {phase}: {} in {}s | doors {side}{alert}{}",
+                r.line.label(),
                 r.direction(),
                 r.next(),
-                (LEG - r.elapsed).div_ceil(HZ),
-                r.line.label()
+                left.div_ceil(HZ),
+                arrival.interchange(g, g.tick + left)
             )
         });
     }
@@ -404,52 +437,8 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
 const IRON: u32 = 0x364251;
 const GOLD: u32 = 0xffbd46;
 const LIGHT: u32 = 0xffedbb;
-fn carriage(out: &mut Vec<Block>, r: Run, inside: bool) {
-    let (body, pivots) = r.body();
-    track::bogies(out, r, pivots);
-    // Shell dimensions are length, height, width. Local +Z is along-track.
-    if !inside {
-        out.push(
-            body.part(Pos::new(0., 2.91, 0.), Pos::new(3.6, 0.38, 18.), 0xd4dfde)
-                .shaped(crate::model::Shape::Vault),
-        );
-    }
-    let mut part = |x: f32, y, z: f32, w, h, d, color| {
-        out.push(body.part(Pos::new(-z, y, x), Pos::new(d, h, w), color));
-    };
-    let paint = if r.line != Line::Ridge {
-        r.line.color()
-    } else if r.dir > 0. {
-        0x158d90
-    } else {
-        0xc05039
-    };
-    part(0., -0.15, 0., 18., 0.3, 3.5, IRON);
-    for side in [-1., 1.] {
-        part(9.01 * side, 1.92, 0., 0.04, 0.97, 2.86, 0x223e54);
-        part(8.9 * side, 1.35, 0., 0.2, 2.7, 3.5, paint);
-        part(
-            9.05 * side,
-            1.,
-            0.,
-            0.12,
-            0.3,
-            2.,
-            if side == r.dir { LIGHT } else { 0xe92936 },
-        );
-        let z = side * 1.68;
-        part(0., 2.55, z, 18., 0.45, 0.14, paint);
-        for end in [-1., 1.] {
-            part(end * 5., 0.47, z, 8., 0.94, 0.14, paint);
-            for a in [1., 5.] {
-                part(end * a, 1.62, z, 0.16, 1.44, 0.14, IRON);
-            }
-        }
-        if !r.open() || (side != r.dir && !r.line.terminal(r.x)) {
-            part(0., 1.16, z, 2., 2.32, 0.14, GOLD);
-        }
-    }
-}
+mod fittings;
+use fittings::carriage;
 
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let Some(view) = g.players.get(seat) else {
@@ -460,7 +449,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         if side.abs() > 260. || eye < line.start() - 260. || eye > line.end() + 260. {
             continue;
         }
-        infrastructure(line, eye, out);
+        infrastructure(g, line, eye, side, out);
         for id in line.ids() {
             let run = Run::at(g.tick, id);
             if run.pos().dist(view.pos) < 260. {
@@ -469,7 +458,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
     }
 }
-fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
+fn infrastructure(g: &Game, line: Line, eye: f32, lateral: f32, out: &mut Vec<Block>) {
     let mut add = |x, y, z, w, h, d, color| out.push(line.block(Pos::new(x, y, z), w, h, d, color));
     for n in 0..=line.legs() {
         let x = line.start() + n as f32 * SPACING;
@@ -501,8 +490,11 @@ fn infrastructure(line: Line, eye: f32, out: &mut Vec<Block>) {
             }
             add(x, base + 4.4, z, 28., 0.3, 5., line.color());
             add(x, base + 4.2, z, 20., 0.1, 0.4, LIGHT);
+            if (x - eye).hypot(z - lateral) < 90. {
+                fittings::station(g, line, x, side, &mut add);
+            }
             for a in [-10., 10.] {
-                add(x + a, base + 2.2, z + side * 1.5, 0.32, 4.4, 0.32, IRON);
+                add(x + a, base + 1.74, z + side * 1.5, 0.32, 5.32, 0.32, IRON);
             }
         }
     }

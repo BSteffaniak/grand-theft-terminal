@@ -936,3 +936,79 @@ fn connections_check_the_walk_not_only_the_bay() {
     g.changes.remove(&key);
     assert_eq!(quay_connection(&g, gate), before);
 }
+
+#[test]
+fn aisle_camera_keeps_manual_look_through_a_terminal_turn() {
+    let mut g = game(1);
+    let r = &ROUTES[0];
+    let c = *r.calls[0].iter().find(|c| r.turning(c.k)).unwrap();
+    g.players[0].pos = r.stops[c.k].p;
+    g.tick = c.start;
+    assert!(ride(&mut g, 0, action('e')));
+    assert_eq!(g.changes.get(&key(0)), Some(&0));
+    g.players[0].yaw += 0.38;
+    for t in c.close..c.end {
+        g.tick = t;
+        assert!(ride(&mut g, 0, Input::default()));
+        let relative = g.players[0].yaw - r.horizontal(c, t).1;
+        assert!((relative - 0.38).cos() > 0.99999, "look drift at {t}");
+    }
+}
+
+#[test]
+fn approaching_a_cut_bay_warns_but_keeps_the_exit_and_ramp() {
+    let mut g = game(2);
+    let r = &ROUTES[0];
+    let c = r.calls[0][0];
+    let p = r.stops[r.next(c.k)].p;
+    for i in 0..2 {
+        assert!(ride(&mut g, i, action('e')));
+    }
+    g.tick = c.end - 31;
+    assert!(ride(&mut g, 0, action('e')));
+    assert!(ride(&mut g, 1, Input::default()));
+    for i in 0..2 {
+        let mut out = Vec::new();
+        blocks(&g, i, &mut out);
+        assert_eq!(out.iter().any(|b| b.color == 0xff7345), i == 0);
+        assert!(out.iter().any(|b| b.wheel));
+    }
+    let cut = format!(
+        "service/street/closure/{:.0}/{:.0}/{:.0}",
+        p.x * 10.,
+        p.y * 10.,
+        p.z * 10.
+    );
+    g.changes.insert(cut, 120);
+    let cue = prompt(&g, 0).unwrap();
+    assert!(cue.contains("Exit only") && cue.contains("Arriving in 2s"));
+    #[cfg(feature = "client")]
+    assert!(
+        atlas::onboard(&g, 0)
+            .unwrap()
+            .contains("Lantern Court in 2s")
+    );
+    g.tick = c.end;
+    assert!(ride(&mut g, 0, Input::default()));
+    assert_eq!(read(&g, 0, "bell"), 0);
+    assert!(
+        prompt(&g, 0)
+            .unwrap()
+            .starts_with("E leave · Lantern Court · Exit only")
+    );
+    let mut out = Vec::new();
+    blocks(&g, 0, &mut out);
+    assert!(
+        out.iter()
+            .any(|b| b.color == 0xff365e && b.pos.dist(p) < 2.1)
+    );
+    assert!(
+        out.iter()
+            .any(|b| b.color == 0xe2bf70 && b.pos.dist(p) < 1.5)
+    );
+    assert!(ride(&mut g, 0, action('e')));
+    assert_eq!(g.players[0].pos, p);
+    assert_eq!(load(&g, 0), 1);
+    assert!(ride(&mut g, 0, action('e')));
+    assert!(!g.changes.contains_key(&key(0)));
+}

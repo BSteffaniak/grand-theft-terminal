@@ -34,6 +34,10 @@ pub(crate) fn stops() -> Vec<(&'static str, Pos)> {
 
 fn board_at(g: &Game, seat: usize, from: usize, ready: u64) -> Option<(Run, u64, String)> {
     let (line, x, side) = platforms().nth(from)?;
+    let p = line.platform(x, side);
+    if connections::disrupted(g, p, p) {
+        return None;
+    }
     let dir = line.outbound(x, side);
     let (run, t, reason) = forecast(g, line, x, dir, ready, g.players[seat].train)?;
     let cue = if t == ready {

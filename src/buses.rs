@@ -178,6 +178,17 @@ pub fn board(tick: u64, p: Pos) -> String {
     )
 }
 
+// A closure suspends boarding, never the stop itself. Report the bay
+// we are actually serving (or approaching), not a nearby parallel deck.
+fn exit_only(g: &Game, r: &Route, c: Call) -> bool {
+    let k = if g.tick % DAY < c.close || c.last {
+        c.k
+    } else {
+        r.next(c.k)
+    };
+    closed(g, r.stops[k].p)
+}
+
 fn movement_hint(r: &Route, c: Call, tick: u64) -> &'static str {
     if let Some((_, arrive, go)) = r.signal(c)
         && (arrive..go).contains(&(tick % DAY))
@@ -258,6 +269,12 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         let r = route(id as usize)?;
         let c = r.live(g, id as usize, r.call(id as usize, g.tick)?);
         if g.tick % DAY < c.close {
+            if exit_only(g, r, c) {
+                return Some(format!(
+                    "E leave · {} · Exit only · bay closed",
+                    r.stops[c.k].name
+                ));
+            }
             if r.quay() && c.k == 0 {
                 return Some(format!("E leave · {}", ferry_hint(g)));
             }
@@ -278,14 +295,21 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
         }
         let next = r.stops[r.next(c.k)].name;
         let mut cue = format!("{} → {next}", r.name);
-        if r.first != 0 {
+        if exit_only(g, r, c) {
+            cue += " · Exit only · bay closed";
+        }
+        let left = c.end - g.tick % DAY;
+        if left <= 90 {
+            cue += &format!(" · Arriving in {}s · E when stopped", left.div_ceil(30));
+        } else if r.first != 0 {
             let status = if read(g, i, "bell") > 0 {
                 "Stop requested"
             } else {
                 "E request"
             };
             cue += &format!(
-                " · {status} · {}/{} · +{}s",
+                " · {}s · {status} · {}/{} · +{}s",
+                left.div_ceil(30),
                 load(g, id as usize),
                 CAPACITY,
                 c.delay / 30
@@ -480,13 +504,27 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
             ),
         );
     } else if t < c.close && g.changes.remove(&field(i, "bell")).is_some() {
-        g.players[i].say(g.tick, "Requested stop · E to leave");
+        g.players[i].say(
+            g.tick,
+            format!("Requested stop · {} · E to leave", r.stops[c.k].name),
+        );
     }
-    let pose = r.pose(r.live(g, id, c), t);
+    let live = r.live(g, id, c);
+    let pose = r.pose(live, t);
+    // Carry the passenger's look direction around bends and terminal loops,
+    // without undoing manual look input or storing camera state in the save.
+    if aboard.is_none() {
+        g.players[i].yaw = pose.yaw.rem_euclid(std::f32::consts::TAU);
+    } else if t > c.close {
+        let previous = r.horizontal(live, t - 1).1;
+        g.players[i].yaw =
+            (g.players[i].yaw + (pose.yaw - previous)).rem_euclid(std::f32::consts::TAU);
+    }
     let (sin, cos) = (g.players[i].yaw - pose.yaw).sin_cos();
-    let x = (read(g, i, "x") + ((sin * input.forward + cos * input.strafe) * 6.).round() as i32)
+    let step = 6. / input.forward.hypot(input.strafe).max(1.);
+    let x = (read(g, i, "x") + ((sin * input.forward + cos * input.strafe) * step).round() as i32)
         .clamp(-75, 75);
-    let z = (read(g, i, "z") + ((cos * input.forward - sin * input.strafe) * 6.).round() as i32)
+    let z = (read(g, i, "z") + ((cos * input.forward - sin * input.strafe) * step).round() as i32)
         .clamp(-470, 420);
     if input.forward != 0. || input.strafe != 0. {
         g.changes.insert(field(i, "x"), x);
