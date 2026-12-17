@@ -50,7 +50,8 @@ impl Role {
             _ if slot % 2 == 1 => Self::Visitor,
             Clinic => Self::Medic,
             Campus => Self::Scholar,
-            Office if floor > 0 => Self::Staff,
+            // Keep the lobby service clerk; larger offices also have staff downstairs.
+            Office if floor > 0 || slot > 0 => Self::Staff,
             _ => Self::Clerk,
         }
     }
@@ -175,13 +176,20 @@ struct Walk {
 }
 
 impl Walk {
-    fn scheduled(&self, tick: u64) -> (Pos, f32, bool) {
+    fn present(&self, tick: u64) -> bool {
+        let minute = crate::env::minutes(tick);
+        // Keep the lunch walker visible while waiting at A and rejoining the loop.
+        self.role.present(minute)
+            || (self.role == Role::Staff && minute / 60 == 12 && self.errand_minute(tick).is_some())
+    }
+
+    fn errand_minute(&self, tick: u64) -> Option<u64> {
         if self.errand.is_empty() {
-            return self.pose(tick);
+            return None;
         }
         let weekend = crate::places::day(tick) % 7 >= 5;
-        let minute = match self.role {
-            Role::Staff | Role::Scholar if weekend => return self.pose(tick),
+        Some(match self.role {
+            Role::Staff | Role::Scholar if weekend => return None,
             Role::Scholar => 960,
             Role::Staff => 720,
             Role::Porter => 830,
@@ -190,6 +198,12 @@ impl Walk {
             Role::Tenant => 450,
             Role::Visitor => 1080,
             Role::Medic | Role::Housekeeping => 690,
+        })
+    }
+
+    fn scheduled(&self, tick: u64) -> (Pos, f32, bool) {
+        let Some(minute) = self.errand_minute(tick) else {
+            return self.pose(tick);
         };
         let (_, step, [a, b]) = self.role.pattern();
         let period = a + b + 2 * (self.path.len() - 1) as u64 * step;
@@ -336,8 +350,8 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
     });
     stops.retain(|s| !grid.blocked[s.cell]);
     let count = (1 + (w * d / 220.) as usize).min(MAX_PEOPLE);
-    let mut walks = Vec::new();
-    let mut entry_available = f == 0;
+    let mut walks: Vec<Walk> = Vec::new();
+    let mut entry_walk: Option<usize> = None;
     let purpose = h.purpose(f);
     for slot in 0..count {
         let role = Role::for_floor(plan.family, f, purpose, slot);
@@ -390,9 +404,16 @@ fn routes(h: House, f: i32) -> Vec<Walk> {
         }
         path.reverse();
         let mut errand_path = Vec::new();
-        if entry_available && let Some(branch) = errand(h, &grid, &parent, a.cell) {
+        // Prefer a staff lunch trip, retaining the first reachable route as
+        // a fallback when no staff fixture connects to the entrance.
+        if f == 0
+            && entry_walk.is_none_or(|i| role == Role::Staff && walks[i].role != Role::Staff)
+            && let Some(branch) = errand(h, &grid, &parent, a.cell)
+        {
+            if let Some(i) = entry_walk.replace(walks.len()) {
+                walks[i].errand.clear();
+            }
             errand_path = branch;
-            entry_available = false;
         }
         walks.push(Walk {
             errand: errand_path,
@@ -441,11 +462,10 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
                 walks: routes(h, f),
             }
         };
-        let minute = crate::env::minutes(g.tick);
         let mut drawn = [Pos::default(); MAX_PEOPLE];
         let mut count = 0;
         for walk in &floor.walks {
-            if !walk.role.present(minute) {
+            if !walk.present(g.tick) {
                 continue;
             }
             let (p, yaw, moving) = walk.scheduled(g.tick);
@@ -510,6 +530,53 @@ mod tests {
     }
 
     #[test]
+    fn office_lobby_keeps_service_and_visitor_roles() {
+        let lobby = |slot| Role::for_floor(Family::Office, 0, "Lobby", slot);
+        assert_eq!(lobby(0), Role::Clerk);
+        assert_eq!(lobby(1), Role::Visitor);
+        assert_eq!(lobby(2), Role::Staff);
+        assert_eq!(
+            Role::for_floor(Family::Office, 1, "Private offices", 0),
+            Role::Staff
+        );
+        assert_eq!(Role::for_floor(Family::Shop, 0, "Shop", 2), Role::Clerk);
+        assert!(!Role::Staff.present(419));
+        assert!(!Role::Staff.present(1140));
+        assert!(!Role::Tenant.present(720));
+    }
+
+    #[test]
+    fn staff_lunch_is_visible_and_continuous_until_rejoining() {
+        let mut w = Walk {
+            id: 7,
+            role: Role::Staff,
+            path: (0..4).map(|i| Pos::new(i as f32 * STEP, 0., 0.)).collect(),
+            facing: [0.; 2],
+            errand: vec![Pos::default(), Pos::new(0., 0., STEP)],
+        };
+        let noon = (720 - 350) * 450;
+        let mut last = w.scheduled(noon - 1).0;
+        let mut reached = false;
+        let mut resumed = false;
+        for tick in noon..noon + 12 * 450 {
+            assert!(w.present(tick));
+            let p = w.scheduled(tick).0;
+            assert!(p.dist(last) <= STEP / 11. + 0.001, "jump at {tick}");
+            reached |= p == w.errand[1];
+            resumed |= reached && p.x > 0. && p == w.pose(tick).0;
+            last = p;
+            let saturday = tick + 5 * 1440 * 450;
+            assert!(!w.present(saturday));
+            assert_eq!(w.scheduled(saturday), w.pose(saturday));
+        }
+        assert!(reached && resumed);
+        w.errand.clear();
+        assert!(w.present(noon - 1));
+        assert!(!w.present(noon));
+        assert!(w.present(noon + 60 * 450));
+    }
+
+    #[test]
     fn scheduled_resident_leaves_a_fixture_crosses_the_entry_and_rejoins() {
         // Use real rotated address geometry and its outdoor support, not a
         // synthetic floor whose front door might be buried in a hill.
@@ -533,7 +600,7 @@ mod tests {
             let (x, z) = h.metric(p);
             if (z < front) != (h.metric(last).1 < front) {
                 crossings += 1;
-                assert!(w.role.present(crate::env::minutes(tick)));
+                assert!(w.present(tick));
                 assert!((x - entry).abs() < 0.1);
                 let arrived = walk(last, p.x - last.x, p.z - last.z, tick);
                 assert!(arrived.dist(p) < 0.01);
