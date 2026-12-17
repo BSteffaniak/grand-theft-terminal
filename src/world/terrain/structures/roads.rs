@@ -3,7 +3,6 @@
 //! drawing, lane samples and support by the same city bench elevation.
 use super::{Block, Kind, Pos, Span};
 use crate::world::terrain::layers::Section;
-use std::sync::LazyLock;
 
 const fn bridge(x: f32, z: f32) -> Span {
     Span {
@@ -34,24 +33,18 @@ pub(in crate::world::terrain) fn flyover_section(x: f32, z: f32, pad: f32) -> Op
     None
 }
 
-pub(in crate::world::terrain) fn flyovers() -> impl Iterator<Item = (&'static str, &'static [Pos])>
-{
-    static ROUTES: LazyLock<[(&str, Vec<Pos>); 2]> = LazyLock::new(|| {
-        DECKS.map(|(name, span, datum)| {
-            let end = span.end() as i32;
-            let points = (-end..=end)
-                .step_by(2)
-                .map(|u| {
-                    let u = u as f32;
-                    span.point(u, datum + span.top(u), 0.)
-                })
-                .collect();
-            (name, points)
-        })
-    });
-    ROUTES
-        .iter()
-        .map(|(name, points)| (*name, points.as_slice()))
+pub(in crate::world::terrain) fn flyovers() -> [(&'static str, Vec<Pos>); 2] {
+    DECKS.map(|(name, span, datum)| {
+        let end = span.end() as i32;
+        let points = (-end..=end)
+            .step_by(2)
+            .map(|u| {
+                let u = u as f32;
+                span.point(u, datum + span.top(u), 0.)
+            })
+            .collect();
+        (name, points)
+    })
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
@@ -69,14 +62,18 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
 
 #[test]
 fn upper_lanes_match_both_toes_and_clear_the_lower_street() {
-    use crate::world::terrain::road_distance;
-    for ((_, span, datum), (_, points)) in DECKS.into_iter().zip(flyovers()) {
+    use crate::world::terrain::{drive_height, port_routes, road_distance, road_routes};
+    for (name, span, datum) in DECKS {
+        let (_, points) = port_routes().find(|r| r.0 == name).unwrap();
+        assert!(!road_routes().any(|r| r.0 == name));
+        assert_eq!(drive_height(span.x, span.z, datum), datum);
         for end in [points[0], *points.last().unwrap()] {
             assert_eq!(end.y, datum);
             assert!(road_distance(end.x, end.z) < 0.001);
         }
         for p in points {
             let s = flyover_section(p.x, p.z, 0.).unwrap();
+            assert_eq!(drive_height(p.x, p.z, p.y), p.y);
             assert_eq!(p.y, s.top);
             assert_eq!(s.rail, 0.);
         }
@@ -93,20 +90,22 @@ fn regional_survey_keeps_city_gates_and_mileage() {
     use crate::world::{road_routes, settlement::local_streets};
     use std::collections::BTreeMap;
 
-    // Measure each named route once, including local streets when the
-    // settlement survey hasn't yet been appended to the terrain index.
     let roads: BTreeMap<_, _> = road_routes().collect();
+    assert_eq!(roads.len(), road_routes().count());
+    for (name, _) in local_streets() {
+        assert!(roads.contains_key(name), "missing local street {name}");
+    }
     let mut metres = 0_f64;
-    for points in roads.values() {
+    for (name, points) in road_routes() {
+        // Include the whole pavement, not just the original 10 x 8 km survey.
+        for p in points {
+            assert!(
+                (-9994. ..=5394.).contains(&p.x) && (-8494. ..=8994.).contains(&p.z),
+                "{name}: {p:?}"
+            );
+        }
         for pair in points.windows(2) {
             metres += pair[0].dist(pair[1]) as f64;
-        }
-    }
-    for (name, points) in local_streets() {
-        if !roads.contains_key(name) {
-            for pair in points.windows(2) {
-                metres += (pair[0].0 - pair[1].0).hypot(pair[0].1 - pair[1].1) as f64;
-            }
         }
     }
     assert!(metres >= 800_000., "{metres} survey metres");

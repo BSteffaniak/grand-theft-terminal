@@ -130,6 +130,16 @@ pub(super) struct Network {
     links: Vec<Link>,
     routes: Vec<(&'static str, Vec<Pos>)>,
 }
+// Both the lane survey and the junction census must see the same stakes.
+// Keep town streets last so existing road and job handles remain stable.
+fn ground_stakes() -> impl Iterator<Item = (&'static str, &'static [Point])> {
+    COUNTRY.iter().chain(TOWN).chain(SUBURBS).copied().chain(
+        crate::world::settlement::local_streets()
+            .iter()
+            .map(|(name, points)| (*name, points.as_slice())),
+    )
+}
+
 fn network() -> &'static Network {
     static INDEX: OnceLock<Network> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -137,17 +147,23 @@ fn network() -> &'static Network {
         for &(name, stations) in ROUTES {
             routes.push((name, survey(stations)))
         }
-        // Append, never reorder the established road and job handles.
-        for &(name, points) in COUNTRY.iter().chain(TOWN).chain(SUBURBS) {
+        for (name, points) in ground_stakes() {
             let stations: Vec<_> = (0..points.len()).map(|i| tangent(points, i)).collect();
             routes.push((name, survey(&stations)));
         }
-        Network::index(routes)
+        Network::build(routes)
     })
 }
 
 impl Network {
-    pub(super) fn index(routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
+    // The port owns the layered route list. Append the two regional spans
+    // here, not to the ground index used for terrain cuts and parcels.
+    pub(super) fn index(mut routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
+        routes.extend(super::structures::flyovers());
+        Self::build(routes)
+    }
+
+    fn build(routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
         let mut links = Vec::new();
         for (_, points) in &routes {
             for p in points.windows(2) {
@@ -196,7 +212,7 @@ pub(in crate::world) fn junction_arms(suburban: bool) -> Vec<(&'static [Pos], us
             record(x, z, i, stakes.len());
         }
     }
-    for (_, stakes) in COUNTRY.iter().chain(TOWN).chain(SUBURBS) {
+    for (_, stakes) in ground_stakes() {
         for (i, &(x, z)) in stakes.iter().enumerate() {
             record(x, z, i, stakes.len());
         }

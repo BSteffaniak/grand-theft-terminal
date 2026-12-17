@@ -220,6 +220,10 @@ pub(super) struct Section {
     pub foot_only: bool,
 }
 fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
+    // Both city approaches lie outside the old quay/rail search bounds.
+    if let Some(s) = super::structures::flyover_section(x, z, pad) {
+        return Some(s);
+    }
     if x.abs() <= 30. {
         return LEGACY.section(x, z, pad);
     }
