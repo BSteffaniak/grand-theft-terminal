@@ -3,12 +3,23 @@ use super::{Pos, cell, nearby, street};
 mod divides;
 mod garage;
 mod hillside;
+mod hinterland;
+pub use hinterland::ocean;
 mod layers;
 mod port;
 mod structures;
-pub(super) use layers::{ceiling, support as outdoor_support};
+pub(super) use layers::ceiling;
+pub(super) fn outdoor_support(p: Pos, airborne: bool) -> Option<f32> {
+    if hinterland::trunk(p) {
+        return None;
+    }
+    layers::support(p, airborne)
+}
 pub(super) use port::{public_walk, rescue, stranded, works};
 pub(super) fn reserved(x: f32, z: f32) -> bool {
+    if hinterland::outside(x, z) {
+        return hinterland::reserved(x, z);
+    }
     garage::apron(x, z) || port::reserved(x, z)
 }
 
@@ -21,6 +32,7 @@ pub(super) fn emit(eye: Pos, tick: u64, out: &mut Vec<crate::model::Block>) {
     port::emit(eye, tick, out);
     structures::emit(eye, out);
     hillside::emit(eye, out);
+    hinterland::emit(eye, out);
 }
 mod network;
 pub(super) use network::junction_arms;
@@ -129,6 +141,13 @@ fn corridor(x: f32, z: f32) -> f32 {
 /// This survey is also used to compile parcels. It must remain independent
 /// of all buildings, street furniture, transit simulation and height().
 pub(super) fn grade(x: f32, z: f32) -> f32 {
+    if hinterland::outside(x, z) {
+        return hinterland::grade(x, z);
+    }
+    original(x, z)
+}
+
+fn original(x: f32, z: f32) -> f32 {
     // Keep the centres of rotated foundation pads crossing the 64 m
     // railway reservation level too (up to 36 m of diagonal reach).
     const LEVEL_APPROACH: f32 = 100.;
@@ -206,7 +225,11 @@ pub fn height(x: f32, z: f32) -> f32 {
         let blend = smooth((edge / 6.).max((road_distance(x, z) - 8.) / 2.));
         return natural + blend * (pad - natural);
     }
-    port::bed(x, z, pad)
+    if hinterland::outside(x, z) {
+        pad
+    } else {
+        port::bed(x, z, pad)
+    }
 }
 
 /// Excavate only the background mesh and camera floor. Keep the railway
@@ -274,8 +297,9 @@ pub fn solid(p: Pos) -> bool {
     if !x.is_finite()
         || !y.is_finite()
         || !z.is_finite()
-        || x.abs() > 5000.
-        || z.abs() > 4000.
+        || x.abs() > 10000.
+        || z.abs() > 9000.
+        || hinterland::trunk(p)
         || layers::blocked(p)
     {
         return true;
