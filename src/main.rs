@@ -3,11 +3,16 @@ mod city;
 #[cfg(feature = "client")]
 mod client;
 mod districts;
+mod encounters;
 mod env;
 mod ferry;
+mod flight;
+mod impact;
 mod jobs;
 #[cfg(test)]
 mod journey;
+mod machines;
+mod marine;
 #[cfg(feature = "client")]
 mod mesh;
 mod model;
@@ -18,6 +23,7 @@ mod people;
 mod places;
 #[cfg(all(test, feature = "client"))]
 mod postcards;
+mod recreation;
 #[cfg(feature = "client")]
 mod render;
 mod scene;
@@ -76,11 +82,46 @@ fn advance(g: &mut Game, inputs: &[Input]) {
     g.tick += 1;
     buses::advance(g);
     districts::advance(g);
+    impact::advance(g);
+    encounters::advance(g);
     for (i, cmd) in controls.iter().copied().enumerate() {
         let p = &mut g.players[i];
         if p.car.is_none() {
             p.yaw = (p.yaw + cmd.turn * 0.076 + cmd.look_yaw).rem_euclid(std::f32::consts::TAU);
         }
+        let mut cmd = cmd;
+        if flight::mounted(g, i)
+            || machines::mounted(g, i)
+            || recreation::mounted(g, i)
+            || marine::mounted(g, i)
+            || cmd.action == 'e'
+            || cmd.action == 'f'
+            || g.players[i].pos.x > 5100.
+            || g.players[i].pos.z < -8200.
+        {
+            let consumed = if flight::mounted(g, i) {
+                flight::ride(g, i, cmd)
+            } else if machines::mounted(g, i) {
+                machines::ride(g, i, cmd)
+            } else if recreation::mounted(g, i) {
+                recreation::ride(g, i, cmd)
+            } else if marine::mounted(g, i) {
+                marine::ride(g, i, cmd)
+            } else {
+                flight::ride(g, i, cmd)
+                    || marine::ride(g, i, cmd)
+                    || machines::ride(g, i, cmd)
+                    || recreation::ride(g, i, cmd)
+            };
+            if consumed {
+                jobs::act(g, i, '\0');
+                continue;
+            }
+        }
+        if encounters::ride(g, i, cmd) {
+            cmd.action = '\0';
+        }
+        let p = &mut g.players[i];
         let origin = p.pos;
         let mut on_foot = false;
         let mut action = cmd.action;
@@ -151,6 +192,14 @@ fn advance(g: &mut Game, inputs: &[Input]) {
     }
 }
 fn prompt(g: &Game, i: usize) -> String {
+    if let Some(hint) = flight::prompt(g, i)
+        .or_else(|| marine::prompt(g, i))
+        .or_else(|| machines::prompt(g, i))
+        .or_else(|| recreation::prompt(g, i))
+        .or_else(|| encounters::prompt(g, i))
+    {
+        return hint;
+    }
     let p = &g.players[i];
     if p.gait.airborne {
         return if p.vertical_speed > 0. {

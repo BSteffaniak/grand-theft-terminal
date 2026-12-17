@@ -8,7 +8,7 @@ mod detours;
 mod faces;
 pub(crate) use furniture::{plaza_prompt, plaza_use};
 pub(super) mod footways;
-pub(super) mod furniture;
+pub(crate) mod furniture;
 mod links;
 mod parks;
 pub(crate) mod streets;

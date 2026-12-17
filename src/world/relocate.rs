@@ -6,7 +6,7 @@ pub(crate) fn relocate(p: Pos, tick: u64) -> Pos {
     relocate_live(p, tick, &Changes::new())
 }
 pub(crate) fn relocate_live(p: Pos, tick: u64, changes: &Changes) -> Pos {
-    let in_bounds = |p: Pos| p.x.abs() <= 5000. && p.z.abs() <= 4000.;
+    let in_bounds = |p: Pos| p.x.is_finite() && p.z.is_finite();
     if !in_bounds(p) || !p.y.is_finite() || p.y.abs() > 10000. {
         return spawn();
     }

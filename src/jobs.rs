@@ -211,7 +211,7 @@ fn clear_footprint(a: Pos, yaw: f32) -> bool {
     (-6..=6).all(|x| {
         (-13..=13).all(|z| {
             let b = support(a, yaw, x as f32 * 0.2, z as f32 * 0.2);
-            b.x.abs() <= 4960. && b.z.abs() <= 3920. && (b.y - a.y).abs() < 1.1 && !solid(b)
+            b.x.is_finite() && b.z.is_finite() && (b.y - a.y).abs() < 1.1 && !solid(b)
         })
     })
 }

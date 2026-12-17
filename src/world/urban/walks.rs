@@ -57,8 +57,8 @@ fn public(p: Pos) -> bool {
 }
 
 fn supported(p: Pos) -> bool {
-    p.x.abs() <= 5000.
-        && p.z.abs() <= 4000.
+    p.x.is_finite()
+        && p.z.is_finite()
         && p.y.is_finite()
         && public(p)
         && (height(p.x, p.z) - p.y).abs() <= EPS

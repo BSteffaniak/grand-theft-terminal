@@ -48,7 +48,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     terrain::emit(g.players[seat].pos, g.tick, out);
     terrain::works::emit(g, seat, out);
     errands::emit(g, seat, out);
-    urban::furniture::emit(g.players[seat].pos, out);
+    crate::impact::emit(g, g.players[seat].pos, out);
 }
 #[cfg(feature = "client")]
 pub(crate) use view::skyline;
@@ -104,9 +104,11 @@ pub fn district(p: Pos) -> &'static str {
 mod interiors;
 mod terrain;
 use interiors::rooms;
+mod infill;
 mod settlement;
 use settlement::foundation;
 pub use terrain::downtown;
+pub use terrain::ocean;
 
 #[cfg(feature = "client")]
 pub use terrain::curve_offset;
@@ -427,7 +429,7 @@ fn contact_live(p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     if let Some(h) = nearby(p) {
         return support_live(h, p, t, changes);
     }
-    let mut hit = urban::furniture::top(p).is_some();
+    let mut hit = crate::impact::top(p, changes).is_some();
     street(cell(p.x), cell(p.z), |r, _, _| hit |= r.hits(p.x, p.z));
     (!hit).then_some(ground)
 }
@@ -454,11 +456,7 @@ fn walk_live(mut p: Pos, dx: f32, dz: f32, tick: u64, changes: &Changes) -> Pos 
             if a == 0. && b == 0. {
                 continue;
             }
-            let mut q = Pos::new(
-                (p.x + a).clamp(-5000., 5000.),
-                p.y,
-                (p.z + b).clamp(-4000., 4000.),
-            );
+            let mut q = Pos::new(p.x + a, p.y, p.z + b);
             if let Some(y) = contact_live(q, tick, changes)
                 && (y - p.y).abs() < 0.3
             {
