@@ -29,6 +29,7 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 fn validate(game: &Game) -> io::Result<()> {
+    // Current checkpoints store absolute positions, not a particular map's extents.
     let finite = |p: Pos| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     for car in &game.cars {
         if !finite(car.pos)
@@ -124,6 +125,12 @@ fn encode(game: &Game) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// V1–V5 orphaned anchors must not acquire new addresses as the region grows.
+// This is the source map's footprint, not a limit for current saves.
+fn legacy_region(p: Pos) -> bool {
+    p.x.abs() <= 5000. && p.z.abs() <= 4000.
+}
+
 // Frozen terrace profile from c42236b. Floors and job markers are stored as
 // absolute positions; retain their offset from the old surface, not absolute Y.
 fn legacy_height(x: f32, z: f32) -> f32 {
@@ -149,6 +156,10 @@ fn legacy_height(x: f32, z: f32) -> f32 {
 // new dynamics to rest without losing forward speed or heading.
 fn migrate_v1(game: &mut Game) {
     fn rebase(p: &mut Pos) {
+        // Leave orphans for the vehicle fallback or player respawn below.
+        if !legacy_region(*p) {
+            return;
+        }
         let offset = p.y - legacy_height(p.x, p.z);
         p.y = crate::world::height(p.x, p.z) + offset;
     }
@@ -180,6 +191,7 @@ fn clearance(origin: Pos, yaw: f32) -> Option<Pos> {
     let (s, c) = yaw.sin_cos();
     let (w, l, step) = (1., 2.5, 6.);
     let clear = |x: f32, z: f32| {
+        // V1–V5 driving limits, including the historical margin at the edge.
         if x.abs() + l > 4960. || z.abs() + l > 3920. {
             return None;
         }
@@ -267,7 +279,13 @@ fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
             car.pos = safe;
         }
     }
-    let rehome = |p: &mut Pos| *p = world::relocate_live(*p, game.tick, &game.changes);
+    let rehome = |p: &mut Pos| {
+        *p = if legacy_region(*p) {
+            world::relocate_live(*p, game.tick, &game.changes)
+        } else {
+            world::spawn()
+        };
+    };
     for (seat, p) in game.players.iter_mut().enumerate() {
         if let Some(home) = &mut p.home {
             rehome(home);
@@ -1199,6 +1217,69 @@ mod tests {
             }
             crate::advance(&mut live, &input);
             crate::advance(&mut resumed, &input);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_region_survives_save_backup_and_restore() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let path = dir.join("region.gtt");
+        let mut game = sold();
+        game.cars[0].pos = Pos::new(6200.25, 18., -4800.5);
+        game.players[0] = Player {
+            pos: game.cars[0].pos,
+            car: Some(0),
+            owned: vec![0],
+            home: Some(Pos::new(-5100., 12., 1600.)),
+            goal: Some(Pos::new(0., 24., 4200.75)),
+            ..Default::default()
+        };
+        game.players.push(Player {
+            pos: Pos::new(-5300., 3.5, 4400.),
+            ..Default::default()
+        });
+        save(dir, &game)?;
+        backup(dir, &path)?;
+        save(dir, &Game::default())?;
+        restore(dir, &path)?;
+        assert_eq!(encode(&load(dir)?.unwrap())?, encode(&game)?);
+
+        for field in 0..4 {
+            let mut bad = game.clone();
+            match field {
+                0 => bad.cars[0].pos.x = f32::INFINITY,
+                1 => bad.players[0].pos.z = f32::NEG_INFINITY,
+                2 => bad.players[0].home.as_mut().unwrap().y = f32::NAN,
+                _ => bad.players[0].goal.as_mut().unwrap().x = f32::NAN,
+            }
+            assert_eq!(
+                save(dir, &bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(read_checkpoint(dir)?.unwrap(), fs::read(path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_orphans_stay_orphans_after_region_growth() -> io::Result<()> {
+        let mut old = sold();
+        let p = &mut old.players[0];
+        p.train = None;
+        p.pos = Pos::new(5100., 0., 1600.);
+        p.home = Some(Pos::new(-5100., 12., 1600.));
+        p.goal = Some(Pos::new(0., 24., 4200.75));
+        for version in [LEGACY, V2, V3, V4, V5] {
+            let mut bytes = version.to_vec();
+            serde_json::to_writer(&mut bytes, &old)?;
+            bytes.extend_from_slice(&checksum(&bytes));
+            let game = decode(&bytes)?;
+            let p = &game.players[0];
+            assert_eq!(p.pos, world::spawn());
+            assert_eq!(p.home, Some(world::spawn()));
+            assert_eq!(p.goal, Some(world::spawn()));
+            assert_eq!(p.owned, vec![0]);
         }
         Ok(())
     }
