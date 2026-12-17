@@ -48,6 +48,15 @@ pub fn quarter(p: Pos) -> &'static str {
     quarter_at(site).unwrap_or_else(|| neighborhood(site))
 }
 impl House {
+    // Tenant IDs repeat. Keep the masonry, bay layout and roof tied to the
+    // surveyed address across both the occupied and skyline renderers.
+    pub(super) fn frontage_key(self) -> u32 {
+        let mut key =
+            self.seed ^ self.c.x.to_bits().rotate_left(9) ^ self.c.z.to_bits().rotate_right(11);
+        key = (key ^ (key >> 16)).wrapping_mul(0x7feb352d);
+        key ^ (key >> 15)
+    }
+
     pub(super) fn style(self) -> Style {
         use Idiom::*;
         let idiom = match self.landmark() {
@@ -89,6 +98,27 @@ impl House {
             Family::Hall | Family::Office => (wall, mix(floor, 0xb7ad9a)),
             Family::Industrial => (mix(wall, 0xa6a19b), mix(floor, 0x707272)),
             _ => (wall, floor),
+        };
+        // Whole batches of brick, limewash or curtain wall, never noise per
+        // storey. Leave the six authored landmarks and historic stock alone.
+        let wall = if self.modern() && self.landmark().is_none() {
+            let stock = match idiom {
+                Lantern => [0x873126, 0xe39a40, 0xfff5cb],
+                Heritage => [0x762e25, 0x8c705a, 0xffedc0],
+                Marble => [0xa4cde1, 0xffffff, 0xe8d295],
+                Terracotta => [0xb43b28, 0xffdd84, 0xfff3cf],
+                Glass => [0x28637a, 0x689f99, 0xdbeaf3],
+                Steel => [0x584d48, 0x953f29, 0xc2c8be],
+                Academic => [0x663226, 0xa26342, 0xe4daba],
+                Garden => [0xa4b798, 0xd58455, 0xfff9db],
+                Alpine => [0x523927, 0x93603e, 0xffefdc],
+            };
+            match self.frontage_key() >> 30 {
+                3 => wall,
+                i => mix(wall, stock[i as usize]),
+            }
+        } else {
+            wall
         };
         Style {
             idiom,

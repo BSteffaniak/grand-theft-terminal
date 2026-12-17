@@ -858,8 +858,8 @@ impl Shell<'_> {
     // Keep the actual openings over the door and the centre of the rear wall.
     // A wing's panes sit on its projected face, not behind the outer shell.
     fn windows(&mut self, h: House, s: Style, (u, v): (f32, f32)) {
-        // At skyline distance keep one broad opening per wing instead of
-        // drawing individual panes or dropping the entire facade to blank.
+        // Ordinary streets keep grouped openings after the detailed panes
+        // disappear. Preserve the original pane layout on authored addresses.
         let distant = !self.detail;
         let area = neighborhood(h.c);
         let module = match area {
@@ -870,7 +870,8 @@ impl Shell<'_> {
             "Docklands" => 5.4,
             _ => 3. + s.rhythm as f32 * 0.32,
         };
-        let curtain = area == "Exchange" && !attraction(h) && hero_at(h).is_none();
+        let ordinary = hero_at(h).is_none() && !attraction(h);
+        let curtain = area == "Exchange" && ordinary;
         let n = if distant { 1 } else { bays(8.4 * h.sx, module) };
         let glass = Shape::Box;
         if v.abs() > 9. {
@@ -898,6 +899,45 @@ impl Shell<'_> {
                 self.mass(glass, [x, base, z], [w, rise, 0.17], col);
             };
             for sign in [-1., 1.] {
+                // Above the pane cutoff, keep the district's proportions
+                // rather than stretching the same two slots over every wall.
+                if distant && ordinary {
+                    let span = h.floors as f32 * STOREY - 4.4;
+                    let x = sign * 6.3;
+                    match area {
+                        "Chinatown" | "Garden Belt" | "Docklands" => {
+                            let rows = (h.floors - 1).min(3);
+                            let pitch = span / rows as f32;
+                            let band = if area == "Docklands" { 0.33 } else { 0.56 };
+                            for row in 0..rows {
+                                pane(
+                                    x,
+                                    4. + (row as f32 + 0.2) * pitch,
+                                    8.1,
+                                    pitch * band,
+                                    0x24394a,
+                                );
+                            }
+                        }
+                        "Old Town" | "University" => {
+                            for dx in [-1.95, 1.95] {
+                                pane(
+                                    x + dx,
+                                    4.,
+                                    if area == "Old Town" { 1.75 } else { 2.55 },
+                                    span,
+                                    0x293c47,
+                                );
+                            }
+                        }
+                        "Exchange" => {
+                            let w = if s.side == sign { 3.4 } else { 6.8 };
+                            pane(x, 4., w, span, 0x7399a8);
+                        }
+                        _ => pane(x, 4., 7.4, span * 0.78, GLASS),
+                    }
+                    continue;
+                }
                 let count = if distant {
                     1
                 } else {
@@ -1125,8 +1165,137 @@ fn bays(width: f32, module: f32) -> u32 {
 }
 
 impl Shell<'_> {
+    // Large members survive the pane and shopfront cutoffs. Set them forward
+    // of the glass, above the doors and entirely outside the occupied plan.
+    fn street_frame(&mut self, h: House, s: Style, area: &str) {
+        let b = Shape::Box;
+        let high = self.height;
+        let sill = 3.9;
+        let upper = high - sill;
+        let k = s.side;
+        let t = s.rhythm as f32;
+        match area {
+            "Exchange" => {
+                // Carry the penthouse axis down the curtain wall. A blade,
+                // bowed stair, paired fins or slab ends read from across the rail.
+                let cap = Ridge::for_house(h);
+                let x = cap.x;
+                match cap.shape {
+                    Drum => {
+                        self.mass(Drum, [x, sill, -10.2], [5.4, upper + 3.6, 2.4], s.wall);
+                        for y in [sill + upper * 0.45, high + 0.15] {
+                            self.mass(Drum, [x, y, -10.45], [5.9, 0.72, 2.9], s.trim);
+                        }
+                    }
+                    Vault => {
+                        for dx in [-5., 5.] {
+                            self.mass(b, [x + dx, sill, -10.3], [1., upper + 2., 2.6], s.trim);
+                        }
+                        self.mass(Vault, [x, high + 2., -10.3], [11., 3., 2.6], s.wall);
+                    }
+                    _ if cap.size[0] < 10. => {
+                        self.mass(Bevel, [x, sill, -10.5], [3.6, upper + 5., 3.], s.trim);
+                        self.mass(b, [x, sill, -12.04], [1.6, upper + 3., 0.2], s.wing);
+                        self.mass(b, [-x * 2., sill, -10.42], [1.6, upper * 0.72, 1.2], s.wall);
+                    }
+                    _ => {
+                        for j in 0..3 {
+                            let f = j as f32 / 3.;
+                            self.mass(
+                                Bevel,
+                                [x * (1. - 2. * f), sill + upper * f, -10.95],
+                                [17., 0.76, 2.3],
+                                s.trim,
+                            );
+                        }
+                    }
+                }
+            }
+            "Chinatown" => {
+                // Suspended sign boards hung from the gallery returns.
+                for sign in [-1., 1.] {
+                    let drop = upper * if sign == k { 0.94 } else { 0.54 };
+                    self.mass(
+                        b,
+                        [sign * 9.4, high - drop, -11.67],
+                        [1.65, drop, 0.65],
+                        0x9e3022,
+                    );
+                    self.mass(
+                        b,
+                        [sign * 9.4, high - drop, -12.06],
+                        [1.9, 0.52, 0.22],
+                        s.trim,
+                    );
+                }
+            }
+            "Old Town" | "University" => {
+                // Projecting arched stairs in the gaps between the street bays.
+                let w = if area == "Old Town" { 3.2 } else { 5. };
+                let x = if area == "Old Town" { 0. } else { k * 8. };
+                self.mass(b, [x, sill, -10.32], [w, upper, 2.64], s.trim);
+                self.mass(
+                    b,
+                    [x, sill + 0.42, -11.7],
+                    [w * 0.64, upper - 0.55, 0.18],
+                    s.wing,
+                );
+                self.mass(Vault, [x, high, -10.32], [w, 1.9, 2.64], s.trim);
+                self.mass(
+                    Vault,
+                    [x, high - 0.13, -11.7],
+                    [w * 0.64, 1.45, 0.18],
+                    s.wing,
+                );
+            }
+            "Docklands" => {
+                // The hoist rail is carried by a full-height loading frame.
+                for dx in [-2., 2.] {
+                    self.mass(
+                        b,
+                        [k * 8. + dx, 3.51, -10.48],
+                        [0.8, high - 3.51 + 1.7, 2.96],
+                        STEEL,
+                    );
+                }
+                self.mass(b, [k * 8., high + 1.7, -11.24], [6., 0.92, 2.5], s.trim);
+                self.slope(
+                    [k * 6., sill - high],
+                    [k * 10., 1.7],
+                    -12.04,
+                    0.32,
+                    0.54,
+                    s.trim,
+                );
+            }
+            "Garden Belt" => {
+                // A vine screen hangs across the staggered balcony fronts.
+                for x in [k * 9., k * 3.] {
+                    self.mass(b, [x, 3.88, -11.85], [0.72, high - 3.88 + 0.6, 0.5], s.wing);
+                }
+                self.mass(Bevel, [k * 6., high + 0.6, -10.65], [10., 0.54, 3.3], STONE);
+            }
+            _ => {
+                // Pitched timber hood and tie beam over the central landing.
+                let span = 4. + t;
+                for sign in [-1., 1.] {
+                    self.slope(
+                        [sign * span, -0.45],
+                        [0., 2.6 + t * 0.55],
+                        -10.7,
+                        3.4,
+                        0.5,
+                        s.wing,
+                    );
+                }
+                self.mass(b, [0., high - 0.95, -10.7], [2. * span, 0.55, 3.4], s.trim);
+            }
+        }
+    }
+
     fn street_order(&mut self, h: House, s: Style, front: bool) {
         let area = neighborhood(h.c);
+        self.street_frame(h, s, area);
         let b = Shape::Box;
         let high = self.height;
         let k = s.side;
@@ -1384,6 +1553,129 @@ fn shell(h: House, d: f32, paint: u32, out: &mut Vec<Block>) -> Shell<'_> {
     }
 }
 
+// The dominant section is also the entire distant cap. Repeated roofs
+// collapse across the frontage, retaining their ridge direction and peak.
+struct Ridge {
+    shape: Shape,
+    x: f32,
+    base: f32,
+    size: [f32; 3],
+    color: u32,
+    transverse: bool,
+    spans: u32,
+}
+
+impl Ridge {
+    fn for_house(h: House) -> Self {
+        let (profile, v) = infill(h);
+        let rise = 3. + f32::from(v % 6) * 0.55;
+        let side = if v & 1 == 0 { 1. } else { -1. };
+        let mut cap = Self {
+            shape: Hip,
+            x: 0.,
+            base: 3.1,
+            size: [25.5, rise, 20.],
+            color: TILE,
+            transverse: false,
+            spans: 1,
+        };
+        match neighborhood(h.c) {
+            "Chinatown" => {
+                cap.size = [27., rise * 0.58, 21.];
+                cap.color = 0x2c504a;
+            }
+            "Old Town" => {
+                cap.spans = bays(h.sx * 24., 7.6).min(4);
+                cap.transverse = true;
+                cap.size = [24.2, rise * 0.78 + 0.82, 19.];
+            }
+            "University" => {
+                cap.color = 0x40585c;
+                cap.size = [25., rise + 1., 19.];
+            }
+            "Docklands" => {
+                cap.spans = bays(h.sx * 24., 9.).min(4);
+                cap.shape = Vault;
+                cap.size = [24., rise * 0.72, 19.5];
+                cap.color = STEEL;
+            }
+            "Garden Belt" => {
+                cap.color = 0x845541;
+                cap.size = [26., rise * 0.74, 20.];
+                cap.transverse = matches!(profile, b'B' | b'D' | b'F');
+            }
+            "Exchange" => {
+                // Vary the whole penthouse section, not just the paint.
+                cap.base = 3.55;
+                cap.x = side * 3.5;
+                cap.color = GLASS;
+                (cap.shape, cap.size) = match (profile, v % 3) {
+                    (b'A' | b'D', _) | (b'B', 0) => (Bevel, [8., rise + 4., 14.]),
+                    (b'B' | b'F', 1) => (Drum, [13., rise + 1., 13.]),
+                    (b'C' | b'H', _) | (b'F', 0) => (Vault, [15., rise + 2., 15.]),
+                    _ => (Bevel, [16., rise, 10.]),
+                };
+            }
+            _ if h.c.y > 100. => {
+                cap.size = [26., rise + 2., 20.];
+                cap.color = STEEL;
+            }
+            _ if h.floors <= 3 => match profile {
+                b'A' | b'E' | b'G' => (),
+                b'C' | b'H' => {
+                    cap.shape = Vault;
+                    cap.color = STEEL;
+                }
+                _ => {
+                    cap.spans = 2;
+                    cap.color = PATINA;
+                    cap.size[1] += 1.;
+                }
+            },
+            _ => {
+                // The taller rural profiles have individual bays and turrets.
+                let r = 2. + f32::from(v >> 1) * 0.52;
+                (cap.shape, cap.size, cap.color) = match profile {
+                    b'B' | b'G' | b'D' => {
+                        cap.x = if profile == b'B' { -side } else { side } * 9.;
+                        (Spire, [6., r * 1.7, 6.], PATINA)
+                    }
+                    b'C' => (Vault, [23., r, 16.], STEEL),
+                    b'E' => (Bevel, [21., 1., 14.], STEEL),
+                    b'F' => (Dome, [22., r + 2., 17.], PATINA),
+                    b'H' => {
+                        cap.x = side * 8.;
+                        (Dome, [8., r * 1.7, 10.], STONE)
+                    }
+                    _ => (Hip, [24., r, 17.], TILE),
+                };
+            }
+        }
+        cap
+    }
+
+    // Detailed shells are turned later by building(); skyline pieces are
+    // already world-space. Swap dimensions only after scaling the parcel.
+    fn block(&self, origin: Pos, yaw: f32, sx: f32, sz: f32) -> Block {
+        let [w, rise, d] = self.size;
+        let mut b = Block::part(
+            origin,
+            Pos::new(self.x * sx, self.base + rise / 2., 0.),
+            Pos::new(w * sx, rise, d * sz),
+            self.color,
+            yaw,
+            0.,
+            0.,
+        )
+        .shaped(self.shape);
+        if self.transverse {
+            std::mem::swap(&mut b.size.x, &mut b.size.z);
+            b.yaw += std::f32::consts::FRAC_PI_2;
+        }
+        b
+    }
+}
+
 fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
     let mut shell = shell(h, d, paint, out);
     let Rect(x, z, w, b) = ROOF_PLANT;
@@ -1395,101 +1687,60 @@ fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
     if attraction(h) {
         return;
     }
-    let (profile, v) = infill(h);
-    let rise = 3. + f32::from(v % 6) * 0.55;
-    // Roofs over open terraces are raised on the exterior wall returns.
-    // Neighbourhoods share a roof construction, not a fixed ridge height.
-    match neighborhood(h.c) {
-        "Chinatown" | "Old Town" | "University" | "Docklands" | "Garden Belt" => {
-            for side in [-1., 1.] {
-                shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
-            }
-            match neighborhood(h.c) {
-                "Chinatown" => {
-                    shell.mesh(Hip, [0., 3.15, 0.], [26., rise * 0.58, 20.], 0x2c504a);
-                    shell.mesh(Drum, [0., 3.08, -9.8], [25., 0.28, 0.65], 0x48322a);
-                }
-                "Old Town" => {
-                    let n = bays(h.sx * 24., 7.6).min(4);
-                    let w = 24. / n as f32;
-                    for j in 0..n {
-                        // Rotate the ridge to run back from each narrow frontage.
-                        let r = rise * 0.78 + (j % 2) as f32 * 0.82;
-                        let x = (j as f32 + 0.5) * w - 12.;
-                        shell.out.push(
-                            Block::part(
-                                Pos::new(h.c.x + x, h.y(h.floors) + 3.1 + r / 2., h.c.z),
-                                Pos::default(),
-                                Pos::new(19., r, w + 0.18),
-                                if j % 2 == 0 { TILE } else { 0x704335 },
-                                std::f32::consts::FRAC_PI_2,
-                                0.,
-                                0.,
-                            )
-                            .shaped(Hip),
-                        );
-                    }
-                }
-                "University" => {
-                    shell.mesh(Hip, [0., 3.12, 0.], [25., rise, 19.], 0x40585c);
-                    shell.mesh(Bevel, [0., 3., -9.3], [25., 0.42, 0.9], STONE);
-                }
-                "Docklands" => {
-                    let n = bays(24. * h.sx, 9.).min(4);
-                    let w = 24. / n as f32;
-                    for j in 0..n {
-                        shell.mesh(
-                            Vault,
-                            [(j as f32 + 0.5) * w - 12., 3.12, 0.],
-                            [w, 0.55 * rise, 19.5],
-                            if j % 2 == 0 { STEEL } else { 0x6a8083 },
-                        );
-                    }
-                }
-                _ => {
-                    shell.mesh(Hip, [0., 3.1, 0.], [26., rise * 0.65, 20.], 0x845541);
-                    shell.mesh(Crown, [7., 3.2, 4.], [5., 3.6, 5.], 0x57885d);
-                }
-            }
-            return;
+    let area = neighborhood(h.c);
+    if matches!(area, "Hill Country" | "Countryside") && h.c.y <= 100. && h.floors > 3 {
+        let (profile, v) = infill(h);
+        shell.infill(profile, v);
+        return;
+    }
+    // The stair landing and the entire terrace remain open below the eaves.
+    for side in [-1., 1.] {
+        shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
+    }
+    let mut cap = Ridge::for_house(h);
+    let n = cap.spans;
+    if n > 1 {
+        let w = 24. / n as f32;
+        let peak = cap.size[1];
+        for j in 0..n {
+            cap.x = (j as f32 + 0.5) * w - 12.;
+            cap.size[0] = w + if area == "Docklands" { 0. } else { 0.18 };
+            cap.size[1] = peak - if j % 2 == 0 { 0.82 } else { 0. };
+            cap.color = match (area, j % 2) {
+                ("Old Town", 0) => TILE,
+                ("Old Town", _) => 0x704335,
+                ("Docklands", 0) => STEEL,
+                ("Docklands", _) => 0x6a8083,
+                _ => PATINA,
+            };
+            shell.out.push(cap.block(shell.origin, 0., 1., 1.));
         }
+        return;
+    }
+    shell.out.push(cap.block(shell.origin, 0., 1., 1.));
+    match area {
         "Exchange" => {
-            // Setback service penthouse carried on a perimeter frame.
-            for side in [-1., 1.] {
-                shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
-            }
             shell.mesh(Bevel, [0., 3.1, 0.], [25., 0.46, 18.5], STEEL);
+            // A lower mechanical wing steps away from the tall end.
             shell.mesh(
                 Bevel,
-                [if v % 2 == 0 { 3. } else { -3. }, 3.55, 1.],
-                [11. + f32::from(v % 5), rise, 11.],
-                GLASS,
+                [-cap.x * 2., 3.55, 0.],
+                [8., cap.size[1] * 0.43, 9.],
+                paint,
             );
-            return;
         }
-        _ => {}
-    }
-    if h.c.y > 100. {
-        for side in [-1., 1.] {
-            shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
+        "Chinatown" => {
+            shell.mesh(Drum, [0., 3.08, -10.5], [26.5, 0.38, 0.72], 0x48322a);
+            shell.mesh(
+                Hip,
+                [0., 3. + cap.size[1] * 0.6, 0.],
+                [22., 2.1, 11.],
+                0x284e49,
+            );
         }
-        shell.mesh(Hip, [0., 3.15, 0.], [26., rise + 2., 20.], STEEL);
-    } else if h.floors <= 3 {
-        // Low houses read as one continuous sloping roof, not tower caps.
-        match profile {
-            b'A' | b'E' | b'G' => shell.mesh(Hip, [0., 3.1, 0.], [25.5, rise, 20.], TILE),
-            b'C' | b'H' => shell.mesh(Vault, [0., 3.1, 0.], [25., rise, 20.], STEEL),
-            _ => {
-                for sign in [-1., 1.] {
-                    shell.mesh(Hip, [sign * 6., 3.1, 0.], [13., rise + sign, 20.], PATINA);
-                }
-            }
-        }
-        for side in [-1., 1.] {
-            shell.mesh(Shape::Box, [side * 12.2, 0., 0.], [0.4, 3.2, 17.], paint);
-        }
-    } else {
-        shell.infill(profile, v);
+        "University" => shell.mesh(Bevel, [0., 3., -9.3], [25., 0.42, 0.9], STONE),
+        "Garden Belt" => shell.mesh(Crown, [7., 3.2, 4.], [5., 3.6, 5.], 0x57885d),
+        _ => (),
     }
 }
 
@@ -1498,23 +1749,19 @@ fn emit(h: House, d: f32, paint: u32, out: &mut Vec<Block>) {
 #[cfg(feature = "client")]
 pub(super) fn silhouette(h: House, out: &mut Vec<Block>) {
     let s = Style::for_house(h);
-    let height = h.floors as f32 * STOREY;
-    let mut mass = |y, w, dy, d, c, shape| {
-        out.push(
-            Block::part(
-                h.c,
-                Pos::new(0., y, 0.),
-                Pos::new(w * h.sx, dy, d * h.sz),
-                c,
-                h.yaw,
-                0.,
-                0.,
-            )
-            .shaped(shape),
-        )
-    };
-    mass(height * 0.5 - 1., 24., height + 2., 18., s.wall, Shape::Box);
-    if let Some(e) = hero_at(h) {
+    let hero = hero_at(h);
+    let cap = (hero.is_none() && !attraction(h)).then(|| Ridge::for_house(h));
+    let height = h.floors as f32 * STOREY + cap.as_ref().map_or(0., |r| r.base);
+    out.push(Block::part(
+        h.c,
+        Pos::new(0., height * 0.5 - 1., 0.),
+        Pos::new(h.w(), height + 2., h.d()),
+        s.wall,
+        h.yaw,
+        0.,
+        0.,
+    ));
+    if let Some(e) = hero {
         // The protected street is in world metres and faces -Z. Share the
         // same bays, ridge sections and gaps as the last exterior LOD, but
         // not the roof plant (the detailed stream's first block).
@@ -1522,13 +1769,8 @@ pub(super) fn silhouette(h: House, out: &mut Vec<Block>) {
         return;
     }
     // The attraction layer owns the counter's roof and skyline.
-    if attraction(h) {
-        return;
-    }
-    if h.floors > 7 {
-        mass(height + 1.8, 16., 3.6, 12., s.wing, Bevel);
-    } else {
-        mass(height + 1.6, 26., 3.2, 20., s.trim, Hip);
+    if let Some(cap) = cap {
+        out.push(cap.block(Pos::new(h.c.x, h.y(h.floors), h.c.z), h.yaw, h.sx, h.sz));
     }
 }
 
@@ -1882,6 +2124,99 @@ mod tests {
                 .collect();
             assert!(profiles.insert(geometry), "{area}");
         }
+    }
+
+    #[test]
+    fn ordinary_frames_survive_mid_distance_and_leave_the_approach_open() {
+        let mut sections = BTreeSet::new();
+        for &(area, x, z) in neighborhood_centers() {
+            let h = House {
+                c: Pos::new(x, 0., z),
+                floors: 5,
+                seed: 22,
+                sx: 1.,
+                sz: 1.,
+                yaw: 0.,
+            };
+            assert_eq!(neighborhood(h.c), area);
+            let s = Style::for_house(h);
+            let mut frame = Vec::new();
+            shell(h, 140., s.wall, &mut frame).street_frame(h, s, area);
+            assert!((3..=4).contains(&frame.len()));
+            for b in &frame {
+                clear(h, b);
+            }
+            for d in [15., 82., 140.] {
+                let mut out = Vec::new();
+                exterior(h, (0., -d), d, d < 24., &mut out);
+                for b in &frame {
+                    assert!(
+                        out.iter().any(|p| p.pos == b.pos
+                            && p.size == b.size
+                            && p.shape == b.shape
+                            && p.roll == b.roll),
+                        "{area} at {d}"
+                    );
+                }
+            }
+            // No colour or roof needed to tell these street frames apart.
+            let profile: Vec<_> = frame
+                .iter()
+                .filter(|b| b.pos.y < h.y(h.floors))
+                .map(|b| {
+                    [b.pos.x - x, b.pos.z - z, b.size.x, b.size.y, b.size.z]
+                        .map(|v| (v * 10.).round() as i32)
+                })
+                .collect();
+            assert!(sections.insert(profile), "{area}");
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn historic_infill_keeps_two_blocks_and_the_starting_street_ridges() {
+        let mut forms = BTreeSet::new();
+        let mut reserved = 0;
+        for i in -63..63 {
+            for j in -50..50 {
+                for &h in settlement::lots(i, j) {
+                    if h.modern() || hero_at(h).is_some() {
+                        continue;
+                    }
+                    let mut sky = Vec::new();
+                    silhouette(h, &mut sky);
+                    let mut roofs = Vec::new();
+                    emit(h, 140., Style::for_house(h).wall, &mut roofs);
+                    if attraction(h) {
+                        assert_eq!((sky.len(), roofs.len()), (1, 1));
+                        reserved += 1;
+                        continue;
+                    }
+                    let s = Style::for_house(h);
+                    let mut frame = Vec::new();
+                    shell(h, 140., s.wall, &mut frame).street_frame(h, s, neighborhood(h.c));
+                    for b in &frame {
+                        clear(h, b);
+                    }
+                    assert_eq!(sky.len(), 2, "{h:?}");
+                    let [body, cap] = [sky[0], sky[1]];
+                    assert_ne!(cap.shape, Shape::Box);
+                    assert!(
+                        (body.pos.y + body.size.y / 2. - (cap.pos.y - cap.size.y / 2.)).abs()
+                            < 0.001
+                    );
+                    if neighborhood(h.c) == "Exchange" {
+                        assert!(roofs.iter().any(|b| b.pos == cap.pos
+                            && b.size == cap.size
+                            && b.shape == cap.shape
+                            && b.color == cap.color));
+                        forms.insert((cap.shape as u8, cap.size.x as i32));
+                    }
+                }
+            }
+        }
+        assert!(reserved > 0);
+        assert!(forms.len() >= 3, "{forms:?}");
     }
 
     #[test]

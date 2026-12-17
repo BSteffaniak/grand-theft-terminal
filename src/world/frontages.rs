@@ -9,7 +9,10 @@ use Idiom::*;
 #[cfg(test)]
 mod bay_tests;
 mod bays;
+mod frames;
 mod joinery;
+mod roofs;
+mod streets;
 
 const SIDES: [f32; 2] = [-1., 1.];
 
@@ -26,11 +29,7 @@ pub(super) fn emit(h: House, eye: Pos, out: &mut Vec<Block>) {
     let range = h.distance_to_edge(eye);
     let layout = h.layout();
     let style = h.style();
-    let wall = style.wall;
-    // Several lots may share a tenant seed. Mix in the actual street address.
-    let mut key = h.seed ^ h.c.x.to_bits().rotate_left(9) ^ h.c.z.to_bits().rotate_right(11);
-    key = (key ^ (key >> 16)).wrapping_mul(0x7feb352d);
-    key ^= key >> 15;
+    let key = h.frontage_key();
     let mut street = Street {
         h,
         out,
@@ -40,30 +39,7 @@ pub(super) fn emit(h: House, eye: Pos, out: &mut Vec<Block>) {
         range,
     };
     let (w, d) = (h.w(), h.d());
-    let top = h.y(h.floors);
-    // Keep the same roof structure at every LOD. Split distant solids at
-    // the actual court boundaries, including for an off-centre court.
-    if let Some(Rect(cx, cz, cw, cd)) = layout.court {
-        for s in SIDES {
-            let depth = (d - cd) * 0.5 - s * cz;
-            let z = s * (d - depth) * 0.5;
-            let width = (w - cw) * 0.5 - s * cx;
-            if range >= 110. {
-                street.slab([0., h.y(0), z], [w, top - h.y(0), depth], wall);
-                street.slab(
-                    [s * (w - width) * 0.5, h.y(0), cz],
-                    [width, top - h.y(0), cd],
-                    wall,
-                );
-            }
-            street.pavilion(z + s * 0.25, depth + 0.5, s > 0.);
-        }
-    } else {
-        if range >= 110. {
-            street.slab([0., h.y(0), 0.], [w, top - h.y(0), d], wall);
-        }
-        street.pavilion(0., d + 1., false);
-    }
+    street.roofscape(h.plate(h.floors - 1), layout.court);
     if range > 185. {
         return;
     }
@@ -106,330 +82,6 @@ impl Street<'_> {
     // belt's glass nursery roofs or fabric sun shades.
     fn farmstead(&self) -> bool {
         self.style.idiom == Garden && neighborhood(self.h.c) == "Countryside"
-    }
-
-    // A clear-span roof over a usable terrace. The two end screens sit on
-    // exterior edge beams, not on either landing or the walkable deck.
-    fn pavilion(&mut self, z: f32, depth: f32, rear: bool) {
-        use Family::*;
-        let h = self.h;
-        let w = h.w();
-        let top = h.y(h.floors);
-        let span = w + 1.4;
-        let k = (self.key >> 4) & 7;
-        let clearance = match self.family {
-            Hall | Campus => 3.65,
-            Industrial => 3.25,
-            Home | Shop => 2.48,
-            _ => 2.85,
-        };
-        let eaves = top + clearance;
-        let rise = (depth * 0.22).clamp(1.4, 4.8) * (0.78 + k as f32 * 0.055);
-        let Style {
-            idiom,
-            wall,
-            trim,
-            wood,
-            accent,
-            ..
-        } = self.style;
-        for side in SIDES {
-            self.slab(
-                [side * (w * 0.5 + 0.16), top - 0.32, z],
-                [0.36, clearance + 0.32, depth - 0.55],
-                self.style.trim,
-            );
-        }
-        // Only the street wing gets the full profile: at most seven pieces
-        // above the two edge beams, even on a courtyard lot.
-        if rear {
-            self.slab([0., eaves, z], [span, 0.38, depth], accent);
-            return;
-        }
-        let hand = if k & 1 == 0 { 1. } else { -1. };
-        let civic = matches!(self.family, Hall | Campus | Hotel);
-        // A second construction within each street tradition. Use a different
-        // address bit from the ridge height and handedness; never camera range.
-        let split = self.key & 0x100 != 0;
-        match idiom {
-            Lantern if split => {
-                // A fire wall separates two narrow merchants' roofs. The
-                // raised party wall returns all the way to the rear lane.
-                for s in SIDES {
-                    let r = rise * (0.72 + s * hand * 0.18);
-                    let x = s * span * 0.25;
-                    self.piece([x, eaves, z], [span * 0.5, r, depth], accent, Hip);
-                    self.slab(
-                        [x, eaves + r * 0.84, z],
-                        [span * 0.32, 0.24, depth * 0.28],
-                        trim,
-                    );
-                }
-                self.slab([0., eaves, z], [0.32, rise + 0.35, depth], wall);
-                self.slab([0., eaves + rise + 0.35, z], [0.65, 0.18, depth], trim);
-            }
-            Lantern => {
-                // Stacked eaves, swept tips and a narrower upper lantern.
-                self.piece(
-                    [0., eaves, z],
-                    [span + 0.9, rise * 0.54, depth],
-                    accent,
-                    Hip,
-                );
-                for s in SIDES {
-                    self.slab_slope(
-                        [s * span * 0.42, eaves + 0.12],
-                        [s * (span * 0.5 + 0.62), eaves + 0.68],
-                        z,
-                        depth,
-                        trim,
-                    );
-                }
-                let upper = if civic { 0.69 } else { 0.48 };
-                self.slab(
-                    [0., eaves + rise * 0.28, z],
-                    [span * upper, rise * 0.38, depth * 0.48],
-                    trim,
-                );
-                self.piece(
-                    [0., eaves + rise * 0.66, z],
-                    [span * (upper + 0.18), rise * 0.55, depth * 0.68],
-                    accent,
-                    Hip,
-                );
-            }
-            Heritage if split => {
-                // Stepped end gable on the street, slate pitch behind.
-                self.piece([0., eaves, z], [depth, rise, span], trim, Hip)
-                    .yaw += std::f32::consts::FRAC_PI_2;
-                for i in 0..4 {
-                    self.slab(
-                        [0., eaves + rise * 0.3 * i as f32, z - depth * 0.5],
-                        [span * (1. - 0.24 * i as f32), rise * 0.3, 0.44],
-                        wall,
-                    );
-                }
-            }
-            Heritage => {
-                // Broken ridge line with a capped masonry stack.
-                let left = span * (0.35 + 0.04 * k as f32);
-                for (x, width, r) in [
-                    ((left - span) * 0.5, left, rise * 1.28),
-                    (left * 0.5, span - left, rise * 0.87),
-                ] {
-                    self.piece([x, eaves, z], [depth, r, width], accent, Hip)
-                        .yaw += std::f32::consts::FRAC_PI_2;
-                }
-                let x = (left - span) * 0.5;
-                self.slab([x, eaves, z], [0.91, rise * 1.28 + 0.58, 0.78], wall);
-                self.slab([x, eaves + rise * 1.28 + 0.58, z], [1.14, 0.18, 1.02], trim);
-            }
-            Marble => {
-                self.slab([0., eaves, z], [span, 0.36, depth], trim);
-                self.slab([0., eaves + 0.36, z], [span + 0.54, 0.19, depth], wall);
-                let r = rise * if civic { 0.94 } else { 0.61 };
-                if split {
-                    // A blue rotunda on a stone drum instead of a pediment.
-                    let diameter = span.min(depth) * 0.72;
-                    self.piece(
-                        [0., eaves + 0.55, z],
-                        [diameter, r * 0.58, diameter],
-                        wall,
-                        Shape::Drum,
-                    );
-                    self.piece(
-                        [0., eaves + 0.55 + r * 0.58, z],
-                        [diameter, r * 1.24, diameter],
-                        accent,
-                        Shape::Dome,
-                    );
-                    return;
-                }
-                for s in SIDES {
-                    self.slab_slope(
-                        [s * span * 0.5, eaves + 0.65],
-                        [0., eaves + 0.65 + r],
-                        z,
-                        depth,
-                        trim,
-                    );
-                }
-            }
-            Terracotta if split => {
-                // Paired tiled loggias with an open slot over the shared deck.
-                self.slab([0., eaves, z], [span, 0.24, depth], wood);
-                for s in SIDES {
-                    self.piece(
-                        [s * span * 0.3, eaves + 0.24, z],
-                        [span * 0.4, rise * (0.65 + 0.2 * s * hand), depth],
-                        accent,
-                        Hip,
-                    );
-                }
-            }
-            Terracotta => {
-                self.piece([0., eaves, z], [span, rise * 0.68, depth], accent, Hip);
-                let x = hand * w * 0.26;
-                let tower = if civic { rise * 1.52 } else { rise };
-                self.slab([x, eaves, z], [w * 0.23, tower, depth * 0.31], wall);
-                self.piece(
-                    [x, eaves + tower, z],
-                    [w * 0.29, rise * 0.42, depth * 0.39],
-                    accent,
-                    Hip,
-                );
-            }
-            Steel if split => {
-                // Converted cold store: segmental shed with a long ridge vent.
-                self.piece([0., eaves, z], [span, rise, depth], trim, Vault);
-                self.slab(
-                    [0., eaves + rise * 0.9, z],
-                    [span * 0.22, rise * 0.42, depth * 0.8],
-                    wall,
-                );
-                self.slab(
-                    [0., eaves + rise * 1.32, z],
-                    [span * 0.28, 0.28, depth * 0.86],
-                    accent,
-                );
-            }
-            Steel => {
-                let n = if matches!(self.family, Industrial | Hall) {
-                    3
-                } else {
-                    2
-                };
-                let bay = span / n as f32;
-                // A transverse tie carries the inner sawtooth valleys.
-                self.slab([0., eaves, z], [span, 0.17, depth], trim);
-                for i in 0..n {
-                    let x = -span * 0.5 + bay * i as f32;
-                    self.slab([x + bay - 0.09, eaves, z], [0.18, rise, depth], trim);
-                    self.slab_slope([x, eaves + 0.11], [x + bay, eaves + rise], z, depth, accent);
-                }
-            }
-            Glass => {
-                self.slab([0., eaves, z], [span, 0.38, depth], trim);
-                if split {
-                    // Twin lift screens recede on opposite diagonals.
-                    for s in SIDES {
-                        self.piece(
-                            [s * w * 0.24, eaves + 0.38, s * depth * 0.15 + z],
-                            [w * 0.32, rise * (1.28 + s * hand * 0.43), depth * 0.64],
-                            accent,
-                            Bevel,
-                        );
-                    }
-                    return;
-                }
-                let tall = matches!(self.family, Office | Clinic);
-                let (a, b) = if tall { (0.32, 0.78) } else { (0.67, 0.43) };
-                let height = rise * if tall { 1.6 } else { 0.75 };
-                let x = hand * (0.41 - a * 0.5) * w;
-                self.piece(
-                    [x, eaves + 0.38, z],
-                    [w * a, height, depth * b],
-                    accent,
-                    Bevel,
-                );
-                self.slab(
-                    [x, eaves + 0.38 + height, z],
-                    [w * a + 0.6, 0.26, depth * b + 0.6],
-                    trim,
-                );
-            }
-            Garden if self.farmstead() => {
-                // Barn truss. A hay loft has two pitches on each side;
-                // the lower lean-to version has a single off-centre ridge.
-                self.slab([0., eaves, z], [span, 0.22, depth], wood);
-                let peak = [
-                    if split { 0. } else { hand * span * 0.21 },
-                    eaves + rise * 1.32,
-                ];
-                for s in SIDES {
-                    let foot = [s * span * 0.5, eaves + 0.12];
-                    if split {
-                        let knee = [s * span * 0.33, eaves + rise];
-                        self.slab_slope(foot, knee, z, depth, trim);
-                        self.slab_slope(knee, peak, z, depth, trim);
-                    } else {
-                        self.slab_slope(foot, peak, z, depth, trim);
-                    }
-                }
-            }
-            Garden if split => {
-                self.slab([0., eaves, z], [span, 0.24, depth], wood);
-                self.piece([0., eaves + 0.24, z], [span, rise, depth], accent, Hip);
-                self.piece(
-                    [hand * span * 0.23, eaves + 0.24, z - depth * 0.26],
-                    [span * 0.38, rise * 0.86, depth * 0.48],
-                    trim,
-                    Vault,
-                );
-            }
-            Garden => {
-                self.slab([0., eaves, z], [span, 0.24, depth], wood);
-                for s in SIDES {
-                    self.piece(
-                        [s * span * 0.25, eaves + 0.24, z],
-                        [span * 0.5, rise * 0.72, depth],
-                        accent,
-                        Vault,
-                    );
-                }
-            }
-            Alpine => {
-                let ridge = if split { hand * span * 0.23 } else { 0. };
-                self.slab([0., eaves, z], [span + 1.2, 0.21, depth], wood);
-                for s in SIDES {
-                    self.slab_slope(
-                        [s * (span * 0.5 + 0.6), eaves + 0.11],
-                        [ridge, eaves + rise * 1.68],
-                        z,
-                        depth,
-                        accent,
-                    );
-                }
-                self.slab(
-                    [ridge, eaves + rise * 1.68 - 0.22, z],
-                    [0.38, 0.42, depth],
-                    wood,
-                );
-            }
-            Academic => {
-                let nave = span * (0.48 + 0.04 * k as f32);
-                self.slab([0., eaves, z], [span, 0.36, depth], trim);
-                self.piece(
-                    [0., eaves + 0.36, z],
-                    [nave, rise * 1.26, depth],
-                    accent,
-                    Vault,
-                );
-                if split {
-                    // A reading-room lantern along the crown of the vault.
-                    self.slab(
-                        [0., eaves + 0.36 + rise * 1.13, z],
-                        [nave * 0.37, rise * 0.43, depth * 0.68],
-                        wall,
-                    );
-                    self.piece(
-                        [0., eaves + 0.36 + rise * 1.56, z],
-                        [nave * 0.45, rise * 0.31, depth * 0.74],
-                        trim,
-                        Hip,
-                    );
-                } else if civic {
-                    for s in SIDES {
-                        self.piece(
-                            [s * (span + nave) * 0.25, eaves + 0.36, z],
-                            [(span - nave) * 0.5, rise * 0.48, depth],
-                            accent,
-                            Hip,
-                        );
-                    }
-                }
-            }
-        }
     }
 
     fn slab_slope(&mut self, [a, y]: [f32; 2], [b, high]: [f32; 2], z: f32, d: f32, color: u32) {
@@ -560,6 +212,11 @@ impl Street<'_> {
                     Hip,
                 );
             }
+        }
+        // On the solid proxy the main porch and framed stack carry the
+        // frontage; individual display shades no longer have panes to cover.
+        if self.range >= 110. {
+            return;
         }
         if self.family == Shop {
             // Group one or two bays. Start at the edge of the entrance
@@ -814,11 +471,15 @@ impl Street<'_> {
             [w + 0.63, 0.29, 0.4],
             self.style.accent,
         );
-        if self.range > 122. {
+        let dressed = if front { self.stack() } else { None };
+        if self.range >= 110. {
             return;
         }
         if top > bottom {
             for i in 0..=n {
+                if dressed.is_some_and(|ends| ends.contains(&i)) {
+                    continue;
+                }
                 if !detail
                     && i != 0
                     && i != n
@@ -943,109 +604,6 @@ impl Street<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn idioms_change_geometry_without_relying_on_color_or_address() {
-        let h = House {
-            sx: 1.,
-            sz: 1.,
-            c: Pos::default(),
-            yaw: 0.,
-            seed: 0,
-            floors: 4,
-        };
-        let mut profiles = std::collections::HashSet::new();
-        for idiom in [
-            Lantern, Heritage, Marble, Terracotta, Steel, Glass, Garden, Alpine, Academic,
-        ] {
-            let mut out = Vec::new();
-            Street {
-                h,
-                out: &mut out,
-                family: Family::Shop,
-                style: Style { idiom, ..h.style() },
-                key: 0,
-                range: 250.,
-            }
-            .pavilion(0., h.d() + 1., false);
-            assert!(out.len() <= 9);
-            let profile: Vec<_> = out
-                .iter()
-                .map(|b| {
-                    (
-                        b.shape as u32,
-                        b.size.x.to_bits(),
-                        b.size.y.to_bits(),
-                        b.roll.to_bits(),
-                    )
-                })
-                .collect();
-            assert!(profiles.insert(profile), "{idiom:?}");
-            for b in &out[2..] {
-                let low = b.pos.y - (b.size.y + b.size.x * b.roll.sin().abs()) * 0.5;
-                assert!(low >= h.y(h.floors) + 2.25, "{idiom:?}: {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn paired_sections_are_distinct_at_fixed_span_rise_and_use() {
-        // Keep the key's height and orientation bits fixed. Coordinates,
-        // colours and world transforms are deliberately not part of the key.
-        let mut profiles = std::collections::HashSet::new();
-        for (idiom, rural) in [
-            (Lantern, false),
-            (Heritage, false),
-            (Marble, false),
-            (Terracotta, false),
-            (Steel, false),
-            (Glass, false),
-            (Academic, false),
-            (Garden, false),
-            (Garden, true),
-            (Alpine, false),
-        ] {
-            let h = House {
-                c: Pos::new(if rural { 3000. } else { -925. }, 11., 515.),
-                sx: 1.1,
-                sz: 1.,
-                yaw: 0.43,
-                seed: 0,
-                floors: 3,
-            };
-            for key in [0, 0x100] {
-                let mut out = Vec::new();
-                Street {
-                    h,
-                    out: &mut out,
-                    family: Family::Home,
-                    style: Style { idiom, ..h.style() },
-                    key,
-                    range: 250.,
-                }
-                .pavilion(0., h.d() + 1., false);
-                assert!(out.len() <= 9);
-                let profile: Vec<_> = out[2..]
-                    .iter()
-                    .map(|b| {
-                        let low = b.pos.y - (b.size.y + b.size.x * b.roll.sin().abs()) * 0.5;
-                        assert!(low >= h.y(h.floors) + 2.25, "{idiom:?}: {b:?}");
-                        (
-                            b.shape as u32,
-                            b.size.x.to_bits(),
-                            b.size.y.to_bits(),
-                            b.size.z.to_bits(),
-                            b.roll.to_bits(),
-                        )
-                    })
-                    .collect();
-                assert!(
-                    profiles.insert(profile),
-                    "{idiom:?} rural={rural} key={key}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn shop_shades_stop_at_the_door_and_break_on_piers() {

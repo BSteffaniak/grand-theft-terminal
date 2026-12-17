@@ -66,7 +66,19 @@ impl Building<'_> {
         let plate = self.h.plate((f - 1).max(0));
         let y = self.h.y(f);
         let style = self.h.style();
-        let color = if roof { 0x899698 } else { style.floor };
+        let color = if !roof {
+            style.floor
+        } else if self.h.landmark().is_some() {
+            0x899698
+        } else {
+            // The exposed part of the pavilion is a finished terrace, not
+            // the grey underside of a mechanical penthouse.
+            match style.idiom {
+                Marble | Terracotta | Lantern | Heritage => style.floor,
+                Garden | Alpine => style.wood,
+                Glass | Steel | Academic => 0x899698,
+            }
+        };
         // Ground continues across the courtyard and under the first stair,
         // but the moving car supplies its own floor even at the lowest stop.
         let holes = [
