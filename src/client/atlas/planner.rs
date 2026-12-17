@@ -388,8 +388,9 @@ impl Navigator {
         };
         result.target = Some(goal.1);
         result.lines = vec![format!(
-            "Plan · {} X{:+.0} Z{:+.0} · {access}",
-            goal.0, goal.1.x, goal.1.z
+            "Plan · {} {} · {access}",
+            goal.0,
+            coordinates(goal.1)
         )];
         if player.car.is_some()
             || player.gait.airborne

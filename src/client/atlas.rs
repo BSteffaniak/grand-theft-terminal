@@ -8,6 +8,9 @@ use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, sty
 use crate::{buses, ferry, transit, world};
 use bmux_tui::style::Color::{self, Rgb};
 pub(super) fn street_hint(g: &Game, id: usize, local: usize, v: super::View) -> Option<String> {
+    if crate::city::motor_rider(g, id) {
+        return None;
+    }
     if v.guide == Guide::Plan {
         planner::street(g, id, local, v)
     } else {
@@ -402,6 +405,11 @@ impl Plate {
                 if let Some(t) = self.at(pt) {
                     t.links |= bit;
                     t.fixed = true;
+                    // A coarse street cell can also hold a curb pickup. Keep
+                    // the surveyed links, but don't erase the entrance pin.
+                    if t.ink.ch == 'X' {
+                        continue;
+                    }
                     // Let the terrain show through regional centrelines.
                     t.ink = Ink {
                         ch: LINES[t.links as usize],
@@ -1242,6 +1250,17 @@ fn changes_board(
     (target, updates.join(" · "), hint)
 }
 
+fn coordinates(q: Pos) -> String {
+    let axis = |v: f32| {
+        if v.fract() == 0. {
+            format!("{v:+.0}")
+        } else {
+            format!("{v:+.1}")
+        }
+    };
+    format!("X{} Z{}", axis(q.x), axis(q.z))
+}
+
 pub(super) fn journey(
     g: &Game,
     id: usize,
@@ -1326,7 +1345,7 @@ pub(super) fn journey(
             Guide::Rail => rail_board(g, id, v.stop),
             Guide::Ferry => ferry_board(g, id, v.stop),
             Guide::Walk if let Some((name, q)) = regional::walk_target(g, v.stop) => {
-                (Some(q), format!("{name} · X{:+.0} Z{:+.0}", q.x, q.z))
+                (Some(q), format!("{name} · {}", coordinates(q)))
             }
             Guide::Walk => (
                 site.map(|s| s.1),
@@ -1352,7 +1371,7 @@ pub(super) fn journey(
         }
     } else if let Some(q) = target {
         let direct = bearing(p, q);
-        if riding.is_some() || g.players[id].car.is_some() {
+        if riding.is_some() || g.players[id].car.is_some() || crate::city::motor_rider(g, id) {
             "Alight before walking".into()
         } else {
             path = planned.unwrap_or_else(|| live_route(g, p, q, !v.stairs, &closed));

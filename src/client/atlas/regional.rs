@@ -134,36 +134,7 @@ fn switchback_exit(p: Pos) -> Option<Vec<Pos>> {
     let z = if p.z < 0. { -8. } else { 6. };
     let mut path = vec![p];
     for end in [Pos::new(p.x, 0., z), Pos::new(-487.6, 0., z)] {
-        let start = *path.last()?;
-        let n = (start.dist(end) / 0.45).ceil() as usize;
-        let across_x = end.x == start.x;
-        for i in 1..=n {
-            let t = i as f32 / n as f32;
-            let q = Pos::new(
-                start.x + (end.x - start.x) * t,
-                0.,
-                start.z + (end.z - start.z) * t,
-            );
-            let prev = *path.last()?;
-            // Check both wheel tracks as well as feet, in both directions.
-            for side in [0., -0.6, 0.6] {
-                let offset = |p: Pos| {
-                    if across_x {
-                        Pos { x: p.x + side, ..p }
-                    } else {
-                        Pos { z: p.z + side, ..p }
-                    }
-                };
-                let (u, v) = (offset(prev), offset(q));
-                for (a, b) in [(u, v), (v, u)] {
-                    let feet = world::walk(a, b.x - a.x, b.z - a.z, 0);
-                    if feet.dist(b) > 0.002 || (feet.y - b.y).abs() > 0.002 {
-                        return None;
-                    }
-                }
-            }
-            path.push(q);
-        }
+        append_level(&mut path, end)?;
     }
     Some(path)
 }
@@ -285,6 +256,133 @@ pub(super) fn detour(path: Vec<Pos>, closed: &[Pos]) -> Option<Vec<Pos>> {
     clear(&out).then_some(out)
 }
 
+// Service aprons aren't sidewalk parcels. Keep the special links narrow:
+// Jade's south curb, the garage through aisle and Mill's dry south bank.
+// The towpath passes UNDER the mill arch, not through the approach fill.
+fn activity_lead(p: Pos) -> Option<&'static [Pos]> {
+    static LEADS: [std::sync::OnceLock<Option<Vec<Pos>>>; world::ATLAS_STARTS.len()] =
+        [const { std::sync::OnceLock::new() }; world::ATLAS_STARTS.len()];
+    let index = world::ATLAS_STARTS
+        .iter()
+        .position(|&(_, x, z)| p.x == x && p.z == z && p.y == world::height(x, z))?;
+    LEADS[index]
+        .get_or_init(|| survey_start(world::ATLAS_STARTS[index], p))
+        .as_deref()
+}
+
+fn survey_start(start: (&str, f32, f32), p: Pos) -> Option<Vec<Pos>> {
+    let mut path = vec![p];
+    if start == world::JADE_START {
+        append_level(&mut path, Pos::new(p.x, 0., 72.3))?;
+    } else if start == world::GARAGE_START {
+        append_level(&mut path, Pos::new(p.x, 0., -20.))?;
+    } else if start == world::MILL_START {
+        for q in [
+            Pos::new(p.x, 0., 225.),
+            Pos::new(4600., 0., 225.),
+            Pos::new(4600., 0., 199.),
+            ferry::crane_quay(),
+        ] {
+            append_level(&mut path, q)?;
+        }
+    } else {
+        return None;
+    }
+    Some(path)
+}
+
+// Sweep both wheel tracks and the actual feet in both directions. No
+// recovery teleport, wading or attachment to another slab at equal X/Z.
+fn append_level(path: &mut Vec<Pos>, end: Pos) -> Option<()> {
+    let start = *path.last()?;
+    if start.y.abs() > 0.002 || end.y.abs() > 0.002 || (start.x != end.x && start.z != end.z) {
+        return None;
+    }
+    let n = (start.dist(end) / 0.45).ceil() as usize;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let q = if i == n {
+            end
+        } else {
+            Pos::new(
+                start.x + (end.x - start.x) * t,
+                0.,
+                start.z + (end.z - start.z) * t,
+            )
+        };
+        let prev = *path.last()?;
+        for side in [0., -0.6, 0.6] {
+            let shift = |p: Pos| {
+                if start.x == end.x {
+                    Pos { x: p.x + side, ..p }
+                } else {
+                    Pos { z: p.z + side, ..p }
+                }
+            };
+            let (a, b) = (shift(prev), shift(q));
+            for (from, to) in [(a, b), (b, a)] {
+                let feet = world::walk(from, to.x - from.x, to.z - from.z, 0);
+                if feet.dist(to) > 0.002 || feet.y.abs() > 0.002 {
+                    return None;
+                }
+            }
+        }
+        path.push(q);
+    }
+    Some(())
+}
+
+// Join at the actual pavement, or resume part-way down a surveyed aisle.
+fn activity_walk(a: Pos, b: Pos) -> Option<Vec<Pos>> {
+    for (gate, from, reverse) in [(b, a, true), (a, b, false)] {
+        let Some(lead) = activity_lead(gate) else {
+            continue;
+        };
+        // Real player strides almost never land exactly on a survey sample.
+        let nearest = lead
+            .iter()
+            .enumerate()
+            .min_by(|(_, u), (_, v)| u.dist(from).total_cmp(&v.dist(from)))?;
+        let mut path = if nearest.1.dist(from) <= 0.5 && from.y == 0. {
+            let mut partial = lead[..=nearest.0].to_vec();
+            let last = *partial.last()?;
+            if last != from {
+                append_level(&mut partial, Pos { x: from.x, ..last })?;
+                append_level(&mut partial, from)?;
+            }
+            partial
+        } else if gate.x == world::GARAGE_START.1
+            && gate.z == world::GARAGE_START.2
+            && (from.x - gate.x).abs() <= 2.
+            && (-68. ..=gate.z).contains(&from.z)
+        {
+            let mut aisle = vec![gate];
+            append_level(&mut aisle, Pos { z: from.z, ..gate })?;
+            append_level(&mut aisle, from)?;
+            aisle
+        } else {
+            let join = *lead.last()?;
+            let tail = if join == ferry::crane_quay() {
+                ferry::planner::walk(join, from)
+            } else if let Some(other) = activity_lead(from) {
+                let mut link = urban::accessible_walk(join, *other.last()?)?;
+                link.extend(other.iter().rev().copied().skip(1));
+                Some(link)
+            } else {
+                urban::accessible_walk(join, from).or_else(|| onward(join, from))
+            }?;
+            let mut full = lead.to_vec();
+            full.extend(tail.into_iter().skip(1));
+            full
+        };
+        if reverse {
+            path.reverse();
+        }
+        return Some(path);
+    }
+    None
+}
+
 pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
     // Bound split-seat memory. Both a closure and its removal change the
     // key; no timetable, bell or permission to cross is cached here.
@@ -300,30 +398,33 @@ pub(super) fn regional(a: Pos, b: Pos, closed: &[Pos]) -> Vec<Pos> {
         if let Some(trip) = trips.iter().find(|t| t.key == key) {
             return trip.points.clone();
         }
-        let points = if a.dist(b) > 150. {
-            onward(a, b).or_else(|| urban::accessible_walk(a, b))
-        } else {
-            urban::accessible_walk(a, b).or_else(|| onward(a, b))
-        }
-        .or_else(|| {
-            // The search budget is directional, but each accepted edge is
-            // swept in both directions. Reuse the reverse survey first.
-            if !buses::near_stop(a) || !buses::near_stop(b) {
-                return None;
-            }
-            let mut path = urban::accessible_walk(b, a)?;
-            path.reverse();
-            Some(path)
-        })
-        .or_else(|| buses::access::between(a, b))
-        .or_else(|| {
-            buses::access::between(b, a).map(|mut path| {
-                path.reverse();
-                path
+        let points = activity_walk(a, b)
+            .or_else(|| {
+                if a.dist(b) > 150. {
+                    onward(a, b).or_else(|| urban::accessible_walk(a, b))
+                } else {
+                    urban::accessible_walk(a, b).or_else(|| onward(a, b))
+                }
             })
-        })
-        .and_then(|points| detour(points, closed))
-        .unwrap_or_default();
+            .or_else(|| {
+                // The search budget is directional, but each accepted edge is
+                // swept in both directions. Reuse the reverse survey first.
+                if !buses::near_stop(a) || !buses::near_stop(b) {
+                    return None;
+                }
+                let mut path = urban::accessible_walk(b, a)?;
+                path.reverse();
+                Some(path)
+            })
+            .or_else(|| buses::access::between(a, b))
+            .or_else(|| {
+                buses::access::between(b, a).map(|mut path| {
+                    path.reverse();
+                    path
+                })
+            })
+            .and_then(|points| detour(points, closed))
+            .unwrap_or_default();
         if trips.len() >= 6 {
             trips.remove(0);
         }
@@ -1022,6 +1123,130 @@ mod tests {
             }
         }
         assert_eq!(trips, 8);
+    }
+
+    #[test]
+    fn phone_shortcuts_replay_to_live_rides_and_collection() {
+        use crate::client::{Legend, Panel, guide::Page};
+        use crate::model::{Input, Player};
+        for (name, start, page, row, action) in [
+            (
+                "Jade motorcycle",
+                Pos::new(52., 0., 72.3),
+                Page::Rides,
+                1,
+                'e',
+            ),
+            (
+                "Mill Creek motorboat",
+                ferry::crane_quay(),
+                Page::Rides,
+                3,
+                'e',
+            ),
+            (
+                "Copper Quay garage",
+                Pos::new(-84., 0., -68.),
+                Page::Garage,
+                1,
+                'k',
+            ),
+        ] {
+            let mut g = Game {
+                players: vec![Player {
+                    pos: start,
+                    hp: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let index = activities().iter().position(|s| s.0 == name).unwrap();
+            let goal = activities()[index].1;
+            for scale in [2, 5] {
+                let (x, y) = project(goal, scale);
+                let mut plate = Plate::new(x - 12, y - 4, 24, 8, scale);
+                let at = plate.xy(goal);
+                assert_eq!(plate.at(at).unwrap().ink.ch, 'X', "{name} {scale}m");
+                assert!(plate.labels.iter().any(|l| l.text == name && l.at == at));
+            }
+            let card = |page: Page, g: &Game| page.rows(g, 0, Legend::Primary, View::default());
+            let coords = format!("X{} Z{}", goal.x, goal.z);
+            assert_eq!(
+                card(page, &g)[row],
+                format!("{} · {coords}", crate::client::bearing(start, goal))
+            );
+            let mut feet = start;
+            for guide in [Guide::Walk, Guide::Plan] {
+                let v = View {
+                    panel: Panel::Map,
+                    guide,
+                    stop: guide.destinations() - index,
+                    ..Default::default()
+                };
+                let j = journey(&g, 0, 0, v, None, 80, 24).unwrap();
+                assert_eq!(j.target, Some(goal), "{name} {guide:?} {}", j.hint);
+                assert_eq!(j.path.last(), Some(&goal), "{name} {guide:?} {}", j.hint);
+                assert!(j.lines.join(" ").contains(name));
+                if guide == Guide::Walk {
+                    assert!(j.lines.join(" ").contains(&coordinates(goal)));
+                    assert_eq!(j.path.first(), Some(&start));
+                    replay(&j.path);
+                    for &q in &j.path {
+                        feet = world::walk(feet, q.x - feet.x, q.z - feet.z, 0);
+                    }
+                    let mut back = j.path.clone();
+                    back.reverse();
+                    replay(&back);
+                }
+            }
+            g.players[0].pos = feet;
+            assert_eq!(card(page, &g)[row], format!("Here · {coords}"));
+            let nearby = card(Page::Nearby, &g);
+            assert!(
+                nearby[1].starts_with(name) && nearby[1].ends_with(&format!("A x{}", index + 1)),
+                "{nearby:?}"
+            );
+            crate::advance(
+                &mut g,
+                &[Input {
+                    action,
+                    ..Default::default()
+                }],
+            );
+            if action == 'e' {
+                assert!(crate::city::motor_rider(&g, 0), "{name}");
+                for guide in [Guide::Walk, Guide::Plan] {
+                    let v = View {
+                        guide,
+                        stop: guide.destinations() - index,
+                        ..Default::default()
+                    };
+                    assert!(super::super::street_hint(&g, 0, 0, v).is_none());
+                    assert!(journey(&g, 0, 0, v, None, 40, 12).unwrap().path.is_empty());
+                }
+            } else {
+                assert_eq!(g.changes.get("jobs:0:shop"), Some(&0));
+            }
+        }
+    }
+
+    #[test]
+    fn activity_approaches_reject_wrong_decks_and_blocked_landings() {
+        let [jade, mill, garage] = world::ATLAS_STARTS.map(|(_, x, z)| Pos::new(x, 0., z));
+        for y in [-4., 4.] {
+            assert!(regional(Pos { y, ..garage }, garage, &[]).is_empty());
+        }
+        for (a, b) in [
+            (Pos::new(52., 0., 72.3), jade),
+            (ferry::crane_quay(), mill),
+            (Pos::new(-84., 0., -20.), garage),
+        ] {
+            let path = regional(a, b, &[]);
+            assert_eq!(path.last(), Some(&b));
+            replay(&path);
+            assert!(regional(a, b, &[b]).is_empty());
+            assert_eq!(regional(a, b, &[Pos { y: 4., ..b }]), path);
+        }
     }
 
     #[test]

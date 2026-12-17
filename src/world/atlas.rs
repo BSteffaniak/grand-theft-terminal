@@ -36,8 +36,16 @@ pub(crate) fn atlas_activities() -> Vec<(&'static str, Pos)> {
             places.push((name, f.entry()));
         }
     }
+    // Preserve the phone's existing A x1 / A x2 shortcuts. These are
+    // interaction points, not the first race gate, hull or garage ramp.
+    places.extend(ATLAS_STARTS.map(|(name, x, z)| (name, Pos::new(x, height(x, z), z))));
     places
 }
+
+pub(crate) const JADE_START: (&str, f32, f32) = ("Jade motorcycle", 52., 74.8);
+pub(crate) const MILL_START: (&str, f32, f32) = ("Mill Creek motorboat", 4479., 240.);
+pub(crate) const GARAGE_START: (&str, f32, f32) = ("Copper Quay garage", -84., -36.);
+pub(crate) const ATLAS_STARTS: [(&str, f32, f32); 3] = [JADE_START, MILL_START, GARAGE_START];
 
 type Point = (f32, f32);
 #[derive(Clone, Copy)]
