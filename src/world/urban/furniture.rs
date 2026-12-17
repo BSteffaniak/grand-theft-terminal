@@ -1,5 +1,6 @@
 //! Furnishing strip outside the carriageway. One survey for drawing, walking and jumps.
 use super::*;
+use crate::impact::{self, Material};
 use crate::model::Shape;
 use Kind::*;
 
@@ -8,6 +9,9 @@ enum Kind {
     Tree,
     BinBox,
     Post,
+    Sign,
+    Glass,
+    Fence,
     Hydrant,
     Cabinet,
     Fountain,
@@ -25,19 +29,34 @@ enum Kind {
     TokenBooth,
     RingCourt,
 }
-struct Fixture {
-    foot: Pos,
+pub(crate) struct Fixture {
+    pub(crate) foot: Pos,
     kind: Kind,
-    yaw: f32,
+    pub(crate) yaw: f32,
     lateral: Option<f32>,
 }
 impl Fixture {
+    pub(crate) fn material(&self) -> Option<Material> {
+        Some(match self.kind {
+            BinBox => Material::Bin,
+            Flowers => Material::Pot,
+            Post | Sign => Material::Sign,
+            Glass => Material::Glass,
+            Fence | CraneGuard | Rack => Material::Fence,
+            Seat => Material::Wood,
+            Hydrant | Cabinet => Material::Metal,
+            _ => return None,
+        })
+    }
     // Full local dimensions of the solid base. Crowns and lamp arms overhang above head height.
-    fn size(&self) -> (f32, f32, f32) {
+    pub(crate) fn size(&self) -> (f32, f32, f32) {
         match self.kind {
             Tree => (0.42, 3.6, 0.42),
             // The locked lunch hatch shares the bin envelope.
             BinBox | LunchLocker | Cabinet => (0.74, 0.86, 0.74),
+            Sign => (0.34, 2.1, 0.34),
+            Glass => (1.8, 1.55, 0.45),
+            Fence => (1.8, 0.94, 0.44),
             Post | Hydrant => (0.34, 0.96, 0.34),
             Flowers | Fountain => (0.8, 0.76, 0.8),
             CitrusStall => (0.8, 2.6, 0.8),
@@ -244,6 +263,13 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
                     } else {
                         (kind, None)
                     };
+                    // Reuse surveyed footprints, never add a new obstacle to a walk.
+                    let kind = match kind {
+                        Post if index % 3 != 0 => Sign,
+                        Rack if index % 3 != 0 => Glass,
+                        CraneGuard if index % 3 != 0 => Fence,
+                        other => other,
+                    };
                     strip.entry(bin(x, z)).or_default().push(Fixture {
                         foot: p,
                         kind,
@@ -258,7 +284,7 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
     strip
 });
 
-fn local(p: Pos, r: f32) -> impl Iterator<Item = &'static Fixture> {
+pub(crate) fn local(p: Pos, r: f32) -> impl Iterator<Item = &'static Fixture> {
     bins(p.x, p.z, r, r)
         .filter_map(|k| STRIP.get(&k))
         .flatten()
@@ -268,6 +294,41 @@ pub(in crate::world) fn top(p: Pos) -> Option<f32> {
     local(p, 1.8)
         .find(|f| f.hits(p))
         .map(|f| f.foot.y + f.size().1)
+}
+
+pub(crate) fn top_live(p: Pos, changes: &Changes) -> Option<f32> {
+    local(p, 1.8)
+        .find(|f| f.hits(p) && !impact::damaged(changes, f))
+        .map(|f| f.foot.y + f.size().1)
+}
+
+// A collapsed prop has no jump top. Check its whole landing envelope against
+// protected access, traffic and solid structures, not just the centre line.
+pub(crate) fn slide_clear(p: Pos) -> bool {
+    [(0., 0.), (-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)]
+        .into_iter()
+        .all(|(dx, dz)| {
+            let (x, z) = (p.x + dx, p.z + dz);
+            let y = height(x, z);
+            (p.y - y).abs() < 0.18
+                && road_distance(x, z) > 8.7
+                && !terrain::reserved(x, z)
+                && !links::path(x, z)
+                && !solid(Pos::new(x, y + 0.12, z))
+                && nearby(Pos::new(x, y, z)).is_none()
+        })
+}
+
+/// Additional fixed vehicle contacts only. Never replace terrain::solid.
+pub(crate) fn rigid(p: Pos) -> bool {
+    local(p, 1.8).any(|f| {
+        if f.material().is_some() {
+            return false;
+        }
+        let q = f.local_point(p);
+        let (w, h, d) = f.size();
+        (0.0..=h).contains(&q.y) && q.x.abs() <= w / 2. + 0.08 && q.z.abs() <= d / 2. + 0.08
+    })
 }
 
 // The noon fair uses the city clock. The paid ring survives closing time;
@@ -530,13 +591,21 @@ fn citrus(f: &Fixture, range: f32, out: &mut Vec<Block>) {
     }
 }
 
-pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
+#[cfg(test)]
+fn emit(eye: Pos, out: &mut Vec<Block>) {
+    emit_live(&Game::default(), eye, out);
+}
+
+pub(crate) fn emit_live(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     const IRON: u32 = 0x34444a;
     const GOLD: u32 = 0xffbf52;
     for f in local(eye, 110.) {
         let near = f.foot.dist(eye) < 45.;
         if near && let Some(grade) = f.lateral {
             service_lateral(f, grade, out);
+        }
+        if impact::wreckage(g, f, out) {
+            continue;
         }
         let (w, h, d) = f.size();
         let mut add = |x, y, z, w, h, d, color| {
@@ -649,6 +718,44 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                     for y in [0.64, 1.16, 1.68] {
                         add(0., y, 0.42, 1.36, 0.4, 0.04, 0xf6e5bb);
                         add(-0.23, y + 0.07, 0.45, 0.76, 0.08, 0.02, IRON);
+                    }
+                }
+            }
+            Sign => {
+                add(0., 0.88, 0., 0.09, 1.76, 0.09, IRON);
+                add(0., 1.82, 0., w, 0.56, 0.06, 0x166987);
+                add(0., 1.94, 0.034, 0.22, 0.06, 0.01, 0xffefcd);
+                add(0., 1.73, 0.034, 0.09, 0.24, 0.01, 0xffefcd);
+            }
+            Glass => {
+                for x in [-0.85, 0.85] {
+                    add(x, h / 2., 0., 0.1, h, d, IRON);
+                }
+                add(0., 1.5, 0., w, 0.1, 0.16, IRON);
+                add(0., 0.86, 0., 1.6, 0.08, 0.09, GOLD);
+                out.push(
+                    Block::part(
+                        f.foot,
+                        Pos::new(0., 0.77, 0.),
+                        Pos::new(1.6, 1.36, 0.055),
+                        0x89cdd6,
+                        f.yaw,
+                        0.,
+                        0.,
+                    )
+                    .shaped(Shape::Glass),
+                );
+            }
+            Fence => {
+                for x in [-0.84, 0.84] {
+                    add(x, h / 2., 0., 0.12, h, d, IRON);
+                }
+                for y in [0.22, 0.8] {
+                    add(0., y, 0., w, 0.12, 0.14, 0xc37a44);
+                }
+                if near {
+                    for i in -3..=3 {
+                        add(i as f32 * 0.22, 0.51, 0., 0.07, 0.58, 0.06, IRON);
                     }
                 }
             }
@@ -781,7 +888,7 @@ fn strip_has_solid_feet_and_leaves_country_open() {
     }
     println!("{count} surveyed street fixtures");
     assert!(count > 500);
-    for kind in [Lantern, CraneGuard, News, Rack, Seat] {
+    for kind in [Lantern, CraneGuard, News, Rack, Seat, Sign, Glass, Fence] {
         assert!(
             STRIP.values().flatten().any(|f| f.kind == kind),
             "missing {kind:?}"
