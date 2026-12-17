@@ -324,7 +324,13 @@ mod tests {
                                 } else if !released {
                                     let tail = drive::offset(leader, w[0], w[1], 0., -2.48);
                                     min_tail = min_tail.min(tail.dist(j.center));
-                                    assert!(tail.dist(j.center) > 9. && leader.dist(p[27]) >= 2.8);
+                                    assert!(
+                                        tail.dist(j.center) > 9. && leader.dist(p[27]) >= 2.8,
+                                        "early release {:?} {from}->{} at {leader:?}, merge {:?}",
+                                        j.center,
+                                        m.to,
+                                        p[27]
+                                    );
                                     released = true;
                                 }
                             }
@@ -342,7 +348,7 @@ mod tests {
                 "minute={minute} served={served} signal movements={signals} max wait={worst} ticks \
                  spillback holds={holds} min tail radius at release={min_tail:.2}m"
             );
-            assert_eq!((served, worst), (960, 366));
+            assert_eq!((served, worst), (MOVEMENTS, 366));
             assert!(signals > 0 && holds >= served);
         }
     }
@@ -462,7 +468,7 @@ mod tests {
                 assert_eq!(map.towards((node, from), a, &cuts), None);
             }
         }
-        assert_eq!(tested, 960);
+        assert_eq!(tested, MOVEMENTS);
     }
 
     #[test]

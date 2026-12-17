@@ -393,20 +393,39 @@ impl Junction {
         let radius = g.cars[id].pos.dist(p);
         // A committed body owns the box up to the tail clearance. Also
         // reserve a car length beyond the merge before crossing the line.
+        // A queue on a steep exit can be a storey above the centre.
+        // Keep the original horizontal footprint, but compare heights at
+        // the nearest point on the receiving lane. The last two segments
+        // supply grade beyond the merge without extending the reservation.
         let blocks = |b: &Car| {
-            (b.pos.y - p.y).abs() < 1.8
-                && (b.pos.dist(p) < 9. || m.path[22..28].iter().any(|&q| b.pos.dist(q) < 2.8))
+            if (b.pos.y - p.y).abs() < 1.8 && b.pos.dist(p) < 9. {
+                return true;
+            }
+            if !m.path[22..28].iter().any(|&q| b.pos.dist(q) < 2.8) {
+                return false;
+            }
+            let mut nearest = m.path[22];
+            for pair in m.path[22..].windows(2) {
+                let (a, end) = (pair[0], pair[1]);
+                let (x, z) = (end.x - a.x, end.z - a.z);
+                let along = (b.pos.x - a.x) * x + (b.pos.z - a.z) * z;
+                let t = (along / (x * x + z * z).max(0.0001)).clamp(0., 1.);
+                let q = mix(a, end, t);
+                if b.pos.dist(q) < b.pos.dist(nearest) {
+                    nearest = q;
+                }
+            }
+            (b.pos.y - nearest.y).abs() < 1.8
         };
         for (other, b) in g.cars.iter().enumerate() {
-            if other == id
-                || (b.pos.x - p.x).abs() > 23.
-                || (b.pos.z - p.z).abs() > 23.
-                || (b.pos.y - p.y).abs() > 1.8
-            {
+            if other == id || (b.pos.x - p.x).abs() > 23. || (b.pos.z - p.z).abs() > 23. {
                 continue;
             }
             if blocks(b) {
                 return true;
+            }
+            if (b.pos.y - p.y).abs() > 1.8 {
+                continue;
             }
             // Nearest eligible nose wins, with a stable tie break. A red
             // approach cannot keep the green approach waiting forever.
@@ -524,6 +543,10 @@ pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Ca
     }
 }
 
+// Full ground survey, including the appended settlement streets.
+#[cfg(test)]
+const MOVEMENTS: usize = 15_066;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,7 +644,7 @@ mod tests {
             map.nodes.len()
         );
         assert!(remote > 0 && connected > 2 && worst < 5.5);
-        assert_eq!((map.nodes.len(), connected, turns), (128, 286, 960));
+        assert_eq!((map.nodes.len(), connected, turns), (1436, 4698, MOVEMENTS));
         exclusions(map);
     }
 
@@ -664,8 +687,9 @@ mod tests {
         sweep(m, |p| {
             probes += 1;
             offset = offset.max(world::road_distance(p.x, p.z));
-            if p.x.abs() > 4960.
-                || p.z.abs() > 3920.
+            // Keep the 40 m / 80 m safety margins at the expanded map edges.
+            if p.x.abs() > 9960.
+                || p.z.abs() > 8920.
                 || world::solid(p)
                 || crate::transit::trench(p.x, p.z)
             {
@@ -724,7 +748,7 @@ mod tests {
             "{turns} turns, {probes} probes, {blocked} blocked, \
              {overhang} lane overhangs, max offset {worst:.3}m"
         );
-        assert_eq!((turns, blocked, overhang), (960, 0, 0));
+        assert_eq!((turns, blocked, overhang), (MOVEMENTS, 0, 0));
     }
 
     #[test]
