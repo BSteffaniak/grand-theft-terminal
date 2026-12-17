@@ -510,10 +510,13 @@ impl<'a> Publication<'a> {
                         _ => return None,
                     }
                 } else if key.starts_with("service/pb/")
-                    || key.starts_with("service/marine/log/")
+                    || key.starts_with("service/lookout/select/")
                     || key.starts_with("service/enc/arts/")
+                    || key.starts_with("service/enc/race/")
+                    || key.starts_with("service/marine/log/")
+                    || key.starts_with("service/street/plaza/ring/")
                 {
-                    // Seat-specific discoveries and show progress are private.
+                    // Seat-specific progress, selections and inventory are private.
                     return None;
                 } else if key.starts_with("light/")
                     || key.starts_with("service/district/gallery/")
@@ -609,6 +612,9 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
             "service/enc/arts/jade/",
             "service/enc/arts/duo/",
             "service/enc/arts/ridge/",
+            "service/enc/race/meet/",
+            "service/enc/race/grid/",
+            "service/street/plaza/ring/",
         ] {
             if let Some((key, value)) = game.changes.get_key_value(&format!("{prefix}{i}")) {
                 changes.insert(key, value);
@@ -622,6 +628,7 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
             format!("jobs:{i}:"),
             format!("places:{i}:"),
             format!("service/pb/{i}/"),
+            format!("service/lookout/select/{i}/"),
             format!("service/street/trial/{i}/"),
         ] {
             for (k, v) in game
@@ -2676,7 +2683,10 @@ mod tests {
             ..Default::default()
         };
         crate::advance(&mut game, &[board, board]);
-        for _ in 0..330 {
+        // At 11s the pursuit passes Salt Exchange North and E reports
+        // the plate instead of queueing. Wait until it has cleared the bay,
+        // while Jade and the ferry are both still on their first leg.
+        for _ in 0..13 * 30 {
             crate::advance(&mut game, &[]);
         }
         let tickets = ["places:0:jade", "service/ferry/1"].map(|key| game.changes[key]);
@@ -2693,6 +2703,8 @@ mod tests {
         const SITE: &str = "service/street/site";
         game.changes.insert(INCIDENT.into(), 630);
         game.changes.insert(SITE.into(), 48);
+        assert!(crate::encounters::prompt(&game, 2).is_none());
+        assert!(crate::buses::prompt(&game, 2).is_some_and(|s| s.contains("E queue")));
         let started = game.tick;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?.to_string();

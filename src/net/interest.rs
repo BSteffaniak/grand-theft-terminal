@@ -328,6 +328,10 @@ mod tests {
             game.changes.insert(key.into(), 1);
         }
         let private = [
+            "service/enc/race/meet/1",
+            "service/enc/race/grid/0",
+            "service/street/plaza/ring/0",
+            "service/lookout/select/1/4600",
             "service/pb/1/3",
             "drive/mode/0",
             "service/marine/log/1",
@@ -335,6 +339,10 @@ mod tests {
             "flight:0:nav",
         ];
         let other = [
+            "service/enc/race/meet/2",
+            "service/enc/race/grid/3",
+            "service/street/plaza/ring/3",
+            "service/lookout/select/10/4600",
             "service/pb/2/3",
             "drive/mode/2",
             "service/marine/log/3",
