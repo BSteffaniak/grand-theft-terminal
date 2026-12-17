@@ -131,7 +131,8 @@ fn crosses_to_adjacent_roof_and_catches_edge() {
     let h = house(0, 0, 0).unwrap();
     let next = house(0, 0, 1).unwrap();
     let mut p = Player {
-        pos: h.point(11., h.y(h.floors), -3.),
+        // The receiving roof's west stairwell spans local z=-5..5.
+        pos: h.point(11., h.y(h.floors), -6.),
         hp: 100,
         ..Default::default()
     };
@@ -145,6 +146,25 @@ fn crosses_to_adjacent_roof_and_catches_edge() {
         next.contains(p.pos, -0.4) && (p.pos.y - next.y(next.floors)).abs() < 0.01,
         "{p:?} next={next:?}"
     );
+}
+
+#[test]
+fn early_press_is_buffered_but_held_takeoff_does_not_repeat() {
+    let mut p = Player {
+        pos: Pos::new(0., height(0., 15.) + 0.48, 15.),
+        vertical_speed: -5.,
+        hp: 100,
+        ..Default::default()
+    };
+    p.gait.airborne = true;
+    for t in 1..=3 {
+        motion(&mut p, 0., 0., true, t);
+    }
+    assert!(p.gait.airborne && p.vertical_speed > 4.);
+    for t in 4..=45 {
+        motion(&mut p, 0., 0., true, t);
+    }
+    assert!(!p.gait.airborne && p.vertical_speed == 0.);
 }
 
 #[test]
@@ -165,6 +185,7 @@ fn roll_slide_and_no_jump_map_clamp() {
     for t in 40..60 {
         motion(&mut p, 0., 0., false, t);
     }
+    motion(&mut p, 0., 0.2, false, 59);
     p.gait.run = crate::model::Gait::STEPS;
     let z = p.pos.z;
     motion(&mut p, 0., -0.2, false, 60);

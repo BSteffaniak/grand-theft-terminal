@@ -131,6 +131,7 @@ pub(crate) fn motion_live(
             let (s, c) = p.yaw.sin_cos();
             if p.vertical_speed == 0.
                 && p.gait.run == crate::model::Gait::STEPS
+                && p.drift[0] * s + p.drift[1] * c > 0.15
                 && dx * s + dz * c < -0.08
                 && !inside(p.pos)
             {
@@ -147,7 +148,15 @@ pub(crate) fn motion_live(
                     p.drift = [0.; 2];
                 }
             } else {
+                let old = p.pos;
                 p.pos = walk_live(p.pos, dx, dz, tick, changes);
+                // Only actual forward travel primes a braking slide. A
+                // sustained backpedal (including Chimney Dash) never does.
+                p.drift = if (p.pos.x - old.x) * s + (p.pos.z - old.z) * c > 0.15 {
+                    [p.pos.x - old.x, p.pos.z - old.z]
+                } else {
+                    [0.; 2]
+                };
             }
             return;
         }
@@ -300,13 +309,22 @@ pub(crate) fn motion_live(
             p.drift = [dx, dz];
         }
         // Consume an edge on the actual impact tick, not a held takeoff.
-        if launch && was_airborne && p.hp > 0 {
+        if launch && was_airborne && p.hp > 0 && p.vertical_speed == 0. && damage == 0 {
             p.jump_held = false;
             p.pos = q;
             motion_live(p, dx, dz, true, tick, changes);
             return;
         }
     } else {
+        // Keep a late press armed through the last four falling ticks.
+        // Holding through takeoff never repeats; a released key cancels.
+        if launch
+            && was_airborne
+            && p.vertical_speed < 0.
+            && q.y - top <= (2. * GRAVITY * DT - p.vertical_speed) * 4. * DT
+        {
+            p.jump_held = false;
+        }
         p.gait.airborne = true;
         p.perched = false;
     }
