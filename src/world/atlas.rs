@@ -3,6 +3,42 @@
 use super::*;
 use std::{cell::RefCell, collections::VecDeque};
 
+pub(crate) use settlement::CENTERS as ATLAS_SETTLEMENTS;
+// Preserve the guide's east/west cycling order independently of zoning.
+pub(crate) const ATLAS_CITIES: [(&str, f32, f32); 2] = [ATLAS_SETTLEMENTS[1], ATLAS_SETTLEMENTS[0]];
+
+pub(crate) fn on_sheet(x: f32, z: f32) -> bool {
+    x.abs() <= 10_000. && z.abs() <= 9_000.
+}
+
+// The seaward survey reports seabed elevations, not water level. Include
+// shallow surf, but neither inland cuttings nor the historical port channel.
+pub(crate) fn atlas_sea(x: f32, z: f32, bed: f32) -> bool {
+    (x >= 5140. || z <= -8240.) && bed < 0.
+}
+
+// Query only sectors touching the sheet, even outside the original city.
+pub(crate) fn atlas_buildings(
+    x0: f32,
+    z0: f32,
+    x1: f32,
+    z1: f32,
+    mut visit: impl FnMut(Pos, &'static str),
+) {
+    for i in cell(x0.max(-10_000.))..=cell(x1.min(10_000.)) {
+        for j in cell(z0.max(-9000.))..=cell(z1.min(9000.)) {
+            houses(i, j, |h| {
+                if (x0..=x1).contains(&h.c.x)
+                    && (z0..=z1).contains(&h.c.z)
+                    && on_sheet(h.c.x, h.c.z)
+                {
+                    visit(h.c, h.purpose(0));
+                }
+            });
+        }
+    }
+}
+
 /// Activity shortcuts for both Walk and Plan. Extend with (name, public
 /// approach) pairs, not indoor objectives or building centres. The client
 /// caches this catalogue, so resolve moving gates separately at selection.
@@ -39,6 +75,7 @@ pub(crate) fn atlas_activities() -> Vec<(&'static str, Pos)> {
     // Preserve the phone's existing A x1 / A x2 shortcuts. These are
     // interaction points, not the first race gate, hull or garage ramp.
     places.extend(ATLAS_STARTS.map(|(name, x, z)| (name, Pos::new(x, height(x, z), z))));
+    places.extend(ATLAS_CITIES.map(|(name, x, z)| (name, Pos::new(x, height(x, z), z))));
     places
 }
 

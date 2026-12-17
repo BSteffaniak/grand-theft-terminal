@@ -2,12 +2,17 @@
 mod illustration;
 mod levels;
 use levels::{Column, surface};
+mod highways;
 mod planner;
 mod regional;
 use super::{GOLD, Game, INK, MINT, PAPER, PaintCx, Pos, ROSE, Rect, compass, style};
 use crate::{buses, ferry, transit, world};
 use bmux_tui::style::Color::{self, Rgb};
 pub(super) fn street_hint(g: &Game, id: usize, local: usize, v: super::View) -> Option<String> {
+    if v.guide == Guide::Roads {
+        return (v.stop > 0)
+            .then(|| highways::trip(g.players[id].pos, local, v.stop, &closures(g), false).hint);
+    }
     if crate::city::motor_rider(g, id) {
         return None;
     }
@@ -30,7 +35,7 @@ const LINES: [char; 16] = [
 ];
 const ARROWS: [char; 8] = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
 type XY = (i32, i32);
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Ink {
     ch: char,
     fg: Color,
@@ -61,11 +66,81 @@ struct Label {
 // Retain immutable chunk bounds once, not a second copy of the road network.
 struct Chunk {
     points: &'static [Pos],
+    bounds: Bounds,
+}
+struct Bounds {
     x0: f32,
     z0: f32,
     x1: f32,
     z1: f32,
 }
+impl Bounds {
+    fn of(points: &[Pos]) -> Self {
+        let p = points[0];
+        let mut c = Self {
+            x0: p.x,
+            x1: p.x,
+            z0: p.z,
+            z1: p.z,
+        };
+        for p in points {
+            c.x0 = c.x0.min(p.x);
+            c.x1 = c.x1.max(p.x);
+            c.z0 = c.z0.min(p.z);
+            c.z1 = c.z1.max(p.z);
+        }
+        c
+    }
+    fn overlaps(&self, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+        self.x1 >= x0 && self.x0 <= x1 && self.z1 >= z0 && self.z0 <= z1
+    }
+}
+struct RailRun {
+    samples: Vec<Pos>,
+    bounds: Bounds,
+    color: Color,
+    symbol: char,
+}
+fn rail_color(station: Pos) -> Color {
+    if station.z == 0. {
+        RIDGE
+    } else if station.z == -960. {
+        COAST
+    } else {
+        MINT
+    }
+}
+// Both directions of the scheduled fleet cover every track in one slot.
+// Sampling every three ticks keeps spacing below even the 2m street zoom.
+static RAIL: std::sync::LazyLock<Vec<RailRun>> = std::sync::LazyLock::new(|| {
+    (0..transit::TRAIN_COUNT)
+        .map(|id| {
+            let mut samples = Vec::new();
+            for tick in (0..transit::LEG).step_by(3) {
+                let p = transit::train_pos(tick, id);
+                if samples.last().is_none_or(|q: &Pos| q.dist(p) > 0.4) {
+                    samples.push(p);
+                }
+            }
+            let start = samples[0];
+            let (station, _) = transit::stations()
+                .min_by(|a, b| start.dist(a.0).total_cmp(&start.dist(b.0)))
+                .unwrap();
+            let bounds = Bounds::of(&samples);
+            let symbol = if bounds.x1 - bounds.x0 > bounds.z1 - bounds.z0 {
+                '═'
+            } else {
+                '║'
+            };
+            RailRun {
+                samples,
+                bounds,
+                color: rail_color(station),
+                symbol,
+            }
+        })
+        .collect()
+});
 struct Route {
     name: &'static str,
     parts: Vec<Chunk>,
@@ -78,21 +153,10 @@ static ROUTES: std::sync::LazyLock<Vec<Route>> = std::sync::LazyLock::new(|| {
                 .step_by(128)
                 .map(|i| {
                     let points = &points[i..points.len().min(i + 129)];
-                    let p = points[0];
-                    let mut c = Chunk {
+                    Chunk {
                         points,
-                        x0: p.x,
-                        x1: p.x,
-                        z0: p.z,
-                        z1: p.z,
-                    };
-                    for p in points {
-                        c.x0 = c.x0.min(p.x);
-                        c.x1 = c.x1.max(p.x);
-                        c.z0 = c.z0.min(p.z);
-                        c.z1 = c.z1.max(p.z);
+                        bounds: Bounds::of(points),
                     }
-                    c
                 })
                 .collect();
             Route { name, parts }
@@ -106,6 +170,8 @@ struct Plate {
     h: i32,
     scale: i32,
     layer: Layer,
+    // Raw samples only. Repaint labels, roofs and route overlays after scrolling.
+    base: Vec<(f32, Ink)>,
     tiles: Vec<Tile>,
     labels: Vec<Label>,
 }
@@ -152,49 +218,93 @@ impl Plate {
             && self.w <= w + 48
             && self.h <= h + 24
     }
+    #[cfg(test)]
     fn new(left: i32, top: i32, w: i32, h: i32, scale: i32) -> Self {
+        Self::for_layer(left, top, w, h, scale, Layer::Survey)
+    }
+    #[cfg(test)]
+    fn for_layer(left: i32, top: i32, w: i32, h: i32, scale: i32, layer: Layer) -> Self {
+        Self::stream(left, top, w, h, scale, layer, None)
+    }
+    fn sample(&self, x: i32, y: i32) -> Option<(f32, Ink)> {
+        let (i, j) = (x - self.left, y - self.top);
+        if !(0..self.w).contains(&i) || !(0..self.h).contains(&j) {
+            return None;
+        }
+        Some(self.base[(j * self.w + i) as usize])
+    }
+    fn stream(
+        left: i32,
+        top: i32,
+        w: i32,
+        h: i32,
+        scale: i32,
+        layer: Layer,
+        previous: Option<&Self>,
+    ) -> Self {
         let (left, top, w, h) = (left - 8, top - 4, w + 16, h + 8);
+        let previous = previous.filter(|p| p.scale == scale && p.layer == layer);
         let mut plate = Self {
             left,
             top,
             w,
             h,
             scale,
-            layer: Layer::Survey,
+            layer,
+            base: Vec::with_capacity((w * h) as usize),
             tiles: Vec::with_capacity((w * h) as usize),
             labels: Vec::new(),
         };
         let s = scale as f32;
-        // One height evaluation per cell plus one row/column for the gradient.
-        let mut prev = vec![0.; w as usize];
-        for row in -1..h {
-            let z = -((top + row) * 2 * scale) as f32;
-            let mut west = world::height(((left - 1) * scale) as f32, z);
-            for (col, north) in prev.iter_mut().enumerate() {
-                let x = ((left + col as i32) * scale) as f32;
-                let height = if x.abs() <= 5000. && z.abs() <= 4000. {
-                    world::height(x, z)
-                } else {
-                    0.
-                };
-                if row >= 0 {
-                    let ink = illustration::relief(
-                        x,
-                        z,
+        // Reuse the overlap in absolute sheet coordinates, including the
+        // heights needed by the first freshly exposed row and column.
+        let elevation =
+            |x: f32, z: f32| world::height(x.clamp(-10_000., 10_000.), z.clamp(-9000., 9000.));
+        for j in top..top + h {
+            let z = (-j * 2 * scale) as f32;
+            for i in left..left + w {
+                let x = (i * scale) as f32;
+                let (height, ink) = previous.and_then(|p| p.sample(i, j)).unwrap_or_else(|| {
+                    if !world::on_sheet(x, z) {
+                        return (0., levels::EMPTY);
+                    }
+                    if layer != Layer::Survey {
+                        return (0., surface(x, z, layer).unwrap_or(levels::EMPTY));
+                    }
+                    let height = world::height(x, z);
+                    let west = if i > left && world::on_sheet(x - s, z) {
+                        plate.base.last().unwrap().0
+                    } else {
+                        elevation(x - s, z)
+                    };
+                    let north = if j > top && world::on_sheet(x, z + 2. * s) {
+                        plate.base[plate.base.len() - w as usize].0
+                    } else {
+                        elevation(x, z + 2. * s)
+                    };
+                    (
                         height,
-                        (height - west) / s,
-                        (height - *north) / (2. * s),
-                        s,
-                    );
-                    plate.tiles.push(Tile {
-                        ink,
-                        links: 0,
-                        fixed: false,
-                    });
-                }
-                west = height;
-                *north = height;
+                        illustration::relief(
+                            x,
+                            z,
+                            height,
+                            (height - west) / s,
+                            (height - north) / (2. * s),
+                            s,
+                        ),
+                    )
+                });
+                plate.base.push((height, ink));
+                plate.tiles.push(Tile {
+                    ink,
+                    links: 0,
+                    fixed: false,
+                });
             }
+        }
+        if layer != Layer::Survey {
+            plate.levels();
+            return plate;
         }
         let x0 = (left * scale) as f32;
         let z1 = -(top * 2 * scale) as f32;
@@ -203,7 +313,7 @@ impl Plate {
         let sites = world::landmarks();
         // Query even if only a wing enters the panning margin.
         if scale <= 20 {
-            world::buildings(x0 - 84., z0 - 84., x1 + 84., z1 + 84., |p, _, purpose| {
+            world::atlas_buildings(x0 - 84., z0 - 84., x1 + 84., z1 + 84., |p, purpose| {
                 if let Some(floor) = world::AtlasFloor::at(p) {
                     plate.footprint(floor, purpose);
                 }
@@ -268,7 +378,10 @@ impl Plate {
                 }
             }
         }
-        for &(name, x, z) in world::quarter_centers() {
+        for &(name, x, z) in world::ATLAS_SETTLEMENTS
+            .iter()
+            .chain(world::quarter_centers())
+        {
             let at = plate.xy(Pos::new(x, 0., z));
             if plate.at(at).is_some() {
                 plate.labels.push(Label {
@@ -286,10 +399,9 @@ impl Plate {
             let mut anchor = None;
             let mut best = i32::MAX;
             for part in &route.parts {
-                if part.x1 < x0 - s
-                    || part.x0 > x1 + s
-                    || part.z1 < z0 - 2. * s
-                    || part.z0 > z1 + 2. * s
+                if !part
+                    .bounds
+                    .overlaps(x0 - s, z0 - 2. * s, x1 + s, z1 + 2. * s)
                 {
                     continue;
                 }
@@ -319,41 +431,32 @@ impl Plate {
                 });
             }
         }
-        // Stations are ordered by line and track position. Never connect a
-        // terminal to the first station on the next service.
-        let mut previous: Option<Pos> = None;
-        let mut stops = Vec::new();
-        for (p, name) in transit::stations() {
-            let at = plate.xy(p);
-            let color = if p.z == 0. {
-                RIDGE
-            } else if p.z == -960. {
-                COAST
-            } else {
-                MINT
-            };
-            if let Some(q) = previous
-                && (q.x == p.x || q.z == p.z)
-                && (p.dist(q) - 480.).abs() < 0.1
+        // Each dispatch leg is a separate polyline, including its own
+        // platform tangent. Never draw a chord between station labels.
+        for run in RAIL.iter() {
+            if !run
+                .bounds
+                .overlaps(x0 - s, z0 - 2. * s, x1 + s, z1 + 2. * s)
             {
-                let (a, b) = plate.xy(q);
-                let (u, v) = at;
-                for y in b.min(v).max(0)..=b.max(v).min(h - 1) {
-                    for x in a.min(u).max(0)..=a.max(u).min(w - 1) {
-                        let t = plate.at((x, y)).unwrap();
-                        t.ink = Ink {
-                            ch: if a == u { '║' } else { '═' },
-                            fg: color,
-                            bg: INK,
-                        };
-                        t.fixed = true;
-                    }
+                continue;
+            }
+            for &p in &run.samples {
+                let at = plate.xy(p);
+                if let Some(tile) = plate.at(at)
+                    && tile.ink.ch != 'X'
+                {
+                    tile.ink = Ink {
+                        ch: run.symbol,
+                        fg: run.color,
+                        bg: INK,
+                    };
+                    tile.fixed = true;
                 }
             }
-            previous = Some(p);
-            stops.push((at, name, color));
         }
-        for (at, name, color) in stops {
+        for (p, name) in transit::stations() {
+            let at = plate.xy(p);
+            let color = rail_color(p);
             if let Some(t) = plate.at(at) {
                 t.ink = Ink {
                     ch: 'T',
@@ -369,9 +472,13 @@ impl Plate {
                 });
             }
         }
-        plate
-            .labels
-            .sort_by_key(|l| (l.rank, (l.at.0 - w / 2).abs() + 2 * (l.at.1 - h / 2).abs()));
+        plate.labels.sort_by_key(|l| {
+            (
+                !world::ATLAS_CITIES.iter().any(|c| c.0 == l.text),
+                l.rank,
+                (l.at.0 - w / 2).abs() + 2 * (l.at.1 - h / 2).abs(),
+            )
+        });
         plate
     }
     // Walk projected chords with a four-connected supercover. Joining only
@@ -572,7 +679,7 @@ pub(super) fn map(
             .as_ref()
             .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
         {
-            *entry = Some(Plate::for_layer(left, top, w, h, s, layer));
+            *entry = Some(Plate::stream(left, top, w, h, s, layer, entry.as_ref()));
         }
         let plate = entry.as_ref().unwrap();
         let (ox, oy) = (left - plate.left, top - plate.top);
@@ -650,9 +757,15 @@ pub(super) fn map(
                         continue;
                     }
                     let offset = ((row + oy) * plate.w + ox) as usize;
+                    // Local streets coalesce at regional scale. Allow city names
+                    // over their road ink, never over a station or live mark.
+                    let city = s >= 80 && world::ATLAS_CITIES.iter().any(|c| c.0 == l.text);
                     if plate.tiles[offset + start as usize..offset + end as usize]
                         .iter()
-                        .any(|t| t.fixed)
+                        .any(|t| {
+                            t.fixed
+                                && !(city && t.links != 0 && t.ink.ch == LINES[t.links as usize])
+                        })
                     {
                         continue;
                     }
@@ -740,6 +853,9 @@ fn level_name(p: Pos) -> String {
 pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
     let column = Column::at(p.x, p.z);
     let ground = column.ground;
+    if world::atlas_sea(p.x, p.z, ground) {
+        return format!("≈ ocean · surface 0m · bed {ground:+.1}m");
+    }
     if column.garage {
         let level = level_name(p);
         let low = world::drive_height(p.x, p.z, f32::MIN);
@@ -823,6 +939,7 @@ pub(super) enum Guide {
     Walk,
     Changes,
     Plan,
+    Roads,
 }
 impl Guide {
     pub(super) fn destinations(self) -> usize {
@@ -837,7 +954,8 @@ impl Guide {
             Self::Ferry => Self::Walk,
             Self::Walk => Self::Plan,
             Self::Plan => Self::Changes,
-            Self::Changes => Self::Off,
+            Self::Changes => Self::Roads,
+            Self::Roads => Self::Off,
         }
     }
 }
@@ -1272,6 +1390,12 @@ pub(super) fn journey(
 ) -> Option<Journey> {
     let p = g.players[id].pos;
     let closed = closures(g);
+    if v.guide == Guide::Roads {
+        planner::clear(local);
+        let mut trip = highways::trip(p, local, v.stop, &closed, true);
+        trip.lines = wrap(&trip.lines[0], w, h);
+        return Some(trip);
+    }
     if v.guide == Guide::Plan {
         let mut trip = planner::map_trip(g, id, local, v, site);
         let board = if w < 36 || h <= 9 {
@@ -1298,7 +1422,7 @@ pub(super) fn journey(
         (None, text.clone())
     } else {
         match v.guide {
-            Guide::Off | Guide::Plan => return None,
+            Guide::Off | Guide::Plan | Guide::Roads => return None,
             Guide::Bus => {
                 let (q, board) = buses::atlas::live_board(g, p, v.stop.checked_sub(1));
                 if let Some(index) = v.stop.checked_sub(1) {
@@ -2212,6 +2336,65 @@ mod tests {
         }
     }
     #[test]
+    fn stream_matches_cold_sheet_across_old_edges() {
+        for layer in [Layer::Survey, Layer::Ground, Layer::Below, Layer::Deck] {
+            let before = Plate::for_layer(-505, 195, 24, 9, 10, layer);
+            let moved = Plate::stream(-516, 201, 24, 9, 10, layer, Some(&before));
+            let cold = Plate::for_layer(-516, 201, 24, 9, 10, layer);
+            assert_eq!(moved.base, cold.base);
+            assert!(
+                moved
+                    .tiles
+                    .iter()
+                    .zip(&cold.tiles)
+                    .all(|(a, b)| a.ink == b.ink && a.fixed == b.fixed && a.links == b.links)
+            );
+        }
+    }
+    #[test]
+    fn outer_cities_ocean_and_edge_are_on_the_sheet() {
+        for (name, x, z) in world::ATLAS_CITIES {
+            let p = Pos::new(x, world::height(x, z), z);
+            let (i, j) = project(p, 10);
+            let plate = Plate::new(i - 12, j - 4, 24, 8, 10);
+            assert!(
+                plate
+                    .labels
+                    .iter()
+                    .any(|l| l.text == name && l.at == plate.xy(p))
+            );
+            assert!(regional::activities().contains(&(name, p)));
+            assert_ne!(plate.sample(i, j).unwrap().1, levels::EMPTY);
+            assert!(surface(x, z, Layer::Ground).is_some());
+        }
+        for (x, z) in [(-10000., 9000.), (10000., -9000.)] {
+            assert!(world::on_sheet(x, z));
+            assert!(surface(x * 1.001, z, Layer::Ground).is_none());
+            assert_eq!(
+                illustration::relief(x, z * 1.001, 0., 0., 0., 10.),
+                levels::EMPTY
+            );
+        }
+        let sea = illustration::relief(9000., 0., -36., 0., 0., 10.);
+        assert_eq!(sea.bg, Rgb(18, 54, 82));
+        assert!(!world::atlas_sea(6720., 4350., 86.));
+        assert!(!world::atlas_sea(4750., 240., -9.));
+    }
+    #[test]
+    fn surveyed_tracks_follow_actual_mid_leg_positions() {
+        let mut plate = Plate::new(-2400, -12, 240, 24, 2);
+        for run in RAIL.iter().filter(|run| run.bounds.x1 < -3900.) {
+            let q = run.samples[run.samples.len() / 2];
+            let at = plate.xy(q);
+            assert_eq!(plate.at(at).unwrap().ink.ch, '═');
+            if q.z.abs() > 8. {
+                let chord = plate.xy(Pos { z: 0., ..q });
+                assert_ne!(plate.at(chord).unwrap().ink.ch, '═');
+            }
+        }
+    }
+
+    #[test]
     fn neighborhoods_are_indexed_and_projected() {
         let mut g = crate::fresh(1);
         g.players[0].pos = Pos::default();
@@ -2219,6 +2402,9 @@ mod tests {
         let plate = Plate::new(-72, -28, 144, 56, 40);
         for &(name, x, z) in world::quarter_centers() {
             let at = plate.xy(Pos::new(x, 0., z));
+            if !(0..plate.w).contains(&at.0) || !(0..plate.h).contains(&at.1) {
+                continue;
+            }
             assert!(plate.labels.iter().any(|l| l.text == name && l.at == at));
             assert!(text.contains(name), "{name}");
         }

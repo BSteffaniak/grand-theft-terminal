@@ -56,7 +56,9 @@ impl Layer {
         {
             Self::Below
         } else if (near(c.ground) && (!c.garage || near(world::drive_height(p.x, p.z, c.ground))))
-            || (near(0.) && urban::ground(p.x, p.z).usage == Use::ChannelBed)
+            || (near(0.)
+                && (world::atlas_sea(p.x, p.z, c.ground)
+                    || urban::ground(p.x, p.z).usage == Use::ChannelBed))
         {
             // Ferry and pier positions use the quay datum, not the dredged bed.
             Self::Ground
@@ -75,58 +77,23 @@ impl Layer {
     }
 }
 
-// The open-cut mask ends at a portal. Sample the actual fleet through a
-// full dispatch interval (both directions together cover the network),
-// rather than continuing every cut in a straight line through the city.
-// Three ticks at line speed is less than one cell at the finest zoom.
+// Retain only train samples actually under the terrain beyond a portal.
 static SUBSURFACE_RAIL: std::sync::LazyLock<Vec<Pos>> = std::sync::LazyLock::new(|| {
-    let mut points = Vec::new();
-    for id in 0..transit::TRAIN_COUNT {
-        for tick in (0..transit::LEG).step_by(3) {
-            let p = transit::train_pos(tick, id);
-            if p.y < world::height(p.x, p.z) - 0.3
-                && points.last().is_none_or(|q: &Pos| q.dist(p) > 0.4)
-            {
-                points.push(p);
-            }
-        }
-    }
-    points
+    RAIL.iter()
+        .flat_map(|run| run.samples.iter().copied())
+        .filter(|p| p.y < world::height(p.x, p.z) - 0.3)
+        .collect()
 });
 
-const EMPTY: Ink = Ink {
+pub(super) const EMPTY: Ink = Ink {
     ch: ' ',
     fg: INK,
     bg: INK,
 };
 impl Plate {
-    pub(super) fn for_layer(left: i32, top: i32, w: i32, h: i32, scale: i32, layer: Layer) -> Self {
-        if layer == Layer::Survey {
-            return Self::new(left, top, w, h, scale);
-        }
-        let (left, top, w, h) = (left - 8, top - 4, w + 16, h + 8);
-        let mut tiles = Vec::with_capacity((w * h) as usize);
-        for j in top..top + h {
-            for i in left..left + w {
-                let ink =
-                    surface((i * scale) as f32, (-j * 2 * scale) as f32, layer).unwrap_or(EMPTY);
-                tiles.push(Tile {
-                    ink,
-                    links: 0,
-                    fixed: false,
-                });
-            }
-        }
-        let mut plate = Self {
-            left,
-            top,
-            w,
-            h,
-            scale,
-            layer,
-            tiles,
-            labels: Vec::new(),
-        };
+    pub(super) fn levels(&mut self) {
+        let plate = self;
+        let layer = plate.layer;
         if layer == Layer::Below {
             for &p in SUBSURFACE_RAIL.iter() {
                 let at = plate.xy(p);
@@ -139,7 +106,7 @@ impl Plate {
                     };
                 }
             }
-            return plate;
+            return;
         }
         // Port routes carry surveyed Y (unlike regional road centre lines).
         // Project individual stakes so even a sub-cell span survives zooming;
@@ -169,12 +136,11 @@ impl Plate {
                 }
             }
         }
-        plate
     }
 }
 
 pub(super) fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
-    if x.abs() > 5000. || z.abs() > 4000. {
+    if !world::on_sheet(x, z) {
         return None;
     }
     let column = Column::at(x, z);
@@ -189,6 +155,8 @@ pub(super) fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
         } else {
             return None;
         }
+    } else if world::atlas_sea(x, z, column.ground) {
+        ('≈', RIDGE, Rgb(18, 54, 81))
     } else if column.garage {
         if (world::drive_height(x, z, column.ground) - column.ground).abs() > 0.2 {
             return None;

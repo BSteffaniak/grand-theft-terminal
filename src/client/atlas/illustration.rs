@@ -9,16 +9,28 @@ fn wash(rgb: u32, gain: f32, light: f32) -> Color {
 
 pub(super) fn relief(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32) -> Ink {
     use Use::*;
-    if x.abs() > 5000. || z.abs() > 4000. {
+    if !world::on_sheet(x, z) {
         return Ink {
             ch: ' ',
             fg: INK,
             bg: INK,
         };
     }
+    let grain = (((x / s) as i32 * 17) ^ ((z / (2. * s)) as i32 * 31)).rem_euclid(11);
+    if world::atlas_sea(x, z, h) {
+        let shelf = (1. + h / 36.).clamp(0., 1.);
+        return Ink {
+            ch: if grain < 1 + (shelf * 3.) as i32 {
+                '≈'
+            } else {
+                ' '
+            },
+            fg: wash(0x38779a, 1., 68. * shelf),
+            bg: wash(0x123652, 1., 38. * shelf),
+        };
+    }
     let parcel = urban::ground(x, z);
     let paving = parcel.material.color(x, z);
-    let grain = (((x / s) as i32 * 17) ^ ((z / (2. * s)) as i32 * 31)).rem_euclid(11);
     let slope = dx.hypot(dy);
     let light = 86. * (dx + dy) / (0.35 + slope);
     let (base, symbol, density) = match parcel.usage {

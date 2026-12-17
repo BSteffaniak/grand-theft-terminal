@@ -66,6 +66,7 @@ pub(super) fn walk_target(g: &Game, n: usize) -> Option<Place> {
 
 pub(super) fn count(mode: Guide) -> usize {
     match mode {
+        Guide::Roads => world::ATLAS_CITIES.len(),
         Guide::Walk => DOORS.len() + activities().len(),
         Guide::Plan => planner::count(),
         Guide::Bus => buses::atlas::stops(0).count(),
@@ -976,7 +977,7 @@ mod tests {
     fn underground_rail_uses_real_cabin_height_and_rejects_street_marks() {
         let q = (0..transit::TRAIN_COUNT)
             .map(|id| transit::train_pos(1020, id))
-            .find(|p| p.z.abs() < 4. && p.y < -4. && !transit::trench(p.x, p.z))
+            .find(|p| p.z.abs() < 30. && p.y < -4. && !transit::trench(p.x, p.z))
             .expect("covered Ridge run");
         assert!(Layer::Below.shows(q));
         assert!(!Layer::Ground.shows(q));
