@@ -1,8 +1,10 @@
 //! Static silhouettes between the individual elevations and the terrain horizon.
-//! Compile once from the same lots and road survey, never from camera-relative
-//! noise. Split seats share the cache; neither needs to walk the region index.
+//! Split seats share a bounded cache of pages built from surveyed lots and roads.
 use super::*;
-use std::sync::LazyLock;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
 
 pub(super) const DETAIL: f32 = 1050.;
 const REACH: f32 = 3400.;
@@ -116,33 +118,94 @@ fn mass(h: House, parts: &mut Vec<Block>) -> Mass {
     }
 }
 
-static CITY: LazyLock<Vec<Mass>> = LazyLock::new(|| {
-    let mut city = Vec::new();
-    let mut parts = Vec::new();
-    for i in -63..63 {
-        for j in -50..50 {
-            for &h in settlement::lots(i, j) {
-                if h.landmark().is_some() {
-                    continue;
+// One page covers four settlement cells per axis. Only chord endpoints are
+// indexed globally; grading strips and assembling roofs happen on demand.
+const PAGE: i32 = 4;
+const METRES: f32 = PAGE as f32 * 80.;
+const BUDGET: usize = 5000;
+type Key = (i32, i32);
+fn page(v: f32) -> i32 {
+    cell(v).div_euclid(PAGE)
+}
+
+#[derive(Default)]
+struct Page {
+    city: Vec<Mass>,
+    roads: Vec<Block>,
+}
+impl Page {
+    fn len(&self) -> usize {
+        self.city.len() + self.roads.len()
+    }
+    fn load(key: Key) -> Self {
+        let mut result = Self::default();
+        let mut parts = Vec::new();
+        let cells = |k: i32| {
+            (k * PAGE).max(settlement::CELLS.start)..((k + 1) * PAGE).min(settlement::CELLS.end)
+        };
+        for i in cells(key.0) {
+            for j in cells(key.1) {
+                for &h in settlement::lots(i, j) {
+                    if h.landmark().is_none() {
+                        result.city.push(mass(h, &mut parts));
+                    }
                 }
-                city.push(mass(h, &mut parts));
             }
         }
+        if let Some(chords) = CHORDS.get(&key) {
+            result
+                .roads
+                .extend(chords.iter().map(|&(a, b)| strip(a, b)));
+        }
+        result
     }
-    city
-});
+}
+
+#[derive(Default)]
+struct Cache {
+    pages: HashMap<Key, (u64, Page)>,
+    clock: u64,
+    entries: usize,
+}
+impl Cache {
+    // Do not evict pages already used by this view. A city larger than
+    // the entire budget would otherwise flush the cache on every frame.
+    fn visit(&mut self, key: Key, draw: impl FnOnce(&Page)) {
+        if let Some((stamp, p)) = self.pages.get_mut(&key) {
+            *stamp = self.clock;
+            draw(p);
+            return;
+        }
+        let value = Page::load(key);
+        draw(&value);
+        while self.entries + value.len() >= BUDGET || self.pages.len() >= 1024 {
+            let Some((&oldest, _)) = self
+                .pages
+                .iter()
+                .filter(|(_, (stamp, _))| *stamp != self.clock)
+                .min_by_key(|(_, (stamp, _))| *stamp)
+            else {
+                return;
+            };
+            self.entries -= self.pages.remove(&oldest).unwrap().1.len();
+        }
+        self.entries += value.len();
+        self.pages.insert(key, (self.clock, value));
+    }
+}
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 // The renderer lays nine 40m tiles across. Clip to that same square, not a
 // player-centred circle which would draw asphalt across the detailed corners.
 const EDGE: f32 = 180.;
-static ROADS: LazyLock<Vec<Block>> = LazyLock::new(|| {
-    let mut strips = Vec::new();
+type Chords = HashMap<Key, Vec<(Pos, Pos)>>;
+static CHORDS: LazyLock<Chords> = LazyLock::new(|| {
+    let mut strips = Chords::new();
     for (_, route) in road_routes() {
         let Some(&first) = route.first() else {
             continue;
         };
         let mut a = first;
-        a.y = height(a.x, a.z);
         for (i, &p) in route.iter().enumerate().skip(1) {
             let run = a.dist(p);
             if run < 1. {
@@ -159,30 +222,59 @@ static ROADS: LazyLock<Vec<Block>> = LazyLock::new(|| {
                     continue;
                 }
             }
-            let b = Pos::new(p.x, height(p.x, p.z), p.z);
-            let dy = b.y - a.y;
-            let mut strip = Block::new(
-                Pos::new(
-                    (a.x + b.x) * 0.5,
-                    (a.y + b.y) * 0.5 - 0.33,
-                    (a.z + b.z) * 0.5,
-                ),
-                13.,
-                1.2,
-                run.hypot(dy) + 2.,
-                0x464e59,
-            );
-            strip.pitch = dy.atan2(run);
-            strip.yaw = (b.x - a.x).atan2(b.z - a.z);
-            strips.push(strip);
-            a = b;
+            let key = (page((a.x + p.x) * 0.5), page((a.z + p.z) * 0.5));
+            strips.entry(key).or_default().push((a, p));
+            a = p;
         }
     }
     strips
 });
 
+fn strip(mut a: Pos, mut b: Pos) -> Block {
+    let run = a.dist(b);
+    a.y = height(a.x, a.z);
+    b.y = height(b.x, b.z);
+    let dy = b.y - a.y;
+    let mut strip = Block::new(
+        Pos::new(
+            (a.x + b.x) * 0.5,
+            (a.y + b.y) * 0.5 - 0.33,
+            (a.z + b.z) * 0.5,
+        ),
+        13.,
+        1.2,
+        run.hypot(dy) + 2.,
+        0x464e59,
+    );
+    strip.pitch = dy.atan2(run);
+    strip.yaw = (b.x - a.x).atan2(b.z - a.z);
+    strip
+}
+
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
-    for m in CITY.iter() {
+    let tile = |v: f32| (v / 40.).floor() * 40. + 20.;
+    let (cx, cz) = (tile(eye.x), tile(eye.z));
+    let mut cache = CACHE.lock().unwrap();
+    cache.clock += 1;
+    // Tallest ordinary lots extend up to 450 m beyond REACH. Test the
+    // page rectangle, not its centre, including negative edge cells.
+    const LIMIT: f32 = REACH + 450.;
+    let span = |v| page(v - LIMIT)..=page(v + LIMIT);
+    let gap =
+        |v: f32, i: i32| (v - (i as f32 + 0.5) * METRES).abs().max(METRES * 0.5) - METRES * 0.5;
+    for i in span(eye.x) {
+        for j in span(eye.z) {
+            let distance = gap(eye.x, i).hypot(gap(eye.z, j));
+            if distance > LIMIT {
+                continue;
+            }
+            let key = (i, j);
+            cache.visit(key, |p| emit_page(p, eye, cx, cz, out));
+        }
+    }
+}
+fn emit_page(p: &Page, eye: Pos, cx: f32, cz: f32, out: &mut Vec<Block>) {
+    for m in &p.city {
         let x = m.block.pos.x - eye.x;
         let z = m.block.pos.z - eye.z;
         let d2 = x * x + z * z;
@@ -215,9 +307,7 @@ pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
         }
         out.push(body);
     }
-    let tile = |v: f32| (v / 40.).floor() * 40. + 20.;
-    let (cx, cz) = (tile(eye.x), tile(eye.z));
-    for &road in ROADS.iter() {
+    for &road in &p.roads {
         let x = road.pos.x - cx;
         let z = road.pos.z - cz;
         if x * x + z * z > REACH * REACH {
@@ -294,10 +384,20 @@ fn ordinary_pavilion_lod_tracks_span_instead_of_storeys() {
 fn skyline_cache_budget_and_tile_handoff() {
     let mut blocks = Vec::new();
     let mut peak = 0;
-    for h in sites() {
+    let mut resident = 0;
+    for eye in sites()
+        .iter()
+        .map(|h| h.c)
+        .chain(settlement::CENTERS.map(|(_, x, z)| Pos::new(x, 0., z)))
+    {
         blocks.clear();
-        emit(h.c, &mut blocks);
+        emit(eye, &mut blocks);
         peak = peak.max(blocks.len());
+        let cache = CACHE.lock().unwrap();
+        let size = cache.pages.values().map(|(_, p)| p.len()).sum::<usize>();
+        assert_eq!(size, cache.entries);
+        resident = resident.max(size);
+        drop(cache);
         let relative = |v: f32, c: f32| (v - (c / 40.).floor() * 40. - 20.).abs();
         for b in &blocks {
             let p = b.pos;
@@ -305,21 +405,17 @@ fn skyline_cache_budget_and_tile_handoff() {
                 for t in [-0.5, 0., 0.5] {
                     let v = Pos::new(0., 0., b.size.z * t).rotated(b.yaw, b.pitch, 0.);
                     assert!(
-                        relative(p.x + v.x, h.c.x).max(relative(p.z + v.z, h.c.z)) >= EDGE - 0.01
+                        relative(p.x + v.x, eye.x).max(relative(p.z + v.z, eye.z)) >= EDGE - 0.01
                     );
                 }
             } else if b.shape == Shape::Box {
                 // Only the body is centred on the lot; a ridge can be offset.
-                assert!(p.dist(h.c) >= 392.);
+                assert!(p.dist(eye) >= 392.);
             }
         }
     }
-    eprintln!(
-        "{} lots, {} strips; peak {peak} distant blocks at landmarks",
-        CITY.len(),
-        ROADS.len()
-    );
-    assert!(peak > 0 && CITY.len() + ROADS.len() < 5000);
+    eprintln!("peak {resident} cached lots and strips; peak {peak} distant blocks");
+    assert!(peak > 0 && resident > 0 && resident < 5000);
 }
 
 #[test]
@@ -355,7 +451,12 @@ fn landmark_profiles_cross_cache_and_old_horizon_once() {
 fn ordinary_profiles_keep_their_wall_and_ridge_at_handoff() {
     let mut sections = Vec::new();
     let mut shapes = std::collections::BTreeSet::new();
-    for m in CITY.iter() {
+    let pages =
+        settlement::CELLS.start.div_euclid(PAGE)..=(settlement::CELLS.end - 1).div_euclid(PAGE);
+    for m in pages
+        .clone()
+        .flat_map(|i| pages.clone().flat_map(move |j| Page::load((i, j)).city))
+    {
         let p = m.block.pos;
         let h = settlement::lots(cell(p.x), cell(p.z))
             .iter()

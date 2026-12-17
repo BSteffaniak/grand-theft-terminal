@@ -2261,12 +2261,14 @@ mod tests {
     fn stream_handoff_has_one_shell() {
         let historic = parcel(&HEROES[0]);
         assert!(!historic.modern());
-        let ordinary = (-62..62)
-            .flat_map(|i| settlement::lots(i, 0))
-            .copied()
-            .find(|h| h.modern() && h.landmark().is_none())
-            .unwrap();
-        for h in [historic, ordinary]
+        let sample = |infill| {
+            settlement::CELLS
+                .flat_map(|i| settlement::lots(i, 0))
+                .copied()
+                .find(|h| h.modern() && h.landmark().is_none() && h.downtown() == infill)
+                .unwrap()
+        };
+        for h in [historic, sample(false), sample(true)]
             .into_iter()
             .chain(sites().iter().copied())
         {
@@ -2275,28 +2277,36 @@ mod tests {
             let cutoff = if h.modern() { 110. } else { 160. - h.d() * 0.5 };
             // Keep the camera outdoors even if the probe overlaps a neighbouring
             // building (the historic indoor cutoff would otherwise be 110 m).
-            let camera = |delta| Pos {
+            // Downtown switches to a solid frontage within the near stream,
+            // then transfers that same proxy to the skyline at 110 m.
+            let shell = if h.downtown() { infill::SHELL } else { cutoff };
+            let camera = |range| Pos {
                 y: 400.,
-                ..approach(h, cutoff + delta)
+                ..approach(h, range)
             };
             let mut detail = Vec::new();
             let mut proxy = Vec::new();
-            let eye = camera(-1.);
+            let eye = camera(shell - 1.);
             if !h.modern() {
                 super::building(&visitor(eye), h, eye, h.c.dist(eye), &mut detail);
                 silhouette(h, &mut proxy);
             } else {
                 modern::emit(&visitor(eye), h, eye, &mut detail);
                 if h.landmark().is_some() {
-                    monuments::emit(h, camera(1.), &mut proxy);
+                    monuments::emit(h, camera(cutoff + 1.), &mut proxy);
                 } else {
-                    frontages::emit(h, camera(1.), &mut proxy);
+                    frontages::emit(h, camera(cutoff + 1.), &mut proxy);
                 }
             }
             // Identify the detailed shell and the distant solid independently:
             // neither an overlap nor a hole can pass by matching the other LOD.
-            for delta in [-1., 1.] {
-                let eye = camera(delta);
+            for range in [shell - 1., cutoff + 1.].into_iter().chain(
+                h.downtown()
+                    .then_some([shell + 1., cutoff - 1.])
+                    .into_iter()
+                    .flatten(),
+            ) {
+                let eye = camera(range);
                 let mut near = Vec::new();
                 let mut sky = Vec::new();
                 super::blocks(&visitor(eye), 0, &mut near);
@@ -2316,12 +2326,14 @@ mod tests {
                         count(&sky, detail[0]),
                         count(&sky, proxy[0])
                     ),
-                    if delta < 0. {
+                    if range < shell {
                         (1, 0, 0, 0)
+                    } else if range < cutoff {
+                        (0, 1, 0, 0)
                     } else {
                         (0, 0, 0, 1)
                     },
-                    "{h:?} {delta}"
+                    "{h:?} {range}"
                 );
             }
         }
