@@ -13,6 +13,7 @@ struct Spec {
     axle: f32,
     length: f32,
     power: f32,
+    drive_ratio: f32,
     lock: f32,
     grip: f32,
     cg: f32,
@@ -26,6 +27,7 @@ fn spec(id: usize) -> Spec {
             mass: 1920.,
             axle: 1.62,
             length: 2.48,
+            drive_ratio: 1.,
             power: 96000.,
             lock: 0.49,
             grip: 0.93,
@@ -37,6 +39,7 @@ fn spec(id: usize) -> Spec {
             mass: 1380.,
             axle: 1.39,
             length: 2.22,
+            drive_ratio: 1.,
             power: 207000.,
             lock: 0.53,
             grip: 1.19,
@@ -48,6 +51,7 @@ fn spec(id: usize) -> Spec {
             mass: 1110.,
             axle: 1.26,
             length: 2.05,
+            drive_ratio: 1.,
             power: 91000.,
             lock: 0.61,
             grip: 1.04,
@@ -57,6 +61,21 @@ fn spec(id: usize) -> Spec {
         },
     }
 }
+// Garage packages change both the low-speed torque limit and peak power.
+// Keep geometry, mass and reverse unchanged for parked cars and collisions.
+fn tuned(g: &Game, id: usize) -> Spec {
+    let mut s = spec(id);
+    let (drive, grip) = match state::package(g, id, "service/tune/") {
+        1 => (1.25, 0.85),
+        2 => (0.80, 1.18),
+        _ => return s,
+    };
+    s.drive_ratio = drive;
+    s.power *= drive;
+    s.grip *= grip;
+    s
+}
+
 impl Spec {
     fn arm(self, i: usize) -> (f32, f32) {
         (
@@ -237,9 +256,9 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
             gear * if gas < 0. {
                 3.5
             } else if input.run {
-                7.5
+                7.5 * s.drive_ratio
             } else {
-                4.6
+                4.6 * s.drive_ratio
             },
         )
     };
@@ -1033,7 +1052,7 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
                     car.traffic = false;
                     let steps = substeps(&car);
                     let road = RoadStep {
-                        s: spec(*id),
+                        s: tuned(g, *id),
                         tick: g.tick,
                         dt: DT / steps as f32,
                         full: true,
@@ -1069,7 +1088,11 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
         let c = &g.cars[id];
-        let s = spec(id);
+        let s = if driver.is_some() {
+            tuned(g, id)
+        } else {
+            spec(id)
+        };
         let near = driver.is_some() || g.players.iter().any(|p| p.pos.dist(c.pos) < 115.);
         let parked = driver.is_none() && !c.traffic;
         let mut d = Dynamics::read(g, id);
@@ -1172,6 +1195,7 @@ pub(super) use view::vehicle;
 pub(super) fn fleet_vehicle(out: &mut Vec<Block>, g: &Game, id: usize, near: bool) {
     let c = &g.cars[id];
     view::assembly(out, c, id, near, state::phases(g, id, c));
+    view::livery(out, c, id, state::package(g, id, "service/stripe/"));
 }
 #[cfg(test)]
 #[path = "drive_racer.rs"]

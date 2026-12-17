@@ -110,8 +110,217 @@ pub(super) fn worn(g: &Game, i: usize) -> Option<usize> {
     owned_driver(g, i).filter(|&n| g.changes.contains_key(&wear_key(i, n)))
 }
 
+const HIRE: i32 = 30;
+
+#[derive(Clone, Copy)]
+struct Package {
+    name: &'static str,
+    prefix: &'static str,
+    value: i32,
+    price: i32,
+}
+const fn stripe(name: &'static str, value: i32) -> Package {
+    Package {
+        name,
+        prefix: "service/stripe/",
+        value,
+        price: if value == 0 { 0 } else { 20 },
+    }
+}
+const fn tune(name: &'static str, value: i32) -> Package {
+    Package {
+        name,
+        prefix: "service/tune/",
+        value,
+        price: if value == 0 { 0 } else { 75 },
+    }
+}
+const PACKAGES: [Package; 6] = [
+    stripe("Ivory twins", 1),
+    stripe("Ink offset", 2),
+    tune("Sprint +25% power −15% grip", 1),
+    tune("Rally +18% grip −20% power", 2),
+    stripe("Strip decals", 0),
+    tune("Stock tune", 0),
+];
+
+fn stopped(c: &super::Car) -> bool {
+    c.speed.hypot(c.lateral) <= 0.1 && c.vertical.abs() <= 0.1 && c.yaw_rate.abs() <= 0.1
+}
+
+// Use a parked fleet van, never a traffic car or a new permanent fleet slot.
+// The driver gets exclusive use through the ordinary seat until dismount.
+fn hire(g: &mut Game, i: usize) {
+    if g.players[i].cash < HIRE {
+        return g.players[i].say(g.tick, format!("Van hire costs ${HIRE}"));
+    }
+    let Some(n) = (1..g.cars.len()).step_by(3).rev().find(|&n| {
+        let c = &g.cars[n];
+        !c.traffic
+            && stopped(c)
+            && !reserved(g, i, n)
+            && !g.players[i].owned.contains(&n)
+            && g.players.iter().all(|p| p.pos.dist(c.pos) > 12.)
+    }) else {
+        return g.players[i].say(g.tick, "No hire vans available");
+    };
+    let Some((pos, yaw)) = super::delivery(g, i, Some(n)) else {
+        return g.players[i].say(g.tick, "Clear space for the van first");
+    };
+    super::place(&mut g.cars[n], pos, yaw);
+    let p = &mut g.players[i];
+    p.cash -= HIRE;
+    p.car = Some(n);
+    p.pos = pos;
+    p.yaw = yaw;
+    p.say(g.tick, format!("Van #{} • -${HIRE} • E ends hire", n + 1));
+}
+
+fn choice(g: &Game, i: usize, index: usize) -> String {
+    let p = &g.players[i];
+    let item = if let Some(n) = p.car {
+        let kit = PACKAGES[index];
+        let installed = g
+            .changes
+            .get(&format!("{}{n}", kit.prefix))
+            .copied()
+            .unwrap_or(0)
+            == kit.value;
+        if installed {
+            format!("{} fitted", kit.name)
+        } else {
+            format!("{} • B ${}", kit.name, kit.price)
+        }
+    } else if index == 0 {
+        format!("Van until exit • B hire ${HIRE}")
+    } else {
+        let n = p.owned[index - 1];
+        let model = ["Compact", "Van", "Coupe"][n % 3];
+        let status = if held(g, i, n) {
+            format!("release ${}", release_fee(g, i, n))
+        } else if g.changes.contains_key(&wear_key(i, n)) {
+            "worn".into()
+        } else {
+            "ready".into()
+        };
+        format!(
+            "{index}/{} {model} #{} {status} • B call",
+            p.owned.len(),
+            n + 1
+        )
+    };
+    format!("{item} • K next • X close")
+}
+
+fn fit(g: &mut Game, i: usize, n: usize, kit: Package) {
+    let key = format!("{}{n}", kit.prefix);
+    let p = &mut g.players[i];
+    if g.changes.get(&key).copied().unwrap_or(0) == kit.value {
+        return p.say(g.tick, "Already fitted • K next");
+    }
+    if p.cash < kit.price {
+        return p.say(g.tick, format!("Need ${} • K next", kit.price));
+    }
+    p.cash -= kit.price;
+    if kit.value == 0 {
+        g.changes.remove(&key);
+    } else {
+        g.changes.insert(key, kit.value);
+    }
+    p.say(g.tick, format!("{} • -${} • K next", kit.name, kit.price));
+}
+
+// Dispatch before ordinary job hotkeys, including idle ticks to close on departure.
+pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
+    let p = &g.players[i];
+    let key = format!("jobs:{i}:shop");
+    let active = g.changes.get(&key).copied();
+    if active.is_none() && action != 'k' {
+        return false;
+    }
+    let eligible = p.hp > 0
+        && p.heat == 0
+        && p.job.is_empty()
+        && p.train.is_none()
+        && booth(p.pos).is_some()
+        && !p.perched
+        && p.vertical_speed.abs() <= 0.1
+        && p.car.is_none_or(|n| {
+            owned_driver(g, i) == Some(n) && stopped(&g.cars[n]) && worn(g, i).is_none()
+        });
+    if !eligible || !matches!(action, 'k' | 'b' | '\0') {
+        g.changes.remove(&key);
+        return false;
+    }
+    let count = if p.car.is_some() {
+        PACKAGES.len()
+    } else {
+        p.owned.len() + 1
+    };
+    if action == 'k' {
+        let index = active.map_or(0, |v| (v as usize).wrapping_add(1) % count);
+        g.changes.insert(key, index as i32);
+        let text = choice(g, i, index);
+        g.players[i].say(g.tick, text);
+        return true;
+    }
+    if action != 'b' {
+        return false;
+    }
+    let Some(index) = active.map(|v| v as usize).filter(|&v| v < count) else {
+        return false;
+    };
+    if let Some(n) = p.car {
+        fit(g, i, n, PACKAGES[index]);
+    } else if index == 0 {
+        hire(g, i);
+        if g.players[i].car.is_some() {
+            g.changes.remove(&key);
+        }
+    } else {
+        // Use normal release and placement checks; never rotate on a failed call.
+        let n = p.owned[index - 1];
+        if n >= g.cars.len() || reserved(g, i, n) {
+            g.players[i].say(g.tick, "Ride unavailable");
+        } else if let Some((pos, yaw)) = super::delivery(g, i, Some(n)) {
+            match release(g, i, n) {
+                Err(reason) => g.players[i].say(g.tick, reason),
+                Ok(receipt) => {
+                    super::place(&mut g.cars[n], pos, yaw);
+                    g.players[i].say(
+                        g.tick,
+                        format!("Ride #{} delivered{receipt} • E enter", n + 1),
+                    );
+                    g.changes.remove(&key);
+                }
+            }
+        } else {
+            g.players[i].say(g.tick, "No clear space for recall");
+        }
+    }
+    true
+}
+
 pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
     let p = &g.players[i];
+    if booth(p.pos).is_some() && p.job.is_empty() {
+        if let Some(&index) = g.changes.get(&format!("jobs:{i}:shop"))
+            && (index as usize)
+                < if p.car.is_some() {
+                    PACKAGES.len()
+                } else {
+                    p.owned.len() + 1
+                }
+        {
+            return Some(choice(g, i, index as usize));
+        }
+        if p.car.is_none() {
+            return Some(format!(
+                "Quay • K collection ({}) / hire van ${HIRE} • B buy",
+                p.owned.len()
+            ));
+        }
+    }
     if let Some(n) = owned_driver(g, i) {
         let c = &g.cars[n];
         if g.changes.contains_key(&wear_key(i, n)) {
@@ -120,10 +329,10 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
         }
         return Some(match booth(c.pos) {
             Some((name, color)) if color == c.color => {
-                format!("{name} applied • change decks for another color")
+                format!("{name} • K livery/tune • other decks change paint")
             }
-            Some((name, _)) => format!("Stop • B paint {name} ${PAINT} • color by deck"),
-            None => format!("Quay X−84 Z−36 • paint ${PAINT} • free repair"),
+            Some((name, _)) => format!("Stop • B paint {name} ${PAINT} • K livery/tune"),
+            None => format!("Quay X−84 Z−36 • B paint/repair • K tune/livery • exit for van hire"),
         });
     }
     if p.car.is_none()
@@ -162,20 +371,19 @@ pub(super) fn repair(g: &mut Game, i: usize) -> bool {
         return false;
     };
     let fee = service_fee(c.pos);
-    let stopped =
-        c.speed.hypot(c.lateral) <= 0.1 && c.vertical.abs() <= 0.1 && c.yaw_rate.abs() <= 0.1;
+    let stopped = stopped(c);
     let p = &mut g.players[i];
     if !stopped {
         p.say(g.tick, "Stop before service");
     } else if let Some((name, color)) = paint {
         if c.color == color {
-            p.say(g.tick, "Already painted • change decks for another color");
+            p.say(g.tick, "Already painted • K livery/tune");
         } else if p.cash < PAINT {
             p.say(g.tick, format!("Paint costs ${PAINT}"));
         } else {
             p.cash -= PAINT;
             g.cars[n].color = color;
-            p.say(g.tick, format!("{name} • -${PAINT}"));
+            p.say(g.tick, format!("{name} • -${PAINT} • K livery/tune"));
         }
     } else if p.cash < fee {
         p.say(g.tick, format!("Repair ${fee} • free at Quay X−84 Z−36"));
@@ -320,5 +528,75 @@ mod tests {
         wear(&mut g, 0);
         assert!(!arrest(&mut g, 0));
         assert!(g.changes.is_empty());
+    }
+
+    fn at_shop() -> Game {
+        let mut g = driving();
+        let p = &mut g.players[0];
+        p.hp = 100;
+        p.job.clear();
+        p.pos = super::super::Pos::new(-84., 0., -36.);
+        g.cars[1].pos = p.pos;
+        g
+    }
+
+    #[test]
+    fn garage_packages_are_independent_idempotent_and_stopped_only() {
+        let mut g = at_shop();
+        g.cars[1].speed = 1.;
+        assert!(!control(&mut g, 0, 'k'));
+        g.cars[1].speed = 0.;
+        assert!(control(&mut g, 0, 'k'));
+        assert!(prompt(&g, 0).unwrap().contains("Ivory"));
+        for _ in 0..2 {
+            assert!(control(&mut g, 0, 'b'));
+        }
+        assert_eq!(g.players[0].cash, 80);
+        for _ in 0..2 {
+            control(&mut g, 0, 'k');
+        }
+        assert!(prompt(&g, 0).unwrap().contains("−15% grip"));
+        control(&mut g, 0, 'b');
+        control(&mut g, 0, 'k');
+        control(&mut g, 0, 'b'); // can't afford rally
+        assert_eq!(g.players[0].cash, 5);
+        assert_eq!(g.changes["service/stripe/1"], 1);
+        assert_eq!(g.changes["service/tune/1"], 1);
+        assert!(!g.changes.contains_key("service/tune/0"));
+        for _ in 0..2 {
+            control(&mut g, 0, 'k');
+            control(&mut g, 0, 'b');
+        }
+        assert!(!control(&mut g, 0, 'x'));
+        assert!(g.changes.is_empty());
+        g.players[0].owned.clear();
+        assert!(!control(&mut g, 0, 'k'));
+    }
+
+    #[test]
+    fn garage_van_dispatch_and_collection_call() {
+        let mut g = at_shop();
+        g.players[0].car = None;
+        g.cars[1].pos = Default::default();
+        assert!(control(&mut g, 0, 'k'));
+        assert!(control(&mut g, 0, 'b')); // only van is private
+        assert_eq!(g.players[0].cash, 100);
+        g.players[0].owned.pop();
+        control(&mut g, 0, 'k');
+        assert!(prompt(&g, 0).unwrap().contains("Compact #1"));
+        control(&mut g, 0, 'b');
+        assert!(
+            g.cars[0].pos.dist(g.players[0].pos) <= 5.1,
+            "{}",
+            g.players[0].msg
+        );
+        g.cars[0].pos = Default::default();
+        control(&mut g, 0, 'k');
+        control(&mut g, 0, 'b');
+        assert_eq!(g.players[0].car, Some(1));
+        assert_eq!(g.players[0].cash, 100 - HIRE);
+        assert_eq!(g.players[0].owned, vec![0]);
+        assert!(!g.cars[1].traffic);
+        assert_eq!(g.players[0].pos.dist(g.cars[1].pos), 0.);
     }
 }

@@ -903,3 +903,65 @@ fn driver_paths_preserve_ordered_impacts() {
         assert_eq!(crate::hash(&game), crate::hash(&serial));
     }
 }
+
+#[test]
+fn garage_tuning_trades_passing_speed_for_stopping_distance() {
+    let mut g = Game::default();
+    for id in 0..3 {
+        let runs = [0, 1, 2].map(|kit| {
+            g.changes.insert(format!("service/tune/{id}"), kit);
+            let s = tuned(&g, id);
+            let mut c = Car {
+                speed: 24.,
+                ..Default::default()
+            };
+            let mut d = Dynamics::new(&c);
+            for _ in 0..120 {
+                advance(&mut c, &mut d, s, gas(1.), flat(1.), H);
+            }
+            let pass = c.speed;
+            let mut c = Car {
+                speed: 18.,
+                ..Default::default()
+            };
+            let mut d = Dynamics::new(&c);
+            for _ in 0..1500 {
+                advance(&mut c, &mut d, s, gas(-1.), flat(0.7), H);
+                if c.speed == 0. {
+                    break;
+                }
+            }
+            assert_eq!(c.speed, 0.);
+            (pass, c.pos.z)
+        });
+        let [stock, sprint, rally] = runs;
+        assert!(sprint.0 > stock.0 && stock.0 > rally.0, "{id}: {runs:?}");
+        assert!(sprint.1 > stock.1 && stock.1 > rally.1, "{id}: {runs:?}");
+    }
+}
+
+#[test]
+fn garage_livery_is_visible_at_both_detail_levels() {
+    let mut g = Game {
+        cars: vec![
+            Car {
+                color: 0x129988,
+                ..Default::default()
+            };
+            3
+        ],
+        ..Default::default()
+    };
+    for id in 0..3 {
+        for near in [false, true] {
+            for (style, ink) in [(1, 0xfff1c4), (2, 0x181532)] {
+                g.changes.insert(format!("service/stripe/{id}"), style);
+                let mut blocks = vec![];
+                fleet_vehicle(&mut blocks, &g, id, near);
+                assert!(blocks.iter().any(|b| b.color == 0x129988));
+                assert!(blocks.iter().any(|b| b.color == ink && b.pos.y > 1.3));
+                assert!(blocks.iter().any(|b| b.color == ink && b.pos.z < -1.9));
+            }
+        }
+    }
+}

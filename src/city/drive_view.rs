@@ -4,6 +4,43 @@ pub(in crate::city) fn vehicle(out: &mut Vec<Block>, c: &Car, id: usize, near: b
     assembly(out, c, id, near, [c.spin; 4]);
 }
 
+// Carry the racing bands over the roof and down the tail, so both
+// overhead and trailing cameras see the finish at either detail level.
+pub(super) fn livery(out: &mut Vec<Block>, c: &Car, id: usize, style: i32) {
+    let (width, offsets, ink): (_, &[f32], _) = match style {
+        1 => (0.21, &[-0.18, 0.18], 0xfff1c4),
+        2 => (0.42, &[0.28], 0x181532),
+        _ => return,
+    };
+    let length = spec(id).length;
+    let (roof, center, span) = match id % 3 {
+        1 => (2.18, 0.42, 2.61),
+        2 => (1.34, -0.15, 2.88),
+        _ => (1.54, -0.15, 2.61),
+    };
+    for &x in offsets {
+        let mut band = |y, z, h, d| {
+            out.push(Block::part(
+                c.pos,
+                Pos::new(x, y, z),
+                Pos::new(width, h, d),
+                ink,
+                c.yaw,
+                c.pitch,
+                c.roll,
+            ))
+        };
+        band(roof + 0.059, center - 0.045 * span, 0.012, span * 0.60);
+        let nose = center + span * 0.5;
+        band(1.004, (nose + length) / 2., 0.014, length - nose);
+        band(0.885, -length, 0.21, 0.018);
+        if id % 3 == 1 {
+            band(2.225, -1.25, 0.014, 2.38);
+            band(1.58, -2.445, 1.23, 0.014);
+        }
+    }
+}
+
 /// Wheel phases in radians, FL FR RL RR. Positive travel takes the top forward.
 pub(in crate::city) fn assembly(
     out: &mut Vec<Block>,

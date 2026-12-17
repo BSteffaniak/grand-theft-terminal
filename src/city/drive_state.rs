@@ -65,6 +65,13 @@ fn fleet_key_matches_decimal_handles() {
     }
 }
 
+pub(super) fn package(g: &Game, id: usize, prefix: &str) -> i32 {
+    g.changes
+        .get(FleetKey::new(id).key(prefix))
+        .copied()
+        .unwrap_or(0)
+}
+
 pub(super) fn phases(g: &Game, id: usize, c: &Car) -> [f32; 4] {
     wheel_phases(g, &mut FleetKey::new(id), c)
 }
