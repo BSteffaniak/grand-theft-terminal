@@ -681,9 +681,13 @@ pub struct HostOptions {
 
 pub fn serve(addr: &str, dir: &Path, game: Game, options: HostOptions) -> io::Result<()> {
     let password = token()?;
-    let listener = TcpListener::bind(addr)?;
     let setting = env::var_os("GTT_MAX_PLAYERS");
     let cap = player_cap(setting.as_ref().map(|s| s.to_str().unwrap_or("")))?;
+    // A stop lookup builds the lazy route and world indexes used by the
+    // first tick. Do this before bind: even a paused host must be able to
+    // return the first snapshot within the socket timeout on a cold start.
+    let _ = crate::buses::lantern();
+    let listener = TcpListener::bind(addr)?;
     host_loop(
         listener,
         dir,
