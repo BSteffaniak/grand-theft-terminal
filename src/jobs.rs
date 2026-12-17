@@ -8,9 +8,13 @@ mod crew;
 #[cfg(test)]
 mod economy_tests;
 mod explore;
+mod flags;
 mod garage;
 mod ice;
+mod parkour;
 mod rounds;
+mod street_race;
+mod tandem;
 pub(crate) use rounds::ferry_call;
 
 const HZ: u64 = 30;
@@ -488,6 +492,28 @@ fn cycle(g: &mut Game, i: usize) {
         p.say(g.tick, "Market setup • K run roll cart • J next");
     } else if p.job == rounds::ROOF {
         p.say(g.tick, "Roof to quay • K postcard hunt • J next");
+    } else if p.job == "Boost" {
+        p.say(
+            g.tick,
+            "Boost • F on foot: district flags • in car: getaway",
+        );
+    } else if p.job == "Lantern Drive" {
+        p.say(
+            g.tick,
+            "Lantern Drive • F in car at gate • F on foot away: Thorn race",
+        );
+    } else if p.job == common::RACE {
+        p.say(
+            g.tick,
+            "Park sprint • F at Common • F away on foot: rooftop dash",
+        );
+    } else if p.job == "Relay" && paired {
+        p.say(
+            g.tick,
+            "Skyhook relay • Crew partner • both on foot • F at gate",
+        );
+    } else if p.job == "Relay" {
+        p.say(g.tick, "Relay • F public • pair in Crew for Skyhook relay");
     } else if p.job == "Crew" && paired {
         p.say(
             g.tick,
@@ -905,6 +931,23 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     if action_key == 'j' {
         return cycle(g, i);
     }
+    // Event clocks run even without input. Never forward a finish-tick F to
+    // free roam or the next stage, or pay a seat that cancelled this tick.
+    let job = p.job.as_str();
+    let previous = (action_key == 'f').then(|| p.job.clone());
+    if street_race::active(job) {
+        street_race::advance(g, i);
+    } else if parkour::active(job) {
+        parkour::advance(g, i);
+    } else if tandem::active(job) {
+        tandem::advance(g, i);
+    } else if flags::active(job) {
+        flags::advance(g, i);
+    }
+    if previous.is_some_and(|name| name != g.players[i].job) {
+        return;
+    }
+    let p = &g.players[i];
     if p.train.is_some() {
         return;
     }
@@ -913,6 +956,22 @@ fn dispatch(g: &mut Game, i: usize, action_key: char) {
     }
     match action_key {
         'e' => enter_exit(g, i),
+        'f' if p.job == "Boost" && p.car.is_none() => flags::start(g, i),
+        'f' if p.job == "Lantern Drive" && p.car.is_none() && !near(p.pos, lantern(0), 8.) => {
+            street_race::start(g, i)
+        }
+        'f' if p.job == common::RACE && p.car.is_none() && p.pos.dist(common::start()) > 12. => {
+            parkour::start(g, i)
+        }
+        'f' if p.job == "Relay"
+            && crew::partner(g, i).is_some_and(|s| g.players[s].job == "Crew") =>
+        {
+            tandem::start(g, i)
+        }
+        'f' if street_race::active(&p.job) => street_race::interact(g, i),
+        'f' if parkour::active(&p.job) => parkour::interact(g, i),
+        'f' if flags::active(&p.job) => flags::interact(g, i),
+        'f' if tandem::active(&p.job) => tandem::interact(g, i),
         'f' if business::active(&p.job) => business::interact(g, i),
         'f' if explore::active(&p.job) => explore::interact(g, i),
         'f' if common::active(&p.job) => common::interact(g, i),
@@ -952,6 +1011,18 @@ pub fn prompt(g: &Game, i: usize) -> String {
     {
         return hint;
     }
+    if street_race::active(&p.job) {
+        return street_race::prompt(g, i);
+    }
+    if parkour::active(&p.job) {
+        return parkour::prompt(g, i);
+    }
+    if tandem::active(&p.job) {
+        return tandem::prompt(g, i);
+    }
+    if flags::active(&p.job) {
+        return flags::prompt(g, i);
+    }
     if p.job == "Crew" && p.heat == 0 {
         return crew::prompt(g, i);
     }
@@ -964,6 +1035,12 @@ pub fn prompt(g: &Game, i: usize) -> String {
         }
         if explore::active(&p.job) {
             return explore::prompt(g, i, a);
+        }
+        if p.job == common::RACE && p.car.is_none() && p.pos.dist(a) > 12. {
+            return format!(
+                "F rooftop dash • park sprint at Common {:.0}m",
+                p.pos.dist(a)
+            );
         }
         if common::active(&p.job) {
             return common::prompt(g, i, a);
@@ -978,6 +1055,10 @@ pub fn prompt(g: &Game, i: usize) -> String {
         }
         let left = limit(&p.job).saturating_sub(g.tick.saturating_sub(p.job_start) / HZ);
         let instruction = match p.job.as_str() {
+            "Lantern Drive" if p.car.is_none() && !near(p.pos, a, 8.) => {
+                "F Thorn race • pilot by car"
+            }
+            "Relay" if crew::partner(g, i).is_some() => "F Skyhook • both on foot + Crew",
             "Taxi" | "Circuit" | "Lantern Drive" if p.car.is_none() => "Need car",
             j if pop(j) => "F Prism ≤16m",
             "Exchange" => "F + Crew",
@@ -994,6 +1075,9 @@ pub fn prompt(g: &Game, i: usize) -> String {
         );
     }
     if p.job == "Boost" {
+        if p.car.is_none() {
+            return "F district flag recovery • E borrow/steal for Boost".into();
+        }
         return "Boost • E borrow/steal • F start $380".into();
     }
     if p.heat > 0 {
@@ -1136,6 +1220,15 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     ice::blocks(g, seat, out);
     common::blocks(g, seat, out);
     crew::marker(g, seat, out);
+    if street_race::active(&p.job) {
+        street_race::draw(g, seat, out);
+    }
+    if flags::active(&p.job) {
+        flags::draw(g, seat, out);
+    }
+    if parkour::active(&p.job) {
+        parkour::draw(g, seat, out);
+    }
     let pilot = if p.job == "Lantern Drive" {
         Some(0)
     } else {
@@ -1148,6 +1241,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                 || explore::active(&p.job)
                 || rounds::active(&p.job)
                 || common::active(&p.job)
+                || parkour::active(&p.job)
                 || matches!(p.job.as_str(), "Rail mail" | "Express")
             {
                 0.
@@ -1161,7 +1255,11 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         },
     );
     for (marker, color, yaw) in [
-        (p.goal, 0xffdd45, heading),
+        (
+            p.goal.filter(|_| !parkour::active(&p.job)),
+            0xffdd45,
+            heading,
+        ),
         (p.home, 0x55ffbf, p.home.map_or(0., road_heading)),
     ] {
         if let Some(a) = marker {
