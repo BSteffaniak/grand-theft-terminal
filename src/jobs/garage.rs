@@ -28,6 +28,22 @@ fn service_fee(pos: super::Pos) -> i32 {
 fn wear_key(i: usize, n: usize) -> String {
     format!("jobs:{i}:wear:{n}")
 }
+fn damage_key(n: usize) -> String {
+    format!("service/damage/{n}")
+}
+
+// Collision damage follows the car; shift wear belongs to its owner.
+// A worn car from an older save still needs service even at zero damage.
+fn service_damage(g: &Game, i: usize, n: usize) -> Option<i32> {
+    let damage = g
+        .changes
+        .get(&damage_key(n))
+        .copied()
+        .unwrap_or(0)
+        .clamp(0, 100);
+    (damage > 0 || g.changes.contains_key(&wear_key(i, n))).then_some(damage)
+}
+
 fn hold_key(i: usize, n: usize) -> String {
     format!("jobs:{i}:impound:{n}")
 }
@@ -107,7 +123,7 @@ pub(super) fn wear(g: &mut Game, i: usize) {
 }
 
 pub(super) fn worn(g: &Game, i: usize) -> Option<usize> {
-    owned_driver(g, i).filter(|&n| g.changes.contains_key(&wear_key(i, n)))
+    owned_driver(g, i).filter(|&n| service_damage(g, i, n).is_some())
 }
 
 const HIRE: i32 = 30;
@@ -198,8 +214,12 @@ fn choice(g: &Game, i: usize, index: usize) -> String {
         let model = ["Compact", "Van", "Coupe"][n % 3];
         let status = if held(g, i, n) {
             format!("release ${}", release_fee(g, i, n))
-        } else if g.changes.contains_key(&wear_key(i, n)) {
-            "worn".into()
+        } else if let Some(damage) = service_damage(g, i, n) {
+            if damage > 0 {
+                format!("damage {damage}%")
+            } else {
+                "worn".into()
+            }
         } else {
             "ready".into()
         };
@@ -323,9 +343,16 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
     }
     if let Some(n) = owned_driver(g, i) {
         let c = &g.cars[n];
-        if g.changes.contains_key(&wear_key(i, n)) {
+        if let Some(damage) = service_damage(g, i, n) {
             let fee = service_fee(c.pos);
-            return Some(format!("Stop • B repair ${fee} • free at Quay X−84 Z−36"));
+            let condition = if damage > 0 {
+                format!("Damage {damage}% • ")
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "{condition}Stop • B repair ${fee} • free at Quay X−84 Z−36"
+            ));
         }
         return Some(match booth(c.pos) {
             Some((name, color)) if color == c.color => {
@@ -362,8 +389,7 @@ pub(super) fn repair(g: &mut Game, i: usize) -> bool {
         return false;
     };
     let c = &g.cars[n];
-    let key = wear_key(i, n);
-    let paint = if g.changes.contains_key(&key) {
+    let paint = if service_damage(g, i, n).is_some() {
         None
     } else if g.players[i].job.is_empty()
         && let Some(finish) = booth(c.pos)
@@ -391,7 +417,8 @@ pub(super) fn repair(g: &mut Game, i: usize) -> bool {
         p.say(g.tick, format!("Repair ${fee} • free at Quay X−84 Z−36"));
     } else {
         p.cash -= fee;
-        g.changes.remove(&key);
+        g.changes.remove(&wear_key(i, n));
+        g.changes.remove(&damage_key(n));
         p.say(g.tick, format!("Repaired • -${fee} • ready for shifts"));
     }
     true
@@ -493,6 +520,42 @@ mod tests {
         assert!(!repair(&mut g, 0));
         assert!(!needs_service(&g, 0));
         assert_eq!(g.players[0].cash, 0);
+    }
+
+    #[test]
+    fn collision_only_service_precedes_quay_paint_and_tuning() {
+        let mut g = at_shop();
+        g.players[0].cash = 0;
+        g.changes.insert("service/damage/1".into(), 37);
+        assert!(!control(&mut g, 0, 'k'));
+        let hint = prompt(&g, 0).unwrap();
+        assert!(hint.contains("37%") && hint.contains("B repair $0"));
+        assert!(repair(&mut g, 0));
+        assert_eq!(g.cars[1].color, 0);
+        assert!(!g.changes.contains_key("service/damage/1"));
+        assert!(control(&mut g, 0, 'k'));
+    }
+
+    #[test]
+    fn one_roadside_fee_clears_damage_and_shift_wear_only_on_success() {
+        let mut g = driving();
+        g.players[0].job = "Taxi".into();
+        g.changes.insert("service/damage/1".into(), 0);
+        assert!(!needs_service(&g, 0));
+        g.changes.insert("service/damage/1".into(), 100);
+        assert!(needs_service(&g, 0));
+        haul(&mut g, 0);
+        g.changes.insert("service/damage/0".into(), 15);
+        g.players[0].cash = REPAIR - 1;
+        assert!(repair(&mut g, 0));
+        assert_eq!(g.changes["service/damage/1"], 100);
+        assert!(g.changes.contains_key(&wear_key(0, 1)));
+        g.players[0].cash = 100;
+        assert!(repair(&mut g, 0));
+        assert!(!repair(&mut g, 0));
+        assert!(!needs_service(&g, 0));
+        assert_eq!(g.players[0].cash, 100 - REPAIR);
+        assert_eq!(g.changes["service/damage/0"], 15);
     }
 
     #[test]

@@ -6,9 +6,17 @@ mod state;
 use state::Dynamics;
 const G: f32 = 9.81;
 const R: f32 = 0.34;
-const TRACK: f32 = 0.81;
+#[path = "drive_catalog.rs"]
+mod catalog;
+#[path = "drive_controls.rs"]
+mod controls;
+#[path = "drive_handling.rs"]
+mod handling;
+use handling::Mode;
 #[derive(Clone, Copy)]
 struct Spec {
+    mode: Mode,
+    track: f32,
     mass: f32,
     axle: f32,
     length: f32,
@@ -22,49 +30,15 @@ struct Spec {
 }
 // Stable fleet handles, not paint, select the mechanical package.
 fn spec(id: usize) -> Spec {
-    match id % 3 {
-        1 => Spec {
-            mass: 1920.,
-            axle: 1.62,
-            length: 2.48,
-            drive_ratio: 1.,
-            power: 96000.,
-            lock: 0.49,
-            grip: 0.93,
-            cg: 0.82,
-            wheel_inertia: 1.85,
-            front_drive: 0.42,
-        },
-        2 => Spec {
-            mass: 1380.,
-            axle: 1.39,
-            length: 2.22,
-            drive_ratio: 1.,
-            power: 207000.,
-            lock: 0.53,
-            grip: 1.19,
-            cg: 0.43,
-            wheel_inertia: 1.18,
-            front_drive: 0.,
-        },
-        _ => Spec {
-            mass: 1110.,
-            axle: 1.26,
-            length: 2.05,
-            drive_ratio: 1.,
-            power: 91000.,
-            lock: 0.61,
-            grip: 1.04,
-            cg: 0.54,
-            wheel_inertia: 0.98,
-            front_drive: 0.08,
-        },
-    }
+    catalog::model(id).spec
 }
 // Garage packages change both the low-speed torque limit and peak power.
 // Keep geometry, mass and reverse unchanged for parked cars and collisions.
 fn tuned(g: &Game, id: usize) -> Spec {
     let mut s = spec(id);
+    if let Some(i) = g.players.iter().position(|p| p.car == Some(id)) {
+        s.mode = controls::mode(g, i);
+    }
     let (drive, grip) = match state::package(g, id, "service/tune/") {
         1 => (1.25, 0.85),
         2 => (0.80, 1.18),
@@ -77,9 +51,16 @@ fn tuned(g: &Game, id: usize) -> Spec {
 }
 
 impl Spec {
+    fn width(self) -> f32 {
+        (self.track + 0.14).max(0.36)
+    }
     fn arm(self, i: usize) -> (f32, f32) {
         (
-            if i.is_multiple_of(2) { -TRACK } else { TRACK },
+            if i.is_multiple_of(2) {
+                -self.track
+            } else {
+                self.track
+            },
             if i < 2 { self.axle } else { -self.axle },
         )
     }
@@ -95,7 +76,7 @@ impl Spec {
         (sn * scale, forward * scale)
     }
     fn inertia(self) -> f32 {
-        self.mass * (self.length * self.length + 0.95 * 0.95) / 3.
+        self.mass * (self.length * self.length + self.width().powi(2)) / 3.
     }
     fn lock_at(self, v: f32) -> f32 {
         self.lock / (1. + 0.008 * v * v)
@@ -174,7 +155,9 @@ fn slopes(w: &[Patch; 4], s: Spec) -> (f32, f32) {
     let [a, b, c, d] = w.map(|q| q.y);
     (
         ((a - c + b - d) / (4. * s.axle)).clamp(-0.85, 0.85).asin(),
-        ((b - a + d - c) / (4. * TRACK)).clamp(-0.8, 0.8).asin(),
+        ((b - a + d - c) / (4. * s.track.max(0.1)))
+            .clamp(-0.8, 0.8)
+            .asin(),
     )
 }
 pub(super) fn settle(c: &mut Car, id: usize) {
@@ -234,13 +217,8 @@ fn traction(
 // supports a quarter of the car. Drooped wheels cannot propel or brake it.
 fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], dt: f32) {
     let gas = input.forward.clamp(-1., 1.);
-    let lock = s.lock_at(c.speed);
     let turn = (input.turn + input.strafe).clamp(-1., 1.);
-    c.steer = approach(
-        c.steer,
-        lock * turn,
-        dt * if turn == 0. { 5.2 } else { 3.6 },
-    );
+    handling::steer(c, s, input, dt);
     let braking = gas * c.speed < 0.;
     let gear = if c.speed < 10. {
         1.
@@ -325,7 +303,7 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         // crossfall and each side's grade can differ over a crown or lip.
         // Disconnected samples must not tilt the remaining contact patch.
         let slope = |other: usize, span: f32, fallback: f32| {
-            if normal > 0. && loads[other] > 0. {
+            if span != 0. && normal > 0. && loads[other] > 0. {
                 ((q.y - w[other].y) / span).clamp(-0.85, 0.85)
             } else {
                 fallback
@@ -430,10 +408,16 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
     // acts under load; in flight angular momentum carries through the crest.
     let bearing = 1. + dt * 1.6 * (load / G).min(1.);
     let pitch_inertia = (s.length * s.length + s.cg * s.cg) / 3.;
-    let roll_inertia = (0.95 * 0.95 + s.cg * s.cg) / 3.;
+    let roll_inertia = (s.width().powi(2) + s.cg * s.cg) / 3.;
     d.pitch_rate =
         ((d.pitch_rate + dt * (nose + s.cg * fz) / pitch_inertia) / bearing).clamp(-4., 4.);
     d.roll_rate = ((d.roll_rate + dt * (side + s.cg * fx) / roll_inertia) / bearing).clamp(-5., 5.);
+    // A bike has two coincident contact pairs, not a sprung track. Balance
+    // into the bend; retain angular momentum when both tyres are airborne.
+    if s.track == 0. && load > 0. {
+        let lean = (c.speed * c.yaw_rate / G).atan().clamp(-0.74, 0.74);
+        d.roll_rate = approach(d.roll_rate, (c.roll - lean) * -9., dt * 45.).clamp(-3., 3.);
+    }
     c.pitch = (c.pitch + dt * d.pitch_rate).clamp(-1., 1.);
     c.roll = (c.roll + dt * d.roll_rate).clamp(-0.86, 0.86);
     let supported = (load / G).min(1.);
@@ -500,6 +484,7 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
         u = 0.;
         c.yaw_rate = 0.;
     }
+    handling::assist(c, s, input, grip, dt);
     let dy = c.yaw_rate * dt;
     let (sn, cs) = dy.sin_cos();
     c.speed = (v * cs + u * sn).clamp(-65., 65.);
@@ -835,7 +820,8 @@ fn contact(a: &Car, sa: Spec, b: &Car, sb: Spec) -> Option<Hit> {
         let offset = dx * nx + dz * nz;
         let depth = sa.length * (u * nx + v * nz).abs()
             + sb.length * (s * nx + k * nz).abs()
-            + 0.95 * ((v * nx - u * nz).abs() + (k * nx - s * nz).abs())
+            + sa.width() * (v * nx - u * nz).abs()
+            + sb.width() * (k * nx - s * nz).abs()
             - offset.abs();
         if depth <= 0. {
             return None;
@@ -886,9 +872,9 @@ fn collide(a: &mut Car, sa: Spec, b: &mut Car, sb: Spec, h: Hit) {
     b.pos.z -= h.nz * correction / sb.mass;
 }
 fn blocked(p: Pos) -> bool {
-    p.x.abs() > 4960. || p.z.abs() > 3920. || world::solid(p)
+    world::solid(p)
 }
-fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos]) {
+fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos], blocked: impl Fn(Pos) -> bool) -> f32 {
     let train = rail_conflict(c, trains);
     for (x, z) in [
         (0., 1.),
@@ -904,11 +890,11 @@ fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos]) {
         (-1., -0.55),
         (1., -0.55),
     ] {
-        let p = point(c, x * 0.94, 0.62, z * s.length);
+        let p = point(c, x * (s.width() - 0.01), 0.62, z * s.length);
         if !train && !blocked(p) {
             continue;
         }
-        let prev = point(old, x * 0.94, 0.62, z * s.length);
+        let prev = point(old, x * (s.width() - 0.01), 0.62, z * s.length);
         if !train && blocked(prev) {
             continue;
         }
@@ -946,8 +932,9 @@ fn wall(c: &mut Car, old: &Car, s: Spec, trains: &[Pos]) {
         let depth = (-(dx * nx + dz * nz)).max(0.) + 0.001;
         c.pos.x += nx * depth;
         c.pos.z += nz * depth;
-        break;
+        return j / s.mass;
     }
+    0.
 }
 
 fn substeps(c: &Car) -> usize {
@@ -1010,8 +997,8 @@ impl RoadStep<'_> {
                 };
             }
         }
-        if full || car.pos.x.abs() > 4956. || car.pos.z.abs() > 3916. {
-            wall(car, &old, s, trains);
+        if full {
+            d.impact = d.impact.max(wall(car, &old, s, trains, world::solid));
         }
     }
 }
@@ -1078,6 +1065,7 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
 }
 
 pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
+    controls::update(g, inputs);
     let paths = driver_paths(g, inputs, trains);
     resolve(g, inputs, trains, paths);
 }
@@ -1091,7 +1079,10 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
         let s = if driver.is_some() {
             tuned(g, id)
         } else {
-            spec(id)
+            Spec {
+                mode: Mode::Simulation,
+                ..spec(id)
+            }
         };
         let near = driver.is_some() || g.players.iter().any(|p| p.pos.dist(c.pos) < 115.);
         let parked = driver.is_none() && !c.traffic;
@@ -1152,6 +1143,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                         predicted = None;
                         let closing = velocity(&car, h, 0.);
                         if closing < -7. {
+                            d.impact = d.impact.max(-closing);
                             life::incident(&mut g.changes, g.tick, car.pos);
                         }
                         car.pos.x += h.nx * h.depth;
@@ -1167,7 +1159,10 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                     continue;
                 }
                 if let Some(h) = contact(&car, s, b, spec(j)) {
-                    if velocity(&car, h, 0.) - velocity(b, h, 0.) < -7. {
+                    let closing = velocity(b, h, 0.) - velocity(&car, h, 0.);
+                    if closing > 7. {
+                        controls::damage(&mut g.changes, j, closing);
+                        d.impact = d.impact.max(closing);
                         life::incident(&mut g.changes, g.tick, car.pos);
                     }
                     predicted = None;
@@ -1178,6 +1173,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                 }
             }
         }
+        controls::damage(&mut g.changes, id, d.impact);
         d.save(g, id, &car);
         g.cars[id] = car;
     }
@@ -1196,6 +1192,7 @@ pub(super) fn fleet_vehicle(out: &mut Vec<Block>, g: &Game, id: usize, near: boo
     let c = &g.cars[id];
     view::assembly(out, c, id, near, state::phases(g, id, c));
     view::livery(out, c, id, state::package(g, id, "service/stripe/"));
+    view::condition(out, g, id, near);
 }
 #[cfg(test)]
 #[path = "drive_racer.rs"]

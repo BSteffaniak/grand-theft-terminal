@@ -1,42 +1,131 @@
 use super::*;
+use crate::model::Shape::{self, Bevel, Chassis, Glass, Roof};
+use catalog::{Class::*, Model};
+
+#[path = "drive_view/bike.rs"]
+mod bike;
+#[path = "drive_view/body.rs"]
+mod body;
+#[path = "drive_view/condition.rs"]
+mod effects;
+
+const DARK: u32 = 0x292937;
+const STEEL: u32 = 0xbac6cd;
+const WINDOW: u32 = 0x426781;
+
+struct Builder<'a> {
+    out: &'a mut Vec<Block>,
+    car: &'a Car,
+}
+impl Builder<'_> {
+    fn part(
+        &mut self,
+        shape: Shape,
+        [x, y, z]: [f32; 3],
+        [w, h, d]: [f32; 3],
+        color: u32,
+    ) -> &mut Block {
+        let c = self.car;
+        self.out.push(
+            Block::part(
+                c.pos,
+                Pos::new(x, y, z),
+                Pos::new(w, h, d),
+                color,
+                c.yaw,
+                c.pitch,
+                c.roll,
+            )
+            .shaped(shape),
+        );
+        self.out.last_mut().unwrap()
+    }
+    fn slope(&mut self, at: [f32; 3], size: [f32; 3], color: u32, pitch: f32) {
+        let c = self.car;
+        orient(self.part(Bevel, at, size, color), c, 0., pitch);
+    }
+}
 
 pub(in crate::city) fn vehicle(out: &mut Vec<Block>, c: &Car, id: usize, near: bool) {
     assembly(out, c, id, near, [c.spin; 4]);
 }
 
-// Carry the racing bands over the roof and down the tail, so both
-// overhead and trailing cameras see the finish at either detail level.
+pub(super) fn condition(out: &mut Vec<Block>, g: &Game, id: usize, near: bool) {
+    let mut b = Builder {
+        out,
+        car: &g.cars[id],
+    };
+    effects::draw(
+        &mut b,
+        catalog::model(id),
+        near,
+        state::package(g, id, "service/damage/").clamp(0, 100),
+        state::package(g, id, "service/door/").clamp(0, 18),
+        state::package(g, id, "service/brake/") != 0,
+    );
+}
+
 pub(super) fn livery(out: &mut Vec<Block>, c: &Car, id: usize, style: i32) {
     let (width, offsets, ink): (_, &[f32], _) = match style {
         1 => (0.21, &[-0.18, 0.18], 0xfff1c4),
         2 => (0.42, &[0.28], 0x181532),
         _ => return,
     };
-    let length = spec(id).length;
-    let (roof, center, span) = match id % 3 {
-        1 => (2.18, 0.42, 2.61),
-        2 => (1.34, -0.15, 2.88),
-        _ => (1.54, -0.15, 2.61),
-    };
+    let m = catalog::model(id);
+    let mut b = Builder { out, car: c };
     for &x in offsets {
-        let mut band = |y, z, h, d| {
-            out.push(Block::part(
-                c.pos,
-                Pos::new(x, y, z),
-                Pos::new(width, h, d),
+        if m.class == Bike {
+            b.part(
+                Bevel,
+                [x * 0.32, 0.973, 0.18],
+                [width * 0.32, 0.016, 0.34],
                 ink,
-                c.yaw,
-                c.pitch,
-                c.roll,
-            ))
-        };
-        band(roof + 0.059, center - 0.045 * span, 0.012, span * 0.60);
-        let nose = center + span * 0.5;
-        band(1.004, (nose + length) / 2., 0.014, length - nose);
-        band(0.885, -length, 0.21, 0.018);
-        if id % 3 == 1 {
-            band(2.225, -1.25, 0.014, 2.38);
-            band(1.58, -2.445, 1.23, 0.014);
+            );
+            b.part(
+                Bevel,
+                [x * 0.32, 0.81, -m.spec.axle - 0.126],
+                [width * 0.32, 0.12, 0.022],
+                ink,
+            );
+            continue;
+        }
+        let l = m.spec.length;
+        let nose = m.cabin + m.glass;
+        if nose < l - 0.08 {
+            b.part(
+                Bevel,
+                [x, body::belt(m) + 0.006, (nose + l - 0.08) / 2.],
+                [width, 0.014, l - 0.08 - nose],
+                ink,
+            );
+        }
+        let (center, span) = body::canopy(m);
+        b.part(
+            Bevel,
+            [x, m.roof + 0.012, center],
+            [width, 0.026, span * 0.8],
+            ink,
+        );
+        b.part(
+            Bevel,
+            [x, body::belt(m) - 0.13, -l],
+            [width, 0.22, 0.022],
+            ink,
+        );
+        if m.class == Van {
+            let end = body::bulkhead(m);
+            b.part(
+                Bevel,
+                [x, m.roof + 0.006, (end - l) / 2.],
+                [width, 0.014, end + l],
+                ink,
+            );
+            b.part(
+                Bevel,
+                [x, (m.roof + 1.) / 2., -l],
+                [width, m.roof - 1., 0.022],
+                ink,
+            );
         }
     }
 }
@@ -49,192 +138,36 @@ pub(in crate::city) fn assembly(
     near: bool,
     phases: [f32; 4],
 ) {
-    let s = spec(id);
-    let van = id % 3 == 1;
-    let roof = if van {
-        2.18
-    } else if id % 3 == 2 {
-        1.34
+    let m = catalog::model(id);
+    let s = m.spec;
+    let bike = m.class == Bike;
+    let mut b = Builder { out, car: c };
+    if bike {
+        bike::draw(&mut b, m, id, near)
     } else {
-        1.54
-    };
-    use crate::model::Shape::{Bevel, Chassis, Glass, Roof};
-    let mut part = |shape, x, y, z, w, h, d, color| {
-        out.push(
-            Block::part(
-                c.pos,
-                Pos::new(x, y, z),
-                Pos::new(w, h, d),
-                color,
-                c.yaw,
-                c.pitch,
-                c.roll,
-            )
-            .shaped(shape),
-        )
-    };
-    let coupe = id % 3 == 2;
-    let glass_length = if coupe { 2.88 } else { 2.61 };
-    let center = if van { 0.42 } else { -0.15 };
-    // Leave actual openings below the beltline rather than painting circles
-    // over the side panels. The recessed spine joins the nose and tail.
-    let gap = R + 0.09;
-    let end = s.length - s.axle - gap;
-    part(Chassis, 0., 0.885, 0., 1.89, 0.23, s.length * 2., c.color);
-    part(
-        Bevel,
-        0.,
-        0.565,
-        0.,
-        0.94,
-        0.5,
-        2. * s.length - 0.4,
-        0x252934,
-    );
-    part(
-        Bevel,
-        0.,
-        0.545,
-        0.,
-        1.84,
-        0.5,
-        2. * (s.axle - gap),
-        c.color,
-    );
-    for sign in [-1., 1.] {
-        part(
-            Bevel,
-            0.,
-            0.60,
-            sign * (s.length - end / 2.),
-            1.83,
-            0.415,
-            end,
-            c.color,
-        );
-    }
-    part(
-        Glass,
-        0.,
-        (roof + 0.94) / 2.,
-        center,
-        1.76,
-        roof - 0.94,
-        glass_length,
-        0x49718a,
-    );
-    part(
-        Roof,
-        0.,
-        roof,
-        center - 0.045 * glass_length,
-        1.48,
-        0.115,
-        glass_length * 0.61,
-        c.color,
-    );
-    if van {
-        part(Bevel, 0., 1.54, -1.25, 1.84, 1.36, 2.38, c.color);
-        if near {
-            // Split cargo doors and high vertical lamps.
-            part(Bevel, 0., 1.59, -2.44, 0.036, 1.22, 0.035, 0x303544);
-            for side in [-1., 1.] {
-                part(Bevel, side * 0.69, 1.31, -2.44, 0.11, 0.56, 0.05, 0xc52d22);
-            }
-        }
-    } else if coupe {
-        // Keep the ducktail in the distant silhouette too.
-        part(
-            Roof,
-            0.,
-            1.025,
-            -s.length + 0.22,
-            1.63,
-            0.09,
-            0.24,
-            0x292737,
-        );
-    } else {
-        // Upright hatch behind the compact's short cabin.
-        part(Bevel, 0., 1.19, -1.36, 1.53, 0.49, 0.60, c.color);
-        part(Glass, 0., 1.25, -1.66, 1.32, 0.30, 0.07, 0x385469);
-    }
-    if near {
-        part(Bevel, 0., 0.68, s.length, 0.85, 0.17, 0.045, 0x182231);
-        part(Bevel, 0., 0.72, -s.length, 0.36, 0.13, 0.045, 0xeedab4);
-        for side in [-1., 1.] {
-            part(
-                Bevel,
-                side * 0.59,
-                0.79,
-                s.length - 0.01,
-                0.45,
-                0.12,
-                0.08,
-                0xfff1b2,
-            );
-            part(
-                Bevel,
-                side * 0.59,
-                0.78,
-                -s.length + 0.01,
-                0.49,
-                0.135,
-                0.08,
-                if c.speed < 0. { 0xffeece } else { 0xff3727 },
-            );
-            part(
-                Bevel,
-                0.,
-                0.48,
-                side * (s.length - 0.16),
-                1.8,
-                0.22,
-                0.32,
-                0x343744,
-            );
-            part(
-                Bevel,
-                side * 0.94,
-                1.05,
-                center + 0.73,
-                0.245,
-                0.115,
-                0.18,
-                c.color,
-            );
-            part(
-                Bevel,
-                side * 0.81,
-                (roof + 0.94) / 2.,
-                center - 0.2,
-                0.15,
-                roof - 0.94,
-                0.105,
-                0x23303e,
-            );
-            part(
-                Bevel,
-                side * 0.914,
-                0.38,
-                0.,
-                0.06,
-                0.075,
-                2. * (s.axle - gap),
-                0x293445,
-            );
-        }
+        body::draw(&mut b, m, id, near)
     }
     for (i, phase) in phases.into_iter().enumerate() {
         let (x, z) = s.arm(i);
+        if bike && i % 2 == 1 {
+            continue;
+        }
         let side = x.signum();
-        if near {
+        if near && !bike {
             // Fixed arch lip, independent of suspension stroke and rack angle.
-            let trim = if coupe { c.color } else { 0x343744 };
+            let trim = if matches!(m.class, Sport | Super) {
+                c.color
+            } else {
+                DARK
+            };
             for slope in [-1_f32, 0., 1.] {
                 let mut lip = Block::part(
                     c.pos,
-                    Pos::new(side * 0.925, 0.79 - 0.13 * slope.abs(), z + 0.31 * slope),
+                    Pos::new(
+                        x + side * 0.115,
+                        0.79 - 0.13 * slope.abs(),
+                        z + 0.31 * slope,
+                    ),
                     Pos::new(0.085, 0.078, if slope == 0. { 0.41 } else { 0.38 }),
                     trim,
                     c.yaw,
@@ -249,7 +182,7 @@ pub(in crate::city) fn assembly(
         let mut tire = Block::part(
             c.pos,
             Pos::new(x, R + c.suspension[i], z),
-            Pos::new(0.30, 2. * R, 2. * R),
+            Pos::new(if bike { 0.22 } else { 0.30 }, 2. * R, 2. * R),
             0x191922,
             c.yaw,
             c.pitch,
@@ -260,15 +193,17 @@ pub(in crate::city) fn assembly(
         tire.wheel = true;
         out.push(tire);
         if near {
-            let (diameter, alloy) = match id % 3 {
-                1 => (0.36, 0x818997),
-                2 => (0.48, 0xd4b171),
+            let (diameter, alloy) = match m.class {
+                Van | Truck | Utility | Suv => (0.36, 0x818997),
+                Sport | Rally | Super | Bike => (0.48, m.accent),
                 _ => (0.41, 0xb7c2ce),
             };
+            // The two axles of a motorcycle each have one through-hub.
+            let d = if bike { 0. } else { 0.16 * side };
             let mut hub = Block::part(
                 tire.pos,
-                Pos::new(0.16 * side, 0., 0.),
-                Pos::new(0.04, diameter, diameter),
+                Pos::new(d, 0., 0.),
+                Pos::new(if bike { 0.24 } else { 0.04 }, diameter, diameter),
                 alloy,
                 tire.yaw,
                 tire.pitch,
@@ -283,8 +218,8 @@ pub(in crate::city) fn assembly(
             ] {
                 out.push(Block::part(
                     hub.pos,
-                    Pos::new(0.024 * side, offset, 0.),
-                    Pos::new(0.018, h, d),
+                    Pos::new(if bike { 0. } else { 0.024 * side }, offset, 0.),
+                    Pos::new(if bike { 0.25 } else { 0.018 }, h, d),
                     0x343444,
                     tire.yaw,
                     tire.pitch,
@@ -323,6 +258,62 @@ mod tests {
             a.dist(b) < 0.0001 && (a.y - b.y).abs() < 0.0001,
             "{a:?} vs {b:?}"
         );
+    }
+
+    #[test]
+    fn fleet_geometry_is_distinct_without_paint_or_wheels() {
+        let c = Car::default();
+        for near in [false, true] {
+            let mut shapes = std::collections::HashSet::new();
+            for id in 0..72 {
+                let mut out = vec![];
+                vehicle(&mut out, &c, id, near);
+                let tires = if catalog::model(id).class == Bike {
+                    2
+                } else {
+                    4
+                };
+                assert_eq!(
+                    out.iter().filter(|p| p.wheel).count(),
+                    tires * if near { 2 } else { 1 }
+                );
+                let mut geometry = Vec::new();
+                for part in out.iter().take_while(|p| !p.wheel) {
+                    let p = part.pos;
+                    let s = part.size;
+                    assert!(s.x > 0. && s.y > 0. && s.z > 0., "{id}: {part:?}");
+                    // Compare bodywork at centimetre precision, independent of draw order.
+                    geometry.push([p.x, p.y, p.z, s.x, s.y, s.z].map(|v| {
+                        assert!(v.is_finite());
+                        (100. * v).round() as i32
+                    }));
+                }
+                geometry.sort_unstable();
+                assert!(shapes.insert(geometry), "duplicate body {id}, near={near}");
+            }
+        }
+    }
+
+    #[test]
+    fn service_overlays_follow_fleet_handle_not_model_id() {
+        let mut g = Game {
+            cars: vec![Car::default(); 73],
+            ..Default::default()
+        };
+        let mut out = vec![];
+        g.changes.insert("service/door/72".into(), 9);
+        g.changes.insert("service/damage/72".into(), 100);
+        g.changes.insert("service/brake/72".into(), 1);
+        condition(&mut out, &g, 0, true);
+        assert!(out.is_empty());
+        condition(&mut out, &g, 72, true);
+        assert!(out.iter().any(|p| p.pos.x < -1.4));
+        assert!(out.iter().any(|p| p.color == 0xff3031));
+        assert!(out.iter().any(|p| p.color == 0x685951));
+        out.clear();
+        g.changes.insert("service/door/3".into(), 9);
+        condition(&mut out, &g, 3, true);
+        assert!(out.is_empty());
     }
 
     #[test]

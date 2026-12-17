@@ -6,6 +6,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Dynamics {
+    pub impact: f32, // peak wall impulse per mass this tick, not continuation state
     pub pitch_rate: f32,
     pub roll_rate: f32,
     pub phase: [f32; 4],
@@ -86,6 +87,7 @@ fn wheel_phases(g: &Game, handle: &mut FleetKey, c: &Car) -> [f32; 4] {
 impl Dynamics {
     pub fn new(c: &Car) -> Self {
         Self {
+            impact: 0.,
             pitch_rate: 0.,
             roll_rate: 0.,
             phase: [c.spin; 4],

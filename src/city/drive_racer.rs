@@ -1,5 +1,6 @@
 //! cargo test --locked --release --no-default-features city::drive::racer::compare_city_racer -- --ignored --nocapture
-//! Set RACER_CSV=1 for paired 30 Hz samples. Uses std f64 instead of libm
+//! Set RACER_CSV=1 for three-way 30 Hz samples. RACER_GAME_DIR can point to
+//! bmux/packages/tui-components/examples/city_racer/game. Uses std f64 instead of libm
 //! (last-bit differences possible). No example source is needed for ordinary tests.
 use super::*;
 use std::io::Write;
@@ -33,6 +34,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let speed: f64 = args.next().unwrap().parse().unwrap();
     let yaw: f64 = args.next().unwrap().parse().unwrap();
+    let matched = args.next().unwrap() == "matched";
     let flat = Flat((yaw != 0.).then(|| Obstacle {
         shape: Obb::new(Vec2::new(0., -4.), Vec2::new(100., 1.), 0.),
         kind: ObstacleKind::Barrier, height: 4.,
@@ -42,6 +44,7 @@ fn main() {
     let mut scratch = Scratch::default();
     let mut hits = vec![];
     for arg in args {
+        if matched { c.vel = c.vel * (speed / c.speed()); }
         let mut fields = arg.split(',').map(|s| s.parse::<f64>().unwrap());
         let gas = fields.next().unwrap();
         c.controls = Controls { throttle: gas.max(0.), brake: (-gas).max(0.),
@@ -56,6 +59,15 @@ fn main() {
 "#;
 
 fn build_driver() -> std::path::PathBuf {
+    let game = std::env::var_os("RACER_GAME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../bmux/packages/tui-components/examples/city_racer/game")
+        });
+    let game = game
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("City Racer game directory {}: {e}", game.display()));
     let deps = std::env::current_exe()
         .unwrap()
         .parent()
@@ -75,8 +87,6 @@ fn build_driver() -> std::path::PathBuf {
         .spawn()
         .unwrap();
     let mut src = rustc.stdin.take().unwrap();
-    let game = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../bmux/packages/tui-components/examples/city_racer/game");
     for name in ["car", "city", "collision", "math", "physics", "rng"] {
         let path = game.join(format!("{name}.rs"));
         writeln!(src, "#[path={path:?}] mod {name};").unwrap();
@@ -90,15 +100,10 @@ fn build_driver() -> std::path::PathBuf {
 // Speed, steer, yaw rate, sideslip (zero below 1 m/s like Racer), right, forward.
 type Sample = [f32; 6];
 
-fn gtt(speed: f32, yaw: f32, trace: &[Input]) -> Vec<Sample> {
-    // Translate the synthetic plane above scenery so only the production
-    // x=4960 world boundary can collide, 3 m to the right of the start.
+fn gtt(s: Spec, speed: f32, yaw: f32, matched: bool, trace: &[Input]) -> Vec<Sample> {
+    // Match Racer's synthetic barrier without assuming a particular map edge.
     let scrape = yaw != 0.;
-    let start = if scrape {
-        Pos::new(4957., 1000., 0.)
-    } else {
-        Pos::default()
-    };
+    let start = Pos::default();
     let mut c = Car {
         pos: start,
         speed,
@@ -106,7 +111,6 @@ fn gtt(speed: f32, yaw: f32, trace: &[Input]) -> Vec<Sample> {
         ..Default::default()
     };
     let mut d = Dynamics::new(&c);
-    let s = spec(0);
     let road = [Patch {
         y: start.y,
         mu: 1.,
@@ -115,6 +119,17 @@ fn gtt(speed: f32, yaw: f32, trace: &[Input]) -> Vec<Sample> {
     let mut hit = false;
     let mut rows = Vec::new();
     for &input in trace {
+        // Matched probes only: restore speed before each 30 Hz command in
+        // both engines, preserving sideslip, yaw rate and wheel speed ratios.
+        // Record the uncorrected end-of-tick speeds so drift is visible.
+        if matched {
+            let scale = speed / c.speed.hypot(c.lateral);
+            c.speed *= scale;
+            c.lateral *= scale;
+            for tread in &mut d.tread {
+                *tread *= scale;
+            }
+        }
         let n = substeps(&c);
         for _ in 0..n {
             // Negative pedal means service brake here, never select reverse.
@@ -125,7 +140,7 @@ fn gtt(speed: f32, yaw: f32, trace: &[Input]) -> Vec<Sample> {
             advance(&mut c, &mut d, s, input, road, DT / n as f32);
             if scrape {
                 let before = c.yaw_rate;
-                wall(&mut c, &old, s, &[]);
+                wall(&mut c, &old, s, &[], |p| p.x >= 3.);
                 hit |= c.yaw_rate != before;
             }
         }
@@ -137,8 +152,45 @@ fn gtt(speed: f32, yaw: f32, trace: &[Input]) -> Vec<Sample> {
     rows
 }
 
+// One second right, then one second left. Measure sign changes from the
+// command edge, not from the beginning of the run (30 Hz resolution).
+fn report_turn(case: &str, model: &str, speed: f32, rows: &[Sample], racer: &[Sample]) {
+    let (right, left) = rows.split_at(30);
+    let reverse = |column: usize| {
+        if right[29][column] <= 0.01 {
+            return "no right response".to_owned();
+        }
+        left.iter().position(|r| r[column] < -0.01).map_or_else(
+            || "not reversed".to_owned(),
+            |t| format!("{:.1}ms", (t + 1) as f32 * DT * 1000.),
+        )
+    };
+    let mae = |column: usize| {
+        rows.iter()
+            .zip(racer)
+            .map(|(r, reference)| (r[column] - reference[column]).abs())
+            .sum::<f32>()
+            / rows.len() as f32
+    };
+    let drift = rows
+        .iter()
+        .map(|r| (r[0] - speed).abs())
+        .fold(0_f32, f32::max);
+    eprintln!(
+        "{case} {model}: target={speed}m/s max_tick_delta={drift:.3}m/s yaw@200ms={:.3}rad/s yaw@1s={:.3}rad/s right@1s={:.2}m slip@1s={:.3}rad reverse_steer={} reverse_yaw={} Racer_MAE(yaw,slip)={:.3}rad/s,{:.3}rad",
+        right[5][2],
+        right[29][2],
+        right[29][4],
+        right[29][3],
+        reverse(1),
+        reverse(2),
+        mae(2),
+        mae(3)
+    );
+}
+
 #[test]
-#[ignore = "requires sibling bmux City Racer sources and rustc"]
+#[ignore = "requires City Racer sources and rustc"]
 fn compare_city_racer() {
     assert_eq!(DT, 1. / 30.);
     let exe = build_driver();
@@ -146,7 +198,13 @@ fn compare_city_racer() {
     if csv {
         println!("case,model,tick,pedal,right,handbrake,mps,steer_rad,yaw_rad_s,slip_rad,x_m,z_m");
     }
+    let street = spec(0);
+    let mut s = street;
+    s.mode = handling::Mode::Simulation;
     for (case, speed, ticks) in [
+        ("matched_5", 5., 60),
+        ("matched_15", 15., 60),
+        ("matched_25", 25., 60),
         ("launch_coast_brake", 0., 360),
         ("stop", 18., 120),
         ("circle", 5., 300),
@@ -156,10 +214,12 @@ fn compare_city_racer() {
         ("handbrake", 15., 150),
         ("wall", 15., 90),
     ] {
+        let matched = case.starts_with("matched_");
         let yaw = if case == "wall" { 0.18 } else { 0. };
         let mut trace = Vec::new();
         for t in 0..ticks {
             let (forward, turn) = match case {
+                _ if matched => (0., if t < 30 { 0.65 } else { -0.65 }),
                 "launch_coast_brake" if t < 150 => (1., 0.),
                 "launch_coast_brake" if t < 210 => (0., 0.),
                 "launch_coast_brake" | "stop" => (-1., 0.),
@@ -180,6 +240,7 @@ fn compare_city_racer() {
         }
         let out = Command::new(&exe)
             .args([speed.to_string(), yaw.to_string()])
+            .arg(if matched { "matched" } else { "free" })
             .args(
                 trace
                     .iter()
@@ -203,7 +264,10 @@ fn compare_city_racer() {
                     .unwrap()
             })
             .collect();
-        for (model, rows) in [("GTT", gtt(speed, yaw, &trace)), ("Racer", racer)] {
+        let old = gtt(s, speed, yaw, matched, &trace);
+        let new = gtt(street, speed, yaw, matched, &trace);
+        assert_eq!(racer.len(), trace.len());
+        for (model, rows) in [("GTT", &old), ("Street", &new), ("Racer", &racer)] {
             assert_eq!(rows.len(), trace.len());
             let mut peak = [0_f32; 4];
             for (t, (&[v, steer, rate, slip, x, z], i)) in rows.iter().zip(&trace).enumerate() {
@@ -244,6 +308,9 @@ fn compare_city_racer() {
                 "{case} {model}: peak |v,steer,yaw/s,slip|={peak:.3?} end v={:.2} x,z={:.2},{:.2} response={latency}",
                 end[0], end[4], end[5]
             );
+            if matched {
+                report_turn(case, model, speed, rows, &racer);
+            }
             if let Some(b) = trace.iter().position(|i| i.forward < 0.) {
                 let origin = if b == 0 { 0. } else { rows[b - 1][5] };
                 let stop = rows[b..]

@@ -898,6 +898,7 @@ fn driver_paths_preserve_ordered_impacts() {
     let mut serial = game.clone();
     let inputs = vec![gas(-1.); 16];
     for _ in 0..5 {
+        controls::update(&mut serial, &inputs);
         resolve(&mut serial, &inputs, &[], vec![]);
         step(&mut game, &inputs, &[]);
         assert_eq!(crate::hash(&game), crate::hash(&serial));
