@@ -46,16 +46,28 @@ fn wilderness(x: f32, z: f32) -> f32 {
     smooth((distance - 660.) / 360.)
 }
 
+// A common lowland datum for the two sides of the survey boundary.
+// Leave the railway level and keep the combined cross and longitudinal
+// slopes below the vehicle limit on the west approach.
+pub(super) fn approach(x: f32, z: f32) -> f32 {
+    let run = (-5000. - x).max(0.).hypot((z.abs() - 100.).max(0.));
+    (48. + 0.45 * rolling(x, z)).min(0.042 * run)
+}
+
 fn inland(x: f32, z: f32) -> f32 {
-    let red = smooth(((x + 7200.).hypot(z - 800.) - 1600.) / 520.);
-    let sun = smooth(((x - 3200.).hypot(z + 6500.) - 1600.) / 460.);
+    let red = smooth(((x + 7200.).hypot(z - 800.) - 1600.) / 640.);
+    let sun = smooth(((x - 3200.).hypot(z + 6500.) - 1600.) / 930.);
     if red == 0. {
         return 24.;
     }
     if sun == 0. {
         return 12.;
     }
-    let base = 48. + rolling(x, z);
+    // The northern pass climbs above the last town to the snow line.
+    // Use a steady grade with a vertical curve at each end so the long
+    // carriageways can gain height without a sharp pitch at the saddle.
+    let ascent = super::climb(z - 6750.) - super::climb(z - 8350.);
+    let base = approach(x, z) + ascent;
     let wild = wilderness(x, z);
     let mut y = base;
     if wild > 0. {
@@ -77,7 +89,12 @@ fn inland(x: f32, z: f32) -> f32 {
         }
     }
     if z > 4500. {
-        return alpine::basins(x, z, y);
+        let basin = alpine::basins(x, z, y);
+        if basin != y {
+            let shoulder = smooth((network::nearest(x, z, 95.).abs() - 35.) / 60.);
+            return y + shoulder * (basin - y);
+        }
+        return y;
     }
     let y = 24. + (y - 24.) * red;
     12. + (y - 12.) * sun
@@ -87,15 +104,15 @@ pub(super) fn grade(x: f32, z: f32) -> f32 {
     if x >= 5140. || z <= -8240. {
         return coast::height(x, z, 0.);
     }
-    let y = inland(x, z);
+    let bench = inland(x, z);
     // Continue the actual old support (including its quay cut) through
     // the collar. The historical port polygons have no eastern end cap.
     let t = smooth(((x.abs() - 5000.) / 460.).max((z.abs() - 4000.) / 285.));
     let y = if t < 1. {
         let old = port::bed(x, z, original(x, z));
-        old + (y - old) * t
+        old + (bench - old) * t
     } else {
-        y
+        bench
     };
     coast::height(x, z, y)
 }

@@ -22,11 +22,15 @@ pub(super) fn outdoor_support(p: Pos, airborne: bool) -> Option<f32> {
 }
 pub(super) use port::{public_walk, works};
 pub(super) fn rescue(p: Pos) -> Option<Pos> {
-    if p.x > 5000. { return None; }
+    if p.x > 5000. {
+        return None;
+    }
     port::rescue(p)
 }
 pub(super) fn stranded(p: Pos) -> Option<Pos> {
-    if p.x > 5000. { return None; }
+    if p.x > 5000. {
+        return None;
+    }
     port::stranded(p)
 }
 pub(super) fn reserved(x: f32, z: f32) -> bool {
@@ -164,7 +168,7 @@ fn original(x: f32, z: f32) -> f32 {
     // Keep the centres of rotated foundation pads crossing the 64 m
     // railway reservation level too (up to 36 m of diagonal reach).
     const LEVEL_APPROACH: f32 = 100.;
-    if z.abs() <= LEVEL_APPROACH {
+    if z.abs() <= LEVEL_APPROACH && x >= -5000. {
         return 0.;
     }
     let bench =
@@ -177,6 +181,16 @@ fn original(x: f32, z: f32) -> f32 {
     // Drainage follows the rail valleys. Keep all three station approaches
     // level across the tracks and ease onto the upland transport benches.
     let mut y = base * smooth((rail - 25.) / 440.) + climb(z - 1190.) + climb(-z - 1280.);
+    // Start the descent inside the old survey: the 160 m passes cannot
+    // descend to the lowlands in a 285 m collar. Limit only the transport
+    // bench; the mountain forms and historic scarps keep their full depth.
+    let run = (4000. - z.abs()).min(x + 5000.).max(0.);
+    if run < 2100. && d < 170. {
+        let target = hinterland::approach(x, z);
+        let limit = 0.047 * run;
+        let graded = y.clamp(target - limit, target + limit);
+        y += (graded - y) * smooth((170. - d) / 125.);
+    }
     // The mountains are cut back from the travel corridor. The inner
     // reach has a gently sloping building bench, then rock walls and bowls.
     if d > 50. && rail > 66. {
@@ -217,6 +231,12 @@ fn original(x: f32, z: f32) -> f32 {
             let face = smooth((along - 22.) / 80.) * smooth((620. - along) / 360.);
             y -= depth * face * smooth(1. - across.abs() / width) * smooth((d - 50.) / 42.);
         }
+    }
+    // Restore the south divide on the uphill side of the new highway.
+    // This spur has a much narrower rock cut than the old valley roads.
+    if (x - 3070.).abs() < 240. && (z + 2930.).abs() < 340. {
+        let spur = smooth(1. - (x - 3070.).abs() / 240.) * smooth(1. - (z + 2930.).abs() / 340.);
+        y += 300. * spur * smooth((d - 12.) / 30.);
     }
     if d < 7. {
         // Ease the crown out across the flat station apron and the
