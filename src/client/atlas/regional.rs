@@ -1276,11 +1276,20 @@ mod tests {
         // compare every selectable landing, including elevation, one for one.
         let key = |p: Pos| [p.x, p.y, p.z].map(f32::to_bits);
         let mut surveyed: Vec<_> = urban::door_inventory().map(|(_, p)| key(p)).collect();
-        assert!(surveyed.len() >= 1601, "lost historic door coverage");
+        // Cross-check the parcel index against the whole settlement survey.
+        // Comparing only Walk with LAND would miss a shared old-region cutoff.
+        let mut buildings = Vec::new();
+        world::buildings(-10_000., -9000., 10_000., 9000., |center, _, _| {
+            let floor = world::AtlasFloor::at(center).expect("surveyed building");
+            buildings.push(key(floor.entry()));
+        });
+        assert!(buildings.len() >= 1601 + 12_000, "lost regional coverage");
+        buildings.sort_unstable();
+        surveyed.sort_unstable();
+        assert_eq!(buildings, surveyed);
         let n = count(Guide::Walk) - activities().len();
         assert_eq!(n, surveyed.len());
         let mut selected: Vec<_> = (1..=n).map(|i| key(door(i).unwrap().1)).collect();
-        surveyed.sort_unstable();
         selected.sort_unstable();
         assert_eq!(selected, surveyed);
     }
@@ -1400,11 +1409,14 @@ mod tests {
     #[test]
     fn regional_cordon_avoids_only_its_deck_then_restores_after_reload() {
         let mut g = crate::fresh(2);
-        let p = Pos::new(32., 0., 3.);
-        let q = Pos::new(52., 0., 3.);
+        // The former eastbound fixture at Z=3 now climbs the Ridge rails.
+        // Use the level street beside Jade for both the walk and its bypass.
+        let p = Pos::new(2.9, 0., 32.);
+        let q = Pos::new(2.9, 0., 48.);
+        let cordon = Pos::new(2.9, 0., 40.);
         let plan = |g: &Game| route(p, q, g.tick, false, &closures(g));
         let normal = plan(&g);
-        assert!(!normal.is_empty());
+        assert!(blocked(&normal, cordon));
         g.players[1].pos = p;
         g.players[1].goal = Some(q);
         let view = View {
@@ -1413,25 +1425,30 @@ mod tests {
         };
         let mut points = vec![p];
         points.extend_from_slice(&normal);
+        replay(&points);
         remember(1, 1, view, &points, Some(q), &[]);
         let cue = |g: &Game| street_hint(g, 1, 1, view).unwrap();
-        let east = cue(&g);
-        assert!(east.starts_with("East "), "{east}");
+        let north = cue(&g);
+        assert!(north.starts_with("N "), "{north}");
         g.changes
-            .insert("service/street/closure/420/70/30".into(), 70);
+            .insert("service/street/closure/29/70/400".into(), 70);
         assert_eq!(normal, plan(&g));
-        assert_eq!(cue(&g), east);
-        let k = "service/street/closure/420/0/30";
+        assert_eq!(cue(&g), north);
+        let k = "service/street/closure/29/0/400";
         g.changes.insert(k.into(), 90);
         let mut loaded: Game = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
         let alternate = plan(&loaded);
         assert_eq!(closures(&loaded).len(), 2);
-        assert!(!alternate.is_empty() && !blocked(&alternate, Pos::new(42., 0., 3.)));
+        assert!(alternate.last().is_some_and(|end| end.dist(q) < 0.05));
+        let mut bypass = vec![p];
+        bypass.extend_from_slice(&alternate);
+        assert!(!blocked(&bypass, cordon));
+        replay(&bypass);
         assert_ne!(normal, alternate);
         assert!(cue(&loaded).contains("replan"));
         loaded.changes.remove(k);
         assert_eq!(normal, plan(&loaded));
-        assert_eq!(cue(&loaded), east);
+        assert_eq!(cue(&loaded), north);
         loaded.players[1].pos.y = 7.;
         assert!(cue(&loaded).contains("replan"));
     }
