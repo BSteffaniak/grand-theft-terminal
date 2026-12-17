@@ -1,5 +1,6 @@
 //! Furnishing strip outside the carriageway. One survey for drawing, walking and jumps.
 use super::*;
+use crate::model::Shape;
 use Kind::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +12,9 @@ enum Kind {
     Cabinet,
     Fountain,
     Flowers,
-    FruitCrate,
+    CitrusStall,
+    Chess,
+    Blossom,
     LunchLocker,
     Seat,
     Lantern,
@@ -33,10 +36,13 @@ impl Fixture {
     fn size(&self) -> (f32, f32, f32) {
         match self.kind {
             Tree => (0.42, 3.6, 0.42),
-            // Vendors reuse the planter and bin envelopes, including jump tops.
+            // The locked lunch hatch shares the bin envelope.
             BinBox | LunchLocker | Cabinet => (0.74, 0.86, 0.74),
             Post | Hydrant => (0.34, 0.96, 0.34),
-            Flowers | FruitCrate | Fountain => (0.8, 0.76, 0.8),
+            Flowers | Fountain => (0.8, 0.76, 0.8),
+            CitrusStall => (0.8, 2.6, 0.8),
+            Chess => (1.12, 0.74, 1.12),
+            Blossom => (0.46, 4.2, 0.46),
             Seat => (2.4, 0.46, 0.84),
             Lantern => (0.32, 3.5, 0.32),
             CraneGuard => (1.8, 0.94, 0.44),
@@ -67,7 +73,7 @@ impl Fixture {
 fn rhythm(name: &str, p: Pos) -> (&'static [Kind], f32) {
     match name {
         "Silk Exchange" | "Tea House Lane" | "Chinatown Gate" | "East Market" => {
-            (&[Lantern, FruitCrate, Seat, Lantern, Post], 4.4)
+            (&[Lantern, CitrusStall, Seat, Lantern, Post], 4.4)
         }
         "Copper Quay" => (&[CraneGuard, Post, Post, LunchLocker], 6.),
         "Railcut Road" => (&[CraneGuard, Post, Post, BinBox], 6.),
@@ -101,6 +107,38 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
             yaw: 0.,
             lateral: None,
         });
+    }
+    for &(cx, cz, feature) in parks::GREENS {
+        // Two conversation bays inside the loop; the cardinal walks pass
+        // between them. Both drinking spouts and boards face the seats.
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let centre = match feature {
+            parks::Garden::Common => Chess,
+            parks::Garden::Winter => Blossom,
+            parks::Garden::Saddle => Lantern,
+        };
+        for (dx, dz, kind, yaw) in [
+            (-2.4, 2.65, centre, 0.),
+            (-2.4, 4.7, Seat, PI),
+            (2.4, -2.65, Fountain, PI),
+            (2.4, -4.7, Seat, 0.),
+            (3., 3., Flowers, 0.),
+            (-3., -3., Flowers, 0.),
+            (-10.5, 0., Seat, FRAC_PI_2),
+            (10.5, 0., Seat, -FRAC_PI_2),
+            (-8., -7., Blossom, 0.),
+            (8., 7., Blossom, 0.),
+            (-8., 7., Tree, 0.),
+            (8., -7., Tree, 0.),
+        ] {
+            let (x, z) = (cx + dx, cz + dz);
+            strip.entry(bin(x, z)).or_default().push(Fixture {
+                foot: Pos::new(x, height(x, z), z),
+                kind,
+                yaw,
+                lateral: None,
+            });
+        }
     }
     // Use the same degree-three nodes as the crossing survey, not every bend.
     let mut graph = faces::Graph::default();
@@ -140,7 +178,7 @@ static STRIP: LazyLock<Strip> = LazyLock::new(|| {
                     let slot = (index + usize::from(side > 0.)) % kinds.len();
                     let kind = match (kinds[slot], side > 0.) {
                         (LunchLocker, true) => BinBox,
-                        (FruitCrate, true) => Flowers,
+                        (CitrusStall, true) => Flowers,
                         (kind, _) => kind,
                     };
                     // Place outside protected cycle and freight strips, even on the taper.
@@ -247,7 +285,7 @@ const CLEANING: &str = "service/street/plaza/cleaning";
 fn counter(p: Pos) -> Option<&'static Fixture> {
     if !(8.0..9.4).contains(&p.x) || !(31.0..58.0).contains(&p.z) {
         return local(p, 2.)
-            .find(|f| matches!(f.kind, FruitCrate | LunchLocker | Fountain) && f.serves(p));
+            .find(|f| matches!(f.kind, CitrusStall | LunchLocker | Fountain) && f.serves(p));
     }
     local(p, 2.5).find(|f| {
         matches!(f.kind, Washroom | TokenBooth | RingCourt)
@@ -264,10 +302,10 @@ fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> 
             .contains_key(&format!("service/street/plaza/ring/{i}"))
     };
     let offer = match f.kind {
-        FruitCrate | LunchLocker if g.players[i].hp >= 100 => Err("Already at full health"),
-        FruitCrate if g.players[i].cash < 3 => Err("Market oranges · need $3"),
+        CitrusStall | LunchLocker if g.players[i].hp >= 100 => Err("Already at full health"),
+        CitrusStall if g.players[i].cash < 3 => Err("Market oranges · need $3"),
         LunchLocker if g.players[i].cash < 8 => Err("Shift lunch · need $8"),
-        FruitCrate | LunchLocker => Ok(f.kind),
+        CitrusStall | LunchLocker => Ok(f.kind),
         // A free recovery stop, not a substitute for a meal.
         Fountain if g.players[i].hp >= 60 => Err("Drinking fountain · already refreshed"),
         Fountain => Ok(Fountain),
@@ -290,7 +328,7 @@ fn plaza_offer(g: &Game, i: usize) -> Option<(Result<Kind, &'static str>, f32)> 
 
 pub(crate) fn plaza_prompt(g: &Game, i: usize) -> Option<String> {
     let text = match plaza_offer(g, i)?.0 {
-        Ok(FruitCrate) => "E market oranges $3 · +12 HP",
+        Ok(CitrusStall) => "E market oranges $3 · +12 HP",
         Ok(LunchLocker) => "E shift lunch $8 · +40 HP",
         Ok(Fountain) => "E drink water · recover to 60 HP",
         Ok(Washroom) => "E use public toilet · wash up",
@@ -310,7 +348,7 @@ pub(crate) fn plaza_use(g: &mut Game, i: usize) -> bool {
     let p = &mut g.players[i];
     let key = format!("service/street/plaza/ring/{i}");
     let result = match offer {
-        Ok(FruitCrate) => {
+        Ok(CitrusStall) => {
             p.cash -= 3;
             p.hp = (p.hp + 12).min(100);
             "Fresh market oranges"
@@ -431,6 +469,67 @@ fn service_lateral(f: &Fixture, grade: f32, out: &mut Vec<Block>) {
     );
 }
 
+// Stock, shutter and lintel fill the old crate footprint. Only cloth
+// projects over the customer, well above the walking capsule.
+fn citrus(f: &Fixture, range: f32, out: &mut Vec<Block>) {
+    let (w, h, d) = f.size();
+    let mut add = |x, y, z, w, h, d, color, shape| {
+        out.push(
+            Block::part(
+                f.foot,
+                Pos::new(x, y, z),
+                Pos::new(w, h, d),
+                color,
+                f.yaw,
+                0.,
+                0.,
+            )
+            .shaped(shape),
+        )
+    };
+    let cloth = if f.foot.x < -100. { 0xd82f42 } else { 0x00887a };
+    let cream = 0xffe5ad;
+    add(0., 0.44, 0., w, 0.88, d, 0x91402b, Shape::Box);
+    add(0., 1.69, -0.125, w, 1.62, 0.55, 0x4b2a2c, Shape::Box);
+    add(0., h - 0.1, 0.34, 2.34, 0.2, 1.64, cloth, Shape::Box);
+    if range >= 45. {
+        add(0., 1., 0.275, w, 0.24, 0.25, 0xff8817, Shape::Box);
+        return;
+    }
+    for x in [-0.35, 0.35] {
+        add(x, 1.69, 0.22, 0.1, 1.62, 0.14, 0xd69b55, Shape::Box);
+    }
+    for j in -3..=3 {
+        add(
+            j as f32 * 0.33,
+            2.33,
+            1.1,
+            0.33,
+            0.18,
+            0.12,
+            if j % 2 == 0 { cream } else { cloth },
+            Shape::Bevel,
+        );
+    }
+    for (y, tint) in [(1.08, 0xff9e13), (1.38, 0xeb3741), (1.68, 0xbdd244)] {
+        add(0., y - 0.1, 0.28, w, 0.08, 0.24, 0xefaf61, Shape::Box);
+        if range < 22. {
+            for x in [-0.21, 0., 0.21] {
+                add(x, y, 0.31, 0.19, 0.18, 0.18, tint, Shape::Bevel);
+            }
+        } else {
+            add(0., y, 0.28, 0.6, 0.18, 0.22, tint, Shape::Bevel);
+        }
+    }
+    // Citrus roundel with a jade leaf, repeated on the serving hatch.
+    add(0., 2.04, 0.18, 0.32, 0.32, 0.07, 0xff8817, Shape::Bevel);
+    add(0.11, 2.22, 0.18, 0.18, 0.08, 0.07, 0x67ba59, Shape::Bevel);
+    add(0., 0.65, 0.391, 0.62, 0.24, 0.018, cloth, Shape::Box);
+    for x in [-0.16, 0., 0.16] {
+        add(x, 0.65, 0.4, 0.11, 0.11, 0.009, cream, Shape::Bevel);
+    }
+}
+
 pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
     const IRON: u32 = 0x34444a;
     const GOLD: u32 = 0xffbf52;
@@ -469,16 +568,48 @@ pub(in crate::world) fn emit(eye: Pos, out: &mut Vec<Block>) {
                     }
                 }
             }
-            FruitCrate => {
-                // Three slatted trays, with the fruit level at the jump surface.
-                add(0., 0.3, 0., w, 0.6, d, 0x99613a);
-                add(0., 0.68, 0., 0.68, 0.16, 0.68, 0xf49928);
-                if near {
-                    for y in [0.17, 0.37, 0.57] {
-                        add(0., y, 0.4, w, 0.055, 0.012, 0xe4bc83);
-                    }
-                    for x in [-0.2, 0., 0.2] {
-                        add(x, 0.69, 0.33, 0.14, 0.14, 0.1, 0xffbf49);
+            CitrusStall => citrus(f, f.foot.dist(eye), out),
+            Blossom => {
+                add(0., 1.6, 0., w, 3.2, d, 0x603836);
+                for (x, y, z, r, tint) in [
+                    (-0.74, 3., 0., 2.4, 0xd95874),
+                    (0.72, 3.16, 0.32, 2.24, 0xff9190),
+                    (0., 3.6, -0.4, 2.2, 0xffc1ae),
+                ] {
+                    out.push(
+                        Block::part(
+                            f.foot,
+                            Pos::new(x, y, z),
+                            Pos::new(r, 1.2, r),
+                            tint,
+                            f.yaw,
+                            0.,
+                            0.,
+                        )
+                        .shaped(Shape::Bevel),
+                    );
+                }
+            }
+            Chess => {
+                add(0., 0.31, 0., 0.86, 0.62, 0.86, IRON);
+                add(0., 0.67, 0., w, 0.1, d, 0xba6a45);
+                add(0., 0.73, 0., 0.96, 0.02, 0.96, 0xffebbe);
+                // Inlaid rather than raised: the whole board is a jump top.
+                if f.foot.dist(eye) < 16. {
+                    for i in 0..8 {
+                        for j in 0..8 {
+                            if (i + j) % 2 == 0 {
+                                add(
+                                    (i as f32 - 3.5) * 0.12,
+                                    0.739,
+                                    (j as f32 - 3.5) * 0.12,
+                                    0.12,
+                                    0.004,
+                                    0.12,
+                                    0x205554,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -705,7 +836,7 @@ fn plaza_press(g: &mut Game, i: usize, expected: &str) {
 #[test]
 fn curb_market_and_quay_walk_buy_and_leave() {
     for (kind, label, price, gain) in [
-        (FruitCrate, "market oranges", 3, 12),
+        (CitrusStall, "market oranges", 3, 12),
         (LunchLocker, "shift lunch", 8, 40),
     ] {
         let f = STRIP.values().flatten().find(|f| f.kind == kind).unwrap();
@@ -1020,5 +1151,31 @@ fn public_fountain_serves_the_walk_without_charging_or_overhealing() {
     ] {
         g.players[0].pos = p;
         assert!(!plaza_use(&mut g, 0));
+    }
+}
+
+#[test]
+fn citrus_stock_lods_preserve_the_solid_and_serving_side() {
+    let f = STRIP
+        .values()
+        .flatten()
+        .find(|f| f.kind == CitrusStall)
+        .unwrap();
+    let (w, h, d) = f.size();
+    for (range, limit) in [(0., 31), (30., 25), (65., 4)] {
+        let mut parts = Vec::new();
+        citrus(f, range, &mut parts);
+        assert!(!parts.is_empty() && parts.len() <= limit);
+        let mut roof = 0_f32;
+        for part in parts {
+            let q = f.local_point(part.pos);
+            roof = roof.max(q.y + part.size.y / 2.);
+            if q.y - part.size.y / 2. < 2.2 {
+                assert!(q.x.abs() + part.size.x / 2. <= w / 2. + 0.01);
+                assert!(q.z.abs() + part.size.z / 2. <= d / 2. + 0.01);
+            }
+        }
+        assert!((roof - h).abs() < 0.001);
+        assert_eq!(top(f.foot), Some(f.foot.y + h));
     }
 }

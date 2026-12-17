@@ -10,6 +10,7 @@ pub(crate) use furniture::{plaza_prompt, plaza_use};
 pub(super) mod footways;
 pub(super) mod furniture;
 mod links;
+mod parks;
 pub(crate) mod streets;
 mod walks;
 
@@ -447,7 +448,8 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
                 }
             }
         }
-        return Ground::new(Park, Grass);
+        return parks::paving(x, z)
+            .map_or_else(|| Ground::new(Park, Grass), |m| Ground::new(Passage, m));
     }
     // Read the terrain owner's reservation and graded bed, not another copy
     // of the channel widths. The water plane and piers are separate layers.

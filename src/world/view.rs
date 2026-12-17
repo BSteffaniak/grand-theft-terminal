@@ -5,6 +5,7 @@ mod architecture;
 #[cfg(feature = "client")]
 mod distant;
 mod promenade;
+mod public;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
@@ -110,6 +111,9 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
         }
     }
     promenade::emit(eye, g.tick, out);
+    public::waterfront(eye, g.tick, out);
+    #[cfg(feature = "client")]
+    public::shelters(eye, g.tick, out);
     bridge_view(eye, out);
 }
 
