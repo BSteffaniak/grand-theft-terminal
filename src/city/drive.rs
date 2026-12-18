@@ -524,6 +524,9 @@ pub(super) fn offset(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
 fn clear_of_rails(p: Pos) -> bool {
     p.z.abs() > 12. && (p.z + 960.).abs() > 12. && (p.x + 480.).abs() > 12.
 }
+// Open roads flare from the running lane to a semicircular return.
+const RETURN_RADIUS: f32 = 5.8;
+
 impl Lanes {
     fn add(&mut self, road: &[Pos]) {
         if road.len() < 3 {
@@ -556,7 +559,7 @@ impl Lanes {
                 let radius = if closed {
                     2.2
                 } else {
-                    2.2 + 3.6 * ((40. - end) / 28.).clamp(0., 1.)
+                    2.2 + (RETURN_RADIUS - 2.2) * ((40. - end) / 28.).clamp(0., 1.)
                 };
                 lane.push(offset(road[i], a, b, radius, 0.));
                 // Wrap open roads onto their opposite lane with a low speed
@@ -714,13 +717,18 @@ pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
                 continue;
             }
         }
-        // Retain the original downtown fleet roles. For country pairs the
-        // wider van parks, leaving the return loop to the short wheelbase.
+        // Keep the downtown roles and one driver per country pair. The
+        // first car normally drives unless it's the large catalog slot or
+        // its rear axle can't trace the return even at full parking lock.
         let traffic = match id {
             0..8 => false,
             8..23 => (id - 8) % 5 >= 2,
             23..27 => true,
-            _ => id % 3 != 1 && (id % 2 == 1 || !fleet.last().is_some_and(|c| c.traffic)),
+            _ if id % 2 == 1 => {
+                let s = spec(id);
+                id % 3 != 1 && 2. * s.axle / s.lock.tan() <= RETURN_RADIUS
+            }
+            _ => !fleet[id - 1].traffic,
         };
         let urban = id < 27;
         let routes = if urban { &town } else { &country };
