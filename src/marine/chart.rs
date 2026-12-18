@@ -1,4 +1,4 @@
-//! Two lifeboat stations. A berth, its practice wake and the dive buoy share
+//! Lifeboat stations. A berth, its practice wake and the dive buoy share
 //! one local frame, so that sailing straight out always leads to the wreck.
 use super::*;
 
@@ -10,7 +10,7 @@ pub(super) struct Bay {
     pub yaw: f32,
     pub wreck: &'static str,
 }
-pub(super) const BAYS: [Bay; 2] = [
+pub(super) const BAYS: [Bay; 3] = [
     Bay {
         name: "Sunhaven East",
         x: 5241.,
@@ -25,6 +25,15 @@ pub(super) const BAYS: [Bay; 2] = [
         yaw: PI,
         wreck: "Petrel",
     },
+    // Append only: boat keys and discovery bits are persistent. Facing
+    // south from North Quay (199,199) across the fairway into Lock Cut.
+    Bay {
+        name: "North Quay",
+        x: 3188.,
+        z: -6728.,
+        yaw: PI,
+        wreck: "Bell Tender",
+    },
 ];
 impl Bay {
     pub fn point(self, side: f32, out: f32) -> Pos {
@@ -37,7 +46,7 @@ impl Bay {
     pub fn cache(self) -> Pos {
         let p = self.buoy();
         Pos {
-            y: -depth(p) + 0.6,
+            y: world::height(p.x, p.z) + 0.6,
             ..p
         }
     }
@@ -60,6 +69,12 @@ fn bearing(p: Pos, q: Pos) -> String {
 
 pub(super) fn course(g: &Game, i: usize) -> String {
     let p = g.players[i].pos;
+    if level(p).is_some_and(|surface| surface > 0.) {
+        return format!(
+            "Redstone River · {:.1}m to bed",
+            p.y - world::height(p.x, p.z)
+        );
+    }
     let mask = found(g, i);
     let nearest = BAYS
         .iter()
@@ -88,21 +103,18 @@ enum Offer {
 }
 fn offer(g: &Game, i: usize) -> Option<Offer> {
     let p = g.players[i].pos;
-    if p.x < 5100. && p.z > -8200. {
-        return None;
-    }
     for (n, b) in BAYS.iter().enumerate() {
         if p.dist(b.buoy()) < 4. && p.y < -1.6 && found(g, i) & (1 << n) == 0 {
             return Some(Offer::Dive(n));
         }
     }
-    if p.y.abs() > 1.8 {
-        return None;
-    }
     for boat in Boat::all() {
-        if p.dist(boat.dock()) < 3. {
+        if p.dist(boat.dock()) < 3. && (p.y - boat.dock().y).abs() <= 1.8 {
             return Some(Offer::Berth(boat));
         }
+    }
+    if (p.y - level(p)?).abs() > 1.8 {
+        return None;
     }
     Boat::all()
         .filter(|b| b.owner(g).is_none() && !b.stored(g) && p.dist(b.pose(g).0) < 3.5)

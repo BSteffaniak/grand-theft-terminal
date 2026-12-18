@@ -1,5 +1,5 @@
 //! Called after normal foot yaw, before walking/driving. A true return consumes input.
-//! Only the ocean uses this datum; Mill Creek and ferry traffic keep their local tide.
+//! Marine levels are local; Mill Creek and ferry traffic keep their own tide.
 use crate::{
     model::{Block, Game, Input, Player, Pos},
     world,
@@ -16,20 +16,18 @@ use craft::Boat;
 const DT: f32 = 1. / 30.;
 const FLOAT: f32 = -1.15; // feet, not eye level
 
+fn level(p: Pos) -> Option<f32> {
+    world::water_level(p.x, p.z)
+}
 fn depth(p: Pos) -> f32 {
-    // The terrain's ocean flag starts at the deep contour. Include its
-    // submerged beach, but not inland cuts, tunnels or the controlled port.
-    if p.x < 5140. && p.z > -8240. {
-        return 0.;
-    }
-    let d = -world::height(p.x, p.z);
-    if d >= 8. && !world::ocean(p.x, p.z) {
-        return 0.;
-    }
-    d.max(0.)
+    level(p).map_or(0., |y| (y - world::height(p.x, p.z)).max(0.))
+}
+fn afloat(p: Pos) -> f32 {
+    let bed = world::height(p.x, p.z);
+    level(p).map_or(bed, |y| (y + FLOAT).max(bed))
 }
 fn immersed(p: &Player) -> bool {
-    p.train.is_none() && !p.perched && p.pos.y <= 0. && depth(p.pos) > 0.
+    p.train.is_none() && !p.perched && level(p.pos).is_some_and(|y| p.pos.y <= y)
 }
 
 /// Suppress the standing avatar only where blocks supplies a replacement.
@@ -51,7 +49,7 @@ fn escape(g: &mut Game, i: usize, id: usize, cmd: Input) -> bool {
         return false;
     };
     let d = depth(car.pos);
-    if d == 0. || car.pos.y > 0. {
+    if d == 0. || level(car.pos).is_none_or(|y| car.pos.y > y) {
         return false;
     }
     // Tyres retain authority in the shallows, but lose momentum progressively.
@@ -75,7 +73,7 @@ fn escape(g: &mut Game, i: usize, id: usize, cmd: Input) -> bool {
     if exit.x.abs() <= 10000. && exit.z.abs() <= 9000. && depth(exit) > 0. {
         p.pos = exit;
     }
-    p.pos.y = FLOAT.max(-depth(p.pos));
+    p.pos.y = afloat(p.pos);
     p.say(g.tick, "Car flooded · swim to shore · hold Space to dive");
     true
 }
@@ -97,22 +95,29 @@ fn swim(p: &mut Player, cmd: Input, tick: u64) {
         origin.y,
         (origin.z + delta.z).clamp(-9000., 9000.),
     );
-    if depth(next) == 0. {
+    if level(next).is_none() {
         // Let the terrain solver own the actual transition back to dry support.
-        p.pos = world::walk(Pos { y: -d, ..origin }, delta.x, delta.z, tick);
+        let bed = world::height(origin.x, origin.z);
+        p.pos = world::walk(Pos { y: bed, ..origin }, delta.x, delta.z, tick);
     } else {
         p.pos = next;
     }
-    let bed = -depth(p.pos);
-    if bed == 0. {
+    let Some(surface) = level(p.pos) else {
+        reset(p);
+        return;
+    };
+    let bed = world::height(p.pos.x, p.pos.z);
+    if bed >= surface {
+        p.pos.y = bed;
         reset(p);
         return;
     }
+    let float = surface + FLOAT;
     if p.gait.airborne || p.jump_floor.is_some() {
         reset(p);
     }
     p.drift = [0.; 2];
-    if bed > FLOAT {
+    if bed > float {
         p.pos.y = bed;
         p.vertical_speed = 0.;
         p.step_gait(origin, false);
@@ -122,10 +127,10 @@ fn swim(p: &mut Player, cmd: Input, tick: u64) {
         let target = if cmd.handbrake {
             -4.5
         } else {
-            ((FLOAT - p.pos.y) * 5.).clamp(-3., 3.5)
+            ((float - p.pos.y) * 5.).clamp(-3., 3.5)
         };
         p.vertical_speed += (target - p.vertical_speed) * 0.25;
-        p.pos.y = (p.pos.y + p.vertical_speed * DT).clamp(bed, 0.);
+        p.pos.y = (p.pos.y + p.vertical_speed * DT).clamp(bed, surface);
         if p.pos.y == bed {
             p.vertical_speed = p.vertical_speed.max(0.);
         }
@@ -172,18 +177,15 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
     if !immersed(p) {
         return None;
     }
+    let below = level(p.pos)? - p.pos.y;
     let mode = if depth(p.pos) < -FLOAT {
         "Wade"
-    } else if p.pos.y < -1.6 {
+    } else if below > 1.6 {
         "Dive · release Space to rise"
     } else {
         "Swim · hold Space to dive"
     };
-    Some(format!(
-        "{mode} · {:.1}m · {}",
-        -p.pos.y,
-        chart::course(g, i)
-    ))
+    Some(format!("{mode} · {:.1}m · {}", below, chart::course(g, i)))
 }
 
 pub fn blocks(g: &Game, i: usize, out: &mut Vec<Block>) {

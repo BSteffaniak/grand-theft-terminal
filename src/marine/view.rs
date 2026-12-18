@@ -7,9 +7,6 @@ const RED: u32 = 0xf54b32;
 
 pub(super) fn draw(g: &Game, i: usize, out: &mut Vec<Block>) {
     let eye = g.players[i].pos;
-    if eye.x < 4800. && eye.z > -7900. {
-        return;
-    }
     for bay in BAYS {
         if eye.dist(bay.buoy()) < 320. {
             let marker = bay.buoy();
@@ -54,7 +51,8 @@ pub(super) fn draw(g: &Game, i: usize, out: &mut Vec<Block>) {
         }
         let sail = boat.sail();
         let aboard = boat.owner(g).is_some();
-        let pitch = if p.y > 0. { 0.18 } else { 0. };
+        let airborne = level(p).is_some_and(|y| p.y > y);
+        let pitch = if airborne { 0.18 } else { 0. };
         let mut part = |shape, x, y, z, w, h, d, color| {
             out.push(
                 Block::part(
@@ -99,7 +97,7 @@ pub(super) fn draw(g: &Game, i: usize, out: &mut Vec<Block>) {
                 part(Sleeve, s * 0.24, 0.91, -0.04, 0.15, 0.17, 0.62, INK);
             }
         }
-        if boat.speed(g) > 2. && p.y <= 0. {
+        if boat.speed(g) > 2. && !airborne {
             for n in 2..10 {
                 let t = n as f32 + (g.tick % 10) as f32 / 10.;
                 for s in [-1., 1.] {

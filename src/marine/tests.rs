@@ -191,3 +191,63 @@ fn discovery_requires_depth_and_pays_once_per_seat() {
         assert_eq!(g.players[1].cash, 150);
     }
 }
+
+#[test]
+fn north_quay_sail_crosses_the_fairway_and_passes_under_lock_bridge() {
+    let bay = BAYS[2];
+    let mut g = at(bay.point(12., 0.));
+    tick(&mut g, key('e'));
+    let sail = Boat::rider(&g, 0).unwrap();
+    assert!(sail.sail());
+    for _ in 0..1300 {
+        tick(
+            &mut g,
+            Input {
+                forward: 1.,
+                ..Default::default()
+            },
+        );
+        if g.players[0].pos.z < -7060. {
+            break;
+        }
+    }
+    let p = g.players[0].pos;
+    assert!(p.z < -7060., "grounded before Lock Bridge: {p:?}");
+    assert_eq!(p.y, 0.);
+    tick(&mut g, key('e'));
+    assert!(mounted(&g, 0) && sail.owner(&g).is_none());
+    assert!(prompt(&g, 0).unwrap().contains("board sailboat"));
+    tick(&mut g, key('e'));
+    assert_eq!(sail.owner(&g), Some(0));
+    // Chime Island is not a shortcut between the channels.
+    assert_eq!(depth(Pos::new(2960., 0., -7052.)), 0.);
+}
+
+#[test]
+fn redstone_swims_above_sea_level_but_not_on_the_span() {
+    let mut g = at(Pos::new(-6592., 110., 141.));
+    assert_eq!(level(g.players[0].pos), Some(40.));
+    assert!(!ride(&mut g, 0, Input::default()));
+    g.players[0].pos.y = 40.;
+    for _ in 0..80 {
+        tick(
+            &mut g,
+            Input {
+                handbrake: true,
+                forward: 1.,
+                ..Default::default()
+            },
+        );
+    }
+    let p = g.players[0].pos;
+    assert!(p.z > 146. && p.y > 0. && p.y < 36.);
+    assert_eq!(p.y, world::height(p.x, p.z));
+    assert!(prompt(&g, 0).unwrap().contains("Dive"));
+    let mut out = Vec::new();
+    blocks(&g, 0, &mut out);
+    assert!(out.iter().any(|b| b.shape == crate::model::Shape::Glass));
+    for _ in 0..120 {
+        tick(&mut g, Input::default());
+    }
+    assert!((g.players[0].pos.y - (40. + FLOAT)).abs() < 0.01);
+}

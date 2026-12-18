@@ -38,20 +38,23 @@ impl Boat {
             "service/marine/1/seat",
             "service/marine/2/seat",
             "service/marine/3/seat",
+            "service/marine/4/seat",
+            "service/marine/5/seat",
         ];
         g.changes.get(SEATS[self.0]).copied().unwrap_or_default()
     }
     pub fn owner(self, g: &Game) -> Option<usize> {
         let seat = usize::try_from(self.seat(g)).ok()?.checked_sub(1)?;
         let p = g.players.get(seat)?;
-        (p.car.is_none() && p.train.is_none() && depth(p.pos) > 0.).then_some(seat)
+        // A respawn on a bridge is not a rider. Allow the jet ski's wake jump.
+        (p.car.is_none()
+            && p.train.is_none()
+            && level(p.pos)
+                .is_some_and(|y| (p.pos.y - y).abs() < 2.5 && y > world::height(p.pos.x, p.pos.z)))
+        .then_some(seat)
     }
     pub fn rider(g: &Game, i: usize) -> Option<Self> {
-        let p = &g.players[i];
-        if p.pos.x < 5140. && p.pos.z > -8240. {
-            return None;
-        }
-        Self::all().find(|b| b.owner(g) == Some(i))
+        Self::all().find(|b| b.seat(g) == i as i32 + 1 && b.owner(g) == Some(i))
     }
     // Jobs can respawn a seat on land without a marine dismount.
     pub fn release_stale(g: &mut Game, i: usize) {
@@ -72,11 +75,12 @@ impl Boat {
             return (g.players[i].pos, g.players[i].yaw);
         }
         if g.changes.contains_key(&self.key("x")) {
-            let p = Pos::new(
+            let mut p = Pos::new(
                 self.get(g, "x") as f32 / 100.,
                 0.,
                 self.get(g, "z") as f32 / 100.,
             );
+            p.y = level(p).unwrap_or_default();
             (p, self.get(g, "yaw") as f32 / 1000.)
         } else {
             (self.start(), self.bay().yaw)
@@ -140,7 +144,7 @@ impl Boat {
             if depth(side) > 0. && side.x.abs() <= 10000. && side.z.abs() <= 9000. {
                 p.pos = side;
             }
-            p.pos.y = FLOAT.max(-depth(p.pos));
+            p.pos.y = afloat(p.pos);
             p.say(g.tick, "Anchored · hold Space to dive · E reboard");
         }
     }
@@ -163,7 +167,8 @@ impl Boat {
     }
     pub fn drive(self, g: &mut Game, i: usize, cmd: Input) {
         let p = &g.players[i];
-        if cmd.action == 'e' && p.pos.y < 0.2 {
+        let surface = level(p.pos).expect("rider in navigable water");
+        if cmd.action == 'e' && p.pos.y < surface + 0.2 {
             return self.leave(g, i);
         }
         let old = p.yaw - cmd.turn * 0.076 - cmd.look_yaw;
@@ -178,8 +183,9 @@ impl Boat {
             26.
         };
         let wake = !self.sail() && over_wake(g, i);
-        let jump = wake && cmd.handbrake && !p.jump_held && self.speed(g) > 8. && p.pos.y <= 0.;
-        let brake = cmd.handbrake && !wake && p.pos.y <= 0.;
+        let jump =
+            wake && cmd.handbrake && !p.jump_held && self.speed(g) > 8. && p.pos.y <= surface;
+        let brake = cmd.handbrake && !wake && p.pos.y <= surface;
         let target = if brake {
             0.
         } else {
@@ -213,8 +219,9 @@ impl Boat {
         }
         p.jump_held = cmd.handbrake;
         p.vertical_speed -= 12. * DT;
-        p.pos.y = (p.pos.y + p.vertical_speed * DT).max(0.);
-        if p.pos.y == 0. {
+        let water = level(p.pos).unwrap_or(surface);
+        p.pos.y = water + (p.pos.y - surface + p.vertical_speed * DT).max(0.);
+        if p.pos.y == water {
             p.vertical_speed = 0.;
         }
         g.changes

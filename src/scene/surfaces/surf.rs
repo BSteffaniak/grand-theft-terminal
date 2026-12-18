@@ -105,9 +105,90 @@ fn breakers(
     }
 }
 
+// Sheltered reaches use a thin skin over the surveyed bed. Run adjacent
+// wet samples together; the banks hide the outer edges of the rectangles.
+// Cache the static survey, not the current, for each nearby split view.
+fn channels(out: &mut Vec<Block>, eye: Pos, tick: u64) {
+    // Broad view cull only. The water query owns every bank and island.
+    let river = (-7500. ..-5300.).contains(&eye.x) && (-2200. ..3100.).contains(&eye.z);
+    let bay = (-800. ..5600.).contains(&eye.x) && (-8700. ..-3500.).contains(&eye.z);
+    if !river && !bay {
+        return;
+    }
+    type Survey = ((i32, i32), Vec<Block>);
+    thread_local! {
+        static REACHES: std::cell::RefCell<Vec<Survey>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = ((eye.x / 80.).round() as i32, (eye.z / 80.).round() as i32);
+    REACHES.with_borrow_mut(|cache| {
+        if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
+            let reach = cache.remove(i);
+            cache.push(reach);
+        } else {
+            if cache.len() == 4 {
+                cache.remove(0);
+            }
+            let mut skin = Vec::new();
+            let color = if river { 0x277e81 } else { 0x287784 };
+            for j in -32..=32 {
+                let z = (key.1 * 80 + j * 10) as f32;
+                let mut run = None;
+                for i in -32..=33 {
+                    let x = (key.0 * 80 + i * 10) as f32;
+                    let water = if i == 33 || x > 5140. || z < -8240. {
+                        None // flush against the open sea mesh
+                    } else {
+                        world::water_level(x, z)
+                    };
+                    if let Some((start, y)) = run
+                        && water != Some(y)
+                    {
+                        let p = Pos::new((start + x - 10.) * 0.5, y - 0.05, z);
+                        skin.push(Block::new(p, x - start + 10., 0.1, 16., color));
+                        run = None;
+                    }
+                    if run.is_none() {
+                        run = water.map(|y| (x, y));
+                    }
+                }
+            }
+            cache.push((key, skin));
+        }
+        for &tile in &cache.last().unwrap().1 {
+            out.push(tile);
+            if (tile.pos.z - eye.z).abs() > 94. {
+                continue;
+            }
+            let phase = (tick % 180) as f32 / 180.;
+            for k in -5..=5 {
+                let x = ((eye.x / 19.).round() + k as f32) * 19.;
+                if (tile.pos.x - x).abs() + 4. > tile.size.x * 0.5 {
+                    continue;
+                }
+                let t = (phase + seed(Pos::new(x, 0., tile.pos.z))).fract();
+                let p = Pos::new(x, tile.pos.y + 0.055, tile.pos.z + 4. - 8. * t);
+                let rise = (t * TAU * 0.5).sin();
+                if rise > 0.1 && world::water_level(p.x, p.z).is_some() {
+                    out.push(
+                        Block::new(
+                            p,
+                            5. * rise,
+                            0.09 * rise,
+                            0.42,
+                            if river { 0x79c9bc } else { 0x55b1ba },
+                        )
+                        .shaped(Shape::Vault),
+                    );
+                }
+            }
+        }
+    });
+}
+
 // Intersect fixed, world-aligned transects with the actual beach, not the
 // deep-water contour. Both directions are needed for offshore islands.
 pub(super) fn draw(out: &mut Vec<Block>, eye: Pos, tick: u64, wind: f32) {
+    channels(out, eye, tick);
     if eye.x < 4980. && eye.z > -8080. {
         return;
     }
@@ -129,7 +210,7 @@ pub(super) fn draw(out: &mut Vec<Block>, eye: Pos, tick: u64, wind: f32) {
         let z = ((along / 8.).round() + j as f32) * 8.;
         let wet = |x| {
             let p = at(x, z);
-            (p.x >= 5140. || p.z <= -8240.) && world::height(p.x, p.z) < 0.
+            world::water_level(p.x, p.z) == Some(0.)
         };
         let mut previous = wet(base - 160.);
         for i in -4..=6 {
@@ -148,7 +229,7 @@ pub(super) fn draw(out: &mut Vec<Block>, eye: Pos, tick: u64, wind: f32) {
                 }
                 let shore = at(hi, z);
                 let distance = shore.dist(eye);
-                if distance < 155. {
+                if distance < 155. && (shore.x >= 5140. || shore.z <= -8240.) {
                     breakers(
                         out,
                         shore,
@@ -172,7 +253,7 @@ pub(super) fn draw(out: &mut Vec<Block>, eye: Pos, tick: u64, wind: f32) {
             let x = ((across / 23.).floor() + i as f32 - phase) * 23. + 4. * (z * 0.041).sin();
             let p = at(x, z);
             let d = p.dist(eye);
-            if d > 113. || !world::ocean(p.x, p.z) {
+            if d > 113. || !world::ocean(p.x, p.z) || world::water_level(p.x, p.z).is_none() {
                 continue;
             }
             let h =
@@ -216,4 +297,27 @@ fn surf_moves_without_entering_the_old_port() {
     draw(&mut later, eye, 60, 4.);
     assert_ne!(out[0].pos, later[0].pos);
     assert!(later.len() < 700);
+}
+
+#[test]
+fn sheltered_water_covers_fairway_lock_millrace_and_canyon_not_island() {
+    for (x, z, y) in [
+        (3200., -6800., 0.),
+        (3212., -7004., 0.),
+        (3056., -7268., 0.),
+        (-6636., 80., 40.),
+    ] {
+        let mut out = Vec::new();
+        draw(&mut out, Pos::new(x, y, z), 31, 3.);
+        let covered = |a: f32, b: f32| {
+            out.iter().any(|tile| {
+                (tile.pos.y + tile.size.y * 0.5 - y).abs() < 0.001
+                    && (tile.pos.x - a).abs() <= tile.size.x * 0.5
+                    && (tile.pos.z - b).abs() <= tile.size.z * 0.5
+            })
+        };
+        assert!(covered(x, z), "{x}, {z}");
+        assert!(!covered(2960., -7052.));
+        assert!(out.iter().any(|b| b.shape == Shape::Vault && b.pos.y > y));
+    }
 }
