@@ -5,7 +5,10 @@ use super::{
     smooth, world,
 };
 
-use std::{cell::OnceCell, rc::Rc};
+use std::rc::Rc;
+
+mod survey;
+use survey::Survey;
 
 pub(super) const FAR: f64 = 8500.;
 
@@ -99,26 +102,6 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
     mix(rock, ice, snow)
 }
 
-// Surveys are immutable once filled. Two split seats may be on opposite
-// sides of a boundary, so share both live and partly prepared surveys.
-#[derive(Default)]
-struct Survey {
-    center: (i32, i32),
-    sides: [OnceCell<Mesh>; 4],
-}
-impl Survey {
-    fn side(&self, side: usize) -> &Mesh {
-        self.sides[side].get_or_init(|| {
-            #[cfg(test)]
-            let start = std::time::Instant::now();
-            let mesh = side_mesh(self.center.0, self.center.1, side);
-            #[cfg(test)]
-            SURVEY_TIME.set(SURVEY_TIME.get() + start.elapsed());
-            mesh
-        })
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(super) static SURVEY_TIME: std::cell::Cell<std::time::Duration> = const {std::cell::Cell::new(std::time::Duration::ZERO)};
@@ -149,12 +132,7 @@ impl Horizon {
         let survey = self
             .lookup(center)
             .or_else(|| others.find_map(|h| h.lookup(center)))
-            .unwrap_or_else(|| {
-                Rc::new(Survey {
-                    center,
-                    ..Survey::default()
-                })
-            });
+            .unwrap_or_else(|| Rc::new(Survey::new(center)));
         if ahead {
             self.next = Some(survey);
         } else if self.current.as_ref().is_none_or(|s| s.center != center) {
@@ -162,56 +140,17 @@ impl Horizon {
         }
     }
 
-    // On a cold start, overlap the four independent ring meshes with the
-    // street pass. Only coordinates cross to workers; commit in side order.
-    // A partially staged crossing stays on the incremental path below.
+    // Also overlap the street pass on a missed prediction or teleport.
+    // Do not join here: draw consumes each exact side in submission order.
     pub(super) fn alongside_ground(&self, ground: impl FnOnce()) {
-        let survey = self.current.as_ref().unwrap();
-        if self.next.is_some() || survey.sides.iter().any(|s| s.get().is_some()) {
-            ground();
-            return;
-        }
-        let (x, z) = survey.center;
-        std::thread::scope(|scope| {
-            let jobs = [0, 1, 2, 3].map(|side| {
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    #[cfg(test)]
-                    let start = std::time::Instant::now();
-                    let mesh = side_mesh(x, z, side);
-                    #[cfg(test)]
-                    return (mesh, start.elapsed());
-                    #[cfg(not(test))]
-                    mesh
-                })
-            });
-            ground();
-            for (slot, job) in survey.sides.iter().zip(jobs) {
-                // Thread creation can fail on constrained hosts. draw() fills
-                // any missing sides synchronously, as for a cold pan.
-                if let Ok(job) = job {
-                    let result = job.join().unwrap();
-                    // Mesh timing is cumulative worker time, not draw latency.
-                    #[cfg(test)]
-                    let mesh = {
-                        SURVEY_TIME.set(SURVEY_TIME.get() + result.1);
-                        result.0
-                    };
-                    #[cfg(not(test))]
-                    let mesh = result;
-                    slot.get_or_init(|| mesh);
-                }
-            }
-        });
+        self.current.as_ref().unwrap().schedule();
+        ground();
     }
 
-    // Only one miss per approach draw. Even a cold pan must use exact geometry.
+    // Reserve the approach frame only when we actually submitted work.
+    // Subsequent frames can warm street tiles while the survey runs.
     pub(super) fn prepare(&self) -> bool {
-        let Some(next) = &self.next else { return false };
-        if let Some(i) = next.sides.iter().position(|side| side.get().is_none()) {
-            next.side(i);
-            return true;
-        }
-        false
+        self.next.as_ref().is_some_and(|s| s.schedule())
     }
 
     pub(super) fn draw(
@@ -356,6 +295,32 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_prediction_and_unpredicted_crossing_match_serial() {
+        let mut a = Horizon::default();
+        let mut b = Horizon::default();
+        a.select((128, -4), std::iter::empty(), false);
+        a.select((129, -4), std::iter::empty(), true);
+        a.prepare();
+        b.select((129, -4), std::iter::once(&a), false);
+        assert!(Rc::ptr_eq(
+            a.next.as_ref().unwrap(),
+            b.current.as_ref().unwrap()
+        ));
+        for center in [(129, -4), (-5, 7), (129, -4)] {
+            a.select(center, std::iter::empty(), false);
+            a.alongside_ground(|| {});
+            let survey = a.current.as_ref().unwrap();
+            for side in 0..4 {
+                assert!(*survey.side(side) == side_mesh(center.0, center.1, side));
+            }
+        }
+        assert!(Rc::ptr_eq(
+            a.current.as_ref().unwrap(),
+            b.current.as_ref().unwrap()
+        ));
+    }
 
     #[test]
     fn horizon_joins_detailed_tiles_and_neighbouring_sides() {
@@ -558,6 +523,7 @@ mod tests {
                 raster.begin(&mut frame, &view, &env);
                 let start = Instant::now();
                 horizon.select((i, 2), std::iter::empty(), false);
+                horizon.alongside_ground(|| {});
                 horizon.draw(&mut raster, &mut frame, &view, &env);
                 let elapsed = start.elapsed().as_micros();
                 std::hint::black_box(&frame);
