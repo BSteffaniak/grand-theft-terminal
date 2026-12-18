@@ -44,16 +44,34 @@ fn spine(u: f32, v: f32, (x, y): (f32, f32), (a, b): (f32, f32), radius: f32, ca
     smooth((radius - d) / (radius - cap))
 }
 
+// The north claim and the Assay terrace drain towards the mill sidings.
+// Intersect planes instead of summing slopes: even at the seams the grade
+// cannot exceed the steepest face (0.72 m per 12 m). The eastern boundary
+// retreats along the west rim, behind the Bullion and Foundry abutments.
+fn valley(u: f32, v: f32) -> f32 {
+    let claim = 33. - 0.29 * (v - 70.) - 0.08 * (u - 130.);
+    let assay = 23. - 0.21 * (v - 140.) + 0.13 * (u - 145.);
+    let mills = 8. + 0.27 * (v - 195.) - 0.09 * (u - 120.);
+    let rim = (192. - u).min(288. - u - 0.56 * v).max(164. - u);
+    let rise = claim
+        .max(assay)
+        .max(mills)
+        .min(0.60 * rim)
+        .min(0.66 * (u - 32.))
+        .min(0.72 * (v - 32.))
+        .min(0.68 * (265. - v));
+    110. + rise.max(0.)
+}
+
 pub(crate) fn elevation(x: f32, z: f32) -> f32 {
     let (u, v) = diagram(x, z);
-    // The flat transfer bench carries all six abutments and the flyover.
     // Fall east towards the old survey. Max/min of ramps preserves the
     // steepest component grade (0.78 m per unit = 6.5%), unlike adding.
     let mut y = (110. - 0.78 * (u - 241.).max(0.)).max(0.);
-    if u < 180. {
+    if u < 192. {
         let mine = 181. - 0.74 * (u - 68.).hypot(v - 58.);
         let copper = 155. - 0.71 * (u - 72.).hypot(v - 249.);
-        y = y.max(mine).max(copper);
+        y = y.max(mine).max(copper).max(valley(u, v));
     }
     if u < 92. {
         y += 235. * spine(u, v, (12., 72.), (17., 121.), 19., 4.);

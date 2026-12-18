@@ -234,6 +234,23 @@ fn redstone_roadbeds_and_decks() {
 }
 
 #[test]
+fn valley_benches_keep_the_flyover_level() {
+    let height = |p| {
+        let (x, z) = world(p);
+        elevation(x, z)
+    };
+    let assay = height((150, 150));
+    let mills = height((140, 215));
+    assert!(height((140, 110)) > assay + 5.);
+    assert!(assay > mills + 8. && mills > 115.);
+    for dx in [-140., 0., 140.] {
+        for dz in [-6., 0., 6.] {
+            assert_eq!(elevation(-7200. + dx, -740. + dz), 110.);
+        }
+    }
+}
+
+#[test]
 fn redstone_map_labels() {
     for (p, name) in [
         ((85, 77), "Old Redstone"),
