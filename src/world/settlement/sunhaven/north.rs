@@ -72,7 +72,9 @@ pub(super) const ROADS: &[super::Route] = &[
     ("Coin Street", &[(181,145),(176,136),(176,126),(177,114),(178,102),(181,89),(183,75),(184,61),(181,48)]),
     ("Chancery", &[(207,142),(210,130),(213,117),(216,105),(213,93),(210,79),(214,64),(219,42)]),
     ("Sovereign Street", &[(218,142),(223,131),(226,119),(230,107),(227,95),(224,81),(228,61),(236,50)]),
-    ("North Gardens", &[(200,63),(205,47),(203,35)]),
+    // Fullers Lane is the garden entrance. The highway alone passes
+    // under Gilders; the eastern ramp is solid fill beside its opening.
+    ("North Gardens", &[(205,47),(203,35)]),
     // Orchard hills
     ("Orchard Road", &[(219,42),(236,50),(252,47),(266,54),(272,65),(268,78),(257,86),(253,98),(243,110),(236,122)]),
     ("Winter Pear Lane", &[(236,50),(243,65),(237,83),(241,97),(243,110)]),

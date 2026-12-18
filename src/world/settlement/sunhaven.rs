@@ -29,8 +29,8 @@ const TIDAL: &[Route] = &[
     ("Chime Island Road", &[(172,221),(172,231),(181,233),(188,225),(182,219),(172,221)]),
     ("Basket Pier", &[(172,221),(163,223),(164,230),(172,231)]),
     ("Osier Court", &[(172,231),(180,226),(188,225)]),
-    ("Petrel Garden Row", &[(212,225),(220,221),(220,214),(230,209),(239,205),(247,201)]),
-    ("Cormorant Mews", &[(220,221),(231,217),(242,212),(247,201)]),
+    ("Petrel Garden Row", &[(212,225),(220,221),(220,214),(230,209),(238,206),(244,203)]),
+    ("Cormorant Mews", &[(220,221),(231,217),(240,211),(244,203)]),
     ("Skiff Passage", &[(231,217),(230,209)]),
 ];
 
@@ -58,6 +58,59 @@ pub(super) fn streets(out: &mut Vec<super::Street>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Check the compiled curves and foundations, not just the survey stakes.
+    // A centreline can be level while an outer tyre runs down the quay wall.
+    #[test]
+    fn sunhaven_lane_clearance() {
+        use crate::model::Pos;
+        use crate::world::terrain::{drive_height, height, road_routes, solid};
+
+        let mut local = Vec::new();
+        streets(&mut local);
+        let mut scanned = 0;
+        let mut peaks = [0_f32; 5];
+        for (name, path) in road_routes() {
+            if !local.iter().any(|r| r.0 == name) {
+                continue;
+            }
+            scanned += 1;
+            let level = |x, z| {
+                if name.ends_with(" Bridge") {
+                    drive_height(x, z, f32::MAX)
+                } else {
+                    height(x, z)
+                }
+            };
+            let mut worst = 0_f32;
+            for pair in path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let len = a.dist(b);
+                let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
+                for (peak, d) in peaks.iter_mut().zip([-5., -2., 0., 2., 5.]) {
+                    let (x, z) = (a.x - d * dz, a.z + d * dx);
+                    let grade = (level(x + dx * 0.5, z + dz * 0.5)
+                        - level(x - dx * 0.5, z - dz * 0.5))
+                    .abs();
+                    *peak = peak.max(grade);
+                    worst = worst.max(grade);
+                    assert!(grade <= 0.07, "{name} {d}m at {x},{z}: {grade}");
+                    assert!(
+                        !solid(Pos::new(x, level(x, z) + 0.6, z)),
+                        "{name} {d}m at {x},{z}"
+                    );
+                }
+            }
+            if matches!(
+                name,
+                "North Gardens" | "Petrel Garden Row" | "Cormorant Mews"
+            ) {
+                eprintln!("{name}: {worst:.5}");
+            }
+        }
+        assert_eq!(scanned, local.len());
+        eprintln!("{scanned} Sunhaven streets, peak grades {peaks:?}");
+    }
 
     #[test]
     fn landings_and_launch_drafts() {
