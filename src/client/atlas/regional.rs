@@ -1278,12 +1278,29 @@ mod tests {
         let mut surveyed: Vec<_> = urban::door_inventory().map(|(_, p)| key(p)).collect();
         // Cross-check the parcel index against the whole settlement survey.
         // Comparing only Walk with LAND would miss a shared old-region cutoff.
+        // The compact frontage survey retains the legacy and numbered
+        // address floors. A city surplus must not hide a missing village.
+        let mut villages = [0usize; world::ATLAS_SETTLEMENTS.len() - 2];
         let mut buildings = Vec::new();
         world::buildings(-10_000., -9000., 10_000., 9000., |center, _, _| {
             let floor = world::AtlasFloor::at(center).expect("surveyed building");
             buildings.push(key(floor.entry()));
+            let district = world::district(center);
+            if let Some(i) = world::ATLAS_SETTLEMENTS[2..]
+                .iter()
+                .position(|site| site.0 == district)
+            {
+                villages[i] += 1;
+            }
         });
-        assert!(buildings.len() >= 1601 + 12_000, "lost regional coverage");
+        assert!(
+            buildings.len() >= 1601 + 12_000,
+            "only {} doors",
+            buildings.len()
+        );
+        for (&(name, ..), n) in world::ATLAS_SETTLEMENTS[2..].iter().zip(villages) {
+            assert!(n >= 250, "{name}: only {n} doors");
+        }
         buildings.sort_unstable();
         surveyed.sort_unstable();
         assert_eq!(buildings, surveyed);
