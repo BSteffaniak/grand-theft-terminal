@@ -1,116 +1,251 @@
-//! Redstone grew outwards from the assay office, one circular claim at a time.
+//! Redstone survey: 12 metres per unit, north at v=0. Never ask the road
+//! compiler or terrain for heights: the regional grade pass calls us first.
+//!
+//! Civil deck schedule (world x,z, west to east; level at y=110; leave
+//! elevation under each span untouched for the river):
+//!   Bullion Bridge    (-6636, 944) -> (-6144, 1016)
+//!   Foundry Bridge    (-6828, 212) -> (-6348, 68)
+//!   Switchback Bridge (-6684,-1060) -> (-6108,-1180)
+//! Regional survey: leave |u - river| <= 12 clear for -3 < v < 363.
+//! East Claim Road in particular must turn east of the head of the cut
+//! before joining Lode Canyon, e.g. via (-5840,2680), not (-6100,2790).
+//! The Assay Flyover datum is 110 at (-7200,-740), including both ramps.
 
-const CENTER: (f32, f32) = (-7200., 800.);
-const RINGS: [&str; 16] = [
-    "Assay Circle",
-    "Stamp Mill Row",
-    "Bullion Exchange",
-    "Crucible Street",
-    "Prospectors Parade",
-    "Vermilion Arcade",
-    "Salt Wagon Road",
-    "Water Ticket Way",
-    "Cottonwood Tank Drive",
-    "Painted Jar Boulevard",
-    "Rain Barrel Lane",
-    "Gambel Oak Terrace",
-    "Quailbrush Drive",
-    "Sundog Crescent",
-    "Desert Marigold Way",
-    "Ember Rim Parkway",
-];
+mod relief;
+pub(crate) use relief::{elevation, water};
 
-// Each successive survey bisects the blocks of the previous one. New streets
-// start at a T on an existing ring rather than converging on the old square.
-const SPOKES: [(usize, &[&str]); 3] = [
-    (
-        3,
-        &[
-            "Mica Cut",
-            "Roan Mule Road",
-            "Tin Star Avenue",
-            "Chalk Pass",
-        ],
-    ),
-    (
-        5,
-        &[
-            "Fire Opal Road",
-            "Kiln Wash",
-            "Pitcher Street",
-            "Cistern Steps",
-            "Ore Cart Avenue",
-            "Split Pick Road",
-            "Flint Ledger Way",
-            "Jackrabbit Grade",
-        ],
-    ),
-    (
-        10,
-        &[
-            "Copper Kite Lane",
-            "Garnet Spur",
-            "Iron Bloom Road",
-            "Saffron Clay Way",
-            "Hopi Tea Lane",
-            "Potters Wheel Road",
-            "Little Gourd Street",
-            "Singing Well Way",
-            "Quartz Finch Road",
-            "Starlight Corral",
-            "Saddle Horn Street",
-            "Long Lariat Lane",
-            "Pinyon Gate",
-            "Dry Thunder Road",
-            "Moon Ladder Way",
-            "Cinder Cone Drive",
-        ],
-    ),
-];
+type Point = (i16, i16);
+const ROADS: &[(&str, &[Point])] = include!("../../../data/geography/redstone.in");
+
+fn world(point: Point) -> (f32, f32) {
+    // These four editor handles are rounded to whole diagram units. Preserve
+    // the fractional survey stakes exactly, including at shared junctions.
+    match point {
+        (29, 150) => (-8656., 800.),
+        (271, 150) => (-5744., 800.),
+        (150, 29) => (-7200., 2256.),
+        (150, 271) => (-7200., -656.),
+        (u, v) => (-9000. + 12. * u as f32, 2600. - 12. * v as f32),
+    }
+}
+
+fn diagram(x: f32, z: f32) -> (f32, f32) {
+    ((x + 9000.) / 12., (2600. - z) / 12.)
+}
 
 pub(super) fn streets(out: &mut Vec<super::Street>) {
-    // Half-block stakes keep the outer curves smooth. Reuse the survey for
-    // every crossing and copy the first stake verbatim to close each loop.
-    let mut rings = Vec::new();
-    for (i, name) in RINGS.into_iter().enumerate() {
-        let radius = 91. * (i + 1) as f32;
-        let mut ring = Vec::with_capacity(65);
-        for j in 0..64 {
-            // Keep exact shared stakes with the regional approaches even
-            // where sin(3π/2) and cos(3π/2) are rounded differently.
-            let (s, c) = match j {
-                0 => (0., 1.),
-                16 => (1., 0.),
-                32 => (0., -1.),
-                48 => (-1., 0.),
-                _ => (std::f32::consts::TAU * j as f32 / 64.).sin_cos(),
-            };
-            ring.push((CENTER.0 + radius * c, CENTER.1 + radius * s));
-        }
-        ring.push(ring[0]);
-        rings.push((name, ring));
-    }
-
-    for (name, axis) in [("Headframe Avenue", 0), ("Sunbrick Street", 16)] {
-        let mut road: Vec<_> = rings
+    out.extend(
+        ROADS
             .iter()
-            .rev()
-            .map(|(_, ring)| ring[axis + 32])
-            .collect();
-        road.push(CENTER);
-        road.extend(rings.iter().map(|(_, ring)| ring[axis]));
-        out.push((name, road));
+            .map(|&(name, line)| (name, line.iter().copied().map(world).collect())),
+    );
+}
+
+// District limits follow the valley breaks and stop at the two canyon rims.
+// Roads outside these polygons are rural, even inside the old city radius.
+const DISTRICTS: &[(&str, &[Point])] = &[
+    (
+        "Old Redstone",
+        &[
+            (18, 44),
+            (85, 26),
+            (158, 22),
+            (171, 38),
+            (164, 82),
+            (154, 105),
+            (105, 116),
+            (72, 127),
+            (31, 114),
+        ],
+    ),
+    (
+        "Assay",
+        &[
+            (72, 127),
+            (105, 116),
+            (154, 105),
+            (182, 98),
+            (207, 141),
+            (199, 183),
+            (152, 192),
+            (113, 200),
+            (76, 176),
+        ],
+    ),
+    (
+        "Copper Heights",
+        &[
+            (39, 204),
+            (83, 211),
+            (138, 206),
+            (143, 234),
+            (128, 275),
+            (78, 259),
+            (62, 237),
+        ],
+    ),
+    (
+        "Mill Flats",
+        &[
+            (23, 129),
+            (72, 127),
+            (76, 176),
+            (113, 200),
+            (152, 192),
+            (181, 190),
+            (164, 216),
+            (138, 206),
+            (83, 211),
+            (39, 204),
+            (20, 162),
+        ],
+    ),
+    (
+        "Eastbank",
+        &[
+            (257, 97),
+            (286, 99),
+            (298, 147),
+            (309, 184),
+            (276, 192),
+            (224, 181),
+            (228, 139),
+        ],
+    ),
+    (
+        "Freight Yards",
+        &[
+            (224, 181),
+            (276, 192),
+            (309, 184),
+            (312, 237),
+            (279, 256),
+            (237, 254),
+            (211, 224),
+        ],
+    ),
+    (
+        "South Valley",
+        &[
+            (138, 206),
+            (164, 216),
+            (174, 249),
+            (204, 290),
+            (196, 313),
+            (145, 289),
+            (128, 275),
+            (143, 234),
+        ],
+    ),
+    (
+        "South Valley",
+        &[
+            (211, 224),
+            (237, 254),
+            (279, 256),
+            (312, 237),
+            (321, 279),
+            (294, 331),
+            (235, 341),
+            (235, 298),
+            (201, 254),
+        ],
+    ),
+    (
+        "Redstone Quarry",
+        &[
+            (164, 82),
+            (171, 38),
+            (197, 24),
+            (219, 61),
+            (207, 91),
+            (182, 98),
+            (154, 105),
+        ],
+    ),
+    (
+        "Chalk Mesa",
+        &[(291, 75), (322, 67), (351, 116), (309, 134), (286, 99)],
+    ),
+];
+
+pub(crate) fn district(x: f32, z: f32) -> Option<&'static str> {
+    let (u, v) = diagram(x, z);
+    if !(18. ..=351.).contains(&u)
+        || !(22. ..=341.).contains(&v)
+        || relief::offset(u, v).abs() < 10.
+    {
+        return None;
     }
-    for (first, names) in SPOKES {
-        let step = 64 / names.len();
-        for (i, &name) in names.iter().enumerate() {
-            let bearing = i * step + step / 2;
-            let road = rings[first - 1..]
-                .iter()
-                .map(|(_, ring)| ring[bearing])
-                .collect();
-            out.push((name, road));
+    DISTRICTS.iter().find_map(|&(name, polygon)| {
+        let mut inside = false;
+        let mut a = polygon[polygon.len() - 1];
+        for &b in polygon {
+            let (y, next) = (a.1 as f32, b.1 as f32);
+            if (y > v) != (next > v) && u < a.0 as f32 + (v - y) * (b.0 - a.0) as f32 / (next - y) {
+                inside = !inside;
+            }
+            a = b;
         }
+        inside.then_some(name)
+    })
+}
+
+#[test]
+fn redstone_roadbeds_and_decks() {
+    let mut spans = 0;
+    for &(name, line) in ROADS {
+        let bridge = name.ends_with(" Bridge");
+        if bridge {
+            spans += 1;
+            assert_eq!(line.len(), 2);
+            for &point in line {
+                let (x, z) = world(point);
+                assert_eq!(elevation(x, z), 110., "{name}");
+            }
+        }
+        let mut wet = false;
+        for pair in line.windows(2) {
+            let (x, z) = world(pair[0]);
+            let (a, b) = world(pair[1]);
+            let length = (a - x).hypot(b - z);
+            let steps = (length / 2.).ceil() as usize;
+            let mut last = elevation(x, z);
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let (u, v) = (x + (a - x) * t, z + (b - z) * t);
+                let y = elevation(u, v);
+                if let Some(surface) = water(u, v) {
+                    wet = true;
+                    assert!(y <= surface + 0.001);
+                }
+                if !bridge {
+                    assert!(
+                        (y - last).abs() <= 0.07 * length / steps as f32,
+                        "{name}: {u},{v}"
+                    );
+                }
+                last = y;
+            }
+        }
+        assert_eq!(wet, bridge, "{name}");
     }
-    out.extend(rings);
+    assert_eq!(spans, 3);
+}
+
+#[test]
+fn redstone_map_labels() {
+    for (p, name) in [
+        ((85, 77), "Old Redstone"),
+        ((150, 150), "Assay"),
+        ((285, 155), "Eastbank"),
+        ((280, 215), "Freight Yards"),
+        ((95, 230), "Copper Heights"),
+        ((260, 297), "South Valley"),
+    ] {
+        let (x, z) = world(p);
+        assert_eq!(district(x, z), Some(name));
+    }
+    assert_eq!(district(0., 0.), None);
+    assert_eq!(water(0., 0.), None);
 }
