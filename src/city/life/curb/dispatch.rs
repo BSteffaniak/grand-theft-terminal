@@ -275,10 +275,13 @@ impl Site {
     // Unload behind the truck, clear the kerb, then turn along the service
     // side of the kiosk to the actual bench. Retrace the same route empty.
     fn courier(self, n: i32) -> Pos {
+        self.courier_on(n, self.service_side())
+    }
+
+    fn courier_on(self, n: i32, side: f32) -> Pos {
         let t = (120 - (n - IN - 120).abs()).clamp(0, 120) as f32;
         // Pass behind the kiosk, not through the stand. Keep its public
         // face free for visitors throughout the unloading window.
-        let side = self.service_side();
         if t <= 60. {
             self.point(6.65 + (side - 6.65) * t / 60., -1.)
         } else if t <= 100. {
@@ -303,8 +306,29 @@ impl Site {
     }
 
     fn traversable(self, n: i32, tick: u64) -> bool {
-        let a = self.courier(n);
-        let b = self.courier(n + 1);
+        let side = self.service_side();
+        Self::can_walk(self.courier_on(n, side), self.courier_on(n + 1, side), tick)
+    }
+
+    // The survey is static, but walk is directional: retain both legs and
+    // use the exact planned point (not the walk result) for each new step.
+    fn accessible(self) -> bool {
+        if !matches!(self.kind, 1 | 2) {
+            return false;
+        }
+        let side = self.service_side();
+        let mut a = self.courier_on(IN, side);
+        for n in IN + 1..=OUT {
+            let b = self.courier_on(n, side);
+            if !Self::can_walk(a, b, 0) {
+                return false;
+            }
+            a = b;
+        }
+        true
+    }
+
+    fn can_walk(a: Pos, b: Pos, tick: u64) -> bool {
         let q = world::walk(a, b.x - a.x, b.z - a.z, tick);
         q.dist(b) < 0.002 && (q.y - b.y).abs() < 0.05
     }
@@ -339,12 +363,8 @@ static STOPS: LazyLock<Vec<Site>> = LazyLock::new(|| {
         .collect()
 });
 // Do not compact STOPS: active snapshots refer to its stable site indices.
-static ACCESS: LazyLock<Vec<bool>> = LazyLock::new(|| {
-    STOPS
-        .iter()
-        .map(|&s| matches!(s.kind, 1 | 2) && (IN..OUT).all(|n| s.traversable(n, 0)))
-        .collect()
-});
+static ACCESS: LazyLock<Vec<bool>> =
+    LazyLock::new(|| STOPS.iter().copied().map(Site::accessible).collect());
 
 pub(super) fn reserved(g: &Game, p: Pos) -> bool {
     ROUNDS
@@ -361,6 +381,16 @@ fn blocked(g: &Game, p: Pos) -> bool {
             .any(|q| q.pos.dist(p) < 2.6 && (q.pos.y - p.y).abs() < 2.)
 }
 pub(in crate::city) fn step(g: &mut Game) {
+    // Overlap the immutable survey with play. If spawning fails or a loaded
+    // world immediately needs dispatch, ACCESS still initializes synchronously.
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("curb-survey".into())
+            .spawn(|| {
+                LazyLock::force(&ACCESS);
+            });
+    });
     for r in ROUNDS {
         r.advance(g);
     }
@@ -462,6 +492,20 @@ pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survey_matches_independent_steps_at_every_stop() {
+        for (i, &s) in STOPS.iter().enumerate() {
+            let expected = matches!(s.kind, 1 | 2)
+                && (IN..OUT).all(|n| {
+                    let a = s.courier(n);
+                    let b = s.courier(n + 1);
+                    let q = world::walk(a, b.x - a.x, b.z - a.z, 0);
+                    q.dist(b) < 0.002 && (q.y - b.y).abs() < 0.05
+                });
+            assert_eq!(ACCESS[i], expected, "stop {i}");
+        }
+    }
 
     #[test]
     fn commute_reverses_and_weekends_move_the_peak() {
