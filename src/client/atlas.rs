@@ -176,7 +176,42 @@ struct Plate {
     tiles: Vec<Tile>,
     labels: Vec<Label>,
 }
-thread_local! {static CACHE:RefCell<[Option<Plate>;2]>=const {RefCell::new([None,None])};}
+// Only the active plate may satisfy a pan by containment. On a miss the
+// original renderer recentres, which changes road anchors and label order.
+// Reuse a previous or split-seat sheet only for that exact rebuild.
+#[derive(Default)]
+struct Sheets {
+    active: [Option<std::rc::Rc<Plate>>; 2],
+    previous: [Option<std::rc::Rc<Plate>>; 2],
+}
+thread_local! {
+    static CACHE: RefCell<Sheets> = RefCell::new(Sheets::default());
+}
+
+impl Sheets {
+    fn select(&mut self, local: usize, origin: XY, size: XY, scale: i32, layer: Layer) -> &Plate {
+        let (left, top) = origin;
+        let (w, h) = size;
+        let current = self.active[local].as_deref();
+        if !current.is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, scale)) {
+            let bounds = Plate::bounds(left, top, w, h);
+            let next = self
+                .active
+                .iter()
+                .chain(&self.previous)
+                .flatten()
+                .find(|p| {
+                    p.layer == layer && p.scale == scale && (p.left, p.top, p.w, p.h) == bounds
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    std::rc::Rc::new(Plate::stream(left, top, w, h, scale, layer, current))
+                });
+            self.previous[local] = self.active[local].replace(next);
+        }
+        self.active[local].as_deref().unwrap()
+    }
+}
 
 fn project(p: Pos, s: i32) -> XY {
     (
@@ -234,6 +269,9 @@ impl Plate {
         }
         Some(self.base[(j * self.w + i) as usize])
     }
+    fn bounds(left: i32, top: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        (left - 8, top - 4, w + 16, h + 8)
+    }
     fn stream(
         left: i32,
         top: i32,
@@ -243,7 +281,7 @@ impl Plate {
         layer: Layer,
         previous: Option<&Self>,
     ) -> Self {
-        let (left, top, w, h) = (left - 8, top - 4, w + 16, h + 8);
+        let (left, top, w, h) = Self::bounds(left, top, w, h);
         let previous = previous.filter(|p| p.scale == scale && p.layer == layer);
         let mut plate = Self {
             left,
@@ -568,7 +606,7 @@ pub(super) fn map(
     guide: Option<&Journey>,
 ) {
     let p = &g.players[id];
-    // Keep one bounded static plate per local seat even on very large displays.
+    // Bound both the active and last displaced sheet even on large displays.
     let r = if r.width > 320 || r.height > 128 {
         cx.fill(
             bmux_tui::paint::LocalRect::new(r.x.into(), r.y.into(), r.width, r.height),
@@ -687,14 +725,7 @@ pub(super) fn map(
     }
     mark(p.pos, ARROWS[compass(p.yaw)], PAPER);
     CACHE.with_borrow_mut(|cache| {
-        let entry = &mut cache[local];
-        if !entry
-            .as_ref()
-            .is_some_and(|p| p.layer == layer && p.contains(left, top, w, h, s))
-        {
-            *entry = Some(Plate::stream(left, top, w, h, s, layer, entry.as_ref()));
-        }
-        let plate = entry.as_ref().unwrap();
+        let plate = cache.select(local, (left, top), (w, h), s, layer);
         let (ox, oy) = (left - plate.left, top - plate.top);
         for j in 0..h {
             for i in 0..w {
@@ -2366,6 +2397,74 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn only_the_active_sheet_can_pan_without_recentring() {
+        let mut sheets = Sheets::default();
+        let size = (15, 7);
+        sheets.select(0, (0, 0), size, 10, Layer::Survey);
+        let first = sheets.active[0].clone().unwrap();
+        sheets.select(1, (0, 0), size, 10, Layer::Survey);
+        assert!(std::rc::Rc::ptr_eq(
+            &first,
+            sheets.active[1].as_ref().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            &*first,
+            sheets.select(0, (1, 1), size, 10, Layer::Survey)
+        ));
+        sheets.select(0, (0, 0), size, 10, Layer::Deck);
+        let rebuilt = sheets.select(0, (1, 1), size, 10, Layer::Survey);
+        assert_eq!((rebuilt.left, rebuilt.top), (-7, -3));
+        assert_eq!(rebuilt.layer, Layer::Survey);
+        let resized = sheets.select(0, (0, 0), (32, 13), 10, Layer::Survey);
+        assert_eq!((resized.w, resized.h), (48, 21));
+        assert_eq!(sheets.select(0, (0, 0), size, 2, Layer::Survey).scale, 2);
+    }
+
+    #[test]
+    fn hud_map_round_trip_reuses_only_static_ink() {
+        let mut g = crate::fresh(2);
+        g.players[0].pos = Pos::new(24., 0., 14.);
+        g.players[1].pos = g.players[0].pos;
+        let paint = |g: &Game, local, r: Rect, scale| {
+            let mut buffer = Buffer::empty(r);
+            {
+                let mut frame = Frame::new(&mut buffer);
+                draw(
+                    &mut PaintCx::new(&mut frame),
+                    r,
+                    g,
+                    local,
+                    local,
+                    scale,
+                    None,
+                );
+            }
+            buffer
+        };
+        let hud = Rect::new(0, 0, 15, 7);
+        let full = Rect::new(0, 0, 48, 16);
+        CACHE.with_borrow_mut(|c| *c = Sheets::default());
+        let before = paint(&g, 0, hud, 10);
+        let original = CACHE.with_borrow(|c| c.active[0].clone().unwrap());
+        paint(&g, 0, full, 2);
+        g.tick += 317;
+        g.players[0].yaw += std::f32::consts::PI;
+        g.players[0].goal = Some(Pos::new(60., 0., 14.));
+        let restored = paint(&g, 0, hud, 10);
+        assert_ne!(before, restored);
+        let split = paint(&g, 1, hud, 10);
+        CACHE.with_borrow_mut(|c| {
+            for sheet in &c.active {
+                assert!(std::rc::Rc::ptr_eq(&original, sheet.as_ref().unwrap()));
+            }
+            *c = Sheets::default();
+        });
+        assert_eq!(restored, paint(&g, 0, hud, 10));
+        CACHE.with_borrow_mut(|c| *c = Sheets::default());
+        assert_eq!(split, paint(&g, 1, hud, 10));
+    }
+
     #[test]
     fn stream_matches_cold_sheet_across_old_edges() {
         for layer in [Layer::Survey, Layer::Ground, Layer::Below, Layer::Deck] {
