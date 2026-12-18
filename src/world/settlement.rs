@@ -3,6 +3,7 @@
 use super::*;
 use std::sync::OnceLock;
 
+pub(super) mod foundations;
 mod parcels;
 mod redstone;
 mod registry;
@@ -77,6 +78,7 @@ struct Sector {
 struct Region(
     Vec<Sector>,
     std::collections::BTreeMap<u32, (&'static str, u32)>,
+    std::collections::HashMap<u32, OnceLock<foundations::Pad>>,
 );
 // Separating axes of both plots, including a setback for eaves and the
 // foundation transition. Close row houses are possible on parallel streets.
@@ -165,6 +167,7 @@ impl Region {
     fn with_infill(include_infill: bool) -> Self {
         let mut r = Self(
             (0..WIDTH * WIDTH).map(|_| Sector::default()).collect(),
+            Default::default(),
             Default::default(),
         );
         // Original frontages keep their room keys and station approaches.
@@ -365,6 +368,9 @@ impl Region {
             }
         }
         parcels::populate(&mut r, &routes);
+        // No changes to the fitting order or the historic survey. Defer the
+        // extra grade samples until somebody visits this numbered parcel.
+        r.2 = r.1.keys().map(|&seed| (seed, OnceLock::new())).collect();
         r
     }
 }
@@ -400,6 +406,15 @@ pub(super) fn foundation(x: f32, z: f32, natural: f32) -> f32 {
             ((edge - 1.) / (MARGIN - 1.)).max((8. - road_distance(x, z)) / 2.)
         } else {
             let (u, v) = h.local(p);
+            if u.abs() >= 16. || v.abs() >= 13. {
+                continue;
+            }
+            if u.abs() <= 12. && v.abs() <= 9. {
+                return h.c.y;
+            }
+            if let Some(pad) = foundations::get(h) {
+                return pad.surface(h, u * h.sx, v * h.sz, p);
+            }
             ((u.abs() - 12.6) / 3.4).max((v.abs() - 10.4) / 2.6).max(0.)
         };
         if t < 1. {
