@@ -1,5 +1,5 @@
-//! Input and simulation stay on the caller's clock. Only the presenter writes
-//! live output; a blocked terminal can never accumulate a frame queue.
+//! Input and simulation stay on the caller's clock. Only immutable snapshots cross
+//! to the BMUX presenter; a blocked terminal can never accumulate a frame queue.
 mod atlas;
 mod bindings;
 mod confirm;
@@ -30,10 +30,6 @@ use bmux_tui::{
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -503,43 +499,6 @@ impl Snapshot {
     }
 }
 
-// Mouse controls are deltas, not snapshots. Keep them across replacements,
-// but discard obsolete transitions before the last complete reset. Each
-// capture can negotiate each capability only once, so the suffix is bounded.
-#[derive(Default)]
-struct PointerOutput {
-    pending: Mutex<Vec<u8>>,
-    dirty: AtomicBool,
-}
-
-impl PointerOutput {
-    fn submit(&self, bytes: &mut Vec<u8>) {
-        if bytes.is_empty() {
-            return;
-        }
-        let reset = bytes
-            .windows(mouse::OFF.len())
-            .rposition(|w| w == mouse::OFF);
-        let mut pending = self.pending.lock().unwrap();
-        if let Some(reset) = reset {
-            pending.clear();
-            pending.extend_from_slice(&bytes[reset..]);
-        } else {
-            pending.append(bytes);
-        }
-        bytes.clear();
-        self.dirty.store(true, Ordering::Release);
-    }
-
-    fn take(&self, output: &mut Vec<u8>) {
-        if self.dirty.load(Ordering::Acquire) {
-            let mut pending = self.pending.lock().unwrap();
-            std::mem::swap(&mut *pending, output);
-            self.dirty.store(false, Ordering::Relaxed);
-        }
-    }
-}
-
 struct Delivery {
     frame: Snapshot,
     sampled: Option<Instant>,
@@ -550,25 +509,14 @@ fn present(
     writer: &mut impl Write,
     seats: &[usize],
     mut next: impl FnMut(Option<Delivery>) -> Option<Delivery>,
-    pointer: &PointerOutput,
     perf: &mut Perf,
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
-    let mut controls = mouse::Mouse::default();
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
         let start = perf.start();
         perf.queue.begin(delivery.ready, start);
-        pointer.take(&mut controls.output);
-        if !controls.output.is_empty() {
-            if perf.enabled {
-                terminal.write_control(&controls.output)?;
-                controls.output.clear();
-            } else {
-                controls.flush()?;
-            }
-        }
         let frame = &delivery.frame;
         let Size { width, height } = frame.size;
         if width == 0 || height == 0 {
@@ -678,7 +626,6 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
 fn drive(
     mut session: crate::Session,
     mut frames: mailbox::Sender<Delivery>,
-    pointer: &PointerOutput,
     presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     perf: &mut Perf,
 ) -> io::Result<()> {
@@ -699,7 +646,6 @@ fn drive(
     let mut reader = bmux_tui::terminal_io::input::RawInput::open_stdout_tty()?;
     let mut next = Instant::now();
     let mut tick = 0;
-    let mut pointer_changed = false;
     loop {
         let poll = perf.start();
         // Budget the drain even during a paste/mouse flood. read_ready also
@@ -737,8 +683,8 @@ fn drive(
                 return Ok(());
             }
         }
-        pointer_changed |= !desk.mouse.output.is_empty();
-        pointer.submit(&mut desk.mouse.output);
+        // Apply mouse mode changes before another input poll or a slow step.
+        desk.mouse.flush()?;
         perf.input.finish(poll);
         let now = Instant::now();
         if now < next {
@@ -759,9 +705,7 @@ fn drive(
         if now.saturating_duration_since(next) > STEP * 4 {
             next = now + STEP;
         }
-        // Don't strand capture/release behind repeated catch-up skips. Only
-        // the tick with a new request needs to wake an idle presenter.
-        if next <= now && !pointer_changed {
+        if next <= now {
             // A sustained catch-up run must still notice a failed writer.
             if presenter.is_finished() {
                 return Ok(());
@@ -769,7 +713,6 @@ fn drive(
             perf.skipped += 1;
             continue;
         }
-        pointer_changed = false;
         let start = perf.start();
         let frame = Snapshot::capture(frames.spare().map(|d| d.frame), &session.game, &desk);
         perf.snapshot.finish(start);
@@ -790,7 +733,6 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     if !(1..=2).contains(&seats.len()) {
         return Err(io::Error::other("expected one or two local seats"));
     }
-    let pointer = PointerOutput::default();
     let mut simulation_perf = Perf::new();
     let mut display_perf = Perf::new();
     let mut guard = TerminalGuard::enter(io::stdout())?;
@@ -810,16 +752,15 @@ pub fn run(session: crate::Session) -> io::Result<()> {
                             &mut perf::Meter(&mut *writer, &mut output),
                             &seats,
                             next,
-                            &pointer,
                             &mut display_perf,
                         );
                         display_perf.output = output;
                         result
                     } else {
-                        present(writer, &seats, next, &pointer, &mut display_perf)
+                        present(writer, &seats, next, &mut display_perf)
                     }
                 });
-                let simulation = drive(session, tx, &pointer, &presenter, &mut simulation_perf);
+                let simulation = drive(session, tx, &presenter, &mut simulation_perf);
                 let displayed = presenter
                     .join()
                     .map_err(|_| io::Error::other("presenter panicked"))?;
@@ -1730,7 +1671,6 @@ mod tests {
                     ready: None,
                 })
             },
-            &PointerOutput::default(),
             &mut Perf::default(),
         )
     }
@@ -1743,34 +1683,6 @@ mod tests {
             focused: true,
         }
     }
-    #[test]
-    fn blocked_output_keeps_only_the_latest_mouse_negotiation() {
-        let mut d = desk();
-        d.mouse.raw = true;
-        let pointer = PointerOutput::default();
-        for _ in 0..100 {
-            d.capture(0);
-            pointer.submit(&mut d.mouse.output);
-            d.capability(mouse::Mode::Pixel);
-            pointer.submit(&mut d.mouse.output);
-            d.uncapture();
-            pointer.submit(&mut d.mouse.output);
-        }
-        d.capture(1);
-        let mut expected = mouse::OFF.to_vec();
-        expected.extend_from_slice(&d.mouse.output);
-        pointer.submit(&mut d.mouse.output);
-        d.capability(mouse::Mode::Relative);
-        expected.extend_from_slice(&d.mouse.output);
-        pointer.submit(&mut d.mouse.output);
-        let mut output = Vec::new();
-        pointer.take(&mut output);
-        assert_eq!(output, expected);
-        output.clear();
-        pointer.take(&mut output);
-        assert!(output.is_empty());
-    }
-
     #[test]
     fn replay_and_replacement_do_not_steer_or_starve_the_other_seat() {
         let mut d = desk();
@@ -1905,7 +1817,6 @@ mod tests {
             &mut perf::Meter(&mut Broken, &mut output),
             &[0],
             move |done| rx.next(done),
-            &PointerOutput::default(),
             &mut Perf::default(),
         )
         .unwrap_err();
