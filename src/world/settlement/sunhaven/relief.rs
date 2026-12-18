@@ -94,7 +94,39 @@ pub(crate) fn elevation(x: f32, z: f32) -> f32 {
     let orchards = hill(p, 270., 43., 56., 67., 28.).max(hill(p, 291., 65., 37., 42., 17.));
     let bluffs = hill(p, 68., 309., 115., 81., 40.).max(hill(p, 131., 286., 57., 42., 20.));
     let town = hill(p, 143., 148., 48., 43., 17.).max(hill(p, 198., 170., 26., 23., 8.));
-    let rise = ridge.max(orchards).max(bluffs).max(town);
+    // The saddle between Fullers Lane and Tower Parade drains east to the
+    // orchard hollow. Keep the north road and Gilders flyover on their
+    // original bench, and end the new spurs inside the regional blend.
+    let north = if v < 200. {
+        hill(p, 150., 88., 42., 39., 19.)
+            .max(hill(p, 187., 119., 68., 53., 26.))
+            .max(hill(p, 234., 108., 44., 49., 20.))
+            .max(hill(p, 101., 154., 42., 41., 18.))
+            .max(hill(p, 137., 177., 25., 20., 9.))
+            .max(hill(p, 177., 164., 34., 27., 12.))
+            .max(hill(p, 225., 155., 26., 28., 12.))
+    } else {
+        0.
+    };
+    let south_bank = if v > 180. {
+        // Mariner Lane crests the dune at South Beach Avenue; across the
+        // inlet the headland falls away on both sides of Beacon Avenue.
+        hill(p, 88., 244., 30., 34., 14.)
+            .max(hill(p, 144., 263., 28., 31., 13.))
+            .max(hill(p, 185., 299., 43., 34., 16.))
+            .max(hill(p, 219., 273., 28., 26., 12.))
+            .max(hill(p, 235., 310., 24., 22., 9.))
+            .max(hill(p, 261., 227., 35., 26., 11.))
+            .max(hill(p, 287., 205., 36., 24., 11.))
+    } else {
+        0.
+    };
+    let rise = ridge
+        .max(orchards)
+        .max(bluffs)
+        .max(town)
+        .max(north)
+        .max(south_bank);
     (12. + rise).min(slope * bank)
 }
 
@@ -138,6 +170,25 @@ pub(crate) fn district(x: f32, z: f32) -> Option<&'static str> {
     } else {
         "Clockmarket"
     })
+}
+
+#[test]
+fn residential_crests_and_flyover_datum() {
+    // Follow the three surveyed junctions on each street, not just a
+    // summit in an empty parcel between roads.
+    for [a, top, b] in [
+        [(182, 286), (185, 299), (190, 314)], // Mariner Lane
+        [(278, 192), (283, 205), (288, 215)], // Beacon Avenue
+    ] {
+        let at = |p| {
+            let (x, z) = super::world(&p);
+            elevation(x, z)
+        };
+        assert!(at(top) > at(a).max(at(b)) + 3.);
+    }
+    for x in 3060..=3340 {
+        assert_eq!(elevation(x as f32, -4960.), 12.);
+    }
 }
 
 #[test]
