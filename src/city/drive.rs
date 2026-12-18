@@ -717,16 +717,17 @@ pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
                 continue;
             }
         }
-        // Keep the downtown roles and one driver per country pair. The
-        // first car normally drives unless it's the large catalog slot or
-        // its rear axle can't trace the return even at full parking lock.
+        // Keep one driver per country pair. Check both rear-axle turning
+        // radii before using the catalog preference: the large slot can
+        // have a tighter parking circle than its partner.
         let traffic = match id {
             0..8 => false,
             8..23 => (id - 8) % 5 >= 2,
             23..27 => true,
             _ if id % 2 == 1 => {
-                let s = spec(id);
-                id % 3 != 1 && 2. * s.axle / s.lock.tan() <= RETURN_RADIUS
+                let [first, second] =
+                    [spec(id), spec(id + 1)].map(|s| 2. * s.axle / s.lock.tan() <= RETURN_RADIUS);
+                if first == second { id % 3 != 1 } else { first }
             }
             _ => !fleet[id - 1].traffic,
         };
