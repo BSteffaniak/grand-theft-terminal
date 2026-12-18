@@ -1,88 +1,91 @@
-//! Sunhaven's long residential streets run parallel to the eastern shore.
+//! Sunhaven survey. Civil handoff for ../geo-civil: straight Bridge routes,
+//! abutments inclusive in WORLD (x,z), all at 12 m, main channel first three:
+//! Bellfounders Bridge (2864,-6668) -> (2864,-6992) [172,194..221]
+//! Golden Span Bridge (3440,-6584) -> (3440,-6908) [220,187..214]
+//! Wren Bridge (2192,-6692) -> (2192,-7028) [116,196..224]
+//! Houseboat Bridge (2864,-7112) -> (2864,-7376) [172,231..253]
+//! Petrel Bridge (3440,-6992) -> (3440,-7256) [220,221..243]
+//! Lock Bridge (3056,-7040) -> (3344,-7040) [188..212,225]
 
-// West to east, offsets from the market clock.
-const FRONTAGES: [(&str, f32); 33] = [
-    ("Kestrel Down", -1457.),
-    ("Windmill Croft", -1367.),
-    ("Golden Broom Rise", -1277.),
-    ("Mallowbank Road", -1187.),
-    ("Wren Orchard", -1097.),
-    ("Pippin Vale", -1007.),
-    ("Old Cider Walk", -917.),
-    ("Honeycomb Lane", -827.),
-    ("Beech Arbour", -737.),
-    ("Yellow Kiln Road", -647.),
-    ("Glaziers Row", -556.),
-    ("Ochre Street", -466.),
-    ("Copper Dial Way", -376.),
-    ("Carillon Row", -284.),
-    ("Nine Chimes Street", -192.),
-    ("Almanac Street", -96.),
-    ("Meridian Parade", 0.),
-    ("Sun Penny Street", 96.),
-    ("Gilders Lane", 192.),
-    ("Lemon Arcade", 284.),
-    ("Orangery Road", 376.),
-    ("Glass Palm Terrace", 466.),
-    ("Mimosa Steps", 556.),
-    ("Coral Fan Avenue", 647.),
-    ("Sundiver Road", 737.),
-    ("Petrel Gardens", 827.),
-    ("Ternwatch Terrace", 917.),
-    ("Pilots Rest", 1007.),
-    ("Sparmakers Row", 1097.),
-    ("Marlinspike Street", 1187.),
-    ("Braid Quay", 1277.),
-    ("Amber Buoy Road", 1367.),
-    ("Sunwake Esplanade", 1457.),
+mod north;
+mod relief;
+mod south;
+
+pub(crate) use relief::{district, elevation};
+
+type Route = (&'static str, &'static [(i16, i16)]);
+
+// Separate, two-stake surveys keep the bridge axes straight through the
+// road compiler's Hermite interpolation. No deck samples in the bed survey.
+#[rustfmt::skip]
+const TIDAL: &[Route] = &[
+    ("Bellfounders Bridge", &[(172,194),(172,221)]),
+    ("Golden Span Bridge", &[(220,187),(220,214)]),
+    ("Wren Bridge", &[(116,196),(116,224)]),
+    ("Houseboat Bridge", &[(172,231),(172,253)]),
+    ("Petrel Bridge", &[(220,221),(220,243)]),
+    ("Lock Bridge", &[(188,225),(212,225)]),
+    // Two low islands; long front gardens back directly onto the millrace.
+    ("Chime Island Road", &[(172,221),(172,231),(181,233),(188,225),(182,219),(172,221)]),
+    ("Basket Pier", &[(172,221),(163,223),(164,230),(172,231)]),
+    ("Osier Court", &[(172,231),(180,226),(188,225)]),
+    ("Petrel Garden Row", &[(212,225),(220,221),(220,214),(230,209),(239,205),(247,201)]),
+    ("Cormorant Mews", &[(220,221),(231,217),(242,212),(247,201)]),
+    ("Skiff Passage", &[(231,217),(230,209)]),
 ];
 
-const CROSSINGS: [(&str, f32); 13] = [
-    ("Sandmartin Crescent", -1415.),
-    ("Dune Poppy Way", -1190.),
-    ("Salt Meadow Road", -960.),
-    ("Oystercatchers Drive", -715.),
-    ("Pearl Button Street", -465.),
-    ("Morning Ferry Road", -240.),
-    ("Clockmarket Avenue", 0.),
-    ("Packet Hall Road", 235.),
-    ("Red Sails Street", 470.),
-    ("Citrus Exchange", 705.),
-    ("Caskwright Road", 950.),
-    ("Apricot Hill", 1180.),
-    ("Swallow Court", 1410.),
-];
-
-// Bow the outer terraces gently without moving the two axial approaches
-// or changing any stake's distance from the clock.
-fn stake(x: f32, z: f32) -> (f32, f32) {
-    let (s, c) = (x * z / 80_000_000.).sin_cos();
-    (3200. + x * c - z * s, -6500. + z * c + x * s)
+// The four approach monuments predate the diagram; retain their exact
+// surveyed coordinates rather than rounding the highway ends to pixels.
+fn world(&(u, v): &(i16, i16)) -> (f32, f32) {
+    match (u, v) {
+        (79, 180) => (1743., -6500.),
+        (321, 180) => (4657., -6500.),
+        (200, 63) => (3200., -5090.),
+        (200, 298) => (3200., -7915.),
+        _ => (
+            3200. + (u as f32 - 200.) * 12.,
+            -6500. + (180. - v as f32) * 12.,
+        ),
+    }
 }
 
 pub(super) fn streets(out: &mut Vec<super::Street>) {
-    const RADIUS: f32 = 1480.;
-    let mut cross = CROSSINGS.map(|(name, _)| (name, Vec::new()));
-    for (name, x) in FRONTAGES {
-        let end = (RADIUS * RADIUS - x * x).sqrt();
-        let mut road = Vec::new();
-        let mut last_z = 0.;
-        for ((_, z), (_, avenue)) in CROSSINGS.into_iter().zip(&mut cross) {
-            if z.abs() <= end {
-                // Carry the last block to the rim only where there's room for lots.
-                if road.is_empty() && z + end >= 75. {
-                    road.push(stake(x, -end));
-                }
-                last_z = z;
-                let junction = stake(x, z);
-                road.push(junction);
-                avenue.push(junction);
+    for &(name, path) in north::ROADS.iter().chain(TIDAL).chain(south::ROADS) {
+        out.push((name, path.iter().map(world).collect()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landings_and_launch_drafts() {
+        let mut roads = Vec::new();
+        streets(&mut roads);
+        for (name, points) in roads {
+            for &(x, z) in &points {
+                assert!(district(x, z).is_some(), "{name} at {x},{z}");
+            }
+            if name.ends_with(" Bridge") {
+                let [(x, z), (a, b)] = points[..] else {
+                    panic!("bent span: {name}")
+                };
+                assert_eq!(elevation(x, z), 12., "{name}");
+                assert_eq!(elevation(a, b), 12., "{name}");
+                assert!(elevation((x + a) / 2., (z + b) / 2.) < -3., "{name}");
             }
         }
-        if end - last_z >= 75. {
-            road.push(stake(x, end));
+        for side in [0., 12.] {
+            for (x, z, dx, dz) in [
+                (5241., -6500. - side, 1., 0.),
+                (3200. - side, -8383., 0., -1.),
+            ] {
+                assert!(elevation(x, z).abs() < 0.01);
+                for out in 16..=185 {
+                    assert!(elevation(x + dx * out as f32, z + dz * out as f32) < -1.2);
+                }
+            }
         }
-        out.push((name, road));
     }
-    out.extend(cross);
 }
