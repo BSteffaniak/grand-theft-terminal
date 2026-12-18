@@ -30,12 +30,13 @@ struct Node {
     hi: Point,
     kind: Kind,
 }
+#[derive(Clone, Copy)]
 enum Kind {
-    Leaf,
-    Branch(Box<[Node; 2]>),
+    Leaf(usize, usize),
+    Branch(usize),
 }
 impl Node {
-    fn build(links: &mut [Link]) -> Self {
+    fn build(links: &mut [Link], start: usize, nodes: &mut Vec<Node>) -> Self {
         let mut lo = (f32::INFINITY, f32::INFINITY);
         let mut hi = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for l in links.iter() {
@@ -45,7 +46,7 @@ impl Node {
             hi.1 = hi.1.max(l.z + l.dz.max(0.));
         }
         let kind = if links.len() <= 8 {
-            Kind::Leaf
+            Kind::Leaf(start, start + links.len())
         } else {
             let axis = hi.0 - lo.0 > hi.1 - lo.1;
             let mid = links.len() / 2;
@@ -58,7 +59,11 @@ impl Node {
             };
             links.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
             let (left, right) = links.split_at_mut(mid);
-            Kind::Branch(Box::new([Self::build(left), Self::build(right)]))
+            let a = Self::build(left, start, nodes);
+            let b = Self::build(right, start + mid, nodes);
+            let first = nodes.len();
+            nodes.extend([a, b]);
+            Kind::Branch(first)
         };
         Self { lo, hi, kind }
     }
@@ -66,9 +71,43 @@ impl Node {
         (self.lo.0 - x).max(x - self.hi.0).max(0.).powi(2)
             + (self.lo.1 - z).max(z - self.hi.1).max(0.).powi(2)
     }
+    // Lower bound for every point in a tile, with the same operations as bound.
+    fn tile_bound(&self, x: f32, z: f32) -> f32 {
+        (self.lo.0 - (x + TILE)).max(x - self.hi.0).max(0.).powi(2)
+            + (self.lo.1 - (z + TILE)).max(z - self.hi.1).max(0.).powi(2)
+    }
+
+    #[cfg(test)]
+    fn boxed(&self, nodes: &[Node]) -> Original {
+        Original {
+            lo: self.lo,
+            hi: self.hi,
+            children: match self.kind {
+                Kind::Leaf(..) => None,
+                Kind::Branch(i) => {
+                    Some(Box::new([nodes[i].boxed(nodes), nodes[i + 1].boxed(nodes)]))
+                }
+            },
+        }
+    }
+}
+
+// Recreate the original boxed layout and traversal on the same median splits.
+#[cfg(test)]
+struct Original {
+    lo: Point,
+    hi: Point,
+    children: Option<Box<[Original; 2]>>,
+}
+#[cfg(test)]
+impl Original {
+    fn bound(&self, x: f32, z: f32) -> f32 {
+        (self.lo.0 - x).max(x - self.hi.0).max(0.).powi(2)
+            + (self.lo.1 - z).max(z - self.hi.1).max(0.).powi(2)
+    }
     fn search(&self, links: &[Link], x: f32, z: f32, best: &mut Point) {
-        match &self.kind {
-            Kind::Leaf => {
+        match &self.children {
+            None => {
                 for l in links {
                     let next = l.nearest(x, z);
                     if next.0 < best.0 {
@@ -76,13 +115,14 @@ impl Node {
                     }
                 }
             }
-            Kind::Branch(children) => {
+            Some(children) => {
                 let bounds = [children[0].bound(x, z), children[1].bound(x, z)];
                 let first = usize::from(bounds[1] < bounds[0]);
                 let (a, b) = links.split_at(links.len() / 2);
                 for i in [first, 1 - first] {
                     if bounds[i] < best.0 {
-                        children[i].search(if i == 0 { a } else { b }, x, z, best)
+                        let links_for_child = if i == 0 { a } else { b };
+                        children[i].search(links_for_child, x, z, best)
                     }
                 }
             }
@@ -130,8 +170,76 @@ fn survey(stations: &[Station], stakes: &mut Vec<usize>) -> Vec<Pos> {
     points.push(Pos::new(x, 0., z));
     points
 }
+// A shortcut is only a starting subtree, never a guessed nearest link.
+// outside is the minimum squared bound of every sibling we bypassed.
+const TILE: f32 = 32.;
+#[derive(Clone, Copy)]
+struct Entry {
+    node: u32,
+    outside: f32,
+}
+struct Grid {
+    origin: (i32, i32),
+    width: usize,
+    height: usize,
+    entries: Vec<Entry>,
+}
+impl Grid {
+    fn build(nodes: &[Node]) -> Self {
+        let root = nodes.len() - 1;
+        let area = &nodes[root];
+        let origin = (
+            (area.lo.0 / TILE).floor() as i32,
+            (area.lo.1 / TILE).floor() as i32,
+        );
+        let width = ((area.hi.0 / TILE).floor() as i32 - origin.0 + 1) as usize;
+        let height = ((area.hi.1 / TILE).floor() as i32 - origin.1 + 1) as usize;
+        let mut entries = Vec::with_capacity(width * height);
+        for j in 0..height {
+            for i in 0..width {
+                let x = (origin.0 + i as i32) as f32 * TILE;
+                let z = (origin.1 + j as i32) as f32 * TILE;
+                let mut node = root;
+                let mut outside = f32::INFINITY;
+                while let Kind::Branch(k) = nodes[node].kind {
+                    let a = nodes[k].tile_bound(x, z);
+                    let b = nodes[k + 1].tile_bound(x, z);
+                    // Stop before the shortcut becomes too narrow to help.
+                    // This margin affects hit rate only, never acceptance.
+                    if a.max(b) <= a.min(b) + TILE * TILE {
+                        break;
+                    }
+                    outside = outside.min(a.max(b));
+                    node = k + usize::from(b < a);
+                }
+                entries.push(Entry {
+                    node: u32::try_from(node).unwrap(),
+                    outside,
+                });
+            }
+        }
+        Self {
+            origin,
+            width,
+            height,
+            entries,
+        }
+    }
+    fn get(&self, x: f32, z: f32) -> Option<Entry> {
+        let i = ((x / TILE).floor() as i32).wrapping_sub(self.origin.0) as usize;
+        let j = ((z / TILE).floor() as i32).wrapping_sub(self.origin.1) as usize;
+        if i >= self.width || j >= self.height {
+            return None;
+        }
+        Some(self.entries[j * self.width + i])
+    }
+}
+
 pub(super) struct Network {
-    root: Node,
+    nodes: Vec<Node>,
+    #[cfg(test)]
+    original: Original,
+    grid: Option<Grid>,
     links: Vec<Link>,
     routes: Vec<(&'static str, Vec<Pos>)>,
     stakes: Vec<Vec<usize>>,
@@ -191,8 +299,16 @@ impl Network {
                 })
             }
         }
+        let mut nodes = Vec::new();
+        let root = Node::build(&mut links, 0, &mut nodes);
+        nodes.push(root);
+        // Only the ground survey has stakes. Elevated routes are sparse.
+        let grid = (!stakes.is_empty()).then(|| Grid::build(&nodes));
         Network {
-            root: Node::build(&mut links),
+            #[cfg(test)]
+            original: nodes.last().unwrap().boxed(&nodes),
+            nodes,
+            grid,
             links,
             routes,
             stakes,
@@ -203,10 +319,71 @@ impl Network {
             .iter()
             .map(|(name, points)| (*name, points.as_slice()))
     }
+    fn search(&self, mut node: usize, x: f32, z: f32, best: &mut Point) {
+        // Tail-descend the common single-child case. Recheck the other
+        // bound after the first child; equal bounds always go left first.
+        loop {
+            match self.nodes[node].kind {
+                Kind::Leaf(start, end) => {
+                    for link in &self.links[start..end] {
+                        let next = link.nearest(x, z);
+                        if next.0 < best.0 {
+                            *best = next;
+                        }
+                    }
+                    return;
+                }
+                Kind::Branch(k) => {
+                    let a = self.nodes[k].bound(x, z);
+                    let b = self.nodes[k + 1].bound(x, z);
+                    let (near, far, lo, hi) = if b < a {
+                        (k + 1, k, b, a)
+                    } else {
+                        (k, k + 1, a, b)
+                    };
+                    if hi < best.0 {
+                        self.search(near, x, z, best);
+                        if hi >= best.0 {
+                            return;
+                        }
+                        node = far;
+                    } else if lo < best.0 {
+                        node = near;
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     fn nearest_squared(&self, x: f32, z: f32, limit2: f32) -> Point {
+        let root = self.nodes.len() - 1;
         let mut best = (limit2, 1.);
-        self.root.search(&self.links, x, z, &mut best);
+        if let Some(entry) = self.grid.as_ref().and_then(|g| g.get(x, z)) {
+            let node = entry.node as usize;
+            // Nested boxes: all ancestors have bounds <= this one. If it
+            // beats every skipped sibling, the original DFS enters here
+            // first. Accept only if no sibling could subsequently improve it.
+            let bound = self.nodes[node].bound(x, z);
+            if bound >= limit2 && entry.outside >= limit2 {
+                return best;
+            }
+            if bound < entry.outside && bound < limit2 {
+                self.search(node, x, z, &mut best);
+                if best.0 <= entry.outside {
+                    return best;
+                }
+                best = (limit2, 1.);
+            }
+        }
+        self.search(root, x, z, &mut best);
         best
+    }
+    #[cfg(test)]
+    fn reference(&self, x: f32, z: f32, limit: f32) -> f32 {
+        let mut best = (limit * limit, 1.);
+        self.original.search(&self.links, x, z, &mut best);
+        best.0.sqrt() * best.1
     }
     pub(super) fn nearest(&self, x: f32, z: f32, limit: f32) -> f32 {
         let best = self.nearest_squared(x, z, limit * limit);
@@ -512,10 +689,101 @@ fn repeated_caps_preserve_signed_chord_and_misses() {
             ] {
                 assert_eq!(
                     nearest(x, z, cap).to_bits(),
-                    network().nearest(x, z, cap).to_bits(),
+                    network().reference(x, z, cap).to_bits(),
                     "{x},{z} cap {cap}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn opposite_sign_ties_and_tile_edges_match_original() {
+    // Equal bounds on two parallel runs, with opposite signed offsets.
+    let routes = [-4., 4.].map(|z| {
+        (
+            "parallel",
+            (-80..=80).map(|i| Pos::new(i as f32 * 4., 0., z)).collect(),
+        )
+    });
+    let net = Network::build(routes.into(), vec![vec![], vec![]]);
+    for i in -11..=11 {
+        let edge = i as f32 * TILE;
+        for x in [edge.next_down(), edge, edge.next_up()] {
+            for z in [-0., 0., 4., -4., 0.001, -0.001] {
+                for cap in [4., 4_f32.next_up(), f32::INFINITY] {
+                    assert_eq!(
+                        net.nearest(x, z, cap).to_bits(),
+                        net.reference(x, z, cap).to_bits()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release timing and exact full-survey comparison; run serially with --nocapture"]
+fn survey_search_cost() {
+    use std::{hint::black_box, time::Instant};
+    let net = network();
+    let mut verges = Vec::new();
+    for (_, road) in net.routes() {
+        for pair in road.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let len = a.dist(b);
+            if len < 0.01 {
+                continue;
+            }
+            let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
+            for j in 0..len.ceil() as usize {
+                let (x, z) = (a.x + j as f32 * dx, a.z + j as f32 * dz);
+                let d = if super::downtown(x, z) { 7.55 } else { 7. };
+                for side in [-1., 1.] {
+                    verges.push((x + side * dz * d, z - side * dx * d, f32::INFINITY));
+                }
+            }
+        }
+    }
+    let grid: Vec<_> = (-400..400)
+        .flat_map(|j| {
+            (-500..500).map(move |i| {
+                let cap = [33., 450., f32::INFINITY][(i + 500) as usize % 3];
+                (i as f32 * 20., j as f32 * 20., cap)
+            })
+        })
+        .collect();
+    for (name, points) in [("verges", verges), ("grid", grid)] {
+        for &(x, z, cap) in &points {
+            assert_eq!(
+                net.nearest(x, z, cap).to_bits(),
+                net.reference(x, z, cap).to_bits(),
+                "{x},{z} cap {cap}"
+            );
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for method in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                if method == 0 {
+                    for &(x, z, cap) in &points {
+                        black_box(net.reference(x, z, cap));
+                    }
+                } else {
+                    for &(x, z, cap) in &points {
+                        black_box(net.nearest(x, z, cap));
+                    }
+                }
+                times[method].push(start.elapsed());
+            }
+        }
+        for (label, mut runs) in ["recursive", "indexed"].into_iter().zip(times) {
+            runs.sort();
+            eprintln!(
+                "{name} {label}: {} queries median {:?} ({runs:?})",
+                points.len(),
+                runs[3]
+            );
         }
     }
 }
