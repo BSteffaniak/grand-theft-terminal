@@ -138,11 +138,10 @@ fn swim(p: &mut Player, cmd: Input, tick: u64) {
 }
 
 pub fn ride(g: &mut Game, i: usize, cmd: Input) -> bool {
-    if let Some(boat) = Boat::rider(g, i) {
+    if let Some(boat) = Boat::rider_or_release(g, i) {
         boat.drive(g, i, cmd);
         return true;
     }
-    Boat::release_stale(g, i);
     let p = &g.players[i];
     if let Some(id) = p.car {
         return escape(g, i, id, cmd);

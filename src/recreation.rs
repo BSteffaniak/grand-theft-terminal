@@ -1,4 +1,5 @@
 //! Public sports grounds. Local +Z is downcourt and X points right.
+use crate::jobs::keys::{SeatKeys, store};
 use crate::model::{Block, Game, Input, Pos, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,8 +112,16 @@ fn nearby(g: &Game, i: usize) -> Option<usize> {
 fn get(g: &Game, key: &str) -> i32 {
     g.changes.get(key).copied().unwrap_or(0)
 }
+static ACTIVE: SeatKeys<String> = SeatKeys::new(|i| format!("service/rec/{i}"));
+static FIELDS: SeatKeys<Vec<String>> =
+    SeatKeys::new(|i| (0..29).map(|n| format!("service/rec/{i}/{n}")).collect());
+static RECORDS: SeatKeys<Vec<String>> = SeatKeys::new(|i| {
+    (0..SITES.len())
+        .map(|id| format!("service/pb/{i}/{id}"))
+        .collect()
+});
 fn active(g: &Game, i: usize) -> Option<usize> {
-    let id = get(g, &format!("service/rec/{i}"));
+    let id = get(g, &ACTIVE.get(i));
     (1..=SITES.len() as i32)
         .contains(&id)
         .then(|| id as usize - 1)
@@ -124,12 +133,20 @@ fn owner(g: &Game, id: usize) -> Option<usize> {
     (0..g.players.len()).find(|&i| active(g, i) == Some(id))
 }
 fn best(g: &Game, i: usize, id: usize) -> i32 {
-    get(g, &format!("service/pb/{i}/{id}"))
+    get(g, &RECORDS.get(i)[id])
 }
 // Local pose stays at full precision across save/load, independent of the
 // network's quantized player coordinates. No timer depends on wall time.
+type Snapshot = [Option<i32>; 29];
+fn snapshot(g: &Game, i: usize) -> Snapshot {
+    let keys = FIELDS.get(i);
+    std::array::from_fn(|n| g.changes.get(&keys[n]).copied())
+}
 fn load(g: &Game, i: usize, id: usize) -> Play {
-    let field = |n: usize| get(g, &format!("service/rec/{i}/{n}"));
+    decode(snapshot(g, i), best(g, i, id))
+}
+fn decode(fields: Snapshot, best: i32) -> Play {
+    let field = |n: usize| fields[n].unwrap_or(0);
     let float = |n| f32::from_bits(field(n) as u32);
     Play {
         v: std::array::from_fn(field),
@@ -138,29 +155,37 @@ fn load(g: &Game, i: usize, id: usize) -> Play {
         y: float(26),
         z: float(27),
         yaw: float(28),
-        best: best(g, i, id),
+        best,
     }
 }
-fn save(g: &mut Game, i: usize, p: Play) {
+fn save(g: &mut Game, i: usize, p: Play, before: Option<Snapshot>) {
+    let keys = FIELDS.get(i);
     let pose = [p.x, p.y, p.z, p.yaw].map(|v| v.to_bits() as i32);
     for (n, v) in p.v.into_iter().chain([p.age]).chain(pose).enumerate() {
-        let key = format!("service/rec/{i}/{n}");
+        // Compare encoded bits, not floats. An explicit zero must still be removed.
+        if before
+            .as_ref()
+            .is_some_and(|old| old[n] == (v != 0).then_some(v))
+        {
+            continue;
+        }
         if v == 0 {
-            g.changes.remove(&key);
+            g.changes.remove(&keys[n]);
         } else {
-            g.changes.insert(key, v);
+            store(g, &keys[n], v);
         }
     }
 }
 pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
-    let (id, mut p, cmd) = if let Some(id) = active(g, i) {
+    let (id, mut p, cmd, before) = if let Some(id) = active(g, i) {
         if input.action == 'e' || input.action == 'x' {
-            g.changes.remove(&format!("service/rec/{i}"));
-            save(g, i, Play::default());
+            g.changes.remove(ACTIVE.get(i).as_str());
+            save(g, i, Play::default(), None);
             g.players[i].pos = SITES[id].start();
             return true;
         }
-        (id, load(g, i, id), input)
+        let fields = snapshot(g, i);
+        (id, decode(fields, best(g, i, id)), input, Some(fields))
     } else {
         if input.action != 'e' {
             return false;
@@ -169,7 +194,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         if owner(g, id).is_some() {
             return true;
         }
-        g.changes.insert(format!("service/rec/{i}"), id as i32 + 1);
+        g.changes.insert(ACTIVE.get(i).into_owned(), id as i32 + 1);
         g.players[i].until = g.tick;
         (
             id,
@@ -178,6 +203,7 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
                 ..Play::default()
             },
             Input::default(),
+            None,
         )
     };
     let site = &SITES[id];
@@ -185,9 +211,9 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     (site.step)(site.sport, &mut p, cmd);
     p.age = (p.age + 1) % 10_000_000;
     if p.best > previous {
-        g.changes.insert(format!("service/pb/{i}/{id}"), p.best);
+        store(g, &RECORDS.get(i)[id], p.best);
     }
-    save(g, i, p);
+    save(g, i, p, before);
     let player = &mut g.players[i];
     player.pos = Pos::new(site.x + p.x, p.y, site.z + p.z);
     player.yaw = p.yaw;
@@ -271,6 +297,36 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_updates_match_full_save_including_zero_and_pose_bits() {
+        for i in [0, 127, 128] {
+            let mut g = Game::default();
+            g.changes.insert(format!("service/rec/{i}/0"), 0);
+            g.changes.insert(format!("service/rec/{i}/1"), -7);
+            g.changes.insert(format!("service/rec/{i}/29"), 99);
+            let mut expected = g.changes.clone();
+            for age in 1..=4 {
+                let before = snapshot(&g, i);
+                let mut p = decode(before, 0);
+                p.age = age;
+                p.v[1] = if age < 3 { -7 } else { 0 };
+                p.x = if age < 3 { -0.0 } else { 0.0 };
+                p.yaw = f32::from_bits(0x3f800001);
+                save(&mut g, i, p, Some(before));
+                let pose = [p.x, p.y, p.z, p.yaw].map(|x| x.to_bits() as i32);
+                for (n, value) in p.v.into_iter().chain([age]).chain(pose).enumerate() {
+                    let k = format!("service/rec/{i}/{n}");
+                    if value == 0 {
+                        expected.remove(&k);
+                    } else {
+                        expected.insert(k, value);
+                    }
+                }
+                assert_eq!(g.changes, expected);
+                assert_eq!(load(&g, i, 0).x.to_bits(), p.x.to_bits());
+            }
+        }
+    }
     #[test]
     fn every_site_is_grounded_exclusive_and_releases_controls() {
         for site in SITES {

@@ -45,6 +45,9 @@ impl Boat {
     }
     pub fn owner(self, g: &Game) -> Option<usize> {
         let seat = usize::try_from(self.seat(g)).ok()?.checked_sub(1)?;
+        Self::valid_rider(g, seat)
+    }
+    fn valid_rider(g: &Game, seat: usize) -> Option<usize> {
         let p = g.players.get(seat)?;
         // A respawn on a bridge is not a rider. Allow the jet ski's wake jump.
         (p.car.is_none()
@@ -53,22 +56,38 @@ impl Boat {
                 .is_some_and(|y| (p.pos.y - y).abs() < 2.5 && y > world::height(p.pos.x, p.pos.z)))
         .then_some(seat)
     }
-    pub fn rider(g: &Game, i: usize) -> Option<Self> {
-        Self::all().find(|b| b.seat(g) == i as i32 + 1 && b.owner(g) == Some(i))
+    fn assigned(g: &Game, i: usize) -> Option<Self> {
+        Self::all().find(|b| b.seat(g) == i as i32 + 1)
     }
-    // Jobs can respawn a seat on land without a marine dismount.
-    pub fn release_stale(g: &mut Game, i: usize) {
-        for boat in Self::all() {
+    pub fn rider(g: &Game, i: usize) -> Option<Self> {
+        let boat = Self::assigned(g, i)?;
+        Self::valid_rider(g, i).map(|_| boat)
+    }
+    // Validity depends on the player alone. Keep the first valid assignment,
+    // but clear every stale one after a respawn, in fleet order.
+    pub fn rider_or_release(g: &mut Game, i: usize) -> Option<Self> {
+        let first = Self::assigned(g, i)?;
+        if Self::valid_rider(g, i).is_some() {
+            return Some(first);
+        }
+        first.clear(g);
+        for boat in Self::all().skip(first.0 + 1) {
             if boat.seat(g) == i as i32 + 1 {
                 boat.clear(g);
             }
         }
+        None
     }
     pub fn stored(self, g: &Game) -> bool {
         self.seat(g) == -1
     }
+    fn speed_key(self) -> &'static str {
+        static KEYS: std::sync::LazyLock<[String; BAYS.len() * 2]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|i| Boat(i).key("speed")));
+        &KEYS[self.0]
+    }
     pub fn speed(self, g: &Game) -> f32 {
-        self.get(g, "speed") as f32 / 1000.
+        g.changes.get(self.speed_key()).copied().unwrap_or_default() as f32 / 1000.
     }
     pub fn pose(self, g: &Game) -> (Pos, f32) {
         if let Some(i) = self.owner(g) {
@@ -182,9 +201,9 @@ impl Boat {
         } else {
             26.
         };
+        let mut speed = self.speed(g);
         let wake = !self.sail() && over_wake(g, i);
-        let jump =
-            wake && cmd.handbrake && !p.jump_held && self.speed(g) > 8. && p.pos.y <= surface;
+        let jump = wake && cmd.handbrake && !p.jump_held && speed > 8. && p.pos.y <= surface;
         let brake = cmd.handbrake && !wake && p.pos.y <= surface;
         let target = if brake {
             0.
@@ -200,7 +219,6 @@ impl Boat {
         } else {
             10.
         };
-        let mut speed = self.speed(g);
         speed += (target - speed).clamp(-accel * DT, accel * DT);
         let p = &mut g.players[i];
         p.yaw = yaw;
@@ -224,8 +242,7 @@ impl Boat {
         if p.pos.y == water {
             p.vertical_speed = 0.;
         }
-        g.changes
-            .insert(self.key("speed"), (speed * 1000.).round() as i32);
+        crate::jobs::keys::store(g, self.speed_key(), (speed * 1000.).round() as i32);
     }
 }
 

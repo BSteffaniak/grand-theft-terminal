@@ -21,6 +21,16 @@ fn roof_rental_is_exclusive_and_releases_on_exit() {
     g.players.push(g.players[0].clone());
     assert!(prompt(&g, 0).unwrap().contains("board"));
     assert!(ride(&mut g, 0, interact()));
+    assert_eq!(
+        g.changes,
+        std::collections::BTreeMap::from([
+            ("flight:0:mode".into(), 1),
+            ("flight:0:nav".into(), 1),
+            ("flight:0:origin".into(), 0),
+            ("flight:0:speed".into(), 0),
+        ])
+    );
+    assert_eq!(g.players[0].pos, fields()[0].pad);
     assert!(ride(&mut g, 1, interact()));
     assert!(mounted(&g, 0) && !mounted(&g, 1));
     assert!(ride(&mut g, 0, interact()));

@@ -69,7 +69,7 @@ fn same_party_takes_cover_then_returns_even_after_reload() {
         restored.tick += 1;
         advance(&mut restored);
     }
-    assert!(!restored.changes.contains_key(&key(site)));
+    assert!(!restored.changes.contains_key(key(site)));
     assert_eq!(party(&restored), dry);
 }
 
@@ -90,9 +90,18 @@ fn two_racers_share_one_gate_and_the_gallery_disperses() {
         ..Default::default()
     };
     g.players[1].car = Some(1);
-    for _ in 0..60 {
+    g.changes.insert("service/district/gallery/old".into(), 2);
+    for elapsed in 1..=60 {
         g.tick += 1;
         advance(&mut g);
+        assert_eq!(
+            g.changes.get("service/district/gallery/89/-243"),
+            Some(&elapsed)
+        );
+        assert_eq!(
+            g.changes.get("service/district/gallery/old").copied(),
+            (elapsed == 1).then_some(1)
+        );
     }
     assert_eq!(g.changes.len(), 1);
     let mut out = vec![];

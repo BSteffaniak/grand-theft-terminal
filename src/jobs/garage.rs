@@ -253,8 +253,10 @@ fn fit(g: &mut Game, i: usize, n: usize, kit: Package) {
 // Dispatch before ordinary job hotkeys, including idle ticks to close on departure.
 pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
     let p = &g.players[i];
-    let key = format!("jobs:{i}:shop");
-    let active = g.changes.get(&key).copied();
+    static SHOP: super::keys::SeatKeys<String> =
+        super::keys::SeatKeys::new(|i| format!("jobs:{i}:shop"));
+    let key = SHOP.get(i);
+    let active = g.changes.get(key.as_str()).copied();
     if active.is_none() && action != 'k' {
         return false;
     }
@@ -269,7 +271,7 @@ pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
             owned_driver(g, i) == Some(n) && stopped(&g.cars[n]) && worn(g, i).is_none()
         });
     if !eligible || !matches!(action, 'k' | 'b' | '\0') {
-        g.changes.remove(&key);
+        g.changes.remove(key.as_str());
         return false;
     }
     let count = if p.car.is_some() {
@@ -279,7 +281,7 @@ pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
     };
     if action == 'k' {
         let index = active.map_or(0, |v| (v as usize).wrapping_add(1) % count);
-        g.changes.insert(key, index as i32);
+        g.changes.insert(key.into_owned(), index as i32);
         let text = choice(g, i, index);
         g.players[i].say(g.tick, text);
         return true;
@@ -295,7 +297,7 @@ pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
     } else if index == 0 {
         hire(g, i);
         if g.players[i].car.is_some() {
-            g.changes.remove(&key);
+            g.changes.remove(key.as_str());
         }
     } else {
         // Use normal release and placement checks; never rotate on a failed call.
@@ -311,7 +313,7 @@ pub(super) fn control(g: &mut Game, i: usize, action: char) -> bool {
                         g.tick,
                         format!("Ride #{} delivered{receipt} • E enter", n + 1),
                     );
-                    g.changes.remove(&key);
+                    g.changes.remove(key.as_str());
                 }
             }
         } else {

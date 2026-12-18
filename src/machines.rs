@@ -77,18 +77,34 @@ impl Rig {
             }
         }
     }
-    fn key(self, k: &str) -> String {
-        format!("service/machines/{}/{k}", self as usize)
+    fn key(self, k: &str) -> &'static str {
+        // Index the fixed fleet directly, including the idle seat probes.
+        macro_rules! fields {
+            ($($field:literal),+) => {
+                match k {
+                    $($field => {
+                        static KEYS: std::sync::LazyLock<[String; ALL.len()]> =
+                            std::sync::LazyLock::new(|| ALL.map(|r| format!("service/machines/{}/{}", r as usize, $field)));
+                        &KEYS[self as usize]
+                    },)+
+                    _ => unreachable!("unknown machine field {k}"),
+                }
+            };
+        }
+        fields!(
+            "seat", "park", "x", "y", "z", "yaw", "speed", "load", "placed", "cx", "cy", "cz",
+            "angle", "stop", "latched"
+        )
     }
     fn get(self, g: &Game, k: &str) -> i32 {
-        g.changes.get(&self.key(k)).copied().unwrap_or_default()
+        g.changes.get(self.key(k)).copied().unwrap_or_default()
     }
     fn set(self, g: &mut Game, k: &str, n: i32) {
         let key = self.key(k);
         if n == 0 {
-            g.changes.remove(&key);
+            g.changes.remove(key);
         } else {
-            g.changes.insert(key, n);
+            crate::jobs::keys::store(g, key, n);
         }
     }
     fn pose(self, g: &Game) -> Pose {
@@ -115,19 +131,27 @@ impl Rig {
             _ => 2.2,
         }
     }
+    fn seat(self, g: &Game) -> Option<usize> {
+        usize::try_from(self.get(g, "seat")).ok()?.checked_sub(1)
+    }
     fn driver(self, g: &Game) -> Option<usize> {
-        let i = usize::try_from(self.get(g, "seat")).ok()?.checked_sub(1)?;
+        let i = self.seat(g)?;
+        self.driver_pose(g, i).map(|_| i)
+    }
+    fn driver_pose(self, g: &Game, i: usize) -> Option<Pose> {
         let p = g.players.get(i)?;
         let t = self.pose(g);
         (p.car.is_none()
             && p.train.is_none()
             && p.pos.dist(t.p) < 2.
             && (p.pos.y - t.p.y).abs() < 2.)
-            .then_some(i)
+            .then_some(t)
     }
 }
-fn rider(g: &Game, i: usize) -> Option<Rig> {
-    ALL.into_iter().find(|r| r.driver(g) == Some(i))
+fn rider(g: &Game, i: usize) -> Option<(Rig, Pose)> {
+    ALL.into_iter()
+        .filter(|r| r.seat(g) == Some(i))
+        .find_map(|r| Some((r, r.driver_pose(g, i)?)))
 }
 pub fn mounted(g: &Game, i: usize) -> bool {
     rider(g, i).is_some()
@@ -156,7 +180,7 @@ fn nearby(g: &Game, i: usize) -> Option<Rig> {
         .min_by_key(|r| (p.pos.dist(r.pose(g).p) * 100.) as i32)
 }
 pub fn prompt(g: &Game, i: usize) -> Option<String> {
-    if let Some(r) = rider(g, i) {
+    if let Some((r, _)) = rider(g, i) {
         return Some(format!(
             "{} · W/S drive · A/D steer · F {} · E park",
             r.name(),
@@ -167,7 +191,7 @@ pub fn prompt(g: &Game, i: usize) -> Option<String> {
 }
 
 pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
-    let Some(r) = rider(g, i) else {
+    let Some((r, t)) = rider(g, i) else {
         if input.action != 'e' {
             return false;
         }
@@ -190,7 +214,6 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
         p.moving = false;
         return true;
     };
-    let t = r.pose(g);
     let speed = r.get(g, "speed") as f32 / 1000.;
     if input.action == 'e' {
         if r == Bed && r.active(g) {
@@ -246,12 +269,13 @@ pub fn ride(g: &mut Game, i: usize, input: Input) -> bool {
     let mut next = Pose { yaw, ..t };
     next.p = next.floor(0., v / 30.);
     let moving = v != 0.;
+    let towed = (moving && matches!(r, Hook | Bed)).then(|| r.get(g, "load"));
     let valid = !moving
         || ((next.p.y - t.p.y).abs() < 0.55
             && (r != Launch || next.p.y >= 0.)
             && next.clear(r.length(), 1.05)
             && g.cars.iter().enumerate().all(|(id, c)| {
-                if matches!(r, Hook | Bed) && r.get(g, "load") == id as i32 + 1 {
+                if towed == Some(id as i32 + 1) {
                     return true;
                 }
                 let local = Pos::new(c.pos.x - next.p.x, c.pos.y - next.p.y, c.pos.z - next.p.z)

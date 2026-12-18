@@ -11,6 +11,7 @@ mod explore;
 mod flags;
 mod garage;
 mod ice;
+pub(crate) mod keys;
 mod parkour;
 mod rounds;
 mod street_race;
@@ -895,7 +896,8 @@ pub fn act(g: &mut Game, i: usize, action_key: char) {
 }
 fn dispatch(g: &mut Game, i: usize, action_key: char) {
     let t = g.tick;
-    if let Some(life) = g.changes.get_mut(&format!("jobs:{i}:burst")) {
+    static BURST: keys::SeatKeys<String> = keys::SeatKeys::new(|i| format!("jobs:{i}:burst"));
+    if let Some(life) = g.changes.get_mut(BURST.get(i).as_str()) {
         *life = (*life - 1).max(0);
     }
     ice::advance(g, i);
@@ -1376,6 +1378,27 @@ mod tests {
             }],
             ..Game::default()
         }
+    }
+
+    #[test]
+    fn idle_dispatch_keeps_zero_burst_and_reads_live_crew_links() {
+        let mut g = game();
+        g.players[1].job = "Crew".into();
+        g.players[0].goal = Some(street(180., 0.));
+        g.changes.insert("jobs:0:burst".into(), 2);
+        g.changes.insert("jobs:0:shop".into(), 0);
+        g.changes.insert("jobs:0:partner".into(), 1);
+        for left in [1, 0, 0] {
+            g.tick += 1;
+            act(&mut g, 0, '\0');
+            assert_eq!(g.changes.len(), 2);
+            assert_eq!(g.changes.get("jobs:0:burst"), Some(&left));
+            assert_eq!(g.players[1].goal, g.players[0].goal);
+        }
+        g.changes.remove("jobs:0:partner");
+        g.players[0].goal = None;
+        act(&mut g, 0, '\0');
+        assert_eq!(g.players[1].goal, Some(street(180., 0.)));
     }
 
     #[test]

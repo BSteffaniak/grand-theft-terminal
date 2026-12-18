@@ -1,5 +1,6 @@
 //! Private stamps for through walks and one-time field inspections.
 use super::*;
+use crate::jobs::keys::{STREET_RIDER, SeatKeys, store};
 
 struct Walk {
     id: &'static str,
@@ -143,7 +144,7 @@ fn on_foot(g: &Game, i: usize) -> bool {
         && !a.gait.airborne
         && !g.changes.contains_key(&format!("places:{i}:jade"))
         && !g.changes.contains_key(&format!("service/ferry/{i}"))
-        && !g.changes.contains_key(&format!("service/street/rider/{i}"))
+        && !g.changes.contains_key(STREET_RIDER.get(i).as_str())
         && g.changes.get("service/street/hail") != Some(&(i as i32 + 1))
         && g.changes.get("service/lookout/rider") != Some(&(i as i32 + 1))
 }
@@ -152,28 +153,31 @@ pub(super) fn advance(g: &mut Game) {
     if !g.tick.is_multiple_of(3) {
         return;
     }
+    static KEYS: SeatKeys<Vec<String>> =
+        SeatKeys::new(|i| WALKS.iter().map(|w| w.key(i)).collect());
     for i in 0..g.players.len() {
         let pos = g.players[i].pos;
-        for walk in WALKS.iter() {
-            let nearby = walk.near(pos, 2.);
-            let key = walk.key(i);
-            let count = g.changes.get(&key).copied().unwrap_or(0);
+        let keys = KEYS.get(i);
+        for (walk, key) in WALKS.iter().zip(keys.iter()) {
+            let count = g.changes.get(key).copied().unwrap_or(0);
             if count == STAMP {
                 continue;
             }
-            let next =
-                if nearby && on_foot(g, i) && (!walk.inspection() || g.players[i].job.is_empty()) {
-                    walk.step(pos, count)
-                } else {
-                    0
-                };
+            let next = if walk.near(pos, 2.)
+                && on_foot(g, i)
+                && (!walk.inspection() || g.players[i].job.is_empty())
+            {
+                walk.step(pos, count)
+            } else {
+                0
+            };
             if next == count {
                 continue;
             }
             if next == 0 {
-                g.changes.remove(&key);
+                g.changes.remove(key);
             } else {
-                g.changes.insert(key, next);
+                store(g, key, next);
                 let a = &mut g.players[i];
                 if walk.inspection() && next == STAMP {
                     a.score = a.score.saturating_add(1);

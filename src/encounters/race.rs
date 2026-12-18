@@ -1,6 +1,7 @@
 //! Ridge lights run with or without entrants. Stop beside the coupe during
 //! red to stage; only the car that actually staged can win this green.
 use super::*;
+use crate::jobs::keys::{SeatKeys, store};
 use std::f32::consts::FRAC_PI_2;
 const START: f32 = 184.;
 const LENGTH: f32 = 100.;
@@ -8,6 +9,7 @@ const RED: u64 = 360;
 const PERIOD: u64 = 840;
 const MEET: &str = "service/enc/race/meet/";
 const GRID: &str = "service/enc/race/grid/";
+static GRID_KEYS: SeatKeys<String> = SeatKeys::new(|i| format!("{GRID}{i}"));
 const COLORS: [u32; 3] = [0xe54638, 0x29adb9, 0xf9b333];
 fn rival(t: u64) -> f32 {
     let seconds = (t % PERIOD).saturating_sub(RED) as f32 / 30.;
@@ -35,20 +37,20 @@ pub(super) fn advance(g: &mut Game) {
         return;
     }
     for i in 0..g.players.len() {
-        let key = format!("{GRID}{i}");
+        let key = GRID_KEYS.get(i);
         let Some((id, c)) = entry(g, i) else {
-            g.changes.remove(&key);
+            g.changes.remove(key.as_str());
             continue;
         };
         if t < RED {
             if staged(c) {
-                g.changes.insert(key, id as i32);
+                store(g, &key, id as i32);
             } else {
-                g.changes.remove(&key);
+                g.changes.remove(key.as_str());
             }
             continue;
         }
-        if g.changes.get(&key) != Some(&(id as i32)) {
+        if g.changes.get(key.as_str()) != Some(&(id as i32)) {
             continue;
         }
         let p = c.pos;
@@ -56,12 +58,12 @@ pub(super) fn advance(g: &mut Game) {
             || !(-5.6..0.5).contains(&p.z)
             || (p.y - world::height(p.x, p.z)).abs() > 1.8
         {
-            g.changes.remove(&key);
+            g.changes.remove(key.as_str());
         } else if rival(t) >= START + LENGTH {
-            g.changes.remove(&key);
+            g.changes.remove(key.as_str());
             g.players[i].say(g.tick, "Coupe won · try the next red");
         } else if p.x >= START + LENGTH {
-            g.changes.remove(&key);
+            g.changes.remove(key.as_str());
             award(g, i, 120, "Ridge sprint won");
         }
     }
@@ -102,7 +104,7 @@ pub(super) fn prompt(g: &Game, i: usize) -> Option<String> {
             "Sprint $120 · stop facing east beside coupe on red".into()
         });
     }
-    (g.changes.get(&format!("{GRID}{i}")) == Some(&(id as i32))).then(|| {
+    (g.changes.get(GRID_KEYS.get(i).as_str()) == Some(&(id as i32))).then(|| {
         format!(
             "GO east · stay right · {:.0}m left · $120",
             (START + LENGTH - c.pos.x).max(0.)
@@ -216,6 +218,7 @@ mod tests {
             ..Default::default()
         };
         advance(&mut g);
+        assert_eq!(g.changes.get("service/enc/race/grid/0"), Some(&0));
         g.tick = 10;
         g.cars[0].pos.x -= 10.;
         advance(&mut g);

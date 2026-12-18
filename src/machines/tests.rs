@@ -17,6 +17,29 @@ fn key(action: char) -> Input {
     }
 }
 #[test]
+fn rider_rechecks_saved_pose_in_fleet_order() {
+    let mut g = game(Hook);
+    let pose = Pose {
+        p: Pos::new(17.125, 2., -3.5),
+        yaw: 0.75,
+    };
+    g.players[0].pos = pose.p;
+    for r in [Bed, Hook] {
+        r.save(&mut g, pose);
+        r.set(&mut g, "seat", 1);
+    }
+    let (r, t) = rider(&g, 0).unwrap();
+    assert_eq!(r, Hook);
+    assert_eq!(t.p, pose.p);
+    assert_eq!(t.yaw.to_bits(), pose.yaw.to_bits());
+    g.changes.insert("service/machines/0/y".into(), 4000);
+    assert_eq!(rider(&g, 0).unwrap().0, Bed);
+    Bed.set(&mut g, "seat", 0);
+    assert!(!g.changes.contains_key("service/machines/1/seat"));
+    assert!(!mounted(&g, 0));
+}
+
+#[test]
 fn seat_is_exclusive_and_released() {
     let mut g = game(Fork);
     assert!(ride(&mut g, 0, key('e')));

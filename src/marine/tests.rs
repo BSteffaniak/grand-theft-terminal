@@ -26,6 +26,24 @@ fn tick(g: &mut Game, cmd: Input) {
 }
 
 #[test]
+fn duplicate_seats_keep_first_valid_boat_and_clear_all_stale_fields() {
+    let mut g = at(BAYS[0].point(0., 16.));
+    g.changes.insert("service/marine/1/seat".into(), 2);
+    let other = g.changes.clone();
+    for n in [0, 3, 5] {
+        for field in ["seat", "x", "z", "yaw", "speed"] {
+            g.changes.insert(format!("service/marine/{n}/{field}"), 1);
+        }
+    }
+    let before = g.changes.clone();
+    assert!(Boat::rider_or_release(&mut g, 0) == Boat::all().next());
+    assert_eq!(g.changes, before);
+    g.players[0].pos = Pos::default();
+    assert!(Boat::rider_or_release(&mut g, 0).is_none());
+    assert_eq!(g.changes, other);
+}
+
+#[test]
 fn shore_to_deep_and_back() {
     let b = BAYS[0];
     let mut g = at(b.point(0., 3.));

@@ -1,6 +1,7 @@
 //! A gate, not a seat, owns the cheering section. Publish only its public
 //! location and gathering clock; observers don't receive other seats' jobs.
 use super::*;
+use crate::jobs::keys::{STREET_RIDER, SeatKeys};
 use std::ops::Bound::{Included, Unbounded};
 
 const PREFIX: &str = "service/district/gallery/";
@@ -30,16 +31,13 @@ fn gate(g: &Game, i: usize) -> Option<Pos> {
         return p.goal;
     }
     // Jade's public start straight; the clock starts on first throttle.
-    if crate::city::motor_rider(g, i)
-        && g.changes.get(&format!("service/street/rider/{i}")) == Some(&3)
+    static TIME: SeatKeys<String> = SeatKeys::new(|i| format!("service/street/trial/{i}/time"));
+    static GATE: SeatKeys<String> = SeatKeys::new(|i| format!("service/street/trial/{i}/gate"));
+    if g.changes.get(STREET_RIDER.get(i).as_str()) == Some(&3)
         && g.changes
-            .get(&format!("service/street/trial/{i}/time"))
+            .get(TIME.get(i).as_str())
             .is_some_and(|&n| (1..=1200).contains(&n))
-        && g.changes
-            .get(&format!("service/street/trial/{i}/gate"))
-            .copied()
-            .unwrap_or(0)
-            == 0
+        && g.changes.get(GATE.get(i).as_str()).copied().unwrap_or(0) == 0
     {
         return Some(ground(76., 78.));
     }
@@ -61,15 +59,22 @@ pub(super) fn advance(g: &mut Game) {
             ));
         }
     }
-    let old: Vec<_> = galleries(g).map(|(k, v)| (k.clone(), v)).collect();
-    for (k, v) in old {
-        let step = if active.remove(&k) { 1 } else { -1 };
-        let next = (v.clamp(0, WALK_IN) + step).clamp(0, WALK_IN);
+    let mut expired = Vec::new();
+    for (k, v) in g
+        .changes
+        .range_mut::<str, _>((Included(PREFIX), Unbounded))
+        .take_while(|(key, _)| key.starts_with(PREFIX))
+    {
+        let step = if active.remove(k) { 1 } else { -1 };
+        let next = ((*v).clamp(0, WALK_IN) + step).clamp(0, WALK_IN);
         if next == 0 {
-            g.changes.remove(&k);
-        } else if next != v {
-            g.changes.insert(k, next);
+            expired.push(k.clone());
+        } else {
+            *v = next;
         }
+    }
+    for k in expired {
+        g.changes.remove(&k);
     }
     for k in active {
         g.changes.insert(k, 1);

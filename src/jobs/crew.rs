@@ -1,19 +1,17 @@
 //! Two-seat dispatch. The observer only receives its own jobs:* keys and
 //! public poses, so each member owns a link and the escort's copy of the gate.
-use super::{Block, Game, HZ, near};
+use super::{Block, Game, HZ, keys::SeatKeys, near};
 
-fn key(i: usize) -> String {
-    format!("jobs:{i}:partner")
-}
+static PARTNER: SeatKeys<String> = SeatKeys::new(|i| format!("jobs:{i}:partner"));
 fn offer(i: usize) -> String {
     format!("jobs:{i}:invite")
 }
-fn read(g: &Game, i: usize, k: String) -> Option<usize> {
-    let s = *g.changes.get(&k)? as usize;
+fn read(g: &Game, i: usize, k: &str) -> Option<usize> {
+    let s = *g.changes.get(k)? as usize;
     (s != i && s < g.players.len()).then_some(s)
 }
 pub(super) fn partner(g: &Game, i: usize) -> Option<usize> {
-    read(g, i, key(i))
+    read(g, i, &PARTNER.get(i))
 }
 // Keep public escort play for unaffiliated players. A private member can
 // neither take a public baton nor share a stranger's payout.
@@ -63,7 +61,7 @@ fn ready(g: &Game, i: usize) -> bool {
         && partner(g, i).is_none()
 }
 fn pending(g: &Game, i: usize) -> Option<usize> {
-    read(g, i, offer(i)).filter(|_| g.tick.saturating_sub(g.players[i].job_start) < 15 * HZ)
+    read(g, i, &offer(i)).filter(|_| g.tick.saturating_sub(g.players[i].job_start) < 15 * HZ)
 }
 // One pending offer per seat: accept only the displayed inviter.
 fn incoming(g: &Game, i: usize) -> Option<usize> {
@@ -96,7 +94,7 @@ pub(super) fn invite(g: &mut Game, i: usize) {
     if pending(g, s) == Some(i) {
         for (a, b) in [(i, s), (s, i)] {
             g.changes.remove(&offer(a));
-            g.changes.insert(key(a), b as i32);
+            g.changes.insert(PARTNER.get(a).into_owned(), b as i32);
             g.players[a].say(
                 t,
                 format!("Paired P{} • share rest at home • J work • X leave", b + 1),
@@ -115,16 +113,16 @@ pub(super) fn invite(g: &mut Game, i: usize) {
 pub(super) fn withdraw(g: &mut Game, i: usize) {
     g.changes.remove(&offer(i));
     for s in 0..g.players.len() {
-        if g.players[s].job == "Crew" && read(g, s, offer(s)) == Some(i) {
+        if g.players[s].job == "Crew" && read(g, s, &offer(s)) == Some(i) {
             g.changes.remove(&offer(s));
         }
     }
 }
 pub(super) fn leave(g: &mut Game, i: usize) {
     if let Some(s) = partner(g, i) {
-        g.changes.remove(&key(i));
+        g.changes.remove(PARTNER.get(i).as_str());
         if partner(g, s) == Some(i) {
-            g.changes.remove(&key(s));
+            g.changes.remove(PARTNER.get(s).as_str());
             let q = &mut g.players[s];
             if q.job == "Crew" {
                 super::cancel(q);

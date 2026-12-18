@@ -1,5 +1,6 @@
 //! Free rentals. Player position/yaw are authoritative; the main loop applies
 //! turn and mouse yaw once before ride. No second clock or vehicle save file.
+use crate::jobs::keys::{SeatKeys, store};
 use crate::{model::*, world};
 use std::sync::OnceLock;
 mod view;
@@ -111,14 +112,23 @@ fn fields() -> &'static [Field; 4] {
         ]
     })
 }
+fn flight_key(i: usize, field: &str) -> std::borrow::Cow<'static, String> {
+    static MODE: SeatKeys<String> = SeatKeys::new(|i| format!("flight:{i}:mode"));
+    static SPEED: SeatKeys<String> = SeatKeys::new(|i| format!("flight:{i}:speed"));
+    match field {
+        "mode" => MODE.get(i),
+        "speed" => SPEED.get(i),
+        _ => std::borrow::Cow::Owned(format!("flight:{i}:{field}")),
+    }
+}
 fn get(g: &Game, i: usize, key: &str) -> i32 {
     g.changes
-        .get(&format!("flight:{i}:{key}"))
+        .get(flight_key(i, key).as_str())
         .copied()
         .unwrap_or(0)
 }
 fn set(g: &mut Game, i: usize, key: &str, n: i32) {
-    g.changes.insert(format!("flight:{i}:{key}"), n);
+    store(g, &flight_key(i, key), n);
 }
 fn mode(g: &Game, i: usize) -> Option<Mode> {
     match get(g, i, "mode") {
@@ -275,18 +285,14 @@ fn obstructed(g: &Game, i: usize, p: Pos, m: Mode) -> bool {
 pub fn ride(g: &mut Game, i: usize, cmd: Input) -> bool {
     let player = &g.players[i];
     let mut p = player.pos;
-    if player.car.is_some()
-        || player.train.is_some()
-        || player.gait.airborne
-        || player.perched
-        || crate::city::motor_rider(g, i)
-    {
+    if player.car.is_some() || player.train.is_some() || player.gait.airborne || player.perched {
         return false;
     }
-    let Some(mut m) = mode(g, i) else {
-        if cmd.action != 'e' {
-            return false;
-        }
+    let current = mode(g, i);
+    if (current.is_none() && cmd.action != 'e') || crate::city::motor_rider(g, i) {
+        return false;
+    }
+    let Some(mut m) = current else {
         let Some((n, kind, at)) = nearby(p) else {
             return false;
         };
@@ -337,7 +343,9 @@ pub fn ride(g: &mut Game, i: usize, cmd: Input) -> bool {
     if m == Suit && alt < 9. {
         m = Chute;
     }
-    set(g, i, "mode", m as i32);
+    if current != Some(m) {
+        set(g, i, "mode", m as i32);
+    }
     let throttle = cmd.forward;
     let lift = cmd.strafe;
     let vy = match m {

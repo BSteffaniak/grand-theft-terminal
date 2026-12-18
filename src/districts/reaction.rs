@@ -36,13 +36,16 @@ const MEMORY: &str = "service/district/watch/";
 const RECOVERY: i32 = 450;
 const WALK: i32 = 90;
 
-fn key(site: Site) -> String {
-    format!("{MEMORY}{}", site.kind as u32)
+const KINDS: usize = Arcade as usize + 1;
+fn key(site: Site) -> &'static str {
+    static KEYS: LazyLock<[String; KINDS]> =
+        LazyLock::new(|| std::array::from_fn(|n| format!("{MEMORY}{n}")));
+    &KEYS[site.kind as usize]
 }
 
 pub(super) fn watch(g: &Game, site: Site) -> i32 {
     g.changes
-        .get(&key(site))
+        .get(key(site))
         .copied()
         .unwrap_or_default()
         .clamp(0, RECOVERY + WALK)
@@ -78,7 +81,20 @@ fn calls(g: &Game) -> impl Iterator<Item = Pos> + '_ {
 
 pub(super) fn advance(g: &mut Game) {
     gallery::advance(g);
-    if calls(g).next().is_none()
+    // Closures are independent of watch updates. Parse them once, then apply
+    // the resulting alarms in the original site order.
+    let mut alarms = [false; KINDS];
+    let mut any_call = false;
+    for p in calls(g) {
+        any_call = true;
+        for &site in SITES.iter() {
+            let alarm = &mut alarms[site.kind as usize];
+            if !*alarm && site.distance(p) < 44. && (ground(p.x, p.z).y - p.y).abs() < 1.8 {
+                *alarm = true;
+            }
+        }
+    }
+    if !any_call
         && !g
             .changes
             .range::<str, _>((
@@ -91,8 +107,7 @@ pub(super) fn advance(g: &mut Game) {
         return;
     }
     for &site in SITES.iter() {
-        let alarm =
-            calls(g).any(|p| site.distance(p) < 44. && (ground(p.x, p.z).y - p.y).abs() < 1.8);
+        let alarm = alarms[site.kind as usize];
         let left = watch(g, site);
         let next = if alarm {
             match left {
@@ -105,9 +120,9 @@ pub(super) fn advance(g: &mut Game) {
         };
         if next != left {
             if next == 0 {
-                g.changes.remove(&key(site));
+                g.changes.remove(key(site));
             } else {
-                g.changes.insert(key(site), next);
+                crate::jobs::keys::store(g, key(site), next);
             }
         }
     }
