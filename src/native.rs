@@ -1,7 +1,10 @@
 //! Direct native host. Only a local button press can enter relative mode.
 #[path = "native_keys.rs"]
 mod keys;
-use crate::{Session, client::NativeUi};
+use crate::{
+    Session,
+    client::{NativeUi, perf::Perf},
+};
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers, csi_u::KeyEventKind as Phase};
 use bmux_tui::{
     damage::Damage,
@@ -84,6 +87,8 @@ struct App {
     modifiers: ModifiersState,
     tick: u64,
     next: Instant,
+    perf: Perf,
+    pending: Option<(Instant, Instant)>,
     retries: u8,
     error: Option<io::Error>,
 }
@@ -151,6 +156,10 @@ impl App {
         if size.is_empty() {
             return Ok(());
         }
+        let start = self.perf.start();
+        if let Some((_, requested)) = self.pending {
+            self.perf.queue.finish(Some(requested));
+        }
         if self.renderer.is_none() {
             self.renderer = Some(
                 wait(NativeRenderer::new(
@@ -183,8 +192,15 @@ impl App {
             .presentation
             .present_prepared(frame, |prepared, _| renderer.present(prepared))
         {
-            Ok(_) => self.retries = 0,
-            Err(RenderError::Surface(_)) if self.retries < 40 => self.retries += 1,
+            Ok(_) => {
+                self.retries = 0;
+                self.perf
+                    .delivered(start, self.pending.take().map(|(sampled, _)| sampled));
+            }
+            Err(RenderError::Surface(_)) if self.retries < 40 => {
+                self.retries += 1;
+                self.perf.skipped += 1;
+            }
             Err(e) => return Err(io::Error::other(e)),
         }
         Ok(())
@@ -344,9 +360,20 @@ impl ApplicationHandler for App {
         let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
             return;
         };
+        let input = if matches!(
+            &event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        ) {
+            self.perf.start()
+        } else {
+            None
+        };
         if let Err(e) = self.handle(el, &window, event) {
             self.error = Some(e);
         }
+        self.perf.input.finish(input);
         if self.error.is_some() || el.exiting() {
             self.unlock();
             el.exit();
@@ -357,7 +384,9 @@ impl ApplicationHandler for App {
         match event {
             DeviceEvent::Removed if self.keyboards.removed(id) => self.shared(),
             DeviceEvent::MouseMotion { delta: (dx, dy) } if self.locked && self.focused => {
-                self.ui.motion(dx, dy)
+                let start = self.perf.start();
+                self.ui.motion(dx, dy);
+                self.perf.input.finish(start);
             }
             DeviceEvent::Key(raw) if self.focused && self.session.seats.len() == 2 => {
                 let PhysicalKey::Code(code) = raw.physical_key else {
@@ -383,7 +412,10 @@ impl ApplicationHandler for App {
                     self.unlock();
                     return;
                 }
-                if self.ui.assigned_key(seat, stroke, phase, self.tick) {
+                let start = self.perf.start();
+                let quit = self.ui.assigned_key(seat, stroke, phase, self.tick);
+                self.perf.input.finish(start);
+                if quit {
                     el.exit();
                 }
                 if self.locked && !self.ui.can_capture() {
@@ -403,9 +435,12 @@ impl ApplicationHandler for App {
         };
         let now = Instant::now();
         if now >= self.next {
+            let sampled = self.perf.sampled(now, self.next);
             let mut inputs = self
                 .ui
                 .sample(self.tick, &self.session.game, &self.session.seats);
+            self.perf.sample.finish(sampled);
+            let step = self.perf.start();
             self.ui.apply_wait(&mut self.session.game, &mut inputs);
             if let Err(e) = self.session.step(inputs) {
                 self.error = Some(e);
@@ -413,13 +448,23 @@ impl ApplicationHandler for App {
                 el.exit();
                 return;
             }
+            self.perf.tick.finish(step);
             self.tick += 1;
             self.next += STEP;
             if now.saturating_duration_since(self.next) > STEP * 4 {
                 self.next = now + STEP;
             }
             if !self.occluded {
+                // Winit coalesces requests. Draw from current state, never a copy.
+                if let Some(sampled) = sampled
+                    && self.pending.replace((sampled, Instant::now())).is_some()
+                {
+                    self.perf.dropped += 1;
+                }
                 window.request_redraw();
+            } else {
+                self.perf.skipped += 1;
+                self.pending = None;
             }
         }
         el.set_control_flow(ControlFlow::WaitUntil(self.next));
@@ -445,10 +490,14 @@ pub fn run(session: Session) -> io::Result<()> {
         keyboards: Keyboards::new(),
         modifiers: ModifiersState::empty(),
         tick: 0,
+        perf: Perf::new(),
+        pending: None,
         next: Instant::now(),
         retries: 0,
         error: None,
     };
-    el.run_app(&mut app).map_err(io::Error::other)?;
+    let result = el.run_app(&mut app);
+    app.perf.report("native");
+    result.map_err(io::Error::other)?;
     app.error.take().map_or(Ok(()), Err)
 }

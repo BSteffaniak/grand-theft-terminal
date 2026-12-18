@@ -4,7 +4,10 @@ mod atlas;
 mod bindings;
 mod confirm;
 mod guide;
+mod mailbox;
 mod mouse;
+pub(crate) mod perf;
+use perf::Perf;
 #[cfg(feature = "native")]
 #[path = "native_ui.rs"]
 mod native_ui;
@@ -27,7 +30,6 @@ use bmux_tui::{
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -468,16 +470,58 @@ struct Snapshot {
     views: Vec<View>,
     focused: bool,
 }
+impl Snapshot {
+    fn capture(spare: Option<Self>, game: &Game, desk: &Desk) -> Self {
+        let mut frame = spare.unwrap_or_else(|| Self {
+            size: desk.size,
+            game: Game::default(),
+            views: Vec::new(),
+            focused: desk.focused,
+        });
+        // Exhaustive so additions to Game can't silently retain stale state.
+        let Game {
+            tick,
+            players,
+            cars,
+            pvp,
+            changes,
+        } = game;
+        frame.game.tick = *tick;
+        frame.game.players.clone_from(players);
+        frame.game.cars.clone_from(cars);
+        frame.game.pvp = *pvp;
+        frame.game.changes.clone_from(changes);
+        frame.size = desk.size;
+        frame.focused = desk.focused;
+        frame.views.clear();
+        frame.views.extend(desk.seats.iter().map(|s| s.view));
+        frame
+    }
+}
+
+struct Delivery {
+    frame: Snapshot,
+    sampled: Option<Instant>,
+    ready: Option<Instant>,
+}
+
 fn present(
     writer: &mut impl Write,
     seats: &[usize],
-    frames: mpsc::Receiver<Snapshot>,
+    mut next: impl FnMut(Option<Delivery>) -> Option<Delivery>,
+    perf: &mut Perf,
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
-    for frame in frames {
+    let mut finished = None;
+    while let Some(delivery) = next(finished.take()) {
+        perf.queue.finish(delivery.ready);
+        let start = perf.start();
+        let frame = &delivery.frame;
         let Size { width, height } = frame.size;
         if width == 0 || height == 0 {
+            perf.skipped += 1;
+            finished = Some(delivery);
             continue;
         }
         if area.size() != frame.size {
@@ -508,6 +552,8 @@ fn present(
                 );
             }
         })?;
+        perf.delivered(start, delivery.sampled);
+        finished = Some(delivery);
     }
     Ok(())
 }
@@ -577,7 +623,11 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
     }
 }
 
-fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io::Result<()> {
+fn drive(
+    mut session: crate::Session,
+    mut frames: mailbox::Sender<Delivery>,
+    perf: &mut Perf,
+) -> io::Result<()> {
     let mut desk = Desk {
         mouse: Default::default(),
         size: terminal_size()?,
@@ -596,6 +646,7 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
     let mut next = Instant::now();
     let mut tick = 0;
     loop {
+        let poll = perf.start();
         // Budget the drain even during a paste/mouse flood. read_ready also
         // checks tty size and resolves a pending standalone Escape on timeout.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -632,14 +683,19 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
             }
         }
         desk.mouse.flush()?;
+        perf.input.finish(poll);
         let now = Instant::now();
         if now < next {
             thread::sleep((next - now).min(Duration::from_millis(6)));
             continue;
         }
+        let sampled = perf.sampled(now, next);
         let mut inputs = desk.camera_inputs(tick, &session.game, &session.seats);
+        perf.sample.finish(sampled);
+        let step = perf.start();
         apply_wait(&mut session.game, &mut inputs, desk.seats[0].view.wait);
         session.step(inputs)?;
+        perf.tick.finish(step);
         tick += 1;
         next += STEP;
         // Don't replay seconds of stale movement after suspension or time skip.
@@ -648,16 +704,20 @@ fn drive(mut session: crate::Session, frames: mpsc::SyncSender<Snapshot>) -> io:
             next = now + STEP;
         }
         if next <= now {
+            perf.skipped += 1;
             continue;
         }
-        let frame = Snapshot {
-            size: desk.size,
-            game: session.game.clone(),
-            views: desk.seats.iter().map(|s| s.view).collect(),
-            focused: desk.focused,
-        };
-        if let Err(mpsc::TrySendError::Disconnected(_)) = frames.try_send(frame) {
-            return Ok(());
+        let start = perf.start();
+        let frame = Snapshot::capture(frames.spare().map(|d| d.frame), &session.game, &desk);
+        perf.snapshot.finish(start);
+        match frames.publish(Delivery {
+            frame,
+            sampled,
+            ready: perf.start(),
+        }) {
+            Some(true) => perf.dropped += 1,
+            Some(false) => (),
+            None => return Ok(()),
         }
     }
 }
@@ -667,6 +727,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     if !(1..=2).contains(&seats.len()) {
         return Err(io::Error::other("expected one or two local seats"));
     }
+    let mut simulation_perf = Perf::new();
+    let mut display_perf = Perf::new();
     let mut guard = TerminalGuard::enter(io::stdout())?;
     let writer = guard.writer_mut().expect("terminal owns stdout");
     let result = writer
@@ -675,10 +737,24 @@ pub fn run(session: crate::Session) -> io::Result<()> {
         .and_then(|()| writer.flush())
         .and_then(|()| {
             thread::scope(|scope| {
-                // Rendezvous only: if the terminal is still painting, skip this frame.
-                let (tx, rx) = mpsc::sync_channel(0);
-                let presenter = scope.spawn(|| present(writer, &seats, rx));
-                let simulation = drive(session, tx);
+                let (tx, mut rx) = mailbox::latest();
+                let next = move |finished| rx.next(finished);
+                let presenter = scope.spawn(|| {
+                    if display_perf.enabled {
+                        let mut output = perf::Output::default();
+                        let result = present(
+                            &mut perf::Meter(&mut *writer, &mut output),
+                            &seats,
+                            next,
+                            &mut display_perf,
+                        );
+                        display_perf.output = output;
+                        result
+                    } else {
+                        present(writer, &seats, next, &mut display_perf)
+                    }
+                });
+                let simulation = drive(session, tx, &mut simulation_perf);
                 let displayed = presenter
                     .join()
                     .map_err(|_| io::Error::other("presenter panicked"))?;
@@ -690,6 +766,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
         .and_then(|()| writer.write_all(b"\x1b[?1004l\x1b[?25h"))
         .and_then(|()| writer.flush());
     let restored = guard.leave().map(|_| ());
+    simulation_perf.report("terminal-sim");
+    display_perf.report("terminal-display");
     result.and(shown).and(restored)
 }
 
@@ -1569,6 +1647,27 @@ fn phone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    fn present(
+        writer: &mut impl Write,
+        seats: &[usize],
+        frames: mpsc::Receiver<Snapshot>,
+    ) -> io::Result<()> {
+        let mut frames = frames.into_iter();
+        super::present(
+            writer,
+            seats,
+            |_| {
+                frames.next().map(|frame| Delivery {
+                    frame,
+                    sampled: None,
+                    ready: None,
+                })
+            },
+            &mut Perf::default(),
+        )
+    }
     fn desk() -> Desk {
         Desk {
             mouse: Default::default(),
@@ -1578,6 +1677,79 @@ mod tests {
             focused: true,
         }
     }
+    #[test]
+    fn recycled_snapshot_replaces_all_state_and_owns_its_storage() {
+        let mut d = desk();
+        let mut game = crate::fresh(2);
+        game.changes.insert("old".into(), 1);
+        let old = Snapshot::capture(None, &game, &d);
+        let storage = (
+            old.game.players.as_ptr(),
+            old.game.cars.as_ptr(),
+            old.views.as_ptr(),
+        );
+        game.tick += 1;
+        game.pvp = !game.pvp;
+        game.players[0].msg = "new".into();
+        game.changes.clear();
+        d.size = Size::new(50, 16);
+        d.focused = false;
+        d.seats.pop();
+        d.seats[0].view.panel = Panel::Map;
+        let frame = Snapshot::capture(Some(old), &game, &d);
+        assert_eq!(
+            storage,
+            (
+                frame.game.players.as_ptr(),
+                frame.game.cars.as_ptr(),
+                frame.views.as_ptr()
+            )
+        );
+        assert_eq!(
+            serde_json::to_vec(&frame.game).unwrap(),
+            serde_json::to_vec(&game).unwrap()
+        );
+        game.players[0].msg.clear();
+        assert_eq!(frame.game.players[0].msg, "new");
+        assert!(frame.size == d.size && !frame.focused);
+        assert!(frame.views.len() == 1 && frame.views[0].panel == Panel::Map);
+    }
+
+    #[test]
+    fn failed_flush_disconnects_the_presenter() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let (mut tx, mut rx) = mailbox::latest();
+        let make = || Delivery {
+            frame: Snapshot {
+                size: Size::new(22, 4),
+                game: Game::default(),
+                views: vec![],
+                focused: false,
+            },
+            ready: None,
+            sampled: None,
+        };
+        assert_eq!(tx.publish(make()), Some(false));
+        let mut output = perf::Output::default();
+        let error = super::present(
+            &mut perf::Meter(&mut Broken, &mut output),
+            &[0],
+            move |done| rx.next(done),
+            &mut Perf::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(tx.publish(make()), None);
+    }
+
     fn key(k: Key) -> Event {
         Event::Key(KeyStroke::simple(k))
     }

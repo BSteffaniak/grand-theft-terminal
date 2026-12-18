@@ -1,0 +1,124 @@
+//! Single producer, single presenter. Only ownership transfers happen under
+//! the lock; a slow clone, draw, flush or destructor never holds it.
+use std::sync::{Arc, Condvar, Mutex};
+
+struct Slots<T> {
+    pending: Option<T>,
+    spare: Option<T>,
+    closed: bool,
+}
+
+struct Mailbox<T> {
+    slots: Mutex<Slots<T>>,
+    ready: Condvar,
+}
+
+pub(super) struct Sender<T>(Arc<Mailbox<T>>);
+pub(super) struct Receiver<T>(Arc<Mailbox<T>>);
+
+pub(super) fn latest<T>() -> (Sender<T>, Receiver<T>) {
+    let shared = Arc::new(Mailbox {
+        slots: Mutex::new(Slots {
+            pending: None,
+            spare: None,
+            closed: false,
+        }),
+        ready: Condvar::new(),
+    });
+    (Sender(shared.clone()), Receiver(shared))
+}
+
+impl<T> Sender<T> {
+    pub fn spare(&mut self) -> Option<T> {
+        self.0.slots.lock().unwrap().spare.take()
+    }
+
+    // None means disconnected; true means a pending frame was superseded.
+    pub fn publish(&mut self, frame: T) -> Option<bool> {
+        let mut slots = self.0.slots.lock().unwrap();
+        if slots.closed {
+            return None;
+        }
+        if let Some(old) = slots.pending.replace(frame) {
+            let unused = slots.spare.replace(old);
+            drop(slots);
+            drop(unused);
+            Some(true)
+        } else {
+            drop(slots);
+            self.0.ready.notify_one();
+            Some(false)
+        }
+    }
+}
+
+impl<T> Receiver<T> {
+    pub fn next(&mut self, finished: Option<T>) -> Option<T> {
+        let mut slots = self.0.slots.lock().unwrap();
+        if slots.spare.is_none() {
+            slots.spare = finished;
+        }
+        while !slots.closed && slots.pending.is_none() {
+            slots = self.0.ready.wait(slots).unwrap();
+        }
+        // On quit, finish only the in-flight write. Don't start another
+        // potentially blocking draw while the caller restores the terminal.
+        if slots.closed {
+            None
+        } else {
+            slots.pending.take()
+        }
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        self.0.slots.lock().unwrap().closed = true;
+        self.0.ready.notify_one();
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        self.0.slots.lock().unwrap().closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_presenter_gets_only_the_latest_complete_frame() {
+        let (mut tx, mut rx) = latest();
+        assert_eq!(tx.publish(vec![0]), Some(false));
+        let painting = rx.next(None).unwrap();
+        for i in 1..1000 {
+            let mut next = tx.spare().unwrap_or_default();
+            next.clear();
+            next.extend([i, i]);
+            assert_eq!(tx.publish(next), Some(i > 1));
+        }
+        assert_eq!(painting, [0]);
+        assert_eq!(tx.spare().unwrap(), [998, 998]);
+        let storage = painting.as_ptr();
+        assert_eq!(rx.next(Some(painting)).unwrap(), [999, 999]);
+        assert_eq!(tx.spare().unwrap().as_ptr(), storage);
+        drop(rx);
+        assert_eq!(tx.publish(vec![1000]), None);
+    }
+
+    #[test]
+    fn close_wakes_idle_receiver_and_cancels_pending_work() {
+        let (tx, mut rx) = latest::<usize>();
+        std::thread::scope(|s| {
+            let idle = s.spawn(move || rx.next(None));
+            drop(tx);
+            assert_eq!(idle.join().unwrap(), None);
+        });
+        let (mut tx, mut rx) = latest();
+        assert_eq!(tx.publish(42), Some(false));
+        drop(tx);
+        assert_eq!(rx.next(None), None);
+    }
+}
