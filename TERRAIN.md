@@ -1,8 +1,41 @@
-# Port Meridian terrain and Lantern Drive
+# Port Meridian terrain and regional roads
 
-Coordinates are metres, Y up. The surveys in `data/terrain-*.in` are Rust array expressions compiled into the binary. There is no random terrain pass or startup file dependency. Edit a row, rebuild and run `cargo test --offline world -- --nocapture` and `cargo test --offline journey`.
+Coordinates are metres: +X east, +Z north, +Y up. The atlas is north up. The game compiles the survey into the binary; it does not read the authoring files at startup. The 80 m cells index objects, not streets. Roads follow finite segments between survey stakes. A shared junction permits a turn; a crossing on the overhead map may instead be a bridge or tunnel.
 
-`terrain-town.in`, `terrain-suburbs.in`, `terrain-routes.in`, `terrain-country.in` and Lantern Drive form one connected network of 112 routes (154.6 km). The 80 m cells index nearby objects; they do not generate roads. The road index measures distance to finite segments, not imaginary extensions. `terrain-mountains.in` and `terrain-scarps.in` describe the high country. The 40 m terrain survey spans −92.3 to 800.9 m, with a maximum rise of 107.1 m over 40 m. The road survey samples centreline elevations from −5.1 to 143.1 m and a maximum grade of 6.963%. Except for fixed historical addresses, buildings turn toward the road and blend into level foundations.
+## Regional survey
+
+The highways in `data/terrain-suburbs.in` meet local streets at fixed stakes. Sunhaven and Redstone use 12 m diagram units, with a few exact highway tie-ins. The ten town surveys in `data/geography/towns-0.in` through `towns-9.in` use metre offsets from the centres below, in registry order. District boundaries follow surveyed outlines rather than circles. Street frontage and slope affect how lots are divided; a level house pad can have a retaining face on the downhill side.
+
+**Sunhaven (3200, −6500).** From the northern highway junction, Gilders Way runs south to Clockmarket. Dial Street leads to North Quay. From west to east the main crossings are Wren, Bellfounders and Golden Span. Bellfounders and Golden Span reach the two low islands; Lock Bridge links them east–west at Z −7040. Houseboat and Petrel continue south. Look for the quay at (2588, −6752), the garden at Wren Orchard (3944, −4904) and the Western Bluffs at (1616, −7916). The sea surface is Y 0, not the height of the channel bed.
+
+**Redstone (−7200, 800).** The highway enters from the east. Take Eastbank Landing to Bullion Bridge and Bullion Exchange for the centre. Ember Rim Parkway follows the west rim south from Bullion to Foundry Bridge. Switchback Bridge crosses farther south at about Z −1120. The river is at Y 40; the three decks are at Y 110. Look for Miners Mutual (−7992, 1892) and the Tailings Track mine (−6996, 2132) northwest and north of the centre, or the freight yard at Dray Park (−6252, 20) on the east bank.
+
+The atlas **Roads** selector targets the two city centres. For the towns, use the coordinates as map references. The last column describes landforms, not interaction prompts.
+
+| Town | Centre X, Z | What to look for |
+|---|---|---|
+| Rookshale | −7300, 3650 | Log slide at the northern fork |
+| Pennant Wick | 4300, 6000 | Deep basin west of town below the cliff road |
+| Thimblecombe | −2350, 5450 | Stepped drying greens southwest of the centre on Needle Highway |
+| Asterholt | 1700, 5150 | Seating banks north of town opening south to the gardens |
+| Bellows End | −7120, −1950 | Three quarry benches to the southwest |
+| Quince Lees | −4800, 5400 | Orchard banks to the north and northeast |
+| Larkspindle | −220, 6750 | Millrace southeast of the centre between two bridges |
+| Fallowglass | −5500, −3550 | Raised ballast between the loading roads |
+| Plover Ness | 330, −7300 | Twin slip cuts southeast of town |
+| Briar Post | 500, −4930 | Coach yards on either side of the highway and an oval paddock to the south |
+
+## Offline map preview
+
+From a source checkout with the default client feature, cached dependencies, system `base64`, Python 3 and Chrome or Chromium (`CHROME` overrides the executable):
+
+```sh
+out=target/geography/$(git rev-parse --short=7 HEAD)
+GEOGRAPHY_DIR="$out" cargo test --release --locked --offline -j2 world::geography::export -- --exact --ignored --nocapture
+python3 scripts/geography.py "$out"
+```
+
+Check that **one test passed** and `atlas.json` was written. Open `index.html` in that directory, select a sheet, drag to pan, scroll to zoom and hover for labels. Compare the roads, elevation, footprints and full PNGs between revision directories. Each settlement sheet covers 5 km square; Region, Port Meridian and Mill Creek provide context. Turn on issue markers, door walks or roof jumps separately. A marker is a probe hit, not necessarily a defect; a missing sample is not proof of isolation. See `scripts/geography.md` in the checkout for the layer definitions.
 
 ## Roadside cliff stops
 
@@ -27,4 +60,4 @@ Start at **(-480, 80)** facing +Z on the Salt Exchange approach. Turn east with 
 
 ## Scope
 
-The analytic heightfield uses separate support layers for bridges and the Stonecut tunnel, not a general triangle/support-ID system. At (4708, 414), the summit road crosses above the tunnel, which has 5.0 m of measured headroom. It does not add water simulation, split-level buildings, general grade-separated road routing or fully simulated hydrology. Decorative facade and roof details are not individually collidable. The bridge deck and rails follow the same sampled profile, including the eased ramp ends. The renderer's mesh resolution, traffic, minimap and rail geometry are separate concerns; tests here do not measure their visual agreement, suspension contact error or frame time.
+The heightfield uses separate support layers for bridges and the Stonecut and Needle Highway tunnels. On Needle Highway north of Thimblecombe, the bore runs from about (−2645, 7649) to (−2594, 7816) beneath the ridge. At (4708, 414), the summit road crosses above the tunnel, which has 5.0 m of measured headroom. `water_level` identifies regional water surfaces independently of tyre support. The survey does not model general hydrology or arbitrary stacked roads. Decorative facade and roof details are not individually collidable. The bridge deck and rails follow the same sampled profile, including the eased ramp ends. The renderer's mesh resolution, traffic, minimap and rail geometry are separate concerns; tests here do not measure their visual agreement, suspension contact error or frame time.

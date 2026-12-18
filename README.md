@@ -41,7 +41,7 @@ In solo local play (terminal or native), open the phone and use **A/D** to choos
 
 ### Climb and explore
 
-Run into an exterior wall while holding **Space + W** to catch and climb. Keep Space held; **Q/R** traverse, **S** descends, and releasing Space lets go. Try the First Rise roof, or scale the 56-storey Crown. **V** cycles the camera. For a road trip, head west to **Redstone (−7200, 800)** or south to **Sunhaven (3200, −6500)**.
+Run into an exterior wall while holding **Space + W** to catch and climb. Keep Space held; **Q/R** traverse, **S** descends, and releasing Space lets go. Try the First Rise roof, or scale the 56-storey Crown. **V** cycles the camera. For a [road trip](#beyond-downtown), head west to **Redstone (−7200, 800)** or southeast to **Sunhaven (3200, −6500)**.
 
 ### Flight and parachuting
 
@@ -145,6 +145,13 @@ For a first [landmark errand](PLACES.md), select Lantern Court, enter from Silk 
 
 ### Beyond downtown
 
+Open **M**, cycle **R** to **Roads**, then choose **A** for Sunhaven or **D** for Redstone from an empty selection. Close the map for turns. Coordinates are X east, Z north, in metres.
+
+- **Sunhaven:** At the end of Sunhaven Highway **(3200, −5090)**, take Gilders Way south to Clockmarket Ring. Continue down Dial Street to North Quay. Turn west for Bellfounders Bridge **(2864, −6668)** and cross to Chime Island. Take Houseboat Bridge to the south bank, or follow Chime Island Road to Lock Bridge for Petrel Gardens.
+- **Redstone:** From Redstone Highway **(−5744, 800)**, follow Eastbank Landing northwest and cross Bullion Bridge. The overlook **(−6576, 1028)** is just north of the west landing. Follow Bullion Exchange west to Sunbrick Street **(−7200, 800)**. For the mining district, look northwest for Headframe Avenue **(−7980, 1676)**.
+
+For the ten towns, see the [regional survey](TERRAIN.md#regional-survey). The [offline map preview](TERRAIN.md#offline-map-preview) in the source checkout shows the terrain, roads and building footprints together.
+
 For a high-country trip follow the North Line to Quarry Lane, then Basalt Pass and Cloud Road to **Cloudline Inn (−4487, 3371)**. Walk in from the road and press **E** in the front room for a hot meal. See [the other cliff stops](TERRAIN.md).
 
 ### Try the hills
@@ -166,7 +173,7 @@ See the [interior walks and lift controls](INTERIORS.md), [architecture](ARCHITE
 
 ## Saves and self-hosting
 
-**Checkpoint v6 · network protocol v9.** Upgrade client and host together. Back up before upgrading: v1–v5 checkpoints are migrated on load, and the first successful replacement archives the old bytes. Changed parcels and floor plans can move walkers, homes, goals and vehicles. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v6).
+**Checkpoint v7 · network protocol v9.** Back up with the old binary and upgrade client and host together. Restoring v1–v6 writes v7. In place, the first successful replacement archives the old bytes. The v6 upgrade checks the two regional cities and ten towns for stranded vehicles, walkers, homes and service targets. Once saved as v7, the survey migration does not run again. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v7).
 
 To reclaim hosted seats, run `join` again with the same identity, certificate pin, token and seat count. There's no automatic reconnect. A returning seat can retain its ride, but Duel requires fresh consent. Remote views show visible players' perched poses. Look for the cyan marker over your paired Crew partner. Other clients don't see your unsubmitted lift choice. The host saves **E** interactions and cash changes before sending the next update. Slow replies can still delay feedback; don't press twice just because a purchase hasn't appeared yet.
 
@@ -230,4 +237,4 @@ The three explicit benchmarks are opt-in. The loopback test creates hundreds of 
 
 ## Scope
 
-This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). The original 1,601 addresses are joined by downtown infill and more than 15,000 numbered regional addresses. Buildings include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
+This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). Downtown infill and numbered regional addresses follow the surveyed street frontages. Buildings include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.

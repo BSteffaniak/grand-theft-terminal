@@ -57,13 +57,26 @@ By default the host targets 30 Hz even when empty. Add `--pause-when-empty` to `
 
 New seats, sampled E interactions and any tick that changes a cash balance require a successful checkpoint **before** publishing that tick; a save error stops hosting. Otherwise the running host saves about every five seconds. An abrupt stop can roll back intervening non-cash changes. Synchronous saves and encoding can stall simulation.
 
-## Upgrading a world to checkpoint v6
+## Upgrading a world to checkpoint v7
 
-Stop the old host first. Use `gtt backup before-interiors.gtt --world .gtt/server` with a fresh filename and keep the old binary. Test with `gtt restore before-interiors.gtt --world .gtt/restored` before upgrading the live directory. Restore writes v6 and leaves its input file alone. For rollback use the old binary and the original backup in a separate directory; restore the matching TLS files separately.
+Stop the old host. Keep its binary, world directory and matching TLS files. With the **old binary**, back up to a fresh filename. With the **new binary**, test the restore in a separate directory:
 
-Reading v1–v5 does not rewrite the database. The first successful replacement archives the original checkpoint bytes in `world.sqlite3` (`gtt_before_migration`, one row per old version) in the same transaction. Backups taken before replacement still contain the old bytes, not the archive table. Unknown versions, overlapping seat claims and out-of-range split mappings are refused. Loading a session clears saved Duel selections, including in local play. Scheduled coach counts are rebuilt from surviving tickets, even if the last rider left; rail transfers retain their separate slots. These repairs do not rewrite the source backup.
+```sh
+gtt backup before-survey.gtt --world .gtt/server     # old binary
+gtt restore before-survey.gtt --world .gtt/restored # new binary
+```
 
-Migration retains balances, fleet indices, ownership, job progress, seat verifiers and existing change keys. Historic stops including the opening apartment keep their supported coordinates. Walkers, homes and goals use the saved tick to check stairs, lifts, roofs and floors. A blocked anchor can move to a clear same-level lobby, otherwise to nearby open ground or finally the starting apartment. Old saves have coordinates, not stable parcel IDs: removed rooms cannot be reconstructed, and keys for retired addresses may be inactive. Cars blocked by new sites are moved with their drivers; train riders stay attached. The earlier v1 terrain/train conversion and v2–v3 traffic reseeding still apply.
+Restore converts v1–v6 to v7 without changing the input file. Restoring v7 copies the validated checkpoint bytes. For rollback use the old binary with the original backup, not a v7 save. Restore the matching TLS files separately. The checkpoint version changed for the street survey, not the network protocol (still v9).
+
+Reading v1–v6 does not rewrite the database. The first successful replacement archives the original checkpoint bytes in `world.sqlite3` (`gtt_before_migration`, one row per old version) in the same transaction. Backups taken before replacement still contain the old bytes, not the archive table. Unknown versions, overlapping seat claims and out-of-range split mappings are refused. Loading a session clears saved Duel selections, including in local play. Scheduled coach counts are rebuilt from surviving tickets, even if the last rider left; rail transfers retain their separate slots. These repairs do not rewrite the source backup.
+
+### What moves on the first upgrade
+
+**Expanded v6 worlds (including `cb6f931`).** The [regional survey](TERRAIN.md#regional-survey) changes streets and water levels around Sunhaven, Redstone and ten towns. The migration checks each anchor separately, so a player downtown can still have a garage car or home repaired out of town. It skips the original core (|X| ≤ 5000 and |Z| ≤ 4000). Supported walkers and homes can stay in place. Stranded walkers, homes and goals are checked against live floors and dry ground; a lost street target can move to a nearby surveyed road. Cars need clearance across the body on one layer. Displaced cars move with their drivers and lose stale wheel and body motion. Fleet indices, ownership, paint, upgrades, balances, seat verifiers and receipts survive.
+
+Check active jobs, locked bikes and ice counters on the restored copy. Regional closures retain their countdown, but a responder may need a new route. Completed assistance is not paid twice. **Once the world is saved as v7 these relocations do not repeat.** Loading the untouched v6 source again repeats the conversion in memory.
+
+**Older v1–v5 worlds.** Anchors outside the original footprint do not acquire addresses in the expansion. A displaced walker may move to a same-level lobby, nearby ground or the opening apartment. The v1 terrain/train conversion and v2–v3 traffic reseeding still apply. Saves store coordinates rather than stable room IDs: removed rooms cannot be reconstructed, and keys for retired addresses may be inactive.
 
 ### Rider recovery and historical fixtures
 
