@@ -1,5 +1,7 @@
 //! Local surveys in metres from the registry clocks. Repeated stakes are junctions.
 
+mod relief;
+
 pub(super) const NAMES: [&str; 10] = [
     "Rookshale",
     "Pennant Wick",
@@ -168,8 +170,8 @@ pub(crate) fn elevation(id: usize, dx: f32, dz: f32) -> f32 {
         5 => 4. * ((x - 0.35 * z) / 203.).sin() + 3. * (z / 148.).sin(),
         // Incised mill race. Leave the northern 6.1% pass its entire grade budget.
         6 => {
-            let channel = z + 139. - 34. * (x / 109.).sin();
-            -4.5 * bank(139., 0., channel.abs()) + 6. * bank(-265., -510., z)
+            let channel = relief::race_offset(x, z);
+            -4.5 * bank(139., 0., channel) + 6. * bank(-265., -510., z)
         }
         // A level freight shelf cut against a rising sand ridge. Do not lift
         // the east edge where Glassmakers Highway meets the original survey.
@@ -183,7 +185,7 @@ pub(crate) fn elevation(id: usize, dx: f32, dz: f32) -> f32 {
         }
         _ => unreachable!(),
     };
-    rise * bank(900., 425., r)
+    (rise + relief::earthworks(id, x, z)) * bank(900., 425., r)
 }
 
 #[cfg(test)]

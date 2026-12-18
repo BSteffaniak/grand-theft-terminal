@@ -11,7 +11,11 @@ fn survey_fits_its_parish_and_the_regional_grade() {
             let road = routes[name];
             for p in road {
                 let (u, v) = (p.x - x, p.z - z);
-                assert!(contains(id, u, v), "{name}: outside at {u},{v}");
+                assert_eq!(
+                    crate::world::settlement::district_at(*p),
+                    Some(NAMES[id]),
+                    "{name}: district at {u},{v}"
+                );
                 outer |= u.hypot(v) > 600.;
             }
             // Check the full regional grade, not just the local contribution:
@@ -45,5 +49,30 @@ fn relief_returns_to_the_datum() {
             }
         }
         assert!(high - low > 8., "{} lost its relief", NAMES[id]);
+    }
+}
+
+#[test]
+fn working_land_survives_between_carriageways() {
+    // Probe the cut or fill itself, not an unrelated regional slope.
+    for (id, (u, v, minimum)) in [
+        (-60., 480., -4_f32), // log slide
+        (-510., -58., -18.),  // inlet
+        (-160., -180., 6.),   // drying terrace
+        (100., 660., 9.),     // upper seating bank
+        (-310., -285., -24.), // pit floor
+        (20., 460., 2.5),     // orchard bank
+        (60., -120., -6.),    // mill forebay
+        (52., 164., 2.2),     // rail bed
+        (403., -456., -6.),   // east slip
+        (-15., -420., 3.5),   // paddock bank
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, x, z) = CENTERS[id + 2];
+        let h = relief::earthworks(id, u, v);
+        assert!(h * minimum.signum() >= minimum.abs(), "{}: {h}", NAMES[id]);
+        assert!(terrain::road_distance(x + u, z + v) > 30., "{}", NAMES[id]);
     }
 }
