@@ -121,11 +121,11 @@ fn all_passes_and_station_roads() {
         for pair in route.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let len = a.dist(b);
-            let y = height(a.x, a.z);
+            let y = road_height(a.x, a.z);
             low = low.min(y);
             high = high.max(y);
             length += len;
-            let slope = (height(b.x, b.z) - y).abs() / len;
+            let slope = (road_height(b.x, b.z) - y).abs() / len;
             if slope > worst {
                 worst = slope;
                 point = a;

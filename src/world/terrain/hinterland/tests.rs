@@ -24,22 +24,25 @@ fn shared_chunk_edges_and_original_border() {
 }
 
 #[test]
-fn city_discs_town_stakes_and_supports() {
-    for (x, z, y) in [(-7200., 800., 24.), (3200., -6500., 12.)] {
-        for (a, b) in [
-            (0., 0.),
-            (1600., 0.),
-            (-1600., 0.),
-            (0., 1600.),
-            (0., -1600.),
-            (960., 1280.),
-        ] {
-            assert_eq!(grade(x + a, z + b), y);
+fn urban_relief_and_supports() {
+    for (cx, cz) in [(-7200., 800.), (3200., -6500.)] {
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        for i in -36..=36 {
+            for j in -36..=36 {
+                let (x, z) = (cx + 50. * i as f32, cz + 50. * j as f32);
+                if crate::world::settlement::district_at(Pos::new(x, 0., z)).is_some() {
+                    let y = grade(x, z);
+                    low = low.min(y);
+                    high = high.max(y);
+                }
+            }
         }
+        assert!(high - low > 40., "{cx} {low}..{high}");
     }
     for &(_, x, z) in &CENTERS[2..] {
-        assert!((grade(x, z) - 48.).abs() <= 4.);
-        assert!((grade(x + 1., z) - grade(x, z)).abs() < 0.03);
+        assert!(grade(x, z).is_finite());
+        assert!((grade(x + 1., z) - grade(x, z)).abs() < 0.08);
     }
     for (x, z) in [
         (-5800., -6000.),

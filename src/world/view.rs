@@ -6,6 +6,7 @@ mod architecture;
 mod distant;
 mod promenade;
 mod public;
+mod terraces;
 
 const STEEL: u32 = 0x405064;
 const BRASS: u32 = 0xe7ad50;
@@ -47,6 +48,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                     let near = h.distance_to_edge(eye);
                     if near < 110. {
                         modern::emit(g, h, eye, out);
+                        terraces::emit(h, out);
                         if h.landmark().is_some() {
                             monuments::emit(h, eye, out);
                         } else {

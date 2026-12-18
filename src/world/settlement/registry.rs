@@ -20,53 +20,54 @@ pub const CENTERS: [(&str, f32, f32); 12] = [
     (towns::NAMES[9], 500., -4930.),
 ];
 
-pub const CITY_RADIUS: f32 = 1500.;
-pub const TOWN_RADIUS: f32 = 600.;
-
-pub(super) fn catchment(p: Pos) -> Option<(usize, f32)> {
-    CENTERS.iter().enumerate().find_map(|(id, &(_, x, z))| {
-        let r = if id < 2 { CITY_RADIUS } else { TOWN_RADIUS };
-        let (dx, dz) = (p.x - x, p.z - z);
-        (dx.abs() <= r && dz.abs() <= r && dx * dx + dz * dz <= r * r).then(|| (id, dx.hypot(dz)))
-    })
+// Survey polygons determine ownership. Distance is not a zoning input.
+fn district(p: Pos) -> Option<(usize, &'static str)> {
+    if let Some(name) = sunhaven::district(p.x, p.z) {
+        return Some((0, name));
+    }
+    if let Some(name) = redstone::district(p.x, p.z) {
+        return Some((1, name));
+    }
+    CENTERS[2..]
+        .iter()
+        .enumerate()
+        .find_map(|(id, &(name, x, z))| {
+            towns::contains(id, p.x - x, p.z - z).then_some((id + 2, name))
+        })
 }
-
-/// Local names for signage; zoning deliberately uses the existing tenancy
-/// families so an atlas label never turns a whole city into default diners.
+#[cfg(test)]
+pub(super) fn catchment(p: Pos) -> Option<(usize, &'static str)> {
+    district(p)
+}
 pub fn district_at(p: Pos) -> Option<&'static str> {
-    let (id, d) = catchment(p)?;
-    Some(match id {
-        0 if d < 390. => "Clockmarket",
-        0 if p.x > 4110. || p.z < -7530. => "Sunwake Quays",
-        0 if d < 870. => "Gilders",
-        0 if p.x < 2720. => "Wren Orchard",
-        0 => "Petrel Gardens",
-        1 if d < 365. => "Assay Circle",
-        1 if d < 730. => "Bullion Exchange",
-        1 if d < 1000. => "Painted Jar",
-        1 if p.z > 800. => "Cottonwood Tanks",
-        1 => "Ember Rim",
-        _ => CENTERS[id].0,
-    })
+    district(p).map(|pair| pair.1)
 }
-
 pub fn zoning(p: Pos) -> Option<&'static str> {
-    let (id, d) = catchment(p)?;
-    Some(match id {
-        0 if d < 390. => "Exchange",
-        0 if p.x > 4110. || p.z < -7530. => "Docklands",
-        0 if d < 870. && p.z > -6300. => "University",
-        0 if d < 870. => "Old Town",
-        1 if d < 365. => "Old Town",
-        1 if d < 730. => "Exchange",
-        1 if d < 1000. => "Chinatown",
-        0 | 1 => "Garden Belt",
-        _ if d > 285. => "Garden Belt",
-        3 | 10 => "Docklands",
-        2 | 6 | 9 => "Old Town",
-        5 | 7 => "Countryside",
-        8 => "University",
-        _ => "Exchange",
+    let (id, name) = district(p)?;
+    Some(match name {
+        "Gilders" | "Assay" | "Eastbank" => "Exchange",
+        "Old Town" | "Clockmarket" | "Old Redstone" => "Old Town",
+        "Sunwake Quays" | "Freight Yards" | "Mill Flats" => "Docklands",
+        "Painted Jar" => "Chinatown",
+        "Copper Heights" | "Ember Rim" | "Western Ridge" | "Western Bluffs" | "Chalk Mesa" => {
+            "Hill Country"
+        }
+        _ if id < 2 => "Garden Belt",
+        _ => {
+            let (_, x, z) = CENTERS[id];
+            let (u, v) = (p.x - x, p.z - z);
+            if (u + v * 0.27).abs() > 170. || (v - u * 0.14).abs() > 126. {
+                "Garden Belt"
+            } else {
+                match id {
+                    3 | 10 => "Docklands",
+                    2 | 6 | 9 => "Old Town",
+                    5 | 7 => "Countryside",
+                    8 => "University",
+                    _ => "Exchange",
+                }
+            }
+        }
     })
 }
 

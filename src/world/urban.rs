@@ -4,6 +4,7 @@ use super::*;
 use std::{collections::BTreeMap, sync::LazyLock};
 #[cfg(test)]
 mod audit;
+pub(crate) mod civic;
 mod detours;
 mod faces;
 pub(crate) use furniture::{plaza_prompt, plaza_use};
@@ -544,6 +545,11 @@ pub fn ground(x: f32, z: f32) -> Ground {
 fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     if crate::transit::trench(x, z) {
         return (Ground::new(Use::RailCut, Finish::Soil), None);
+    }
+    if d > 10.
+        && let Some(finish) = civic::paving(x, z)
+    {
+        return (Ground::new(Use::Passage, finish), None);
     }
     if d > streets::REACH + 1.5 {
         return (hinterland(x, z, d), None);

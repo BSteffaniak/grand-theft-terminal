@@ -4,7 +4,7 @@ mod divides;
 mod garage;
 mod hillside;
 mod hinterland;
-pub use hinterland::ocean;
+pub use hinterland::{ocean, water_level};
 mod layers;
 mod port;
 mod structures;
@@ -292,6 +292,10 @@ pub fn drive_height(x: f32, z: f32, previous_y: f32) -> f32 {
     layers::tyre(x, z, previous_y).unwrap_or_else(|| height(x, z))
 }
 
+fn road_height(x: f32, z: f32) -> f32 {
+    structures::bridge_height(x, z).unwrap_or_else(|| height(x, z))
+}
+
 pub(super) fn verify_drive() -> Result<(), String> {
     for (name, points) in road_routes() {
         for pair in points.windows(2) {
@@ -303,9 +307,10 @@ pub(super) fn verify_drive() -> Result<(), String> {
             let (u, v) = ((b.x - a.x) / len, (b.z - a.z) / len);
             for offset in [-5., -2., 0., 2., 5.] {
                 let (x, z) = (a.x - offset * v, a.z + offset * u);
-                let y = height(x, z);
-                let slope =
-                    (height(x + 0.5 * u, z + 0.5 * v) - height(x - 0.5 * u, z - 0.5 * v)).abs();
+                let y = road_height(x, z);
+                let slope = (road_height(x + 0.5 * u, z + 0.5 * v)
+                    - road_height(x - 0.5 * u, z - 0.5 * v))
+                .abs();
                 let limit = if name == "Lantern Drive" { 0.06 } else { 0.08 };
                 if !slope.is_finite()
                     || slope > limit
@@ -332,6 +337,7 @@ pub fn solid(p: Pos) -> bool {
         || !z.is_finite()
         || x.abs() > 10000.
         || z.abs() > 9000.
+        || super::urban::civic::rigid(p)
         || hinterland::trunk(p)
         || (x <= 5000. && layers::blocked(p))
     {

@@ -31,7 +31,7 @@ fn reserved(h: House) -> bool {
         // foundation transition as well as the occupied plate.
         [-13., -6.5, 0., 6.5, 13.].into_iter().any(|v| {
             let p = h.at(u, 0., v);
-            terrain::park(p.x, p.z)
+            terrain::park(p.x, p.z) || super::super::urban::civic::reserve(p.x, p.z)
         })
     })
 }

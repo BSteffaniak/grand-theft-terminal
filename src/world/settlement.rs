@@ -5,11 +5,11 @@ use std::sync::OnceLock;
 
 pub(super) mod foundations;
 mod parcels;
-mod redstone;
+pub(super) mod redstone;
 mod registry;
 mod reservations;
-mod sunhaven;
-mod towns;
+pub(super) mod sunhaven;
+pub(super) mod towns;
 
 use registry::Street;
 pub use registry::{CENTERS, district_at, local_streets, zoning};

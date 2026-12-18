@@ -14,7 +14,31 @@ pub(super) fn outside(x: f32, z: f32) -> bool {
 /// Deep sea only. Height is the bottom; the open sea surface is y=0.
 /// Neither the historical tidal channel nor inland basins are sea.
 pub fn ocean(x: f32, z: f32) -> bool {
+    if city_coast(x, z) > 0. {
+        return grade(x, z) <= -8.;
+    }
     x.is_finite() && z.is_finite() && coast::ocean(x, z)
+}
+
+pub fn water_level(x: f32, z: f32) -> Option<f32> {
+    if x < -5000.
+        && let Some(y) = redstone::water(x, z)
+    {
+        return Some(y);
+    }
+    if (x > 5000. || z < -8100. || city_coast(x, z) > 0.) && grade(x, z) < 0. {
+        Some(0.)
+    } else {
+        None
+    }
+}
+
+// Blend only in the unsurveyed margins, never at a municipal boundary.
+fn city_coast(x: f32, z: f32) -> f32 {
+    smooth((x - 680.) / 800.)
+        * smooth((5930. - x) / 550.)
+        * smooth((-z - 4010.) / 510.)
+        * smooth((9040. + z) / 500.)
 }
 
 fn seed(i: i32, j: i32) -> u32 {
@@ -34,7 +58,7 @@ fn rolling(x: f32, z: f32) -> f32 {
 
 // Local grids extend to 600 m. Leave another street of gentle terrain
 // beyond the last lots, then blend back into the surrounding relief.
-use crate::world::settlement::CENTERS;
+use crate::world::settlement::{CENTERS, redstone, sunhaven, towns};
 
 fn wilderness(x: f32, z: f32) -> f32 {
     let mut distance = 1020_f32;
@@ -55,14 +79,6 @@ pub(super) fn approach(x: f32, z: f32) -> f32 {
 }
 
 fn inland(x: f32, z: f32) -> f32 {
-    let red = smooth(((x + 7200.).hypot(z - 800.) - 1600.) / 640.);
-    let sun = smooth(((x - 3200.).hypot(z + 6500.) - 1600.) / 930.);
-    if red == 0. {
-        return 24.;
-    }
-    if sun == 0. {
-        return 12.;
-    }
     // The northern pass climbs above the last town to the snow line.
     // Use a steady grade with a vertical curve at each end so the long
     // carriageways can gain height without a sharp pitch at the saddle.
@@ -96,15 +112,35 @@ fn inland(x: f32, z: f32) -> f32 {
         }
         return y;
     }
-    let y = 24. + (y - 24.) * red;
-    12. + (y - 12.) * sun
+    y
 }
 
 pub(super) fn grade(x: f32, z: f32) -> f32 {
+    let bay = city_coast(x, z);
+    if bay >= 1. {
+        return sunhaven::elevation(x, z);
+    }
+    let bench = regional(x, z);
+    if bay > 0. {
+        return bench + (sunhaven::elevation(x, z) - bench) * bay;
+    }
+    let mesa =
+        smooth((-5000. - x) / 660.) * smooth((z + 2450.) / 1050.) * smooth((3650. - z) / 1020.);
+    if mesa > 0. {
+        return bench + (redstone::elevation(x, z) - bench) * mesa;
+    }
+    bench
+}
+fn regional(x: f32, z: f32) -> f32 {
     if x >= 5140. || z <= -8240. {
         return coast::height(x, z, 0.);
     }
-    let bench = inland(x, z);
+    let mut bench = inland(x, z);
+    for (id, &(_, a, b)) in CENTERS[2..].iter().enumerate() {
+        if (x - a).abs() < 900. && (z - b).abs() < 900. {
+            bench += towns::elevation(id, x - a, z - b);
+        }
+    }
     // Continue the actual old support (including its quay cut) through
     // the collar. The historical port polygons have no eastern end cap.
     let t = smooth(((x.abs() - 5000.) / 460.).max((z.abs() - 4000.) / 285.));

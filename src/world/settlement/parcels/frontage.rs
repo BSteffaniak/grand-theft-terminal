@@ -157,6 +157,7 @@ impl Site {
             Reserve => return None,
             Yard if width < 37. => return None,
             Yard => (2 + roll % 2, 6., 1.24, 6.),
+            Terrace => (1 + roll % 3, 1., 0.97, 4.),
             _ if hillside => (1 + roll % 3, 1., 0.97, 4.),
             Garden => (
                 if roll % 5 < 3 { 1 } else { 2 + roll % 2 },

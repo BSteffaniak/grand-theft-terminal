@@ -45,6 +45,7 @@ pub use atlas::*;
 mod survey;
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     jump::escape_blocks(g.players[seat].pos, out);
+    urban::civic::emit(g.players[seat].pos, out);
     view::blocks(g, seat, out);
     terrain::emit(g.players[seat].pos, g.tick, out);
     terrain::works::emit(g, seat, out);
@@ -109,7 +110,7 @@ mod infill;
 mod settlement;
 use settlement::foundation;
 pub use terrain::downtown;
-pub use terrain::ocean;
+pub use terrain::{ocean, water_level};
 
 #[cfg(feature = "client")]
 pub use terrain::curve_offset;
@@ -434,7 +435,7 @@ fn contact_live(p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     if let Some(h) = nearby(p) {
         return support_live(h, p, t, changes);
     }
-    let mut hit = crate::impact::top(p, changes).is_some();
+    let mut hit = crate::impact::top(p, changes).is_some() || urban::civic::top(p).is_some();
     street(cell(p.x), cell(p.z), |r, _, _| hit |= r.hits(p.x, p.z));
     (!hit).then_some(ground)
 }

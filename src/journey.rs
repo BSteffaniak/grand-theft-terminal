@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{fs, path::PathBuf, time::SystemTime};
 
+mod city_surveys;
 mod citylife;
 mod day;
 mod delivery;
