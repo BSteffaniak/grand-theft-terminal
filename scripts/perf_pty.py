@@ -12,6 +12,10 @@ Run JSON stores monotonic ns relative to launch: reads [end_offset, ns],
 frames [start_offset, exclusive_end, ns]. Frame bytes include both markers.
 Nearest-rank percentiles and strict >33/>100 ms counts use consecutive
 completions inside the measured window, including the resize transition.
+A 30 Hz miss is one gap strictly over 1/30 s; excess_30hz_ms sums only
+positive overruns. Pre/post exclude the single resize gap from the last
+completion before resize sent_ns to the first at or after it. This is
+timing attribution, not proof the resize caused a delay.
 """
 import argparse
 import bisect
@@ -180,6 +184,13 @@ def frames(data, reads):
         raise RuntimeError('truncated synchronized update')
 
 
+def cadence(gaps):
+    # Keep overruns in scaled integer units until the final conversion.
+    excess = [30 * gap - NS for gap in gaps if 30 * gap > NS]
+    return dict(over_30hz=len(excess), over_30hz_pct=100 * len(excess) / len(gaps),
+                excess_30hz_ms=sum(excess) / (30 * MS))
+
+
 def analyze(data, result, seconds):
     parsed = result['frames'] = list(frames(data, result['reads']))
     if not parsed or b'\x1b[?1049h' not in data[:parsed[0][0]] or b'\x1b[?1049l' not in data[parsed[-1][1]:]:
@@ -209,6 +220,12 @@ def analyze(data, result, seconds):
         missed = sum(g > budget * MS for g in gaps)
         metrics[f'over_{budget}ms'] = missed
         metrics[f'over_{budget}ms_pct'] = 100 * missed / len(gaps)
+    # Coverage checks ensure each side has at least two internal gaps.
+    crossing = bisect.bisect_left(times, resize) - 1
+    metrics.update(cadence(gaps), resize_gap_ms=gaps[crossing] / MS)
+    for phase, group in [('pre_resize', gaps[:crossing]), ('resize', [gaps[crossing]]),
+                         ('post_resize', gaps[crossing + 1:])]:
+        metrics.update({f'{phase}_{key}': value for key, value in cadence(group).items()})
     wire = sum(b - a for a, b, _ in measured)
     metrics.update(frames=len(times), fps=len(times) / seconds, max_ms=max(gaps) / MS,
                    coalesced=gaps.count(0), frame_bytes=wire, bytes_per_frame=wire / len(times),
