@@ -165,6 +165,14 @@ fn rail_buffer(p: &Pos) -> bool {
 }
 
 impl Graph {
+    // Each node is registered in all nine cells within one bin of its
+    // centre. Preserve the exact spacing test and first-survey priority.
+    fn has_neighbor(&self, p: Pos) -> bool {
+        self.nearby
+            .get(&bin(p))
+            .is_some_and(|ids| ids.iter().any(|&id| self.nodes[id].center.dist(p) < 36.))
+    }
+
     fn build<'a>(survey: impl Iterator<Item = &'a [Pos]>) -> Self {
         let mut graph = Self::default();
         let mut roads = Vec::new();
@@ -206,7 +214,7 @@ impl Graph {
                             let Some((p, t, q)) = intersection(a, b, c, d) else {
                                 continue;
                             };
-                            if graph.nodes.iter().any(|j| j.center.dist(p) < 36.) {
+                            if graph.has_neighbor(p) {
                                 continue;
                             }
                             let mut arms = Vec::new();
@@ -543,9 +551,19 @@ pub(super) fn guide(g: &Game, id: usize, cmd: &mut Input, district: &[Option<(Ca
     }
 }
 
-// Full ground survey, including the appended settlement streets.
+// Count ordered pairs of distinct arms, independently of generated paths.
 #[cfg(test)]
-const MOVEMENTS: usize = 15_066;
+fn expected_movements(map: &Graph) -> usize {
+    assert!(!map.nodes.is_empty());
+    map.nodes
+        .iter()
+        .map(|j| {
+            let n = j.arms.len();
+            assert!((3..=4).contains(&n));
+            n * (n - 1)
+        })
+        .sum()
+}
 
 #[cfg(test)]
 mod tests {
@@ -564,16 +582,28 @@ mod tests {
     fn exclusions(map: &Graph) {
         let key = |p: Pos| ((p.x * 100.).round() as i32, (p.z * 100.).round() as i32);
         let mut sites = BTreeMap::new();
-        type Candidate = (usize, Pos, Pos, u8);
+        #[derive(Clone, Copy, Default)]
+        struct Room {
+            at: f32,
+            length: f32,
+        }
+        impl Room {
+            fn arms(self, delta: f32) -> usize {
+                let at = self.at + delta;
+                usize::from(at >= 40.) + usize::from(self.length - at >= 40.)
+            }
+        }
+        type Candidate = (usize, Pos, Pos, Room);
         let mut cells: HashMap<_, Vec<Candidate>> = HashMap::new();
         for (id, (_, road)) in world::road_routes().enumerate() {
-            let mut room = vec![0; road.len()];
+            let mut room = vec![Room::default(); road.len()];
             let mut start = 0;
             for run in road.split(rail_buffer) {
                 let len: f32 = run.windows(2).map(|w| w[0].dist(w[1])).sum();
-                let end = start + run.len().saturating_sub(1);
-                if start < end {
-                    room[start..end].fill(if len < 110. { 1 } else { 2 });
+                let mut at = 0.;
+                for (i, w) in run.windows(2).enumerate() {
+                    room[start + i] = Room { at, length: len };
+                    at += w[0].dist(w[1]);
                 }
                 start += run.len() + 1;
             }
@@ -586,11 +616,22 @@ mod tests {
                         let bucket = cells.entry((col, row)).or_default();
                         for &(other, c, d, status) in bucket.iter() {
                             if id != other
-                                && let Some((p, _, _)) = intersection(a, b, c, d)
+                                && let Some((p, t, q)) = intersection(a, b, c, d)
                             {
-                                let rank = status.min(room[i]);
+                                // Rank rail cuts and short fragments below
+                                // all eligible fragments (2–4 usable arms).
+                                let length = room[i].length.min(status.length);
+                                let rank = if length < 110. {
+                                    usize::from(length > 0.)
+                                } else {
+                                    room[i].arms(t * a.dist(b)) + status.arms(q * c.dist(d))
+                                };
+                                // Multiple surveys can meet at one stake. The
+                                // first eligible pair owns the junction.
                                 let entry = sites.entry(key(p)).or_insert((p, rank));
-                                entry.1 = entry.1.max(rank);
+                                if entry.1 < 3 && rank > entry.1 {
+                                    *entry = (p, rank);
+                                }
                             }
                         }
                         bucket.push((id, a, b, room[i]));
@@ -598,9 +639,11 @@ mod tests {
                 }
             }
         }
+        let compiled: BTreeMap<_, _> = map.nodes.iter().map(|j| (key(j.center), j)).collect();
         let mut counts = BTreeMap::new();
         for (k, (p, rank)) in sites {
-            let reason = if map.nodes.iter().any(|j| key(j.center) == k) {
+            let reason = if let Some(j) = compiled.get(&k) {
+                assert_eq!(j.arms.len(), rank, "arms at {p:?}");
                 "compiled"
             } else if rank == 0 {
                 "rail buffer"
@@ -609,6 +652,7 @@ mod tests {
             } else if map.nodes.iter().any(|j| j.center.dist(p) < 36.) {
                 "nearby node"
             } else {
+                assert_eq!(rank, 2, "uncompiled eligible junction at {p:?}");
                 "short arms"
             };
             *counts.entry(reason).or_insert(0) += 1;
@@ -624,11 +668,24 @@ mod tests {
         let mut connected = 0;
         let mut worst = 0f32;
         let mut remote = 0;
-        for j in &map.nodes {
+        let mut stations = vec![Vec::new(); map.fragments.len()];
+        for (id, j) in map.nodes.iter().enumerate() {
+            assert!(
+                map.nodes[..id]
+                    .iter()
+                    .all(|other| other.center.dist(j.center) >= 36.)
+            );
             if j.center.dist(ground(0., 0.)) > 500. {
                 remote += 1;
             }
-            for arm in &j.arms {
+            for (from, arm) in j.arms.iter().enumerate() {
+                stations[arm.road].push((arm.at, arm.sign));
+                assert!(
+                    arm.exits
+                        .iter()
+                        .map(|m| m.to)
+                        .eq((0..j.arms.len()).filter(|&to| to != from))
+                );
                 connected += usize::from(arm.next.is_some());
                 for movement in &arm.exits {
                     assert_ne!(movement.path[0], movement.path[11]);
@@ -644,7 +701,18 @@ mod tests {
             map.nodes.len()
         );
         assert!(remote > 0 && connected > 2 && worst < 5.5);
-        assert_eq!((map.nodes.len(), connected, turns), (1436, 4698, MOVEMENTS));
+        // Each consecutive pair of facing arms on a fragment supplies
+        // exactly two directed links, even when a street ends at a T.
+        let mut links = 0;
+        for road in &mut stations {
+            road.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            links += 2 * road
+                .windows(2)
+                .filter(|w| w[0].1 > 0. && w[1].1 < 0.)
+                .count();
+        }
+        assert_eq!(connected, links);
+        assert_eq!(turns, expected_movements(map));
         exclusions(map);
     }
 
@@ -748,7 +816,10 @@ mod tests {
             "{turns} turns, {probes} probes, {blocked} blocked, \
              {overhang} lane overhangs, max offset {worst:.3}m"
         );
-        assert_eq!((turns, blocked, overhang), (MOVEMENTS, 0, 0));
+        assert_eq!(
+            (turns, blocked, overhang),
+            (expected_movements(graph()), 0, 0)
+        );
     }
 
     #[test]

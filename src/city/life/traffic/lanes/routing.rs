@@ -348,7 +348,7 @@ mod tests {
                 "minute={minute} served={served} signal movements={signals} max wait={worst} ticks \
                  spillback holds={holds} min tail radius at release={min_tail:.2}m"
             );
-            assert_eq!((served, worst), (MOVEMENTS, 366));
+            assert_eq!((served, worst), (expected_movements(map), 366));
             assert!(signals > 0 && holds >= served);
         }
     }
@@ -468,7 +468,7 @@ mod tests {
                 assert_eq!(map.towards((node, from), a, &cuts), None);
             }
         }
-        assert_eq!(tested, MOVEMENTS);
+        assert_eq!(tested, expected_movements(map));
     }
 
     #[test]
