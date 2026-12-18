@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+mod expanded;
 mod riders;
 
 const DB: &str = "world.sqlite3";
@@ -21,7 +22,9 @@ const V2: &[u8; 4] = b"GTT\x02";
 const V3: &[u8; 4] = b"GTT\x03";
 const V4: &[u8; 4] = b"GTT\x04";
 const V5: &[u8; 4] = b"GTT\x05";
-const MAGIC: &[u8; 4] = b"GTT\x06";
+const V6: &[u8; 4] = b"GTT\x06";
+// Same Game schema, new street survey. Older readers must not overwrite it.
+const MAGIC: &[u8; 4] = b"GTT\x07";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -188,26 +191,13 @@ fn migrate_v1(game: &mut Game) {
 // Anywhere on the old map, a floor or street can now be open land,
 // a trench or a wall. Prefer the same X/Z, then sample nearby clear ground.
 fn clearance(origin: Pos, yaw: f32) -> Option<Pos> {
-    let (s, c) = yaw.sin_cos();
-    let (w, l, step) = (1., 2.5, 6.);
+    let (l, step) = (2.5, 6.);
     let clear = |x: f32, z: f32| {
         // V1–V5 driving limits, including the historical margin at the edge.
         if x.abs() + l > 4960. || z.abs() + l > 3920. {
             return None;
         }
-        let y = world::drive_height(x, z, origin.y);
-        for u in [-w, 0., w] {
-            for v in [-l, -0.55 * l, 0., 0.55 * l, l] {
-                let p = Pos::new(x + c * u + s * v, y + 0.6, z - s * u + c * v);
-                // A clear body probe can still hang over the edge of a deck.
-                // Follow the centre's layer across the whole footprint, allowing
-                // for the steepest approach (5 m rise over 18 m of run).
-                if world::solid(p) || (world::drive_height(p.x, p.z, y) - y).abs() > 0.85 {
-                    return None;
-                }
-            }
-        }
-        Some(Pos::new(x, y, z))
+        footprint(Pos::new(x, origin.y, z), yaw, false)
     };
     if let Some(p) = clear(origin.x, origin.z) {
         return Some(p);
@@ -230,6 +220,29 @@ fn clearance(origin: Pos, yaw: f32) -> Option<Pos> {
         }
     }
     None
+}
+
+// Keep the entire body on one layer; allow the steepest approach (5 in 18).
+fn footprint(origin: Pos, yaw: f32, expanded: bool) -> Option<Pos> {
+    let (s, c) = yaw.sin_cos();
+    let (w, l) = if expanded { (1.2, 3.) } else { (1., 2.5) };
+    let Pos { x, z, .. } = origin;
+    let y = world::drive_height(x, z, origin.y);
+    for u in [-w, 0., w] {
+        for v in [-l, -0.55 * l, 0., 0.55 * l, l] {
+            let p = Pos::new(x + c * u + s * v, y + 0.6, z - s * u + c * v);
+            if world::solid(p)
+                || (world::drive_height(p.x, p.z, y) - y).abs() > 0.85
+                || (expanded
+                    && (world::water_level(p.x, p.z)
+                        .is_some_and(|water| world::drive_height(p.x, p.z, y) <= water)
+                        || crate::impact::rigid(p)))
+            {
+                return None;
+            }
+        }
+    }
+    Some(Pos::new(x, y, z))
 }
 
 fn migrate_map(game: &mut Game, reseed_routes: bool) -> io::Result<()> {
@@ -316,6 +329,7 @@ fn decode(bytes: &[u8]) -> io::Result<Game> {
             || old_map
             || bytes.starts_with(V4)
             || bytes.starts_with(V5)
+            || bytes.starts_with(V6)
             || bytes.starts_with(MAGIC))
     {
         return Err(invalid("invalid or incompatible GTT checkpoint"));
@@ -327,7 +341,9 @@ fn decode(bytes: &[u8]) -> io::Result<Game> {
     let mut game = serde_json::from_slice(&body[MAGIC.len()..])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     validate(&game)?;
-    if !bytes.starts_with(MAGIC) {
+    if bytes.starts_with(V6) {
+        expanded::migrate(&mut game)?;
+    } else if !bytes.starts_with(MAGIC) {
         if legacy {
             migrate_v1(&mut game);
             validate(&game)?;
@@ -419,13 +435,13 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     .map_err(io::Error::other)?;
     tx.execute(
         "INSERT OR IGNORE INTO gtt_before_migration(version,data)
-        SELECT CASE substr(data,1,4) WHEN ?1 THEN 1 WHEN ?2 THEN 2 WHEN ?3 THEN 3 WHEN ?4 THEN 4 ELSE 5 END,data
-        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) IN (?1,?2,?3,?4,?5)",
+        SELECT CASE substr(data,1,4) WHEN ?1 THEN 1 WHEN ?2 THEN 2 WHEN ?3 THEN 3 WHEN ?4 THEN 4 WHEN ?5 THEN 5 ELSE 6 END,data
+        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) IN (?1,?2,?3,?4,?5,?6)",
         [
             LEGACY.as_slice(),
             V2.as_slice(),
             V3.as_slice(),
-            V4.as_slice(), V5.as_slice(),
+            V4.as_slice(), V5.as_slice(), V6.as_slice(),
         ],
     )
     .map_err(io::Error::other)?;
@@ -433,14 +449,14 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let changed = tx
         .execute(
             "INSERT INTO gtt_checkpoint(slot,data) VALUES(1,?1)
-        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3,?4,?5,?6,?7)",
+        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3,?4,?5,?6,?7,?8)",
             rusqlite::params![
                 bytes,
                 MAGIC.as_slice(),
                 LEGACY.as_slice(),
                 V2.as_slice(),
                 V3.as_slice(),
-                V4.as_slice(), V5.as_slice()
+                V4.as_slice(), V5.as_slice(), V6.as_slice()
             ],
         )
         .map_err(io::Error::other)?;
@@ -462,7 +478,7 @@ pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
     if to.try_exists()? {
         let mut magic = [0; 4];
         File::open(to)?.read_exact(&mut magic)?;
-        if ![MAGIC, LEGACY, V2, V3, V4, V5].contains(&&magic) {
+        if ![MAGIC, LEGACY, V2, V3, V4, V5, V6].contains(&&magic) {
             return Err(invalid("not a GTT backup destination"));
         }
     }
@@ -549,7 +565,7 @@ mod tests {
             (V4, include_bytes!("store/fixtures/3ab7bbe.gtt")),
             (V5, include_bytes!("store/fixtures/943974a.gtt")),
             (V5, include_bytes!("store/fixtures/5cae2a6.gtt")),
-            (MAGIC, include_bytes!("store/fixtures/031adbd.gtt")),
+            (V6, include_bytes!("store/fixtures/031adbd.gtt")),
         ];
         for (magic, bytes) in fixtures {
             let Temp(ref dir) = Temp::new();
@@ -1285,6 +1301,142 @@ mod tests {
     }
 
     #[test]
+    fn v6_recovers_town_walkers_and_flooded_riverbed() -> io::Result<()> {
+        let mut g = Game::default();
+        for (x, z) in [
+            (-7300., 3650.),
+            (4300., 6000.),
+            (-2350., 5450.),
+            (1700., 5150.),
+            (-7120., -1950.),
+            (-4800., 5400.),
+            (-220., 6750.),
+            (-5500., -3550.),
+            (330., -7300.),
+            (500., -4930.),
+            (-6592., 141.),
+        ] {
+            g.players.push(Player {
+                pos: Pos::new(x, -200., z),
+                ..Default::default()
+            });
+        }
+        let mut bytes = V6.to_vec();
+        serde_json::to_writer(&mut bytes, &g)?;
+        bytes.extend_from_slice(&checksum(&bytes));
+        let next = decode(&bytes)?;
+        for (old, p) in g.players.iter().zip(&next.players) {
+            assert!(p.pos.dist(old.pos) < 500. && p.pos.y != old.pos.y);
+            assert!(world::water_level(p.pos.x, p.pos.z).is_none_or(|level| p.pos.y > level));
+            assert_eq!(world::relocate(p.pos, 0), p.pos);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_v6_upgrades_once_without_replaying_services() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let sun = Pos::new(3200., 900., -6500.);
+        let red = Pos::new(-7200., -900., 800.);
+        let mut g = sold();
+        g.cars.push(Car {
+            pos: sun,
+            speed: 12.,
+            color: 42,
+            ..Default::default()
+        });
+        g.players.push(Player {
+            pos: sun,
+            car: Some(1),
+            owned: vec![1],
+            home: Some(red),
+            goal: Some(sun),
+            job: "Taxi".into(),
+            ..Default::default()
+        });
+        g.players.push(Player {
+            pos: red,
+            jump_floor: Some(-900.),
+            drift: [2., 1.],
+            ..Default::default()
+        });
+        for (k, v) in [
+            ("service/tune/1", 2),
+            ("service/damage/1", 7),
+            ("service/street/regional-assisted", 8),
+            ("service/ice/market/Sunhaven/visit", -4),
+            ("service/district/workshop", 5),
+        ] {
+            g.changes.insert(k.into(), v);
+        }
+        let receipts = g.changes.clone();
+        g.changes.insert("drive/body/1".into(), 42);
+        g.changes
+            .insert("service/street/closure/32000/9000/-65000".into(), 100);
+        g.changes
+            .insert("service/street/responder/32000/9000/-65000".into(), 1);
+        g.changes.insert(
+            "service/street/responder/32000/9000/-65000/progress".into(),
+            181,
+        );
+        for (axis, v) in [('x', sun.x), ('y', sun.y), ('z', sun.z)] {
+            g.changes.insert(
+                format!("service/ice/market/Sunhaven/{axis}"),
+                v.to_bits() as i32,
+            );
+        }
+        let mut bytes = V6.to_vec();
+        serde_json::to_writer(&mut bytes, &g)?;
+        bytes.extend_from_slice(&checksum(&bytes));
+        commit(dir, &bytes)?;
+        let mut next = load(dir)?.unwrap();
+        assert_eq!(read_checkpoint(dir)?.unwrap(), bytes);
+        assert_eq!(
+            serde_json::to_vec(&next.players[0])?,
+            serde_json::to_vec(&g.players[0])?
+        );
+        assert_eq!(next.players[1].owned, [1]);
+        assert_eq!(next.players[1].car, Some(1));
+        assert_eq!(next.players[1].pos, next.cars[1].pos);
+        assert_eq!((next.cars[1].speed, next.cars[1].color), (0., 42));
+        assert_eq!(
+            footprint(next.cars[1].pos, next.cars[1].yaw, true),
+            Some(next.cars[1].pos)
+        );
+        assert_eq!(next.players[2].jump_floor, None);
+        assert_eq!(next.players[1].home, Some(next.players[2].pos));
+        assert!(next.players[2].pos.dist(red) < 500. && next.players[2].pos.y != red.y);
+        let goal = next.players[1].goal.unwrap();
+        assert!(goal.dist(sun) < 500. && goal.y != sun.y && !world::solid(goal));
+        assert_eq!(
+            next.changes["service/ice/market/Sunhaven/y"],
+            goal.y.to_bits() as i32
+        );
+        assert!(!next.changes.contains_key("drive/body/1"));
+        assert!(
+            !next
+                .changes
+                .keys()
+                .any(|k| k.starts_with("service/street/responder/"))
+        );
+        assert!(
+            next.changes
+                .iter()
+                .any(|(k, &v)| k.starts_with("service/street/closure/") && v == 100)
+        );
+        for (k, v) in receipts {
+            assert_eq!(next.changes[&k], v);
+        }
+        save(dir, &next)?;
+        next.players[2].pos.y += 2.;
+        next.players[2].vertical_speed = 3.;
+        next.cars[1].vertical = 4.;
+        save(dir, &next)?;
+        assert_eq!(encode(&load(dir)?.unwrap())?, encode(&next)?);
+        Ok(())
+    }
+
+    #[test]
     fn v6_retains_rider_offset_and_dynamics() {
         let mut game = sold();
         game.cars[0] = Car {
@@ -1299,7 +1451,10 @@ mod tests {
             ..Car::default()
         };
         let bytes = encode(&game).unwrap();
-        assert!(bytes.starts_with(b"GTT\x06"));
+        let mut old = V6.to_vec();
+        serde_json::to_writer(&mut old, &game).unwrap();
+        old.extend_from_slice(&checksum(&old));
+        assert_eq!(encode(&decode(&old).unwrap()).unwrap(), bytes);
         assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
         game.cars[0].suspension[3] = f32::INFINITY;
         assert!(encode(&game).is_err());
