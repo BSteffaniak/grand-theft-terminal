@@ -242,6 +242,7 @@ struct Session {
     game: Game,
     seats: Vec<usize>,
     remote: Option<net::Remote>,
+    saves: store::SaveSession,
     dir: PathBuf,
 }
 #[cfg(feature = "client")]
@@ -271,7 +272,7 @@ impl Session {
                 .any(|(p, before)| p.cash != before)
             || inputs.iter().any(|c| c.action == 'e')
         {
-            save(&self.dir, &self.game)?;
+            self.saves.save(&self.dir, &self.game)?;
         }
         Ok(())
     }
@@ -280,7 +281,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.remote.is_none()
-            && let Err(e) = save(&self.dir, &self.game)
+            && let Err(e) = self.saves.save(&self.dir, &self.game)
         {
             eprintln!("Could not save on close: {e}");
         }
@@ -407,6 +408,7 @@ fn main() -> io::Result<()> {
                         seats,
                         remote: Some(remote),
                         dir,
+                        saves: store::SaveSession::default(),
                     }
                 } else {
                     let mut game = store::load(&dir)?.unwrap_or_else(|| fresh(n));
@@ -418,6 +420,7 @@ fn main() -> io::Result<()> {
                         seats: (0..n).collect(),
                         remote: None,
                         dir,
+                        saves: store::SaveSession::default(),
                     }
                 };
                 if args.iter().any(|a| a == "--native") {
