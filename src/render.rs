@@ -60,26 +60,77 @@ pub(crate) fn take_mesh_time() -> std::time::Duration {
 pub(crate) fn take_survey_time() -> std::time::Duration {
     horizon::SURVEY_TIME.take()
 }
+// Adjacent near tiles share their perimeter. Keep only immutable survey values,
+// never paint or vertex indices. A slot collision must be an ordinary miss.
+#[derive(Clone, Copy)]
+struct EdgeSample {
+    key: (u32, u32),
+    offset: f32,
+    height: f32,
+}
+
+const EDGE_SLOTS: usize = 2048;
+type GroundEdges = [Option<EdgeSample>; EDGE_SLOTS];
+
+fn ground_sample(x: f32, z: f32) -> (f32, f32) {
+    let offset = world::curve_offset(x, z);
+    (offset, horizon::surface(x, z, world::mesh_height(x, z)))
+}
+
 fn ground(x: i32, z: i32) -> Mesh {
+    thread_local! {
+        static EDGES: RefCell<GroundEdges> = const { RefCell::new([None; EDGE_SLOTS]) };
+    }
     #[cfg(test)]
     let start = std::time::Instant::now();
+    let mesh = EDGES.with_borrow_mut(|edges| ground_mesh(x, z, Some(edges), ground_sample));
+    #[cfg(test)]
+    MESH_TIME.set(MESH_TIME.get() + start.elapsed());
+    mesh
+}
+
+fn ground_mesh(
+    x: i32,
+    z: i32,
+    mut edges: Option<&mut GroundEdges>,
+    mut sample: impl FnMut(f32, f32) -> (f32, f32),
+) -> Mesh {
     let mut mesh = Mesh::new();
     let xs = marks(x);
     let zs = marks(z);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
     let mut offsets = [0.; MARKS * MARKS];
     let white = rgb(0xffffff).rgb().unwrap();
-    for (&z, row) in zs.iter().zip(offsets.as_chunks_mut::<MARKS>().0.iter_mut()) {
-        for (&x, offset) in xs.iter().zip(row) {
-            *offset = world::curve_offset(x, z);
-            mesh.push_vertex(
-                point(Pos::new(
-                    x,
-                    horizon::surface(x, z, world::mesh_height(x, z)),
-                    z,
-                )),
-                white,
-            );
+    for (j, (&z, row)) in zs
+        .iter()
+        .zip(offsets.as_chunks_mut::<MARKS>().0.iter_mut())
+        .enumerate()
+    {
+        for (i, (&x, offset)) in xs.iter().zip(row).enumerate() {
+            let (d, y) = if (i == 0 || j == 0 || i == MARKS - 1 || j == MARKS - 1)
+                && let Some(cache) = edges.as_deref_mut()
+            {
+                // Hash two-metre grid coordinates, but compare the actual float bits.
+                let index = (x as i64 / 2) + 89 * (z as i64 / 2);
+                let slot = &mut cache[index as usize % EDGE_SLOTS];
+                let key = (x.to_bits(), z.to_bits());
+                match *slot {
+                    Some(s) if s.key == key => (s.offset, s.height),
+                    _ => {
+                        let (offset, height) = sample(x, z);
+                        *slot = Some(EdgeSample {
+                            key,
+                            offset,
+                            height,
+                        });
+                        (offset, height)
+                    }
+                }
+            } else {
+                sample(x, z)
+            };
+            *offset = d;
+            mesh.push_vertex(point(Pos::new(x, y, z)), white);
         }
     }
     let stride = xs.len() as u32;
@@ -94,8 +145,6 @@ fn ground(x: i32, z: i32) -> Mesh {
             paving::panel(&mut mesh, &offsets, ids, a, b, d);
         }
     }
-    #[cfg(test)]
-    MESH_TIME.set(MESH_TIME.get() + start.elapsed());
     mesh
 }
 
@@ -1155,6 +1204,42 @@ mod tests {
                 color,
                 0xffcb69 | 0xcccabf | 0xc6c4b6 | 0x464e59 | 0xffbf54 | 0xdcd6bf | 0xaaa398
             ));
+        }
+    }
+
+    #[test]
+    fn shared_ground_samples_preserve_ordered_mesh_bits() {
+        let mut edges = [None; EDGE_SLOTS];
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        // Both seam directions, garage cut, graded paint, coast and a cache wrap.
+        for (x, z) in [
+            (0, 0),
+            (0, 1),
+            (-1, 1),
+            (-3, -2),
+            (-3, -1),
+            (-6, 5),
+            (-5, 5),
+            (128, -206),
+            (512, 0),
+            (0, 0),
+        ] {
+            let expected = ground_mesh(x, z, None, ground_sample);
+            let mut calls = 0;
+            let actual = ground_mesh(x, z, Some(&mut edges), |x, z| {
+                calls += 1;
+                ground_sample(x, z)
+            });
+            if (x, z) == (0, 1) || (x, z) == (-1, 1) {
+                assert_eq!(calls, MARKS * (MARKS - 1));
+            }
+            assert_eq!(actual.triangles(), expected.triangles());
+            assert_eq!(actual.vertices().len(), expected.vertices().len());
+            for (a, b) in actual.vertices().iter().zip(expected.vertices()) {
+                assert_eq!(bits(a.position), bits(b.position));
+                assert_eq!(a.normal.map(bits), b.normal.map(bits));
+                assert_eq!(a.color, b.color);
+            }
         }
     }
 
