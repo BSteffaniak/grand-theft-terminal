@@ -18,13 +18,14 @@ type Point = (i16, i16);
 const ROADS: &[(&str, &[Point])] = include!("../../../data/geography/redstone.in");
 
 fn world(point: Point) -> (f32, f32) {
-    // These four editor handles are rounded to whole diagram units. Preserve
+    // These editor handles are rounded to whole diagram units. Preserve
     // the fractional survey stakes exactly, including at shared junctions.
     match point {
         (29, 150) => (-8656., 800.),
         (271, 150) => (-5744., 800.),
         (150, 29) => (-7200., 2256.),
         (150, 271) => (-7200., -656.),
+        (167, 278) => (-7000., -740.), // Assay East Ramp
         (u, v) => (-9000. + 12. * u as f32, 2600. - 12. * v as f32),
     }
 }
@@ -248,6 +249,60 @@ fn valley_benches_keep_the_flyover_level() {
             assert_eq!(elevation(-7200. + dx, -740. + dz), 110.);
         }
     }
+}
+
+#[test]
+fn redstone_wheel_clearance() {
+    use crate::model::Pos;
+    use crate::world::{drive_height, height, road_distance, road_routes, solid, surface};
+
+    let mut checked = 0;
+    let mut probes = 0;
+    let mut peak = 0_f32;
+    let mut failures = Vec::new();
+    for (name, path) in road_routes() {
+        if !ROADS.iter().any(|&(local, _)| local == name) {
+            continue;
+        }
+        checked += 1;
+        let bridge = name.ends_with(" Bridge");
+        let road_y = |x, z| {
+            if bridge {
+                drive_height(x, z, f32::MAX)
+            } else {
+                height(x, z)
+            }
+        };
+        for pair in path.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let len = a.dist(b);
+            assert!((0.1..=5.).contains(&len), "{name}: {len}");
+            let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
+            for d in [-5., -2., 0., 2., 5.] {
+                let (x, z) = (a.x - d * dz, a.z + d * dx);
+                let y = road_y(x, z);
+                let slope =
+                    (road_y(x + dx * 0.5, z + dz * 0.5) - road_y(x - dx * 0.5, z - dz * 0.5)).abs();
+                peak = peak.max(slope);
+                probes += 1;
+                let blocked = solid(Pos::new(x, y + 0.6, z));
+                let paved = road_distance(x, z) <= 5.01 && surface(x, z).0 == 1.;
+                let clear = water(x, z).is_none_or(|level| bridge && y > level);
+                // Master’s eastbank() replaces the survey grade with a 7.7%
+                // freight approach. Apply verify_drive's limit only there.
+                let limit = if x > -6340. { 0.08 } else { 0.07 };
+                if !slope.is_finite() || slope > limit || blocked || !paved || !clear {
+                    failures.push(format!("{name} {x},{z} offset={d} grade={slope} blocked={blocked} paved={paved} clear={clear}"));
+                }
+            }
+        }
+    }
+    assert_eq!(checked, ROADS.len());
+    eprintln!(
+        "{checked} streets, {probes} probes, peak {peak}, {} issues",
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
