@@ -79,7 +79,9 @@ impl View {
 
     fn approach(aim: Pos, i: usize) -> Self {
         let (s, c) = (i as f32 * std::f32::consts::TAU / 10.).sin_cos();
-        let range = if i % 2 == 0 { 540. } else { 320. };
+        // Keep the longer run-in over the Assay towers; bring the more
+        // distant approaches in from the haze to reveal the street pattern.
+        let range = if i.is_multiple_of(2) { 245. } else { 320. };
         let mut feet = ground(aim.x + s * range, aim.z + c * range);
         feet.y = feet.y.max(aim.y) + range * 0.62;
         Self {
@@ -206,13 +208,19 @@ fn hills(g: &Game, center: Pos, streets: &[View]) -> Vec<View> {
             feet,
             aim,
             street: "",
-            pitch: -slope - 0.035,
+            // Keep the near slope below the subject, not across the centre
+            // of the frame. The old downhill bias put the lens into the lip.
+            pitch: -slope + 0.07,
         };
         if view.clear(g)
             && (1..40).all(|n| {
                 let t = n as f32 / 40.;
                 let at = |a, b| a + t * (b - a);
-                world::height(at(feet.x, aim.x), at(feet.z, aim.z)) < at(feet.y, aim.y) + 1.63
+                let x = at(feet.x, aim.x);
+                let z = at(feet.z, aim.z);
+                let y = at(feet.y, aim.y) + 1.63;
+                let distance = feet.dist(aim) * t;
+                world::height(x, z) < y && (distance > 120. || !world::solid(Pos::new(x, y, z)))
             })
         {
             views.push(view);
