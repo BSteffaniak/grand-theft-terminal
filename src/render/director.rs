@@ -26,8 +26,133 @@ pub(super) struct Director {
     still: Option<Rc<Game>>,
 }
 
+// Tick, seat count and the address of the live Game can all stay fixed
+// across edits. Compare the entire snapshot, without serialization or a
+// lossy hash. Exhaustive patterns force a review when the model grows.
+fn same_game(a: &Game, b: &Game) -> bool {
+    fn position(Pos { x, y, z }: Pos) -> [u32; 3] {
+        [x, y, z].map(f32::to_bits)
+    }
+    fn player(a: &Player, b: &Player) -> bool {
+        let Player {
+            vertical_speed,
+            jump_held,
+            jump_floor,
+            perched,
+            drift,
+            gait,
+            stride,
+            moving,
+            pos,
+            yaw,
+            cash,
+            hp,
+            heat,
+            car,
+            train,
+            msg,
+            until,
+            owned,
+            job,
+            goal,
+            score,
+            home,
+            cooldown,
+            job_start,
+            visited,
+        } = a;
+        position(*pos) == position(b.pos)
+            && yaw.to_bits() == b.yaw.to_bits()
+            && vertical_speed.to_bits() == b.vertical_speed.to_bits()
+            && jump_floor.map(f32::to_bits) == b.jump_floor.map(f32::to_bits)
+            && drift.map(f32::to_bits) == b.drift.map(f32::to_bits)
+            && goal.map(position) == b.goal.map(position)
+            && home.map(position) == b.home.map(position)
+            && *jump_held == b.jump_held
+            && *perched == b.perched
+            && *gait == b.gait
+            && *stride == b.stride
+            && *moving == b.moving
+            && *cash == b.cash
+            && *hp == b.hp
+            && *heat == b.heat
+            && *car == b.car
+            && *train == b.train
+            && *msg == b.msg
+            && *until == b.until
+            && *owned == b.owned
+            && *job == b.job
+            && *score == b.score
+            && *cooldown == b.cooldown
+            && *job_start == b.job_start
+            && *visited == b.visited
+    }
+    fn car(a: &Car, b: &Car) -> bool {
+        let Car {
+            pitch,
+            roll,
+            lateral,
+            yaw_rate,
+            steer,
+            vertical,
+            spin,
+            suspension,
+            pos,
+            yaw,
+            speed,
+            traffic,
+            color,
+        } = a;
+        position(*pos) == position(b.pos)
+            && yaw.to_bits() == b.yaw.to_bits()
+            && pitch.to_bits() == b.pitch.to_bits()
+            && roll.to_bits() == b.roll.to_bits()
+            && lateral.to_bits() == b.lateral.to_bits()
+            && yaw_rate.to_bits() == b.yaw_rate.to_bits()
+            && steer.to_bits() == b.steer.to_bits()
+            && vertical.to_bits() == b.vertical.to_bits()
+            && spin.to_bits() == b.spin.to_bits()
+            && speed.to_bits() == b.speed.to_bits()
+            && suspension.map(f32::to_bits) == b.suspension.map(f32::to_bits)
+            && *traffic == b.traffic
+            && *color == b.color
+    }
+    let Game {
+        tick,
+        players,
+        cars,
+        pvp,
+        changes,
+    } = a;
+    *tick == b.tick
+        && *pvp == b.pvp
+        && players.len() == b.players.len()
+        && cars.len() == b.cars.len()
+        && players.iter().zip(&b.players).all(|(a, b)| player(a, b))
+        && cars.iter().zip(&b.cars).all(|(a, b)| car(a, b))
+        && *changes == b.changes
+}
+
 impl Director {
     pub(super) fn select(&mut self, game: &Game, mode: CameraMode) -> (Option<Rc<Game>>, bool) {
+        self.select_with_peers(game, mode, std::iter::empty())
+    }
+
+    pub(super) fn select_with_peers<'a>(
+        &mut self,
+        game: &Game,
+        mode: CameraMode,
+        peers: impl Iterator<Item = &'a Director>,
+    ) -> (Option<Rc<Game>>, bool) {
+        // Only consult peers on a new capture. Never import their timeline,
+        // or replace this seat's first observation of a repeated tick.
+        let capture = || {
+            peers
+                .flat_map(|peer| peer.frames.back().into_iter().chain(peer.still.as_ref()))
+                .find(|snapshot| same_game(snapshot, game))
+                .cloned()
+                .unwrap_or_else(|| Rc::new(game.clone()))
+        };
         let reset = self
             .last
             .is_some_and(|t| game.tick < t || game.tick - t > 90)
@@ -50,12 +175,12 @@ impl Director {
             self.still = None;
         }
         if mode == CameraMode::Photo {
-            let still = self.still.get_or_insert_with(|| Rc::new(game.clone()));
+            let still = self.still.get_or_insert_with(capture);
             return (Some(still.clone()), changed);
         }
         if mode == CameraMode::Replay {
             if self.frames.is_empty() {
-                self.frames.push_back(Rc::new(game.clone()));
+                self.frames.push_back(capture());
             }
             let time = self.frames[0]
                 .tick
@@ -71,7 +196,7 @@ impl Director {
             self.frames.pop_front();
         }
         if self.frames.back().is_none_or(|g| g.tick != game.tick) {
-            self.frames.push_back(Rc::new(game.clone()));
+            self.frames.push_back(capture());
         }
         (None, changed)
     }
@@ -249,6 +374,39 @@ pub(super) fn lens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_shares_captures_but_not_cuts_or_same_tick_edits() {
+        let mut g = Game {
+            players: vec![Player::default(); 2],
+            cars: vec![Car::default()],
+            ..Game::default()
+        };
+        let mut left = Director::default();
+        let mut right = Director::default();
+        left.select(&g, CameraMode::Chase);
+        right.select_with_peers(&g, CameraMode::First, std::iter::once(&left));
+        assert!(Rc::ptr_eq(&left.frames[0], &right.frames[0]));
+
+        g.tick = 1;
+        left.select(&g, CameraMode::Chase);
+        g.cars[0].suspension[3] = -0.;
+        right.select_with_peers(&g, CameraMode::First, std::iter::once(&left));
+        assert!(!Rc::ptr_eq(&left.frames[1], &right.frames[1]));
+        g.cars[0].suspension[3] = 0.;
+        right.select_with_peers(&g, CameraMode::First, std::iter::once(&left));
+        assert!(right.frames[1].cars[0].suspension[3].is_sign_negative());
+        g.players[1].visited.push("quay".into());
+        let still = right
+            .select_with_peers(&g, CameraMode::Photo, std::iter::once(&left))
+            .0
+            .unwrap();
+        assert_eq!(still.players[1].visited.len(), 1);
+        g.tick = 91;
+        left.select(&g, CameraMode::Chase);
+        assert_eq!(left.frames.len(), 1);
+        assert_eq!(right.select(&g, CameraMode::Replay).0.unwrap().tick, 0);
+    }
+
     #[test]
     fn shutter_replay_and_rewind_are_seat_local() {
         let mut director = Director::default();

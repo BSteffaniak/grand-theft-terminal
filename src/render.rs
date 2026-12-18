@@ -16,7 +16,7 @@ use bmux_tui_components::{
     },
     world::Vec3,
 };
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 // The racer convention: reflect world Z into BMUX so screen right is +X.
 fn point(p: Pos) -> Vec3 {
@@ -45,7 +45,8 @@ mod sky;
 #[cfg(test)]
 use pose::camera;
 
-fn marks(tile: i32) -> [f32; 21] {
+const MARKS: usize = 21;
+fn marks(tile: i32) -> [f32; MARKS] {
     std::array::from_fn(|i| (tile * 40 + i as i32 * 2) as f32)
 }
 // Only time cache misses; a warm draw may construct no tiles at all.
@@ -66,11 +67,11 @@ fn ground(x: i32, z: i32) -> Mesh {
     let xs = marks(x);
     let zs = marks(z);
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
-    let mut offsets = Vec::with_capacity(xs.len() * zs.len());
+    let mut offsets = [0.; MARKS * MARKS];
     let white = rgb(0xffffff).rgb().unwrap();
-    for &z in &zs {
-        for &x in &xs {
-            offsets.push(world::curve_offset(x, z));
+    for (&z, row) in zs.iter().zip(offsets.chunks_exact_mut(MARKS)) {
+        for (&x, offset) in xs.iter().zip(row) {
+            *offset = world::curve_offset(x, z);
             mesh.push_vertex(
                 point(Pos::new(
                     x,
@@ -98,6 +99,48 @@ fn ground(x: i32, z: i32) -> Mesh {
     mesh
 }
 
+// A 9x9 draw window plus one predictive tile on every side. Coordinates
+// within that window cannot collide. After travel or a teleport the index
+// alone says nothing about identity: always check both signed coordinates.
+const SIDE: i32 = 11;
+struct NearTile {
+    key: (i32, i32),
+    center: Vec3,
+    mesh: Option<Rc<Mesh>>,
+}
+struct NearTiles([Option<NearTile>; (SIDE * SIDE) as usize]);
+
+impl NearTiles {
+    fn index(x: i32, z: i32) -> usize {
+        (x.rem_euclid(SIDE) * SIDE + z.rem_euclid(SIDE)) as usize
+    }
+
+    fn mesh(&self, x: i32, z: i32) -> Option<&Rc<Mesh>> {
+        self.0[Self::index(x, z)]
+            .as_ref()
+            .filter(|t| t.key == (x, z))?
+            .mesh
+            .as_ref()
+    }
+
+    fn entry(&mut self, x: i32, z: i32) -> &mut NearTile {
+        let slot = &mut self.0[Self::index(x, z)];
+        if slot.as_ref().is_some_and(|t| t.key != (x, z)) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| {
+            let a = (x * 40 + 20) as f32;
+            let b = (z * 40 + 20) as f32;
+            // Culling uses the bare ground, not the excavated mesh or its bounds.
+            NearTile {
+                key: (x, z),
+                center: point(Pos::new(a, world::height(a, b), b)),
+                mesh: None,
+            }
+        })
+    }
+}
+
 struct Pass {
     director: director::Director,
     motion: pose::Motion,
@@ -108,7 +151,7 @@ struct Pass {
     glow: Mesh,
     horizon: horizon::Horizon,
     last_pose: Option<(u64, Pos)>,
-    tiles: BTreeMap<(i32, i32), Rc<Mesh>>,
+    tiles: NearTiles,
     bands: Vec<u8>,
     image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
@@ -134,7 +177,7 @@ impl Default for Pass {
             wheel: pose::wheel(),
             horizon: horizon::Horizon::default(),
             last_pose: None,
-            tiles: BTreeMap::new(),
+            tiles: NearTiles(std::array::from_fn(|_| None)),
             bands: Vec::new(),
             image_key: None,
             hold: ColorHold::new(4),
@@ -261,8 +304,14 @@ pub fn draw_mode(
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
         }
-        let pass = &mut passes[seat];
-        let (frame, cut) = pass.director.select(game, mode);
+        let (before, rest) = passes.split_at_mut(seat);
+        let (pass, after) = rest.split_first_mut().unwrap();
+        let (frame, cut) = if before.is_empty() && after.is_empty() {
+            pass.director.select(game, mode)
+        } else {
+            let peers = before.iter().chain(after.iter()).map(|p| &p.director);
+            pass.director.select_with_peers(game, mode, peers)
+        };
         if cut {
             pass.motion = pose::Motion::default();
             pass.last_pose = None;
@@ -350,7 +399,7 @@ pub fn draw_mode(
             before
                 .iter()
                 .chain(after.iter())
-                .find_map(|other| other.tiles.get(&(x, z)).cloned())
+                .find_map(|other| other.tiles.mesh(x, z).cloned())
                 .unwrap_or_else(|| Rc::new(ground(x, z)))
         };
         if pass.frame.cells() != area.size() || !glyph {
@@ -363,17 +412,13 @@ pub fn draw_mode(
         let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
         pass.horizon.select((tx, tz), peers(), false);
         pass.horizon.alongside_ground(|| {
-            pass.tiles
-                .retain(|&(x, z), _| (tx - x).abs() <= 5 && (tz - z).abs() <= 5);
             for x in tx - 4..=tx + 4 {
                 for z in tz - 4..=tz + 4 {
-                    let a = (x * 40 + 20) as f32;
-                    let b = (z * 40 + 20) as f32;
-                    let center = point(Pos::new(a, world::height(a, b), b));
-                    if !view.sphere_visible(center, 36.) {
+                    let entry = pass.tiles.entry(x, z);
+                    if !view.sphere_visible(entry.center, 36.) {
                         continue;
                     }
-                    let mesh = pass.tiles.entry((x, z)).or_insert_with(|| tile(x, z));
+                    let mesh = entry.mesh.get_or_insert_with(|| tile(x, z));
                     // Use the exact cached height range to reject tiles above or below the lens.
                     if let Some((min, max)) = mesh.bounds()
                         && !view.box_visible(min, max)
@@ -401,10 +446,9 @@ pub fn draw_mode(
                 'warm: for x in nx - 4..=nx + 4 {
                     for z in nz - 4..=nz + 4 {
                         if ((x - tx).abs() > 4 || (z - tz).abs() > 4)
-                            && let std::collections::btree_map::Entry::Vacant(slot) =
-                                pass.tiles.entry((x, z))
+                            && pass.tiles.mesh(x, z).is_none()
                         {
-                            slot.insert(tile(x, z));
+                            pass.tiles.entry(x, z).mesh = Some(tile(x, z));
                             break 'warm;
                         }
                     }
@@ -808,6 +852,28 @@ mod tests {
     }
 
     #[test]
+    fn near_slots_cover_the_halo_and_reject_wrapped_coordinates() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let mesh = Rc::new(Mesh::new());
+        for x in -7..=3 {
+            for z in -5..=5 {
+                tiles.entry(x, z).mesh = Some(mesh.clone());
+            }
+        }
+        assert_eq!(Rc::strong_count(&mesh), 122);
+        assert!(tiles.mesh(4, -5).is_none());
+        assert!(tiles.mesh(-7, 6).is_none());
+        let wrapped = tiles.entry(4, 6);
+        assert!(wrapped.mesh.is_none());
+        assert_eq!(
+            wrapped.center,
+            point(Pos::new(180., world::height(180., 260.), 260.))
+        );
+        assert!(tiles.mesh(-7, -5).is_none());
+        assert!(tiles.mesh(-7, -4).is_some());
+    }
+
+    #[test]
     fn split_views_reuse_ground_on_cold_draw() {
         let mut game = crate::fresh(2);
         game.players[1] = game.players[0].clone();
@@ -822,11 +888,15 @@ mod tests {
             assert_eq!(take_survey_time().is_zero(), seat == 1);
         }
         PASSES.with_borrow(|passes| {
-            let tiles = &passes[1].tiles;
-            assert!(!tiles.is_empty());
-            for (key, mesh) in tiles {
-                assert!(Rc::ptr_eq(mesh, &passes[0].tiles[key]));
+            let mut shared = 0;
+            for entry in passes[1].tiles.0.iter().flatten() {
+                if let Some(mesh) = &entry.mesh {
+                    let (x, z) = entry.key;
+                    assert!(Rc::ptr_eq(mesh, passes[0].tiles.mesh(x, z).unwrap()));
+                    shared += 1;
+                }
             }
+            assert!(shared > 0);
         });
     }
 
