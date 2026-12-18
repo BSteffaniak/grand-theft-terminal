@@ -37,7 +37,7 @@ pub fn water_level(x: f32, z: f32) -> Option<f32> {
 fn city_coast(x: f32, z: f32) -> f32 {
     smooth((x - 680.) / 800.)
         * smooth((5930. - x) / 550.)
-        * smooth((-z - 4010.) / 510.)
+        * smooth((-z - 4000.) / 770.)
         * smooth((9040. + z) / 500.)
 }
 
@@ -115,22 +115,75 @@ fn inland(x: f32, z: f32) -> f32 {
     y
 }
 
+// Cut the coach roads into the lower flank, not through the summit. The
+// long, shallow terrace meets the natural hill before the western city grid.
+fn coastal_grade(x: f32, z: f32) -> f32 {
+    let city = sunhaven::elevation(x, z);
+    if city <= 49. || x >= 2000. {
+        return city;
+    }
+    let shoulder = 49. + 0.04 * (x - 1300.).max(0.);
+    let verge = smooth((network::nearest(x, z, 110.).abs() - 24.) / 86.);
+    city - (city - shoulder).max(0.) * (1. - verge)
+}
+
+fn eastbank(x: f32, z: f32, city: f32, bench: f32) -> f32 {
+    let west = -5000. - x;
+    if west >= 1340. {
+        return city;
+    }
+    // The terminal is at sea level and Foundry Bridge is at 110 m.
+    // Climb on two parallel grades separated by the Goods Office bank,
+    // which bends north between the highway and the first freight block.
+    let bank = 290. + 0.62 * (z - 90.).clamp(0., 220.);
+    let freight = 0.077 * west + 9. * smooth((west - bank) / 38.);
+    let flank = 0.064 * west + approach(-5000., z);
+    let ramp = freight.max(flank);
+    // Retain the mesa and its side washes above the inclined survey datum.
+    let datum = 110. - 0.065 * (1108. - west).max(0.);
+    // In the outer passes the old bench is higher than the east end
+    // of the freight grade. Meet it from below on a downhill ramp.
+    let floor = approach(-5000., z) - 0.04 * west;
+    let target = city + (datum.clamp(floor, ramp) - datum);
+    // Off the travel bench, carry the original contours into the collar.
+    if west >= 220. {
+        return target;
+    }
+    // Retain the old road crown at the seam. Fade out just the residual
+    // above the regional approach, not the rise of the freight ramp.
+    let edge = smooth((network::nearest(x, z, 45.).abs() - 12.) / 33.)
+        .max(smooth((z.abs() - 3400.) / 500.));
+    let residual = bench - approach(x, z);
+    target + (residual + (approach(x, z) - target) * edge) * (1. - smooth(west / 220.))
+}
+
 pub(super) fn grade(x: f32, z: f32) -> f32 {
     let bay = city_coast(x, z);
     if bay >= 1. {
-        return sunhaven::elevation(x, z);
+        return coastal_grade(x, z);
     }
     let bench = regional(x, z);
     if bay > 0. {
-        return bench + (sunhaven::elevation(x, z) - bench) * bay;
+        return bench + (coastal_grade(x, z) - bench) * bay;
     }
-    let mesa =
-        smooth((-5000. - x) / 660.) * smooth((z + 2450.) / 1050.) * smooth((3650. - z) / 1020.);
-    if mesa > 0. {
-        return bench + (redstone::elevation(x, z) - bench) * mesa;
+    if x < -5000. && (-4220. ..5100.).contains(&z) {
+        let mut city = redstone::elevation(x, z);
+        // Ember Close ends on the west rim, just above the last ledge.
+        // Support its shoulder without filling the channel below it.
+        let toe = (x + 6690.).hypot(z + 1515.);
+        if toe < 65. {
+            city += (110. - city) * smooth((65. - toe) / 44.);
+        }
+        // Descend beyond the headwalls, spreading the fall across both
+        // neighbouring towns rather than doubling their local gradients.
+        let run = (z + 4220.).min(5100. - z);
+        let mesa = smooth(run / 2450.);
+        let target = eastbank(x, z, city, bench);
+        return bench + (target - bench) * mesa;
     }
     bench
 }
+
 fn regional(x: f32, z: f32) -> f32 {
     if x >= 5140. || z <= -8240. {
         return coast::height(x, z, 0.);
