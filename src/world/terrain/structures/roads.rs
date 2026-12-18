@@ -16,9 +16,9 @@ const fn bridge(x: f32, z: f32) -> Span {
     }
 }
 
-// All four approaches stay inside the 1600 m flat settlement benches.
+// These approach benches are also used by the lower streets.
 const DECKS: [(&str, Span, f32); 2] = [
-    ("Assay Flyover", bridge(-7200., -740.), 24.),
+    ("Assay Flyover", bridge(-7200., -740.), 110.),
     ("Gilders Flyover", bridge(3200., -4960.), 12.),
 ];
 
