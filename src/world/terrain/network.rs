@@ -104,12 +104,16 @@ fn tangent(points: &[Point], i: usize) -> Station {
     let scale = length / (c - a).hypot(d - b).max(0.01);
     (x, z, (c - a) * scale, (d - b) * scale)
 }
-fn survey(stations: &[Station]) -> Vec<Pos> {
-    let mut points = Vec::new();
+// Record the exact index of each authored stake. An interpolated chord
+// touching a junction on another street does not add an arm to that fork.
+fn survey(stations: &[Station], stakes: &mut Vec<usize>) -> Vec<Pos> {
+    let mut points = Vec::with_capacity(32 * (stations.len() - 1) + 1);
     for pair in stations.windows(2) {
         let (x, z, u, v) = pair[0];
         let (a, b, c, d) = pair[1];
         let pieces = 32.max(((a - x).hypot(b - z) / 3.).ceil() as u32);
+        stakes.push(points.len());
+        points.reserve(pieces as usize + 1);
         for n in 0..pieces {
             let t = n as f32 / pieces as f32;
             let s = 1. - t;
@@ -122,6 +126,7 @@ fn survey(stations: &[Station]) -> Vec<Pos> {
         }
     }
     let &(x, z, _, _) = stations.last().expect("empty road");
+    stakes.push(points.len());
     points.push(Pos::new(x, 0., z));
     points
 }
@@ -129,6 +134,7 @@ pub(super) struct Network {
     root: Node,
     links: Vec<Link>,
     routes: Vec<(&'static str, Vec<Pos>)>,
+    stakes: Vec<Vec<usize>>,
 }
 // Both the lane survey and the junction census must see the same stakes.
 // Keep town streets last so existing road and job handles remain stable.
@@ -143,15 +149,22 @@ fn ground_stakes() -> impl Iterator<Item = (&'static str, &'static [Point])> {
 fn network() -> &'static Network {
     static INDEX: OnceLock<Network> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut routes = Vec::new();
+        let ground = ground_stakes();
+        let mut routes = Vec::with_capacity(ROUTES.len() + ground.size_hint().0);
+        let mut stakes = Vec::with_capacity(routes.capacity());
+        let mut add = |name: &'static str, stations: &[Station]| {
+            let mut indices = Vec::with_capacity(stations.len());
+            routes.push((name, survey(stations, &mut indices)));
+            stakes.push(indices);
+        };
         for &(name, stations) in ROUTES {
-            routes.push((name, survey(stations)))
+            add(name, stations);
         }
-        for (name, points) in ground_stakes() {
+        for (name, points) in ground {
             let stations: Vec<_> = (0..points.len()).map(|i| tangent(points, i)).collect();
-            routes.push((name, survey(&stations)));
+            add(name, &stations);
         }
-        Network::build(routes)
+        Network::build(routes, stakes)
     })
 }
 
@@ -160,11 +173,12 @@ impl Network {
     // here, not to the ground index used for terrain cuts and parcels.
     pub(super) fn index(mut routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
         routes.extend(super::structures::flyovers());
-        Self::build(routes)
+        Self::build(routes, Vec::new())
     }
 
-    fn build(routes: Vec<(&'static str, Vec<Pos>)>) -> Self {
-        let mut links = Vec::new();
+    fn build(routes: Vec<(&'static str, Vec<Pos>)>, stakes: Vec<Vec<usize>>) -> Self {
+        let count = routes.iter().map(|(_, points)| points.len() - 1).sum();
+        let mut links = Vec::with_capacity(count);
         for (_, points) in &routes {
             for p in points.windows(2) {
                 let (dx, dz) = (p[1].x - p[0].x, p[1].z - p[0].z);
@@ -181,6 +195,7 @@ impl Network {
             root: Node::build(&mut links),
             links,
             routes,
+            stakes,
         }
     }
     pub(super) fn routes(&self) -> impl Iterator<Item = (&'static str, &[Pos])> {
@@ -202,29 +217,26 @@ pub fn road_routes() -> impl Iterator<Item = (&'static str, &'static [Pos])> {
 /// Outgoing collector arms at shared survey stakes. A close pass of two
 /// interpolated roads (or a different layer) is not a junction.
 pub(in crate::world) fn junction_arms(suburban: bool) -> Vec<(&'static [Pos], usize, isize)> {
+    let net = network();
     let mut degree = std::collections::BTreeMap::<_, usize>::new();
-    let key = |x: f32, z: f32| (x.to_bits(), z.to_bits());
-    let mut record = |x, z, i, len| {
-        *degree.entry(key(x, z)).or_default() += usize::from(i > 0) + usize::from(i + 1 < len);
-    };
-    for (_, stakes) in ROUTES {
-        for (i, &(x, z, _, _)) in stakes.iter().enumerate() {
-            record(x, z, i, stakes.len());
-        }
-    }
-    for (_, stakes) in ground_stakes() {
-        for (i, &(x, z)) in stakes.iter().enumerate() {
-            record(x, z, i, stakes.len());
+    let key = |p: Pos| ((p.x + 0.).to_bits(), (p.z + 0.).to_bits());
+    let streets = net.routes().zip(&net.stakes);
+    for ((_, route), indices) in streets {
+        for &i in indices {
+            *degree.entry(key(route[i])).or_default() +=
+                usize::from(i > 0) + usize::from(i + 1 < route.len());
         }
     }
     let mut arms = Vec::new();
-    for (_, route) in
-        road_routes().filter(|(name, _)| SUBURBS.iter().any(|s| s.0 == *name) == suburban)
-    {
-        for (i, &p) in route.iter().enumerate() {
-            if degree.get(&key(p.x, p.z)).copied().unwrap_or_default() >= 3
-                && !super::downtown(p.x, p.z)
-            {
+    let start = ROUTES.len() + COUNTRY.len() + TOWN.len();
+    let collectors = start..start + SUBURBS.len();
+    for (id, ((_, route), indices)) in net.routes().zip(&net.stakes).enumerate() {
+        if collectors.contains(&id) != suburban {
+            continue;
+        }
+        for &i in indices {
+            let p = route[i];
+            if degree[&key(p)] >= 3 && !super::downtown(p.x, p.z) {
                 for step in [-1, 1] {
                     if i.checked_add_signed(step).is_some_and(|n| n < route.len()) {
                         arms.push((route, i, step));
@@ -247,6 +259,61 @@ pub(super) fn brute(x: f32, z: f32) -> f32 {
         .map(|l| l.nearest(x, z).0)
         .fold(f32::INFINITY, f32::min)
         .sqrt()
+}
+
+#[test]
+fn regional_arcs_keep_their_stakes_and_forks() {
+    let net = network();
+    let arms = junction_arms(true);
+    let local = junction_arms(false);
+    for (name, gate) in [
+        ("Clockmarket Pike", (1743., -6500.)),
+        ("Sunwake Highway", (4657., -6500.)),
+        ("Sunhaven Highway", (3200., -5090.)),
+        ("South Lantern Way", (3200., -7915.)),
+        ("Sundown Freight Road", (-8656., 800.)),
+        ("Redstone Highway", (-5744., 800.)),
+        ("Lode Canyon", (-7200., 2256.)),
+        ("Ore Highway", (-7200., -656.)),
+    ] {
+        let (_, route) = road_routes().find(|r| r.0 == name).unwrap();
+        let end = if (route[0].x, route[0].z) == gate {
+            0
+        } else {
+            route.len() - 1
+        };
+        assert_eq!((route[end].x, route[end].z), gate, "{name}");
+        // A simple two-arm continuation (Headframe Avenue) isn't a fork.
+        let fork = name != "Lode Canyon";
+        assert_eq!(
+            arms.iter()
+                .any(|&(r, i, _)| std::ptr::eq(r, route) && i == end),
+            fork,
+            "{name}"
+        );
+        assert_eq!(
+            local.iter().any(|&(r, i, _)| (r[i].x, r[i].z) == gate),
+            fork,
+            "{name}"
+        );
+        let (x, z) = (gate.0 + 11.25, gate.1 - 8.5);
+        let d = brute(x, z);
+        for limit in [3., 32., f32::INFINITY] {
+            assert!(
+                (net.nearest(x, z, limit).abs() - d.min(limit)).abs() < 0.002,
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(net.stakes.len(), net.routes.len());
+    for ((name, path), ((_, route), indices)) in
+        ground_stakes().zip(net.routes().zip(&net.stakes).skip(ROUTES.len()))
+    {
+        assert_eq!(path.len(), indices.len(), "{name}");
+        for (&point, &i) in path.iter().zip(indices) {
+            assert_eq!((route[i].x, route[i].z), point, "{name}");
+        }
+    }
 }
 
 #[test]
