@@ -2,16 +2,22 @@
 //! retain the paving depth before vehicles, buildings and props are drawn.
 use super::{Block, FrameBuffer, PointLight, Vec3, Weather, mix, smooth};
 
+use crate::model::Pos;
 use bmux_tui_components::world::Lens;
 
 pub(super) fn plate(b: &Block) -> bool {
     b.color == 0x68859a && b.size.y == 0.016 && b.shape == crate::model::Shape::Bevel
 }
 
+struct Pool {
+    pos: Pos,
+    strength: f32,
+}
+
 #[derive(Default)]
 pub(super) struct Surfaces {
     water: Vec<Block>,
-    pools: Vec<Block>,
+    pools: Vec<Pool>,
     ground: Vec<f64>,
 }
 
@@ -27,10 +33,16 @@ impl Surfaces {
             if b.color == 0x287784 && b.size.y == 0.1 && b.size.z >= 20. {
                 self.water.push(*b);
             } else if plate(b) {
-                self.pools.push(*b);
+                self.pools.push(Pool {
+                    pos: b.pos,
+                    strength: b.size.x / 1.6,
+                });
             }
         }
         if !self.pools.is_empty() {
+            // Only the max matters. Keep the light blending order independent of this index.
+            self.pools
+                .sort_unstable_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
             let size = frame.pixels();
             for y in 0..size.height {
                 self.ground
@@ -42,6 +54,25 @@ impl Surfaces {
         !self.water.is_empty() || !self.pools.is_empty()
     }
 
+    fn wetness(&self, x: f32, y: f32, z: f32) -> f32 {
+        // smooth clamps to zero beyond sqrt(32). Use a loose bound before
+        // evaluating the original falloff so even edge pixels round identically.
+        let first = self.pools.partition_point(|b| x - b.pos.x > 6.);
+        let mut amount = 0_f32;
+        for b in &self.pools[first..] {
+            let dx = x - b.pos.x;
+            if dx < -6. {
+                break;
+            }
+            let dz = z - b.pos.z;
+            let d2 = dx * dx + dz * dz;
+            if d2 < 32. && (y - b.pos.y).abs() < 0.32 {
+                amount = amount.max(b.strength * smooth(1. - d2 / 32.));
+            }
+        }
+        amount
+    }
+
     pub(super) fn shade(
         &self,
         view: &ReflectionView,
@@ -50,7 +81,7 @@ impl Surfaces {
         depth: f64,
         color: u32,
     ) -> u32 {
-        if ray.y >= 0. {
+        if ray.y >= 0. || (self.water.is_empty() && depth > 36.) {
             return color;
         }
         let p = view.lens.camera.eye.add_scaled(ray, depth);
@@ -76,14 +107,7 @@ impl Surfaces {
             }
             // Exposed puddles anchor broken patches of wet pavement. Never
             // extend them onto a different deck or across the entire frame.
-            let mut amount = 0_f32;
-            for b in &self.pools {
-                let dx = x - b.pos.x;
-                let dz = z - b.pos.z;
-                if (p.y as f32 - b.pos.y).abs() < 0.32 {
-                    amount = amount.max(b.size.x / 1.6 * smooth(1. - (dx * dx + dz * dz) / 32.));
-                }
-            }
+            let amount = self.wetness(x, p.y as f32, z);
             if amount <= 0. {
                 return color;
             }
@@ -129,27 +153,48 @@ impl Surfaces {
                 (0.18 + 0.58 * grazing * grazing) * (0.90 + 0.10 * wave),
             );
         }
-        let mut result = mix(color, mirror, wet * (0.18 + 0.24 * grazing + 0.12 * wave));
-        for light in view.lights {
-            let to = light.position - p;
-            let r = to.length();
-            if to.y <= 0. || r >= light.radius || light.spot.is_some_and(|s| s.direction.y > -0.95)
-            {
-                continue;
-            }
-            let along = to.x * normal.x + to.z * normal.z;
-            if along <= 0. {
-                continue;
-            }
-            let side = (to.x * normal.z - to.z * normal.x).abs();
-            let streak = smooth(1. - side as f32 / (0.36 + 0.10 * r as f32));
-            let power = (light.intensity * (1. - r / light.radius)) as f32;
-            let c = light.color;
-            let tint = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-            result = mix(result, tint, wet * power * streak * (1.05 + 0.63 * wave));
-        }
-        result
+        let result = mix(color, mirror, wet * (0.18 + 0.24 * grazing + 0.12 * wave));
+        streaks(result, view.lights, p, normal, wet, wave)
     }
+}
+
+fn streaks(
+    mut result: u32,
+    lights: &[PointLight],
+    p: Vec3,
+    normal: Vec3,
+    wet: f32,
+    wave: f32,
+) -> u32 {
+    for light in lights {
+        let to = light.position - p;
+        if to.y <= 0. || light.spot.is_some_and(|s| s.direction.y > -0.95) {
+            continue;
+        }
+        let along = to.x * normal.x + to.z * normal.z;
+        if along <= 0. {
+            continue;
+        }
+        // Reject distant lights without sqrt; keep the original rounded boundary test.
+        let distance2 = to.dot(to);
+        if distance2 > light.radius * light.radius {
+            continue;
+        }
+        let r = distance2.sqrt();
+        if r >= light.radius {
+            continue;
+        }
+        let side = (to.x * normal.z - to.z * normal.x).abs();
+        let streak = smooth(1. - side as f32 / (0.36 + 0.10 * r as f32));
+        if streak == 0. {
+            continue;
+        }
+        let power = (light.intensity * (1. - r / light.radius)) as f32;
+        let c = light.color;
+        let tint = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+        result = mix(result, tint, wet * power * streak * (1.05 + 0.63 * wave));
+    }
+    result
 }
 
 pub(super) struct ReflectionView<'a> {
@@ -161,7 +206,7 @@ pub(super) struct ReflectionView<'a> {
 
 #[test]
 fn reflected_light_requires_exposed_ground_or_open_water() {
-    use crate::model::{Pos, Shape};
+    use crate::model::Shape;
     let pos = Pos::new(0., 0., 0.);
     let puddle = Block::new(pos, 1.6, 0.016, 2., 0x68859a).shaped(Shape::Bevel);
     let channel = Block::new(pos, 16., 0.1, 80., 0x287784);
@@ -188,4 +233,81 @@ fn reflected_light_requires_exposed_ground_or_open_water() {
         false,
     );
     assert!(!surfaces.active());
+}
+
+#[test]
+fn indexed_wetness_matches_full_plate_scan() {
+    let blocks: Vec<_> = (0..49)
+        .rev()
+        .map(|i| {
+            Block::new(
+                Pos::new(
+                    (i % 7) as f32 * 5. - 15.,
+                    (i % 3) as f32 * 0.32,
+                    (i / 7) as f32 * 5. - 15.,
+                ),
+                0.3 + i as f32 * 0.025,
+                0.016,
+                2.,
+                0x68859a,
+            )
+            .shaped(crate::model::Shape::Bevel)
+        })
+        .collect();
+    let mut surfaces = Surfaces::default();
+    surfaces.prepare(&blocks, &FrameBuffer::new(), false);
+    for i in -88..=88 {
+        let x = i as f32 * 0.25;
+        for z in [-16., -4., 0., 4., 5.656854, 12.] {
+            for y in [0., 0.31999996, 0.32, 0.6] {
+                let mut expected = 0_f32;
+                for b in &blocks {
+                    let dx = x - b.pos.x;
+                    let dz = z - b.pos.z;
+                    if (y - b.pos.y).abs() < 0.32 {
+                        expected =
+                            expected.max(b.size.x / 1.6 * smooth(1. - (dx * dx + dz * dz) / 32.));
+                    }
+                }
+                assert_eq!(surfaces.wetness(x, y, z).to_bits(), expected.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn streak_culling_matches_ordered_blends() {
+    let normal = Vec3::new(0., -0.6, 0.8);
+    let p = Vec3::ZERO;
+    let mut lights = Vec::new();
+    for (i, z) in [-2., 1., 2., 3.9999999999999996, 4., 4.000000000000001, 5.]
+        .into_iter()
+        .enumerate()
+    {
+        let color = if i % 2 == 0 { 0xfba416 } else { 0x20aaff };
+        for x in [0., 0.35, 2.] {
+            lights.push(PointLight::new(
+                Vec3::new(x, 3., z),
+                super::rgb(color).rgb().unwrap(),
+                5.,
+            ));
+        }
+    }
+    for wave in [-0.8, 0., 0.7] {
+        let mut expected = 0x234567;
+        for light in &lights {
+            let to = light.position - p;
+            let r = to.length();
+            if r >= light.radius || to.z * normal.z <= 0. {
+                continue;
+            }
+            let side = (to.x * normal.z - to.z * normal.x).abs();
+            let streak = smooth(1. - side as f32 / (0.36 + 0.10 * r as f32));
+            let power = (light.intensity * (1. - r / light.radius)) as f32;
+            let c = light.color;
+            let tint = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+            expected = mix(expected, tint, 0.75 * power * streak * (1.05 + 0.63 * wave));
+        }
+        assert_eq!(streaks(0x234567, &lights, p, normal, 0.75, wave), expected);
+    }
 }

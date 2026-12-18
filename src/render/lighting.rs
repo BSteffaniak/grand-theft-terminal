@@ -109,15 +109,18 @@ fn meter_pools(pools: &mut [PointLight], amount: f64) {
     if amount == 0. {
         return;
     }
-    for i in 0..pools.len() {
-        let mut overlap = 0.;
-        for (j, other) in pools.iter().enumerate() {
-            if i != j {
-                let distance = (pools[i].position - other.position).length();
-                overlap += (1. - distance / other.radius).max(0.).powi(2);
-            }
+    // Visit each pair once. Each slot still receives its contributions in
+    // ascending neighbour order, including when the two radii differ.
+    let mut overlap = [0.; BUDGET];
+    for (i, pool) in pools.iter().enumerate() {
+        for (j, other) in pools.iter().enumerate().skip(i + 1) {
+            let distance = (pool.position - other.position).length();
+            overlap[i] += (1. - distance / other.radius).max(0.).powi(2);
+            overlap[j] += (1. - distance / pool.radius).max(0.).powi(2);
         }
-        pools[i].intensity /= 1. + amount * (0.12 + 0.65 * overlap);
+    }
+    for (pool, sum) in pools.iter_mut().zip(overlap) {
+        pool.intensity /= 1. + amount * (0.12 + 0.65 * sum);
     }
 }
 
@@ -153,7 +156,8 @@ pub(super) fn collect(
     }
     let reserved = lights.len();
     let origin = point(eye);
-    let range = |light: &PointLight| (light.position - origin).length();
+    let mut ranges = None;
+    let mut farthest = None;
     // scene::with_avatar scales the wet-road reflection plates by wetness.
     // Spread the existing pools across the dark gaps, with less peak glare.
     // The plates themselves never emit; do not displace a lamp or headlight.
@@ -176,6 +180,33 @@ pub(super) fn collect(
             continue;
         }
         let pos = point(b.pos);
+        // Preserve the last-maximum tie break and the original slot order.
+        // Compare actual lengths (not squared values) before building a light.
+        let slot = if lights.len() < BUDGET {
+            lights.len()
+        } else {
+            // Scenes within budget need no 3D ranking distances at all.
+            let ranges = ranges.get_or_insert_with(|| {
+                let mut distances = [0.; BUDGET];
+                for i in reserved..BUDGET {
+                    distances[i] = (lights[i].position - origin).length();
+                }
+                distances
+            });
+            let range = (pos - origin).length();
+            let last = *farthest.get_or_insert_with(|| {
+                (reserved..BUDGET)
+                    .max_by(|&a, &b| ranges[a].total_cmp(&ranges[b]))
+                    .unwrap()
+            });
+            if range < ranges[last] {
+                ranges[last] = range;
+                farthest = None;
+                last
+            } else {
+                continue;
+            }
+        };
         let (color, radius, power) = if indoor {
             (0xffdfaa, 4.8, 0.31)
         } else {
@@ -209,14 +240,10 @@ pub(super) fn collect(
         }
         // Keep neighbouring fixtures outside the frustum; their pools can still
         // enter it. A distant station canopy must not crowd out the nearest lamp.
-        if lights.len() < BUDGET {
+        if slot == lights.len() {
             lights.push(light);
-        } else if let Some(last) = lights[reserved..]
-            .iter_mut()
-            .max_by(|a, b| range(a).total_cmp(&range(b)))
-            && range(&light) < range(last)
-        {
-            *last = light;
+        } else {
+            lights[slot] = light;
         }
     }
     meter_pools(&mut lights[reserved..], f64::from(wet) * wet_night(sun));
@@ -225,6 +252,50 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_slots_and_metering_match_ordered_scan() {
+        let eye = Pos::default();
+        let mut blocks = Vec::new();
+        let mut expected = Vec::new();
+        let range = |l: &PointLight| (l.position - point(eye)).length();
+        for i in (0..60).rev() {
+            // Equal ranges on opposite sides exercise last-max eviction.
+            let x = (i / 2) as f32 * if i % 2 == 0 { 1. } else { -1. };
+            let color = if i % 3 == 0 { 0xffcb6a } else { 0xffedbb };
+            let b = Block::new(Pos::new(x, 3., 0.), 1., 0.1, 1., color);
+            blocks.push(b);
+            let mut one = Vec::new();
+            collect(&mut one, &[b], eye, false, 0., None);
+            let light = one[0];
+            if expected.len() < BUDGET {
+                expected.push(light);
+            } else {
+                let last = expected
+                    .iter_mut()
+                    .max_by(|a, b| range(a).total_cmp(&range(b)))
+                    .unwrap();
+                if range(&light) < range(last) {
+                    *last = light;
+                }
+            }
+        }
+        let mut actual = Vec::new();
+        collect(&mut actual, &blocks, eye, false, 0., None);
+        assert_eq!(actual, expected);
+        meter_pools(&mut actual, 0.73);
+        for (i, light) in expected.iter().enumerate() {
+            let mut overlap = 0.;
+            for (j, other) in expected.iter().enumerate() {
+                if i != j {
+                    let distance = (light.position - other.position).length();
+                    overlap += (1. - distance / other.radius).max(0.).powi(2);
+                }
+            }
+            let intensity = light.intensity / (1. + 0.73 * (0.12 + 0.65 * overlap));
+            assert_eq!(actual[i].intensity.to_bits(), intensity.to_bits());
+        }
+    }
+
     #[test]
     fn wet_night_fill_fades_without_daylight_shift() {
         let mut previous = rain_ambient(0.);

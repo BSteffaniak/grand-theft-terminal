@@ -45,19 +45,30 @@ fn face(m: &mut Mesh, p: [Vec3; 3], light: u8) {
 fn loft(rings: Vec<Vec<Vec3>>) -> Mesh {
     let mut m = Mesh::new();
     let n = rings[0].len();
-    for pair in rings.windows(2) {
+    // The rasterizer transforms every vertex per instance. Share the side
+    // and top stations, but keep the darker base separate at the seam.
+    let white = Color::Rgb(255, 255, 255).rgb().unwrap();
+    let shadow = Color::Rgb(185, 185, 185).rgb().unwrap();
+    let ids: Vec<_> = rings
+        .iter()
+        .flatten()
+        .map(|&v| m.push_vertex(v, white))
+        .collect();
+    for k in 0..rings.len() - 1 {
+        let lower = &ids[k * n..];
+        let upper = &lower[n..];
         for i in 0..n {
             let j = (i + 1) % n;
-            let (a, b, c, d) = (pair[0][i], pair[0][j], pair[1][j], pair[1][i]);
-            face(&mut m, [a, b, c], 255);
-            face(&mut m, [a, c, d], 255);
+            let (a, b, c, d) = (lower[i], lower[j], upper[j], upper[i]);
+            assert!(m.push_triangle([a, b, c], None));
+            assert!(m.push_triangle([a, c, d], None));
         }
     }
-    let top = rings.last().unwrap();
-    let base = &rings[0];
+    let top = &ids[ids.len() - n..];
+    let base: Vec<_> = rings[0].iter().map(|&v| m.push_vertex(v, shadow)).collect();
     for i in 1..n - 1 {
-        face(&mut m, [base[0], base[i + 1], base[i]], 185);
-        face(&mut m, [top[0], top[i], top[i + 1]], 255);
+        assert!(m.push_triangle([base[0], base[i + 1], base[i]], None));
+        assert!(m.push_triangle([top[0], top[i], top[i + 1]], None));
     }
     m
 }
@@ -334,6 +345,46 @@ fn build(shape: Shape) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_stations_keep_ordered_triangle_vertices_and_colors() {
+        let n = 8;
+        let rings: Vec<Vec<_>> = (0..4)
+            .map(|k| {
+                (0..n)
+                    .map(|i| {
+                        let a = TAU * i as f64 / n as f64;
+                        Vec3::new(a.sin(), k as f64, a.cos())
+                    })
+                    .collect()
+            })
+            .collect();
+        let indexed = loft(rings.clone());
+        let mut m = Mesh::new();
+        for pair in rings.windows(2) {
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let (a, b, c, d) = (pair[0][i], pair[0][j], pair[1][j], pair[1][i]);
+                face(&mut m, [a, b, c], 255);
+                face(&mut m, [a, c, d], 255);
+            }
+        }
+        let top = rings.last().unwrap();
+        let base = &rings[0];
+        for i in 1..n - 1 {
+            face(&mut m, [base[0], base[i + 1], base[i]], 185);
+            face(&mut m, [top[0], top[i], top[i + 1]], 255);
+        }
+        assert_eq!(indexed.vertices().len(), n * (rings.len() + 1));
+        assert_eq!(indexed.triangles().len(), m.triangles().len());
+        for (a, b) in indexed.triangles().iter().zip(m.triangles()) {
+            assert_eq!(a.color, b.color);
+            assert_eq!(
+                a.indices.map(|i| indexed.vertices()[i as usize]),
+                b.indices.map(|i| m.vertices()[i as usize])
+            );
+        }
+    }
+
     #[test]
     fn distant_people_cut_polygon_cost_without_losing_joints() {
         let cost = |near| {

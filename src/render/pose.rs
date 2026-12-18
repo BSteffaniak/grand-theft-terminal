@@ -10,6 +10,17 @@ use bmux_tui_components::{
 };
 
 pub(crate) fn transform(b: &Block) -> Affine {
+    // Static scenery needs neither trigonometry nor rotation products.
+    if b.yaw == 0. && b.pitch == 0. && b.roll == 0. {
+        return Affine {
+            translation: point(b.pos),
+            matrix: [
+                [b.size.x.into(), 0., 0.],
+                [0., b.size.y.into(), 0.],
+                [0., 0., b.size.z.into()],
+            ],
+        };
+    }
     // S R_y(yaw) R_x(-pitch) R_z(roll) S, S = diag(1,1,-1).
     Transform::at(point(b.pos))
         .rotated(-f64::from(b.yaw), -f64::from(b.pitch), f64::from(b.roll))
@@ -41,14 +52,20 @@ pub(super) fn wheel() -> Mesh {
 // rain uses the same test with no expansion so tilted canopies have exact edges.
 pub(super) fn hit(start: Pos, delta: Pos, b: &Block, clearance: f32) -> f32 {
     let offset = Pos::new(start.x - b.pos.x, start.y - b.pos.y, start.z - b.pos.z);
-    let o = offset.unrotated(b.yaw, b.pitch, b.roll);
-    let d = delta.unrotated(b.yaw, b.pitch, b.roll);
+    let (o, d) = if b.yaw == 0. && b.pitch == 0. && b.roll == 0. {
+        (offset, delta)
+    } else {
+        (
+            offset.unrotated(b.yaw, b.pitch, b.roll),
+            delta.unrotated(b.yaw, b.pitch, b.roll),
+        )
+    };
+    clip(o, d, b.size, clearance)
+}
+
+fn clip(o: Pos, d: Pos, size: Pos, clearance: f32) -> f32 {
     let (mut enter, mut end) = (0f32, 1f32);
-    for (o, d, size) in [
-        (o.x, d.x, b.size.x),
-        (o.y, d.y, b.size.y),
-        (o.z, d.z, b.size.z),
-    ] {
+    for (o, d, size) in [(o.x, d.x, size.x), (o.y, d.y, size.y), (o.z, d.z, size.z)] {
         let r = size * 0.5 + clearance;
         if d.abs() < 1e-6 {
             if o.abs() > r {
@@ -513,6 +530,34 @@ pub(crate) fn calibration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn axis_aligned_blocks_match_rotated_path() {
+        let b = Block::new(Pos::new(2., 3., -1.), 1.5, 2., 0.25, 0);
+        let reference = Transform::at(point(b.pos))
+            .rotated(-0., -0., 0.)
+            .scaled(Vec3::new(1.5, 2., 0.25))
+            .affine();
+        assert_eq!(transform(&b), reference);
+        for start in [b.pos, Pos::new(2.75, 4., 0.), Pos::new(2., 5., -1.)] {
+            let o = Pos::new(start.x - b.pos.x, start.y - b.pos.y, start.z - b.pos.z);
+            for delta in [
+                Pos::new(0., -3., 0.),
+                Pos::new(1e-7, 0., -2.),
+                Pos::new(-1., -2., 0.3),
+            ] {
+                for clearance in [0., 0.15] {
+                    let expected = clip(
+                        o.unrotated(0., 0., 0.),
+                        delta.unrotated(0., 0., 0.),
+                        b.size,
+                        clearance,
+                    );
+                    assert_eq!(hit(start, delta, &b, clearance), expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn mirrored_pose_matches_assembly_and_inverse() {
         let origin = Pos::new(11., -4., 8.);
