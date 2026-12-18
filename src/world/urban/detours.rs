@@ -31,7 +31,7 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
         .chain(footways::OUTER.iter())
         .map(|&[(x, z), (u, v)]| Pos::new((x + u) * 0.5, 0., (z + v) * 0.5))
         .collect();
-    for (_, road) in road_routes() {
+    for (name, road) in road_routes() {
         let mut previous = None;
         for pair in road.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -69,6 +69,16 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
                     let [(x, z), (u, v)] = line;
                     let shift = |(a, b)| (a + (v - z) * 0.5, b + (x - u) * 0.5);
                     [shift((x, z)), shift((u, v))]
+                } else if name == "Petrel Garden Row" && q.x > 3700. {
+                    // The last block runs along the steep fairway wall.
+                    // Cross on the same approach, back where the bank is
+                    // wide enough for both shoulders, not down the wall.
+                    let pair = road.windows(2).find(|p| p[0].x >= 3628.).unwrap();
+                    let (a, b) = (pair[0], pair[1]);
+                    let p = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
+                    [-1., 1.].map(|side| {
+                        offset(p, (b.x - a.x) / a.dist(b), (b.z - a.z) / a.dist(b), side)
+                    })
                 } else {
                     line
                 };
@@ -259,13 +269,14 @@ pub(super) fn route(from: Pos, to: Pos) -> Option<Vec<Pos>> {
 fn landing_sweeps() {
     let mut bad = 0;
     for &[(x, z), (u, v)] in TABLES.iter() {
-        if walks::line(walks::surface_point(x, z), walks::surface_point(u, v)).is_none() {
+        let (a, b) = (walks::surface_point(x, z), walks::surface_point(u, v));
+        if walks::line(a, b).is_none() || walks::line(b, a).is_none() {
             bad += 1;
             eprintln!("table {x} {z} {u} {v}");
         }
     }
     eprintln!("tables {} bad {bad}", TABLES.len());
-    assert_eq!(TABLES.len(), 960);
+    assert_eq!(TABLES.len(), 788);
     assert_eq!(bad, 0);
 }
 

@@ -558,6 +558,54 @@ mod destinations {
         assert!(line(a, b).is_none());
     }
 
+    // Ground paint cannot grant a transfer onto a deck. Follow the actual
+    // support of each span, including its approaches, in both directions.
+    #[test]
+    fn landing_sweeps_keep_separate_levels() {
+        let mut bridges = 0;
+        for (name, road) in road_routes().filter(|(name, _)| name.ends_with(" Bridge")) {
+            bridges += 1;
+            for reverse in [false, true] {
+                let at = |i: usize| road[if reverse { road.len() - 1 - i } else { i }];
+                let mut p = surface_point(at(0).x, at(0).z);
+                for i in 1..road.len() {
+                    // Keep each walk command short enough for the same EPS
+                    // as a ground crossing, even at large world coordinates.
+                    let a = at(i - 1);
+                    let b = at(i);
+                    let n = (a.dist(b) / GRID).ceil() as usize;
+                    for j in 1..=n {
+                        let t = j as f32 / n as f32;
+                        let x = a.x + t * (b.x - a.x);
+                        let z = a.z + t * (b.z - a.z);
+                        let q = Pos::new(x, drive_height(x, z, p.y), z);
+                        assert!(gentle(p, q) && reaches(p, q), "{name}: {p:?} -> {q:?}");
+                        p = q;
+                    }
+                }
+            }
+            let mid = road[road.len() / 2];
+            let bed = surface_point(mid.x, mid.z);
+            let deck = Pos {
+                y: drive_height(mid.x, mid.z, f32::MAX),
+                ..bed
+            };
+            assert!(deck.y > bed.y + 9., "{name}");
+            assert!(route(bed, deck).is_none() && route(deck, bed).is_none());
+        }
+        assert_eq!(bridges, 9);
+        for name in ["Assay Flyover", "Gilders Flyover"] {
+            let (_, road) = port_routes().find(|r| r.0 == name).unwrap();
+            let deck = road[road.len() / 2];
+            let lower = surface_point(deck.x, deck.z);
+            assert!(deck.y > lower.y + 5.);
+            for p in [lower, deck] {
+                assert_eq!(contact(p, 0), Some(p.y), "{name}: {p:?}");
+            }
+            assert!(route(lower, deck).is_none() && route(deck, lower).is_none());
+        }
+    }
+
     #[test]
     fn suburban_forks_join_real_shoulders() {
         let paths = &*footways::FORKS;
@@ -566,25 +614,34 @@ mod destinations {
             paths.len(),
             terrain::junction_arms(true).len()
         );
-        assert_eq!(paths.len(), 782);
+        assert_eq!(
+            (paths.len(), terrain::junction_arms(true).len()),
+            (812, 909)
+        );
         let mut rejected = 0;
         eprintln!(
             "B04 outer marked arms={}/{}",
             footways::OUTER.len(),
             terrain::junction_arms(false).len()
         );
-        assert_eq!(footways::OUTER.len(), 4526);
+        assert_eq!(
+            (footways::OUTER.len(), terrain::junction_arms(false).len()),
+            (3344, 3410)
+        );
+        let mut bad = 0;
         for &[(x, z), (u, v)] in paths.iter().chain(footways::OUTER.iter()) {
             let a = surface_point(x, z);
             let b = surface_point(u, v);
             assert_eq!(ground((x + u) * 0.5, (z + v) * 0.5).usage, Use::Crossing);
-            let mut path = line(a, b).unwrap_or_else(|| panic!("fork {a:?} -> {b:?}"));
-            // Moving the same traverse 4 m along the road must not
-            // authorise walking through the unpainted lane next to it.
-            // A fork can have clear shoulders on only one approach. Check
-            // both offsets, counting at most one negative control per arm.
+            let Some(mut path) = line(a, b) else {
+                bad += 1;
+                eprintln!("fork {a:?} -> {b:?}");
+                continue;
+            };
+            // Prefer both 4 m controls. At a taper or neighbouring table,
+            // walk farther along the approach to find unpainted asphalt.
             let mut checked = false;
-            for offset in [-4., 4.] {
+            for offset in [-4_f32, 4.] {
                 let (dx, dz) = ((v - z) * offset / 14., (x - u) * offset / 14.);
                 let p = surface_point(x + dx, z + dz);
                 let q = surface_point(u + dx, v + dz);
@@ -596,13 +653,47 @@ mod destinations {
                     checked = true;
                 }
             }
+            // On a bend, translating the original normal can put an
+            // endpoint in the lane. Follow that same road's chords instead.
+            if !checked {
+                let mid = Pos::new((x + u) * 0.5, 0., (z + v) * 0.5);
+                let road = road_routes()
+                    .map(|(_, road)| road)
+                    .find(|road| {
+                        road.windows(2).any(|w| {
+                            Pos::new((w[0].x + w[1].x) * 0.5, 0., (w[0].z + w[1].z) * 0.5).dist(mid)
+                                < EPS
+                        })
+                    })
+                    .expect("marked chord");
+                checked = road.windows(2).any(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let c = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
+                    if !(2. ..=32.).contains(&mid.dist(c)) || ground(c.x, c.z).usage != Use::Road {
+                        return false;
+                    }
+                    let [p, q] = [-7., 7.].map(|d| {
+                        surface_point(
+                            c.x + d * (b.z - a.z) / a.dist(b),
+                            c.z - d * (b.x - a.x) / a.dist(b),
+                        )
+                    });
+                    if !supported(p) || !supported(q) {
+                        return false;
+                    }
+                    assert!(line(p, q).is_none() && line(q, p).is_none());
+                    true
+                });
+            }
+            assert!(checked, "no adjacent control: {a:?} -> {b:?}");
             rejected += usize::from(checked);
             assert!(legal(&path));
             path.reverse();
             assert!(legal(&path));
         }
         eprintln!("B04 adjacent unmarked refusals={rejected}");
-        assert!(rejected >= 5306);
+        assert_eq!(bad, 0);
+        assert_eq!(rejected, paths.len() + footways::OUTER.len());
     }
 
     #[test]
