@@ -276,7 +276,7 @@ fn landing_sweeps() {
         }
     }
     eprintln!("tables {} bad {bad}", TABLES.len());
-    assert_eq!(TABLES.len(), 788);
+    assert_eq!(TABLES.len(), walks::survey::table_count());
     assert_eq!(bad, 0);
 }
 

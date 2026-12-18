@@ -4,6 +4,9 @@
 use super::*;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
+#[cfg(test)]
+pub(super) mod survey;
+
 const GRID: f32 = 0.5;
 const HALF: f32 = 0.9 - R;
 const EPS: f32 = 0.002;
@@ -609,25 +612,16 @@ mod destinations {
     #[test]
     fn suburban_forks_join_real_shoulders() {
         let paths = &*footways::FORKS;
-        eprintln!(
-            "B04 suburban marked arms={}/{}",
-            paths.len(),
-            terrain::junction_arms(true).len()
-        );
-        assert_eq!(
-            (paths.len(), terrain::junction_arms(true).len()),
-            (812, 909)
-        );
         let mut rejected = 0;
-        eprintln!(
-            "B04 outer marked arms={}/{}",
-            footways::OUTER.len(),
-            terrain::junction_arms(false).len()
-        );
-        assert_eq!(
-            (footways::OUTER.len(), terrain::junction_arms(false).len()),
-            (3344, 3410)
-        );
+        for (actual, expected) in [paths, &*footways::OUTER]
+            .into_iter()
+            .zip(survey::MARKED.iter())
+        {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (mark, site)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(mark, site, "wrong crossing at arm {i}");
+            }
+        }
         let mut bad = 0;
         for &[(x, z), (u, v)] in paths.iter().chain(footways::OUTER.iter()) {
             let a = surface_point(x, z);
@@ -693,7 +687,7 @@ mod destinations {
         }
         eprintln!("B04 adjacent unmarked refusals={rejected}");
         assert_eq!(bad, 0);
-        assert_eq!(rejected, paths.len() + footways::OUTER.len());
+        assert_eq!(rejected, survey::MARKED.iter().map(Vec::len).sum::<usize>());
     }
 
     #[test]
