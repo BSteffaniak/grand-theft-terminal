@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Field atlas · Geography</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#19292d;color:#edf2eb;font:14px/1.5 system-ui;display:flex;height:100dvh}
+aside {width:260px;overflow:auto;padding:20px;background:#122125}
+h1 {font-size:21px;letter-spacing:-.5px;margin:0 0 12px}
+h2 {font:600 11px system-ui;letter-spacing:2px;color:#92b8b2;text-transform:uppercase;margin:20px 0 8px}
+button,select {font:inherit;padding:6px 10px;border-radius:6px;background:#253b40;color:inherit;border:1px solid #486063;cursor:pointer}
+button:hover,select:hover {border-color:#9fe0cf}
+select {width:100%} label {display:flex;align-items:center;gap:9px;padding:3px 0;cursor:pointer;overflow-wrap:anywhere}
+input {accent-color:#87d9bf;margin:0} i {display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
+#presets {display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:10px}
+main {position:relative;flex:1;min-width:0;min-height:0}
+canvas {width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+nav {position:absolute;top:14px;right:14px;display:flex;gap:4px}
+nav button {font-weight:bold;min-width:36px}
+#info {position:absolute;bottom:12px;right:12px;max-width:90%;background:#122125ed;border-radius:6px;padding:9px 12px;pointer-events:none;font:12px/1.6 monospace;white-space:pre-line}
+small {color:#aec3be;display:block;margin-top:10px}
+#ramp {height:9px;border-radius:3px;margin:10px 0 4px;background:linear-gradient(90deg,#638d82,#a8bf91,#e7d897,#c99770,#fff5df)}
+@media(max-width:680px){body{flex-direction:column}aside{width:100%;height:32%;padding:10px 16px}h1{display:none}}
+</style>
+<aside>
+<h1>Field atlas</h1>
+<select id="town" aria-label="Town"></select>
+<div id="presets"></div>
+<h2>Surface</h2><div id="surface"></div>
+<div id="ramp"></div><small id="range"></small>
+<small>Building tint: gold (low) → purple (60 m+)</small>
+<h2>Overlays</h2><div id="layers"></div>
+<small>Drag to pan · Scroll to zoom<br>Hover to inspect · +Z points down</small>
+</aside>
+<main>
+<canvas id="map" tabindex="0" aria-label="Town map. Arrow keys pan, plus and minus zoom, zero resets."></canvas>
+<nav><button id="out" aria-label="Zoom out">−</button><button id="in" aria-label="Zoom in">+</button><button id="fit">Fit</button></nav>
+<div id="info" hidden></div>
+</main>
+<script type="application/json" id="atlas">__ATLAS__</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('map'), ctx = canvas.getContext('2d'), town = $('town');
+const exporting = location.hash.match(/^#export=(\d+)$/);
+if (exporting) window.onerror = message => {
+  const error = document.createElement('output');
+  error.textContent = message;
+  document.body.replaceChildren(error);
+};
+const atlas = JSON.parse($('atlas').textContent);
+$('atlas').remove();
+const presets = ['roads','elevation','footprints','full'];
+const raster = document.createElement('canvas');
+let grid, heights, bytes, low, high, interval, dirty, buildings;
+let width, height, zoom, cx, cz, scale, frame;
+const colors = ['#bc4e22','#394eac','#007b73','#a53371','#725100','#61268e','#166590'];
+const overlays = [];
+function toggle(name, color, parent='surface') {
+  const label = document.createElement('label'), box = document.createElement('input');
+  box.type = 'checkbox';
+  box.onchange = () => { if (parent === 'surface') dirty = true; redraw(); };
+  const swatch = document.createElement('i');
+  swatch.style.background = color;
+  label.append(box,swatch,name);
+  $(parent).append(label);
+  return box;
+}
+const tint = toggle('Terrain tint','#abc294'), relief = toggle('Hillshade','#aaa');
+const contours = toggle('Contours','#75684b');
+const water = toggle('Water','#53b3d5'), roads = toggle('Road surface','#23303b');
+const upper = toggle('Upper deck','#e18b24'), lower = toggle('Lower deck','#8156ab');
+const districts = toggle('Districts','#d29dc7'), zones = toggle('Zones','#8cbada');
+const footprints = toggle('Footprints','#763e29','layers');
+const buildingTint = toggle('Building height tint','#883c86','layers');
+buildingTint.addEventListener('change', () => { if (buildingTint.checked) footprints.checked = true; });
+const palette = Array.from({length:256}, (_,i) => [0,2,4].map(phase => Math.round(170+66*Math.cos(i*2.4+phase))));
+for (const kind of ['lines','points']) {
+  for (const [name,items] of Object.entries(atlas[kind])) {
+    const road = kind === 'lines' && (name === 'Roads' || name === 'Layered roads');
+    const color = road ? (name === 'Roads' ? '#48595b' : '#876455') : colors[overlays.length % colors.length];
+    const detail = ['Door walks','No surveyed exit','Roof jumps'].includes(name);
+    overlays.push({kind,name,all:items,color,road,detail,box:toggle(name,color,'layers')});
+  }
+}
+function preset(mode) {
+  tint.checked = relief.checked = contours.checked = ['full','elevation'].includes(mode);
+  water.checked = mode === 'full';
+  districts.checked = zones.checked = buildingTint.checked = false;
+  upper.checked = lower.checked = mode === 'full';
+  roads.checked = ['full','roads'].includes(mode);
+  footprints.checked = ['full','footprints'].includes(mode);
+  for (const layer of overlays) layer.box.checked = (mode === 'full' && !layer.detail) || (mode === 'roads' && layer.road);
+  dirty = true;
+  if (!exporting) redraw();
+}
+for (const mode of presets) {
+  const button = document.createElement('button');
+  button.textContent = mode[0].toUpperCase()+mode.slice(1);
+  button.onclick = () => preset(mode);
+  $('presets').append(button);
+}
+atlas.towns.forEach(([name],i) => town.add(new Option(name,i)));
+function load(index) {
+  town.selectedIndex = index;
+  grid = atlas.grids.find(g => g.name === atlas.towns[index][0]) || atlas.grids[index];
+  const {n,data,x,z,span} = grid;
+  const raw = atob(data);
+  if (raw.length !== n*n*5) throw Error(`Invalid grid size: ${grid.name}`);
+  bytes = new Uint8Array(raw.length);
+  for (let i=0;i<raw.length;i++) bytes[i] = raw.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  heights = new Float32Array(n*n);
+  low = Infinity; high = -Infinity;
+  for (let i=0;i<n*n;i++) {
+    if (bytes[i*5+2] & 128) { heights[i] = NaN; continue; }
+    const y = view.getInt16(i*5,true)/10;
+    heights[i] = y;
+    low = Math.min(low,y); high = Math.max(high,y);
+  }
+  interval = [1,2,5,10,20,50,100,200,500].find(v => v >= (high-low)/22) || 1000;
+  $('range').textContent = low > high ? 'No playable cells' : `${low} → ${high} m · ${interval} m contours`;
+  buildings = atlas.buildings.filter(([bx,bz,,,,w,d]) => Math.max(Math.abs(bx-x),Math.abs(bz-z)) <= span/2+w+d);
+  // Keep paths that cross the view even when both endpoints lie outside it.
+  for (const layer of overlays) {
+    layer.items = layer.all.filter(([,px,,pz]) => {
+      if (layer.kind === 'points') return Math.max(Math.abs(px-x),Math.abs(pz-z)) <= span/2;
+      let sides = 15;
+      for (const [a,,b] of px) {
+        sides &= (a<x-span/2 ? 1 : a>x+span/2 ? 2 : 0) | (b<z-span/2 ? 4 : b>z+span/2 ? 8 : 0);
+        if (!sides) return true;
+      }
+      return false;
+    });
+    layer.box.parentNode.lastChild.textContent = `${layer.name} · ${layer.items.length}`;
+  }
+  dirty = true;
+  fit();
+}
+function paintSurface() {
+  const {n,span} = grid;
+  raster.width = raster.height = n;
+  const rc = raster.getContext('2d'), image = rc.createImageData(n,n), pixels = image.data;
+  const ramp = [[99,141,130],[168,191,145],[231,216,151],[201,151,112],[255,245,223]];
+  const slope = n/(2*span);
+  // Extend valid heights across missing neighbors so sheet edges don't form cliffs.
+  const sample = (i,h) => Number.isNaN(heights[i]) ? h : heights[i];
+  for (let i=0;i<n*n;i++) {
+    const flags = bytes[i*5+2], h = heights[i];
+    if (flags & 128) continue; // Transparent over the map background.
+    let solid = null;
+    if (upper.checked && (flags & 4)) solid = 0xe18b24;
+    else if (lower.checked && (flags & 8)) solid = 0x8156ab;
+    else if (roads.checked && (flags & 1)) solid = 0x23303b;
+    else if (water.checked && (flags & 2)) solid = 0x53b3d5;
+    const left = i%n ? sample(i-1,h) : h, up = i>=n ? sample(i-n,h) : h;
+    const level = Math.floor(h/interval);
+    if (solid === null && contours.checked && (Math.floor(left/interval)!==level || Math.floor(up/interval)!==level)) solid = 0x75684b;
+    const ground = solid === null;
+    if (ground && !relief.checked && !tint.checked) solid = 0xf4efdf;
+    if (solid !== null) {
+      pixels[4*i] = solid>>16; pixels[4*i+1] = (solid>>8)&255; pixels[4*i+2] = solid&255;
+    } else {
+      // Central differences, lit from the upper left with vertical exaggeration.
+      const dx = ((i%n<n-1 ? sample(i+1,h) : h)-left)*slope*3;
+      const dz = ((i<n*n-n ? sample(i+n,h) : h)-up)*slope*3;
+      const shade = relief.checked ? .48 + .52*(1+.65*(dx+dz))/Math.sqrt(1+dx*dx+dz*dz) : 1;
+      const t = Math.max(0,Math.min(4,4*(h-low)/(high-low || 1))), k = Math.min(3,Math.floor(t));
+      for (let c=0;c<3;c++) pixels[4*i+c] = shade*(tint.checked ? ramp[k][c]+(t-k)*(ramp[k+1][c]-ramp[k][c]) : 211);
+    }
+    if (ground && (districts.checked || zones.checked)) {
+      const district = palette[bytes[i*5+3]], zone = palette[(bytes[i*5+4]+71)%256];
+      for (let c=0;c<3;c++) {
+        const color = districts.checked && zones.checked ? (district[c]+zone[c])/2 : districts.checked ? district[c] : zone[c];
+        pixels[4*i+c] = .25*pixels[4*i+c]+.75*color;
+      }
+    }
+    pixels[4*i+3] = 255;
+  }
+  rc.putImageData(image,0,0);
+  dirty = false;
+}
+function draw() {
+  frame = null;
+  if (dirty) paintSurface();
+  scale = zoom*Math.min(width,height)/grid.span;
+  ctx.fillStyle = '#19292d'; ctx.fillRect(0,0,width,height);
+  ctx.save(); ctx.translate(width/2,height/2); ctx.scale(scale,scale); ctx.translate(-cx,-cz);
+  const {span,x,z} = grid;
+  ctx.beginPath(); ctx.rect(x-span/2,z-span/2,span,span); ctx.clip();
+  ctx.imageSmoothingEnabled = scale*span < grid.n;
+  ctx.drawImage(raster,x-span/2,z-span/2,span,span);
+  if (footprints.checked) {
+    ctx.fillStyle = '#763e29'; ctx.strokeStyle = '#fff6df'; ctx.lineWidth = .75/scale;
+    for (const [bx,bz,,h,yaw,w,d] of buildings) {
+      if (buildingTint.checked) {
+        const t = Math.min(1,h/60);
+        ctx.fillStyle = `rgb(${228-124*t},${158-118*t},${36+104*t})`;
+      }
+      ctx.save(); ctx.translate(bx,bz); ctx.rotate(-yaw);
+      ctx.fillRect(-w,-d,w*2,d*2);
+      if (Math.min(w,d)*scale>2) ctx.strokeRect(-w,-d,w*2,d*2);
+      ctx.restore();
+    }
+  }
+  ctx.lineJoin = ctx.lineCap = 'round';
+  for (const {box,items,color,kind,road} of overlays) {
+    if (!box.checked) continue;
+    ctx.beginPath();
+    if (kind === 'lines') {
+      for (const [,path] of items) {
+        if (!path.length) continue;
+        ctx.moveTo(path[0][0],path[0][2]);
+        for (const [px,,pz] of path) ctx.lineTo(px,pz);
+      }
+      if (!road) { ctx.strokeStyle = '#fff9'; ctx.lineWidth = 3.5/scale; ctx.stroke(); }
+      ctx.globalAlpha = road ? (relief.checked || tint.checked ? .45 : .85) : 1;
+      ctx.strokeStyle = color; ctx.lineWidth = (road ? 1.1 : 1.8)/scale; ctx.stroke();
+      ctx.globalAlpha = 1;
+    } else {
+      for (const [,px,,pz] of items) {
+        ctx.moveTo(px+4/scale,pz); ctx.arc(px,pz,4/scale,0,2*Math.PI);
+      }
+      ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = 'white'; ctx.lineWidth = 1/scale; ctx.stroke();
+    }
+  }
+  ctx.restore();
+  const target = 125/scale, unit = 10**Math.floor(Math.log10(target));
+  const meters = [5,2,1].find(v=>v*unit<=target)*unit;
+  ctx.fillStyle = '#122125df'; ctx.fillRect(12,height-57,150,45);
+  ctx.fillStyle = '#fff'; ctx.font = '13px system-ui';
+  ctx.fillText(`${+meters.toPrecision(3)} m   ·   ${zoom.toFixed(1)}×`,23,height-36);
+  ctx.fillRect(23,height-27,meters*scale,3);
+}
+function redraw() {
+  $('info').hidden = true;
+  if (width && height && !frame) frame = requestAnimationFrame(draw);
+}
+function fit() {
+  zoom = 1; cx = grid.x; cz = grid.z;
+  if (!exporting) redraw();
+}
+function magnify(factor,x=width/2,z=height/2) {
+  const next = Math.min(128,Math.max(.5,zoom*factor));
+  const delta = (1/zoom-1/next)*grid.span/Math.min(width,height);
+  cx += (x-width/2)*delta; cz += (z-height/2)*delta;
+  zoom = next; redraw();
+}
+function inspect(x,z) {
+  const {n,span} = grid;
+  const col = Math.floor(((x-grid.x)/span+.5)*n), row = Math.floor(((z-grid.z)/span+.5)*n);
+  const info = $('info');
+  info.hidden = col<0 || row<0 || col>=n || row>=n;
+  if (info.hidden) return;
+  const i = row*n+col, flags = bytes[i*5+2];
+  if (flags & 128) { info.textContent = 'Outside playable sheet · no data'; return; }
+  const text = [`X ${x.toFixed(1)}  Z ${z.toFixed(1)}  ·  ${heights[i].toFixed(1)} m`,
+    [atlas.districts[bytes[i*5+3]],atlas.zones[bytes[i*5+4]]].filter(Boolean).join(' / '),
+    ['Road','Water','Upper deck','Lower deck'].filter((_,b)=>flags&(1<<b)).join(' · ')];
+  if (footprints.checked) for (const [bx,bz,y,h,yaw,w,d,purpose,delta] of buildings) {
+    const dx = x-bx, dz = z-bz, c = Math.cos(yaw), s = Math.sin(yaw);
+    if (Math.abs(dx*c-dz*s)<=w && Math.abs(dx*s+dz*c)<=d) {
+      text.push(`${purpose} · ${h.toFixed(1)} m tall`, `Base ${y.toFixed(1)} m · max Δ ${delta.toFixed(2)} m`);
+      break;
+    }
+  }
+  let best = (7/scale)**2, label;
+  function near(name,ax,ay,az,bx=ax,by=ay,bz=az) {
+    const u=bx-ax, v=bz-az;
+    const t=Math.max(0,Math.min(1,((x-ax)*u+(z-az)*v)/(u*u+v*v || 1)));
+    const dist=(x-ax-t*u)**2+(z-az-t*v)**2;
+    if (dist<best) { best=dist; label=`${name} · ${(ay+t*(by-ay)).toFixed(1)} m`; }
+  }
+  for (const {box,items,kind} of overlays) if (box.checked) {
+    if (kind==='points') for (const point of items) near(...point);
+    else for (const [name,path] of items) for (let j=1;j<path.length;j++) near(name,...path[j-1],...path[j]);
+  }
+  info.textContent = [...text,label].filter(Boolean).join('\n');
+}
+if (exporting) {
+  load(Number(exporting[1]));
+  canvas.width = canvas.height = width = height = Math.max(1600,grid.n);
+  document.body.replaceChildren();
+  for (const mode of presets) {
+    preset(mode); draw();
+    const output = document.createElement('pre');
+    output.textContent = canvas.toDataURL().split(',')[1];
+    document.body.append(output);
+  }
+} else {
+  load(0); preset('full');
+  town.onchange = () => load(town.selectedIndex);
+  $('fit').onclick = fit;
+  $('in').onclick = () => magnify(1.5);
+  $('out').onclick = () => magnify(1/1.5);
+  new ResizeObserver(() => {
+    width = canvas.clientWidth; height = canvas.clientHeight;
+    canvas.width = width*devicePixelRatio; canvas.height = height*devicePixelRatio;
+    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0); redraw();
+  }).observe(canvas);
+  canvas.onwheel = e => { e.preventDefault(); magnify(Math.exp(-e.deltaY*.002),e.offsetX,e.offsetY); };
+  let drag;
+  canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); drag=e; };
+  canvas.onlostpointercapture = () => drag=null;
+  canvas.onpointerleave = () => $('info').hidden=true;
+  canvas.onpointermove = e => {
+    if (drag) {
+      cx -= (e.clientX-drag.clientX)/scale; cz -= (e.clientY-drag.clientY)/scale;
+      drag=e; redraw();
+    } else inspect(cx+(e.offsetX-width/2)/scale,cz+(e.offsetY-height/2)/scale);
+  };
+  canvas.onkeydown = e => {
+    const keys = {ArrowLeft:()=>cx-=80/scale,ArrowRight:()=>cx+=80/scale,ArrowUp:()=>cz-=80/scale,ArrowDown:()=>cz+=80/scale,
+      '+':()=>magnify(1.5),'-':()=>magnify(1/1.5),'0':fit};
+    if (keys[e.key]) { e.preventDefault(); keys[e.key](); redraw(); }
+  };
+}
+</script>
+</html>
