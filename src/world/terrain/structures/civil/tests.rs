@@ -1,5 +1,28 @@
 use super::*;
-use crate::world::terrain::{ceiling, drive_height, layers, outdoor_support, road_routes, solid};
+use crate::world::terrain::{
+    ceiling, drive_height, layers, outdoor_support, road_routes, solid, water_level,
+};
+
+#[test]
+fn surveyed_channels_pass_below_every_deck() {
+    for bridge in BRIDGES.iter() {
+        let axis = bridge.axis;
+        // The river meanders: the deepest point isn't necessarily midspan.
+        let (depth, p) = (0..axis.len as usize)
+            .filter_map(|i| {
+                let mut p = axis.point(i as f32, 0., 0.);
+                p.y = water_level(p.x, p.z)?;
+                Some((p.y - height(p.x, p.z), p))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or_else(|| panic!("No channel at {},{}", axis.x, axis.z));
+        assert!(depth >= 7., "{p:?}: {depth}");
+        assert_eq!(p.y, if bridge.form == Form::Arch { 40. } else { 0. });
+        assert!(ceiling(p).is_some_and(|limit| limit > p.y + 5.), "{p:?}");
+        assert!(!solid(p), "{p:?}");
+        assert_eq!(drive_height(p.x, p.z, p.y), height(p.x, p.z));
+    }
+}
 
 #[test]
 fn all_nine_survey_crossings_have_two_levels_and_clear_approaches() {
