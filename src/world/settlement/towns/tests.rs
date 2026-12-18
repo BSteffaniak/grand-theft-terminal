@@ -32,7 +32,7 @@ fn survey_fits_its_parish_and_the_regional_grade() {
 
 #[test]
 fn relief_returns_to_the_datum() {
-    for id in 0..NAMES.len() {
+    for (id, name) in NAMES.iter().enumerate() {
         assert_eq!(elevation(id, 0., 0.), 0.);
         let mut low = 0_f32;
         let mut high = 0_f32;
@@ -48,7 +48,7 @@ fn relief_returns_to_the_datum() {
                 high = high.max(h);
             }
         }
-        assert!(high - low > 8., "{} lost its relief", NAMES[id]);
+        assert!(high - low > 8., "{name} lost its relief");
     }
 }
 

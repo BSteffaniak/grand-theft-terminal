@@ -91,7 +91,7 @@ pub(super) fn wet_cell(x: f32, z: f32, s: f32) -> bool {
     }
     // Cull dry uplands before the finer probes (river bends between
     // u=180 and u=250; the tidal inlets are south of v=140).
-    if (x < 0. && !(-7000. ..=-5800.).contains(&x)) || (x >= 0. && x < 3500. && z > -5800.) {
+    if (x < 0. && !(-7000. ..=-5800.).contains(&x)) || ((0. ..3500.).contains(&x) && z > -5800.) {
         return false;
     }
     let n = (s / 40.) as i32;

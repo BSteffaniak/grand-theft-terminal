@@ -70,7 +70,7 @@ fn hillside_masonry_and_treads_reach_the_ground() {
                     blocks.len(),
                     2 * (walls.len() + pad.steps.map_or(0, |f| f.count))
                 );
-                for (i, pair) in blocks.chunks_exact(2).enumerate() {
+                for (i, pair) in blocks.as_chunks::<2>().0.iter().enumerate() {
                     let [base, cap] = [pair[0], pair[1]];
                     assert_eq!(base.yaw, h.yaw);
                     let bottom = base.pos.y - base.size.y * 0.5;
