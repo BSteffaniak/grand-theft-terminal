@@ -31,7 +31,7 @@ small {color:#aec3be;display:block;margin-top:10px}
 <div id="ramp"></div><small id="range"></small>
 <small>Building tint: gold (low) → purple (60 m+)</small>
 <h2>Overlays</h2><div id="layers"></div>
-<small>Drag to pan · Scroll to zoom<br>Hover to inspect · +Z points down</small>
+<small>Drag to pan · Scroll to zoom<br>Hover to inspect · North (+Z) is up</small>
 </aside>
 <main>
 <canvas id="map" tabindex="0" aria-label="Town map. Arrow keys pan, plus and minus zoom, zero resets."></canvas>
@@ -80,7 +80,7 @@ for (const kind of ['lines','points']) {
   for (const [name,items] of Object.entries(atlas[kind])) {
     const road = kind === 'lines' && (name === 'Roads' || name === 'Layered roads');
     const color = road ? (name === 'Roads' ? '#48595b' : '#876455') : colors[overlays.length % colors.length];
-    const detail = ['Door walks','No surveyed exit','Roof jumps'].includes(name);
+    const detail = name.endsWith(' issues') || ['Door walks','No surveyed exit','Roof jumps'].includes(name);
     overlays.push({kind,name,all:items,color,road,detail,box:toggle(name,color,'layers')});
   }
 }
@@ -165,7 +165,7 @@ function paintSurface() {
       // Central differences, lit from the upper left with vertical exaggeration.
       const dx = ((i%n<n-1 ? sample(i+1,h) : h)-left)*slope*3;
       const dz = ((i<n*n-n ? sample(i+n,h) : h)-up)*slope*3;
-      const shade = relief.checked ? .48 + .52*(1+.65*(dx+dz))/Math.sqrt(1+dx*dx+dz*dz) : 1;
+      const shade = relief.checked ? .48 + .52*(1+.65*(dx-dz))/Math.sqrt(1+dx*dx+dz*dz) : 1;
       const t = Math.max(0,Math.min(4,4*(h-low)/(high-low || 1))), k = Math.min(3,Math.floor(t));
       for (let c=0;c<3;c++) pixels[4*i+c] = shade*(tint.checked ? ramp[k][c]+(t-k)*(ramp[k+1][c]-ramp[k][c]) : 211);
     }
@@ -186,7 +186,8 @@ function draw() {
   if (dirty) paintSurface();
   scale = zoom*Math.min(width,height)/grid.span;
   ctx.fillStyle = '#19292d'; ctx.fillRect(0,0,width,height);
-  ctx.save(); ctx.translate(width/2,height/2); ctx.scale(scale,scale); ctx.translate(-cx,-cz);
+  // Grid rows and vectors both run toward +Z; flip once, before drawing either.
+  ctx.save(); ctx.translate(width/2,height/2); ctx.scale(scale,-scale); ctx.translate(-cx,-cz);
   const {span,x,z} = grid;
   ctx.beginPath(); ctx.rect(x-span/2,z-span/2,span,span); ctx.clip();
   ctx.imageSmoothingEnabled = scale*span < grid.n;
@@ -231,6 +232,8 @@ function draw() {
   ctx.fillStyle = '#122125df'; ctx.fillRect(12,height-57,150,45);
   ctx.fillStyle = '#fff'; ctx.font = '13px system-ui';
   ctx.fillText(`${+meters.toPrecision(3)} m   ·   ${zoom.toFixed(1)}×`,23,height-36);
+  ctx.fillStyle = '#122125df'; ctx.fillRect(12,12,40,32);
+  ctx.fillStyle = '#fff'; ctx.fillText('↑ N',21,33);
   ctx.fillRect(23,height-27,meters*scale,3);
 }
 function redraw() {
@@ -244,7 +247,7 @@ function fit() {
 function magnify(factor,x=width/2,z=height/2) {
   const next = Math.min(128,Math.max(.5,zoom*factor));
   const delta = (1/zoom-1/next)*grid.span/Math.min(width,height);
-  cx += (x-width/2)*delta; cz += (z-height/2)*delta;
+  cx += (x-width/2)*delta; cz -= (z-height/2)*delta;
   zoom = next; redraw();
 }
 function inspect(x,z) {
@@ -306,12 +309,12 @@ if (exporting) {
   canvas.onpointerleave = () => $('info').hidden=true;
   canvas.onpointermove = e => {
     if (drag) {
-      cx -= (e.clientX-drag.clientX)/scale; cz -= (e.clientY-drag.clientY)/scale;
+      cx -= (e.clientX-drag.clientX)/scale; cz += (e.clientY-drag.clientY)/scale;
       drag=e; redraw();
-    } else inspect(cx+(e.offsetX-width/2)/scale,cz+(e.offsetY-height/2)/scale);
+    } else inspect(cx+(e.offsetX-width/2)/scale,cz-(e.offsetY-height/2)/scale);
   };
   canvas.onkeydown = e => {
-    const keys = {ArrowLeft:()=>cx-=80/scale,ArrowRight:()=>cx+=80/scale,ArrowUp:()=>cz-=80/scale,ArrowDown:()=>cz+=80/scale,
+    const keys = {ArrowLeft:()=>cx-=80/scale,ArrowRight:()=>cx+=80/scale,ArrowUp:()=>cz+=80/scale,ArrowDown:()=>cz-=80/scale,
       '+':()=>magnify(1.5),'-':()=>magnify(1/1.5),'0':fit};
     if (keys[e.key]) { e.preventDefault(); keys[e.key](); redraw(); }
   };
