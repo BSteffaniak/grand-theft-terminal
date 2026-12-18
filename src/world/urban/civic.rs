@@ -414,18 +414,24 @@ impl Scene {
     }
 }
 
-pub(crate) fn emit(eye: Pos, out: &mut Vec<Block>) {
-    for s in &SITES {
-        let distance2 = (eye.x - s.x).powi(2) + (eye.z - s.z).powi(2);
+impl Site {
+    fn emit(&self, eye: Pos, out: &mut Vec<Block>) {
+        let distance2 = (eye.x - self.x).powi(2) + (eye.z - self.z).powi(2);
         if distance2 > 300. * 300. {
-            continue;
+            return;
         }
-        for &(b, range) in &s.scene().parts {
+        for &(b, range) in &self.scene().parts {
             // A shared origin keeps supports and their loads in the same LOD.
             if distance2 < range * range {
                 out.push(b);
             }
         }
+    }
+}
+
+pub(crate) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    for site in &SITES {
+        site.emit(eye, out);
     }
 }
 
@@ -465,11 +471,16 @@ fn public_aisles_and_lod() {
         }
         let mut parts = Vec::new();
         let eye = site.foot(0., 0.);
-        emit(eye, &mut parts);
+        // Moving east from the Cloister also brings the marina into view.
+        // Compare the same site at both distances, not the whole scene.
+        site.emit(eye, &mut parts);
         assert!(!parts.is_empty());
         let mut distant = Vec::new();
-        emit(Pos::new(eye.x + 120., eye.y, eye.z), &mut distant);
-        assert!(distant.len() < parts.len());
+        site.emit(Pos::new(eye.x + 120., eye.y, eye.z), &mut distant);
+        assert!(
+            !distant.is_empty() && distant.len() < parts.len(),
+            "{eye:?}"
+        );
         for b in parts {
             assert!(b.size.x > 0. && b.size.y > 0. && b.size.z > 0.);
             assert!(reserve(b.pos.x, b.pos.z), "{b:?}");
