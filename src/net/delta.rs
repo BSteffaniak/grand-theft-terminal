@@ -8,25 +8,31 @@ pub(super) const DELTA: u8 = 1;
 const COPY: u8 = 0x80;
 const HEADER: usize = 1 + 32 + 4;
 
-fn full(current: &[u8]) -> Vec<u8> {
-    let mut wire = Vec::with_capacity(current.len() + 1);
+fn append_full(wire: &mut Vec<u8>, current: &[u8]) {
     wire.push(FULL);
     wire.extend_from_slice(current);
-    wire
+}
+
+#[cfg(test)]
+pub(super) fn encode(base: Option<&[u8]>, current: &[u8]) -> io::Result<Vec<u8>> {
+    let mut wire = Vec::new();
+    append(&mut wire, base, current)?;
+    Ok(wire)
 }
 
 // Same-offset runs suit the fixed-width car records. Each control encodes
 // 1..=128 bytes: high bit copies from base, otherwise literal bytes follow.
-pub(super) fn encode(base: Option<&[u8]>, current: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn append(wire: &mut Vec<u8>, base: Option<&[u8]>, current: &[u8]) -> io::Result<()> {
     if current.len() > SNAPSHOT || base.is_some_and(|b| b.len() > SNAPSHOT) {
         return Err(invalid());
     }
     let Some(base) = base.filter(|_| current.len() > HEADER) else {
-        return Ok(full(current));
+        append_full(wire, current);
+        return Ok(());
     };
-    // Hidden records often span many complete copy runs.
-    let mut wire = Vec::with_capacity(HEADER + current.len().div_ceil(128));
-    wire.resize(HEADER, 0);
+    // Exclude the caller's length prefix from the delta/full decision.
+    let offset = wire.len();
+    wire.resize(offset + HEADER, 0);
     let mut start = 0;
     while start < current.len() {
         let matches = |i: usize| base.get(i) == Some(&current[i]);
@@ -49,8 +55,10 @@ pub(super) fn encode(base: Option<&[u8]>, current: &[u8]) -> io::Result<Vec<u8>>
             }
         }
         let len = end - start;
-        if wire.len() + 1 + if copy { 0 } else { len } > current.len() {
-            return Ok(full(current));
+        if wire.len() - offset + 1 + if copy { 0 } else { len } > current.len() {
+            wire.truncate(offset);
+            append_full(wire, current);
+            return Ok(());
         }
         wire.push((len - 1) as u8 | if copy { COPY } else { 0 });
         if !copy {
@@ -58,10 +66,11 @@ pub(super) fn encode(base: Option<&[u8]>, current: &[u8]) -> io::Result<Vec<u8>>
         }
         start = end;
     }
+    let wire = &mut wire[offset..];
     wire[0] = DELTA;
     wire[1..33].copy_from_slice(&sha256(base));
     wire[33..HEADER].copy_from_slice(&(current.len() as u32).to_be_bytes());
-    Ok(wire)
+    Ok(())
 }
 
 #[cfg(any(feature = "client", test))]
@@ -109,6 +118,12 @@ pub(super) fn decode(base: Option<&[u8]>, wire: &[u8]) -> io::Result<Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full(current: &[u8]) -> Vec<u8> {
+        let mut wire = vec![FULL];
+        wire.extend_from_slice(current);
+        wire
+    }
 
     #[test]
     fn v9_accepts_split_runs_and_emits_one_literal_across_an_equal_byte() -> io::Result<()> {

@@ -679,7 +679,7 @@ fn stale_public_base_repairs_same_tick_without_duplicate_input() -> io::Result<(
     let (mut server, _) = listener.accept()?;
     configure(&socket)?;
     configure(&server)?;
-    let worker = thread::spawn(move || reply(&mut server, &frame, Some(&old), 1));
+    let worker = thread::spawn(move || reply(&mut server, &frame, Some(&old), 1, &mut Vec::new()));
     let mut base = Some(vec![42]);
     let (view, seats) = client::snapshot(&mut socket, &mut base)?;
     assert_eq!(view.tick, game.tick);

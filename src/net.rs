@@ -230,30 +230,40 @@ mod interest;
 mod interpolate;
 mod policy;
 
+fn frame_packet(packet: &mut Vec<u8>, frame: &Observation, base: Option<&[u8]>) -> io::Result<()> {
+    if frame.public.len() > SNAPSHOT || frame.private.len() > SNAPSHOT - frame.public.len() {
+        return Err(invalid());
+    }
+    packet.clear();
+    if base.is_none() {
+        packet.reserve(8 + 1 + frame.public.len() + frame.private.len());
+    }
+    packet.extend_from_slice(&[0; 4]);
+    delta::append(packet, base, &frame.public)?;
+    let len = (packet.len() - 4) as u32;
+    packet[..4].copy_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&(frame.private.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&frame.private);
+    Ok(())
+}
+
 // A validated command advances the sender's baseline in stream order. A
 // pipelined client need not have received that baseline yet.
 // [] requests one repair of that exact observation, never a second simulation step.
 fn reply(
     stream: &mut (impl Read + Write),
     frame: &Observation,
-    base: Option<&[u8]>,
+    mut base: Option<&[u8]>,
     count: usize,
+    packet: &mut Vec<u8>,
 ) -> io::Result<Vec<Input>> {
-    let mut wire = delta::encode(base, &frame.public)?;
     loop {
-        if frame.private.len() > SNAPSHOT - frame.public.len() {
-            return Err(invalid());
-        }
-        let mut packet = Vec::with_capacity(8 + wire.len() + frame.private.len());
-        for body in [&wire, &frame.private] {
-            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            packet.extend_from_slice(body);
-        }
-        stream.write_all(&packet)?;
+        frame_packet(packet, frame, base)?;
+        stream.write_all(packet)?;
         stream.flush()?;
         let inputs: Vec<Input> = receive(stream, COMMAND)?;
-        if inputs.is_empty() && wire[0] == delta::DELTA {
-            wire = delta::encode(None, &frame.public)?;
+        if inputs.is_empty() && packet[4] == delta::DELTA {
+            base = None;
             continue;
         }
         validate(&inputs, count)?;
@@ -292,9 +302,17 @@ fn worker(
         })
         .map_err(|_| closed())?;
     let mut base: Option<Arc<Vec<u8>>> = None;
+    // One connection-local scratch buffer, never shared with queued observations.
+    let mut packet = Vec::new();
     loop {
         let frame = rx.recv_timeout(TIMEOUT).map_err(|_| closed())?;
-        let input = reply(&mut tls, &frame, base.as_deref().map(Vec::as_slice), count)?;
+        let input = reply(
+            &mut tls,
+            &frame,
+            base.as_deref().map(Vec::as_slice),
+            count,
+            &mut packet,
+        )?;
         base = Some(frame.public);
         tx.try_send((Instant::now(), input)).map_err(|_| closed())?;
     }
@@ -1589,7 +1607,7 @@ mod client {
             assert!(hello.admitted("test"));
             let game = crate::fresh(2);
             let first = observation(&game, &[0, 1], public_frame(&game)?)?;
-            validate(&reply(&mut tls, &first, None, 2)?, 2)?;
+            validate(&reply(&mut tls, &first, None, 2, &mut Vec::new())?, 2)?;
             let next: Vec<Input> = receive(&mut tls, COMMAND)?;
             validate(&next, 2)?;
             Ok(())
@@ -1964,6 +1982,45 @@ mod tests {
         client::{Remote, identity},
         *,
     };
+
+    #[test]
+    fn reused_packet_matches_separate_v9_writes() -> io::Result<()> {
+        let old = [0u8; 513];
+        let mut packet = Vec::new();
+        let mut frame = Observation {
+            public: Arc::new(old.to_vec()),
+            private: vec![42; 64],
+        };
+        frame_packet(&mut packet, &frame, None)?;
+        let capacity = packet.capacity();
+        // A 38-byte identical body just fits a delta. Dense edits force a
+        // full fallback after some runs have already been appended.
+        for len in [513, 37, 38, 39, 127, 128, 129, 256, 512] {
+            for step in [0, 1, 2, 127] {
+                let mut current = old[..len].to_vec();
+                if step != 0 {
+                    for byte in current.iter_mut().skip(len / 4).step_by(step) {
+                        *byte = 7;
+                    }
+                }
+                frame.public = Arc::new(current);
+                frame.private = vec![step as u8; 1 + len % 31];
+                for base in [Some(old.as_slice()), Some(&old[..len / 2]), None] {
+                    let mut expected = Vec::new();
+                    send(
+                        &mut expected,
+                        &delta::encode(base, &frame.public)?,
+                        SNAPSHOT + 1,
+                    )?;
+                    send(&mut expected, &frame.private, SNAPSHOT)?;
+                    frame_packet(&mut packet, &frame, base)?;
+                    assert_eq!(packet, expected, "len={len}, step={step}");
+                    assert_eq!(packet.capacity(), capacity);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn publication_keeps_v9_bytes_separate_across_masks() -> io::Result<()> {
