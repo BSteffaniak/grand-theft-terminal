@@ -20,7 +20,7 @@ import time
 CLIENT = 'gtt/bin/gtt'
 SERVER = 'gtt/bin/gtt-server'
 FIXTURES = Path(__file__).resolve().parents[1] / 'src/store/fixtures'
-CURRENT = b'GTT\x06'
+CURRENT = b'GTT\x07'
 
 
 def check(ok, message):
@@ -107,7 +107,7 @@ def roundtrip(world, restored, backup):
     run(SERVER, 'backup', backup, '--world', world)
     check(not backup.stat().st_mode & 0o077, 'backup not private')
     saved = backup.read_bytes()
-    check(saved.startswith(CURRENT), 'expected checkpoint v6')
+    check(saved.startswith(CURRENT), 'expected checkpoint v7')
     run(CLIENT, 'restore', backup, '--world', restored)
     Path('bad.gtt').write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
     run(SERVER, 'restore', 'bad.gtt', '--world', restored, failure='checksum mismatch')
@@ -137,7 +137,7 @@ def upgrade(version, writer):
     current = Path(f'{writer}.new.gtt')
     run(CLIENT, 'backup', current, '--world', writer)
     upgraded = current.read_bytes()
-    check(upgraded.startswith(CURRENT), f'{writer}: expected v6')
+    check(upgraded.startswith(CURRENT), f'{writer}: expected v7')
     game = json.loads(upgraded[4:-8])
     players, changes = game['players'], game['changes']
     check(game['tick'] == 330 and len(players) == 2 and players[0]['owned'] == [0]
@@ -155,16 +155,16 @@ def upgrade(version, writer):
               and changes['service/district/workshop'] == 5
               and changes['service/rooftop-market/setup'] == 0, f'{writer}: lost tickets or work')
     if version == 6:
-        # Same-version restore preserves raw bytes; load repairs the missing slots in memory.
-        check(upgraded == original, 'early v6 rewritten on restore')
+        # The v6 reader repairs missing transfer slots before writing v7.
+        slots = ('places:0:bus:seat', 'service/bus/slot/0', 'service/bus/slot/30')
+        check([changes[k] for k in slots] == [0, 11, 10], 'v6 restore lost transfer slots')
         # Stop a paused host before riders can reach the next stop.
         with host(Path(writer), '--pause-when-empty', '--locked-roster'):
             pass
         run(SERVER, 'backup', 'paused.gtt', '--world', writer)
-        paused = json.loads(Path('paused.gtt').read_bytes()[4:-8])
-        slots = ('places:0:bus:seat', 'service/bus/slot/0', 'service/bus/slot/30')
-        check(paused['tick'] == 330 and [paused['changes'][k] for k in slots] == [0, 11, 10],
-              'early v6 transfer repair failed or paused clock advanced')
+        paused = Path('paused.gtt').read_bytes()
+        check(paused.startswith(CURRENT) and json.loads(paused[4:-8]) == game,
+              'paused host changed the migrated checkpoint')
     check(rollback.read_bytes() == original, f'{writer}: rollback input changed')
 
 
