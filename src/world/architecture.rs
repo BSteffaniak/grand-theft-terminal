@@ -1789,8 +1789,9 @@ struct Exposure {
 }
 
 pub(super) fn proxy(h: House, (u, v): (f32, f32), d: f32, out: &mut Vec<Block>) {
+    type ShellCache = Cache<(Parcel, Exposure), Box<[Block]>>;
     thread_local! {
-        static SHELLS: RefCell<Cache<(Parcel, Exposure), Box<[Block]>>> = RefCell::new(Cache::new(256, 16384));
+        static SHELLS: RefCell<ShellCache> = RefCell::new(Cache::new(256, 16384));
     }
     let view = Exposure {
         close: d < 45.,

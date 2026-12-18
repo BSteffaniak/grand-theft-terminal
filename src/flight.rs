@@ -112,18 +112,22 @@ fn fields() -> &'static [Field; 4] {
         ]
     })
 }
-fn flight_key(i: usize, field: &str) -> std::borrow::Cow<'static, String> {
+fn flight_key(i: usize, field: &str) -> std::borrow::Cow<'static, str> {
     static MODE: SeatKeys<String> = SeatKeys::new(|i| format!("flight:{i}:mode"));
     static SPEED: SeatKeys<String> = SeatKeys::new(|i| format!("flight:{i}:speed"));
-    match field {
+    let cached = match field {
         "mode" => MODE.get(i),
         "speed" => SPEED.get(i),
-        _ => std::borrow::Cow::Owned(format!("flight:{i}:{field}")),
+        _ => return std::borrow::Cow::Owned(format!("flight:{i}:{field}")),
+    };
+    match cached {
+        std::borrow::Cow::Borrowed(key) => std::borrow::Cow::Borrowed(key.as_str()),
+        std::borrow::Cow::Owned(key) => std::borrow::Cow::Owned(key),
     }
 }
 fn get(g: &Game, i: usize, key: &str) -> i32 {
     g.changes
-        .get(flight_key(i, key).as_str())
+        .get(flight_key(i, key).as_ref())
         .copied()
         .unwrap_or(0)
 }

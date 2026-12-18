@@ -168,8 +168,9 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
 // armrests are measured from the current eye, not from the cell centre.
 fn fixtures(i: i32, j: i32, mut visit: impl FnMut(Rect, f32, u32, f32)) {
     type Fixture = (Rect, f32, u32, f32);
+    type StreetCache = Cache<(i32, i32), Box<[Fixture]>>;
     thread_local! {
-        static STREETS: RefCell<Cache<(i32,i32), Box<[Fixture]>>> = RefCell::new(Cache::new(128, 1152));
+        static STREETS: RefCell<StreetCache> = RefCell::new(Cache::new(128, 1152));
     }
     STREETS.with_borrow_mut(|streets| {
         streets.visit(

@@ -69,7 +69,7 @@ fn ground(x: i32, z: i32) -> Mesh {
     // Share vertices across paint boundaries: triangle colors keep the lines sharp.
     let mut offsets = [0.; MARKS * MARKS];
     let white = rgb(0xffffff).rgb().unwrap();
-    for (&z, row) in zs.iter().zip(offsets.chunks_exact_mut(MARKS)) {
+    for (&z, row) in zs.iter().zip(offsets.as_chunks_mut::<MARKS>().0.iter_mut()) {
         for (&x, offset) in xs.iter().zip(row) {
             *offset = world::curve_offset(x, z);
             mesh.push_vertex(
