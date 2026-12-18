@@ -56,7 +56,7 @@ fn assignments(game: &Game) -> io::Result<LegacyRiders> {
     // Reserve all existing assignments first. Never move a current passenger
     // (who may already have walked away from their seat into the aisle).
     let mut unseated = Vec::new();
-    for (key, &id) in &game.changes {
+    for (key, &id) in changes_with_prefix(game, "service/bus/rail/") {
         if id >= 0
             && let Some(start) = key
                 .strip_prefix("service/bus/rail/")

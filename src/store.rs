@@ -31,6 +31,18 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// The change log is ordered. Validate just the relevant namespaces, preserving
+// the same key order (and hence the first error) as a full scan.
+fn changes_with_prefix<'a>(
+    game: &'a Game,
+    prefix: &'static str,
+) -> impl Iterator<Item = (&'a String, &'a i32)> {
+    use std::ops::Bound::{Included, Unbounded};
+    game.changes
+        .range::<str, _>((Included(prefix), Unbounded))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+}
+
 fn validate(game: &Game) -> io::Result<()> {
     // Current checkpoints store absolute positions, not a particular map's extents.
     let finite = |p: Pos| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
@@ -62,10 +74,7 @@ fn validate(game: &Game) -> io::Result<()> {
     // Match net::seat_start's packed split ranges. Local seats can be unclaimed,
     // but two returning identities must never control the same actor.
     let mut claimed = std::collections::HashSet::new();
-    for (key, &packed) in &game.changes {
-        if !key.starts_with("net:v1:") {
-            continue;
-        }
+    for (_, &packed) in changes_with_prefix(game, "net:v1:") {
         let packed = usize::try_from(packed).map_err(|_| invalid("invalid saved seat range"))?;
         let (start, count) = (packed / 4, packed % 4);
         if !(1..=2).contains(&count) || start + count > game.players.len() {
@@ -115,16 +124,30 @@ fn checksum(bytes: &[u8]) -> [u8; 8] {
         .to_le_bytes()
 }
 
-fn encode(game: &Game) -> io::Result<Vec<u8>> {
+fn encode_into(game: &Game, bytes: &mut Vec<u8>) -> io::Result<()> {
     validate(game)?;
     riders::validate(game)?;
-    let mut bytes = MAGIC.to_vec();
-    serde_json::to_writer(&mut bytes, game)?;
-    let sum = checksum(&bytes);
+    bytes.clear();
+    // A bounded initial hint for one-shot saves; variable strings and escaped
+    // keys can still grow the buffer. Only the actual encoded size is binding.
+    if bytes.capacity() == 0 {
+        let hint = 128 + 256 * game.cars.len() + 512 * game.players.len() + 32 * game.changes.len();
+        bytes.reserve(hint.min(1024 * 1024));
+    }
+    bytes.extend_from_slice(MAGIC);
+    serde_json::to_writer(&mut *bytes, game)?;
+    let sum = checksum(bytes);
     bytes.extend_from_slice(&sum);
     if bytes.len() > MAX_BYTES {
         return Err(invalid("checkpoint too large"));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn encode(game: &Game) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    encode_into(game, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -433,10 +456,12 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     ) STRICT;",
     )
     .map_err(io::Error::other)?;
+    // Four-byte BLOB prefixes GTT\x01 through GTT\x06 are contiguous. Range
+    // comparisons avoid building SQLite's temporary IN indices on every save.
     tx.execute(
         "INSERT OR IGNORE INTO gtt_before_migration(version,data)
         SELECT CASE substr(data,1,4) WHEN ?1 THEN 1 WHEN ?2 THEN 2 WHEN ?3 THEN 3 WHEN ?4 THEN 4 WHEN ?5 THEN 5 ELSE 6 END,data
-        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) IN (?1,?2,?3,?4,?5,?6)",
+        FROM gtt_checkpoint WHERE slot=1 AND substr(data,1,4) BETWEEN ?1 AND ?6",
         [
             LEGACY.as_slice(),
             V2.as_slice(),
@@ -449,15 +474,8 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let changed = tx
         .execute(
             "INSERT INTO gtt_checkpoint(slot,data) VALUES(1,?1)
-        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) IN (?2,?3,?4,?5,?6,?7,?8)",
-            rusqlite::params![
-                bytes,
-                MAGIC.as_slice(),
-                LEGACY.as_slice(),
-                V2.as_slice(),
-                V3.as_slice(),
-                V4.as_slice(), V5.as_slice(), V6.as_slice()
-            ],
+        ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE substr(data,1,4) BETWEEN ?2 AND ?3",
+            [bytes, LEGACY.as_slice(), MAGIC.as_slice()],
         )
         .map_err(io::Error::other)?;
     if changed != 1 {
@@ -466,8 +484,22 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     tx.commit().map_err(io::Error::other)
 }
 
+/// Optional per-session scratch space. No open file, pending save or Drop work:
+/// every call resolves the path anew and commits synchronously, just like `save`.
+#[derive(Default)]
+pub(crate) struct SaveSession {
+    bytes: Vec<u8>,
+}
+
+impl SaveSession {
+    pub(crate) fn save(&mut self, dir: &Path, game: &Game) -> io::Result<()> {
+        encode_into(game, &mut self.bytes)?;
+        commit(dir, &self.bytes)
+    }
+}
+
 pub fn save(dir: &Path, game: &Game) -> io::Result<()> {
-    commit(dir, &encode(game)?)
+    SaveSession::default().save(dir, game)
 }
 
 pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
@@ -629,6 +661,63 @@ mod tests {
                 ..Player::default()
             }],
         }
+    }
+
+    #[test]
+    fn scoped_saves_match_original_writer_and_reopen_the_path() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut session = SaveSession::default();
+        let mut large = sold();
+        for i in 0..2048 {
+            large.changes.insert(format!("room:\"\n雪:{i}"), i);
+        }
+        let mut original = MAGIC.to_vec();
+        serde_json::to_writer(&mut original, &large)?;
+        let sum = checksum(&original);
+        original.extend_from_slice(&sum);
+        session.save(dir, &large)?;
+        assert_eq!(read_checkpoint(dir)?.unwrap(), original);
+        let capacity = session.bytes.capacity();
+
+        let archived = dir.join("previous");
+        fs::create_dir(&archived)?;
+        fs::rename(dir.join(DB), archived.join(DB))?;
+        session.save(dir, &sold())?;
+        assert_eq!(session.bytes.capacity(), capacity);
+        assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&sold())?);
+        assert_eq!(read_checkpoint(&archived)?.unwrap(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_save_propagates_errors_without_replacing_or_deferring() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut session = SaveSession::default();
+        let mut bad = sold();
+        bad.changes.insert("service/bus/rail/42".into(), 2);
+        let err = session.save(dir, &bad).unwrap_err();
+        assert_eq!(err.to_string(), "invalid Jade transfer vehicle");
+        assert!(!dir.join(DB).exists());
+
+        for header in [b"GTT".as_slice(), b"GTT\x00", b"GTT\x08", b"GTU\x01"] {
+            commit(dir, header)?;
+            let err = session.save(dir, &sold()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(read_checkpoint(dir)?.unwrap(), header);
+            fs::remove_file(dir.join(DB))?;
+        }
+        session.save(dir, &sold())?;
+        let db = Connection::open(dir.join(DB)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject BEFORE UPDATE ON gtt_checkpoint
+             BEGIN SELECT RAISE(ABORT,'rejected'); END;",
+        )
+        .unwrap();
+        let err = session.save(dir, &Game::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        drop(session);
+        assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&sold())?);
+        Ok(())
     }
 
     fn legacy_checkpoint() -> Vec<u8> {
