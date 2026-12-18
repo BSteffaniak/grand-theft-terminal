@@ -1,6 +1,8 @@
 //! Coordinates are metres; positions refer to feet. The same parcel recipe is
 //! evaluated once, then indexed for point contacts and bounded render queries.
 use crate::model::{Block, Game, Pos};
+#[cfg(all(test, feature = "client"))]
+mod geography;
 mod jump;
 mod lifts;
 pub(crate) use lifts::{clear_panel, select_floor};
