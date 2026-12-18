@@ -222,7 +222,8 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
             if tile != current {
                 crossing_draw.push(elapsed);
                 if g.tick == 72_550 {
-                    assert!((x - 40.08).abs() < 0.01, "hitch pose drift: {x}");
+                    // Pin the crossing on the curved Ridge alignment, not the retired straight line.
+                    assert!((x - 40.155445).abs() < 0.01, "hitch pose drift: {x}");
                     hitch = Some(elapsed);
                 }
                 if elapsed > worst.0 {

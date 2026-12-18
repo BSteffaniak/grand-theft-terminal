@@ -5,6 +5,7 @@
 //! Keep sheets unfiltered (nearest neighbour when enlarging).
 mod citylife;
 mod geography;
+mod perf_tour;
 mod showcase;
 
 use crate::{model::*, render, world};
