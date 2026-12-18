@@ -1774,6 +1774,41 @@ pub(super) fn silhouette(h: House, out: &mut Vec<Block>) {
     }
 }
 
+// Only the unoccupied shell. These are the complete view predicates in
+// shell, exterior and windows; never cache room contents or lighting.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Exposure {
+    close: bool,
+    panes: bool,
+    detail: bool,
+    frontage: bool,
+    front_windows: bool,
+    rear_windows: bool,
+    left: bool,
+    right: bool,
+}
+
+pub(super) fn proxy(h: House, (u, v): (f32, f32), d: f32, out: &mut Vec<Block>) {
+    thread_local! {
+        static SHELLS: RefCell<Cache<(Parcel, Exposure), Box<[Block]>>> = RefCell::new(Cache::new(256, 16384));
+    }
+    let view = Exposure {
+        close: d < 45.,
+        panes: d < 76.,
+        detail: d <= 95.,
+        frontage: v < -8.,
+        front_windows: v < -9.,
+        rear_windows: v > 9.,
+        left: u < -12.,
+        right: u > 12.,
+    };
+    SHELLS.with_borrow_mut(|shells| {
+        shells.append((h.into(), view), out, |parts| {
+            exterior(h, (u, v), d, false, parts);
+        })
+    });
+}
+
 pub(super) fn exterior(
     h: House,
     eye: (f32, f32),

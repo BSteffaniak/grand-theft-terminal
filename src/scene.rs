@@ -26,20 +26,7 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let eye = g.players[seat].pos;
     // Wet street reflections persist after a passing shower.
     if !world::inside(eye) {
-        for j in -3..=3 {
-            for k in -3..=3 {
-                let x = ((eye.x / 10.).round() + j as f32) * 10.;
-                let z = ((eye.z / 10.).round() + k as f32) * 10.;
-                if crate::world::road_distance(x, z) > 4. || crate::transit::trench(x, z) {
-                    continue;
-                }
-                let wet = env::wet(g.tick, x, z);
-                if wet > 0.05 {
-                    let p = Pos::new(x, world::height(x, z) + 0.035, z);
-                    surfaces::puddle(&mut out, p, wet, eye);
-                }
-            }
-        }
+        reflections(&mut out, eye, g.tick);
     }
     let draw = |out: &mut Vec<Block>, id: usize| {
         let p = &g.players[id];
@@ -63,4 +50,89 @@ pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
     let start = out.len();
     draw(&mut out, seat);
     (out, start)
+}
+
+// Survey only the fixed road samples. Wetness, close detail and cover
+// remain live. Key the exact rounded grid origins, not the player's cell.
+fn reflections(out: &mut Vec<Block>, eye: Pos, tick: u64) {
+    type Grid = ((u32, u32), Box<[Pos]>);
+    thread_local! {
+        static GRIDS: std::cell::RefCell<std::collections::VecDeque<Grid>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    let (cx, cz) = ((eye.x / 10.).round(), (eye.z / 10.).round());
+    let key = (cx.to_bits(), cz.to_bits());
+    GRIDS.with_borrow_mut(|grids| {
+        let samples = if let Some((_, samples)) = grids.iter().find(|(k, _)| *k == key) {
+            samples
+        } else {
+            let mut samples = Vec::new();
+            for j in -3..=3 {
+                for k in -3..=3 {
+                    let x = (cx + j as f32) * 10.;
+                    let z = (cz + k as f32) * 10.;
+                    if world::road_distance(x, z) > 4. || transit::trench(x, z) {
+                        continue;
+                    }
+                    samples.push(Pos::new(x, world::height(x, z) + 0.035, z));
+                }
+            }
+            if grids.len() == 8 {
+                grids.pop_front();
+            }
+            grids.push_back((key, samples.into_boxed_slice()));
+            &grids.back().unwrap().1
+        };
+        for &p in samples.iter() {
+            let wet = env::wet(tick, p.x, p.z);
+            if wet > 0.05 {
+                surfaces::puddle(out, p, wet, eye);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn assert_same_blocks(actual: &[Block], expected: &[Block]) {
+    let bits = |b: &Block| {
+        (
+            b.shape,
+            b.wheel,
+            b.color,
+            [
+                b.pos.x, b.pos.y, b.pos.z, b.size.x, b.size.y, b.size.z, b.pitch, b.roll, b.yaw,
+            ]
+            .map(f32::to_bits),
+        )
+    };
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(bits(a), bits(b), "block {i}: {a:?} vs {b:?}");
+    }
+}
+
+#[test]
+fn cached_reflections_match_live_road_samples() {
+    for x in [-5., -4.99, 0., 4.99, 5., 4750., -480.] {
+        for (z, tick) in [(0., 0), (1., 2400), (-1., 5400), (0., 18000)] {
+            let eye = Pos::new(x, 0., z);
+            let mut out = Vec::new();
+            for j in -3..=3 {
+                for k in -3..=3 {
+                    let x = ((eye.x / 10.).round() + j as f32) * 10.;
+                    let z = ((eye.z / 10.).round() + k as f32) * 10.;
+                    if crate::world::road_distance(x, z) > 4. || crate::transit::trench(x, z) {
+                        continue;
+                    }
+                    let wet = env::wet(tick, x, z);
+                    if wet > 0.05 {
+                        let p = Pos::new(x, world::height(x, z) + 0.035, z);
+                        surfaces::puddle(&mut out, p, wet, eye);
+                    }
+                }
+            }
+            let mut actual = Vec::new();
+            reflections(&mut actual, eye, tick);
+            assert_same_blocks(&actual, &out);
+        }
+    }
 }

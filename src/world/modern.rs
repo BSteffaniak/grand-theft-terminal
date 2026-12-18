@@ -60,7 +60,7 @@ impl Building<'_> {
         self.out.last_mut().unwrap()
     }
 
-    fn slab(&mut self, f: i32, level: i32) {
+    fn slab(&mut self, f: i32, lined: bool) {
         // The ceiling of the lower plate continues out under a setback terrace.
         let roof = f == self.h.floors;
         let plate = self.h.plate((f - 1).max(0));
@@ -104,7 +104,6 @@ impl Building<'_> {
         let finish = if f == 0 { 0.015 } else { 0. };
         // Only the occupied room needs a separate soffit material. Both
         // layers use the exact same cut so no lining crosses a shaft.
-        let lined = f == level + 1 && distance(plate, self.eye) < 14.;
         cut(plate, &holes, &mut |r| {
             if lined {
                 self.add(r, y - SLAB, SLAB - 0.04, style.ceiling);
@@ -788,7 +787,113 @@ impl Building<'_> {
     }
 }
 
+// Slab and wall order is interleaved with live room contents. Record
+// boundaries, not a single opaque mesh: the ceiling above the viewer may
+// require a different cut finish, even on the roof.
+struct Frame {
+    parts: Box<[Block]>,
+    floors: Box<[(usize, usize)]>, // end of slab, end of perimeter
+}
+
+impl Frame {
+    fn compile(h: House, plan: Layout) -> (Self, usize) {
+        let mut parts = Vec::new();
+        let mut building = Building {
+            h,
+            plan,
+            eye: (0., 0.),
+            out: &mut parts,
+        };
+        let mut floors = Vec::new();
+        let mut first = 0;
+        for f in 0..=h.floors {
+            building.slab(f, false);
+            let slab = building.out.len();
+            if f < h.floors && (f == 0 || f + 1 == h.floors || h.plate(f) != h.plate(f + 1)) {
+                building.perimeter(first, f + 1);
+                first = f + 1;
+            }
+            floors.push((slab, building.out.len()));
+        }
+        let cost = parts.len() + floors.len();
+        (
+            Self {
+                parts: parts.into_boxed_slice(),
+                floors: floors.into_boxed_slice(),
+            },
+            cost,
+        )
+    }
+}
+
+pub(super) fn visible(g: &Game, h: House, eye: Pos, range: f32, out: &mut Vec<Block>) {
+    use super::view::cache::{Cache, Parcel};
+    thread_local! {
+        static FRAMES: std::cell::RefCell<Cache<Parcel, Frame>> = std::cell::RefCell::new(Cache::new(128, 32768));
+    }
+    // In a deep row the eye can be within 110 m of forty shop houses.
+    // Use their shared street proxy instead of compiling hidden interiors.
+    if h.downtown() && range >= super::infill::SHELL {
+        return;
+    }
+    let local = h.metric(eye);
+    let level = h.floor(eye.y);
+    let mut building = Building {
+        h,
+        plan: h.layout(),
+        eye: local,
+        out,
+    };
+    // Away from openings a slab occludes furnishings on both adjacent
+    // floors. Keep the neighbouring landings visible from stair approaches.
+    let (x, z) = local;
+    let sheltered = h.plate(level).encloses(x, z, 3.) && eye.y < h.y(h.floors);
+    let near_stair = building.plan.stair.is_some_and(|r| distance(r, local) < 7.);
+    let adjacent = !sheltered || near_stair;
+    let plan = building.plan;
+    let lined = distance(h.plate(level), local) < 14.;
+    FRAMES.with_borrow_mut(|frames| {
+        frames.visit(
+            h.into(),
+            || Frame::compile(h, plan),
+            |frame| {
+                let mut start = 0;
+                for (index, &(slab, end)) in frame.floors.iter().enumerate() {
+                    let f = index as i32;
+                    if f == level + 1 && lined {
+                        building.slab(f, true);
+                        start = slab;
+                    }
+                    building.out.extend_from_slice(&frame.parts[start..end]);
+                    start = end;
+                    if f == h.floors {
+                        break;
+                    }
+                    if (level == f
+                        || ((adjacent || h.overlook(1).is_some()) && (level - f).abs() == 1))
+                        && (h.overlook(f).is_some() || eye.y >= h.y(f) - 8.)
+                        && eye.y <= h.y(f + 1) + 8.
+                    {
+                        building.rooms(g, f);
+                    }
+                }
+            },
+        )
+    });
+    building.cores(g, level);
+}
+
+#[cfg(test)]
 pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
+    let range = h.distance_to_edge(eye);
+    if h.modern() && range <= 110. {
+        visible(g, h, eye, range, out);
+    }
+}
+
+// Uncached reference traversal for differential tests.
+#[cfg(test)]
+pub(super) fn reference(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
     let range = h.distance_to_edge(eye);
     if !h.modern() || range > 110. {
         return;
@@ -814,7 +919,10 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
     let adjacent = !sheltered || near_stair;
     let mut first = 0;
     for f in 0..h.floors {
-        building.slab(f, level);
+        building.slab(
+            f,
+            f == level + 1 && distance(h.plate((f - 1).max(0)), local) < 14.,
+        );
         if f == 0 || f + 1 == h.floors || h.plate(f) != h.plate(f + 1) {
             building.perimeter(first, f + 1);
             first = f + 1;
@@ -826,7 +934,10 @@ pub(super) fn emit(g: &Game, h: House, eye: Pos, out: &mut Vec<Block>) {
             building.rooms(g, f);
         }
     }
-    building.slab(h.floors, level);
+    building.slab(
+        h.floors,
+        h.floors == level + 1 && distance(h.plate(h.floors - 1), local) < 14.,
+    );
     building.cores(g, level);
 }
 
@@ -896,8 +1007,8 @@ mod tests {
             out: &mut blocks,
         };
         building.cores(&Game::default(), 0);
-        building.slab(1, 0);
-        building.slab(h.floors, 0);
+        building.slab(1, true);
+        building.slab(h.floors, false);
         let occupied = |u: f32, y: f32, v: f32| {
             blocks.iter().any(|b| {
                 let (a, c) = h.metric(b.pos);

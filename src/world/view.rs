@@ -2,6 +2,9 @@ use super::*;
 use crate::model::Shape;
 #[path = "architecture.rs"]
 mod architecture;
+pub(super) mod cache;
+use cache::{Cache, Parcel};
+use std::cell::RefCell;
 #[cfg(feature = "client")]
 mod distant;
 mod promenade;
@@ -15,27 +18,70 @@ pub(crate) fn skyline(eye: Pos, out: &mut Vec<Block>) {
     let near = if inside(eye) { 110. } else { 160. };
     distant::landmarks(eye, out);
     distant::emit(eye, out);
+    detail(eye, near, out);
+}
+
+// Settlement lots are immutable. Keep only the ordered candidates for a
+// few exact survey windows, never the result of an eye-distance test.
+#[cfg(feature = "client")]
+fn detail(eye: Pos, near: f32, out: &mut Vec<Block>) {
+    type Window = (i32, i32, i32, i32);
+    type Candidates = Box<[(House, f32)]>;
+    thread_local! {
+        static WINDOWS: RefCell<Cache<Window, Candidates>> = RefCell::new(Cache::new(8, 16384));
+        static PROFILES: RefCell<Cache<Parcel, Box<[Block]>>> = RefCell::new(Cache::new(2048, 16384));
+    }
     let radius = distant::DETAIL;
-    for i in cell(eye.x - radius)..=cell(eye.x + radius) {
-        for j in cell(eye.z - radius)..=cell(eye.z + radius) {
-            houses(i, j, |h| {
-                let d = eye.dist(h.c);
-                if h.modern() {
-                    if h.landmark().is_none()
-                        && d < distant::detail_radius(h)
-                        && h.distance_to_edge(eye) >= 110.
-                    {
-                        frontages::emit(h, eye, out);
+    let window = (
+        cell(eye.x - radius),
+        cell(eye.x + radius),
+        cell(eye.z - radius),
+        cell(eye.z + radius),
+    );
+    let survey = || {
+        let mut lots = Vec::new();
+        for i in window.0..=window.1 {
+            for j in window.2..=window.3 {
+                for &h in settlement::lots(i, j) {
+                    if !h.modern() || h.landmark().is_none() {
+                        lots.push((h, distant::detail_radius(h)));
                     }
-                    return;
                 }
-                if d > near && d < distant::detail_radius(h) {
-                    architecture::silhouette(h, out);
+            }
+        }
+        let count = lots.len();
+        (lots.into_boxed_slice(), count)
+    };
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.visit(window, survey, |lots| {
+            PROFILES.with_borrow_mut(|profiles| {
+                for &(h, limit) in lots.iter() {
+                    // Axis rejection only; retain hypot at circular handoffs.
+                    if (eye.x - h.c.x).abs() > limit || (eye.z - h.c.z).abs() > limit {
+                        continue;
+                    }
+                    let d = eye.dist(h.c);
+                    if d >= limit || d.is_nan() {
+                        continue;
+                    }
+                    if h.modern() {
+                        let edge = h.distance_to_edge(eye);
+                        if edge > 185. {
+                            // Both street_wall and roofscape stop before any
+                            // face, floor or eye-dependent detail in this band.
+                            profiles.append(h.into(), out, |parts| frontages::emit(h, eye, parts));
+                        } else if edge >= 110. {
+                            frontages::emit(h, eye, out);
+                        }
+                    } else if d > near {
+                        profiles.append(h.into(), out, |parts| architecture::silhouette(h, parts));
+                    }
                 }
             });
-        }
-    }
+        })
+    });
 }
+
 pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     let eye = g.players[seat].pos;
     let radius = if inside(eye) { 110. } else { 160. };
@@ -43,11 +89,10 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     for i in cell(eye.x - range)..=cell(eye.x + range) {
         for j in cell(eye.z - range)..=cell(eye.z + range) {
             houses(i, j, |h| {
-                let d = eye.dist(h.c);
                 if h.modern() {
                     let near = h.distance_to_edge(eye);
                     if near < 110. {
-                        modern::emit(g, h, eye, out);
+                        modern::visible(g, h, eye, near, out);
                         terraces::emit(h, out);
                         if h.landmark().is_some() {
                             monuments::emit(h, eye, out);
@@ -61,6 +106,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                     }
                     return;
                 }
+                let d = eye.dist(h.c);
                 if d > radius {
                     return;
                 }
@@ -71,8 +117,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
             {
                 continue;
             }
-            street(i, j, |Rect(x, z, w, d), dy, color| {
-                let y = height(x, z);
+            fixtures(i, j, |Rect(x, z, w, d), dy, color, y| {
                 let range = eye.dist(Pos::new(x, y, z));
                 let kind = dy as i32;
                 if kind == 3 && range < 120. {
@@ -119,12 +164,46 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
     bridge_view(eye, out);
 }
 
+// The survey and ground are fixed, but visibility, foliage detail and
+// armrests are measured from the current eye, not from the cell centre.
+fn fixtures(i: i32, j: i32, mut visit: impl FnMut(Rect, f32, u32, f32)) {
+    type Fixture = (Rect, f32, u32, f32);
+    thread_local! {
+        static STREETS: RefCell<Cache<(i32,i32), Box<[Fixture]>>> = RefCell::new(Cache::new(128, 1152));
+    }
+    STREETS.with_borrow_mut(|streets| {
+        streets.visit(
+            (i, j),
+            || {
+                let mut parts = Vec::new();
+                street(i, j, |r, dy, color| {
+                    parts.push((r, dy, color, height(r.0, r.1)))
+                });
+                let count = parts.len();
+                (parts.into_boxed_slice(), count)
+            },
+            |parts| {
+                for &(r, dy, color, y) in parts.iter() {
+                    visit(r, dy, color, y);
+                }
+            },
+        )
+    });
+}
+
 fn bridge_view(eye: Pos, out: &mut Vec<Block>) {
     let distance = eye.dist(Pos::new(0., 0., 120.));
     if distance < 115. {
-        bridge(out);
+        static DECK: std::sync::OnceLock<Vec<Block>> = std::sync::OnceLock::new();
+        static DETAIL: std::sync::OnceLock<Vec<Block>> = std::sync::OnceLock::new();
+        let compile = |emit: fn(&mut Vec<Block>)| {
+            let mut blocks = Vec::new();
+            emit(&mut blocks);
+            blocks
+        };
+        out.extend_from_slice(DECK.get_or_init(|| compile(bridge)));
         if distance < 55. {
-            bridge_detail(out);
+            out.extend_from_slice(DETAIL.get_or_init(|| compile(bridge_detail)));
         }
     }
 }
@@ -479,10 +558,12 @@ fn building(g: &Game, h: House, eye: Pos, d: f32, out: &mut Vec<Block>) {
     // Measure the room LOD in design metres. A wide hall can contain the
     // player even when its centre is over 24 world metres away.
     let rooms = d < 24. || local.0.hypot(local.1) < 24.;
-    let paint = architecture::exterior(h, local, d, rooms, out);
     if rooms {
+        let paint = architecture::exterior(h, local, d, true, out);
         interior(g, eye, h, paint, out);
         interiors::details(h, h.floor(eye.y), out);
+    } else {
+        architecture::proxy(h, local, d, out);
     }
     if h.yaw != 0. || h.sx != 1. || h.sz != 1. {
         let (s, c) = h.yaw.sin_cos();
@@ -859,3 +940,6 @@ fn cliff_halls_keep_views_and_cross_aisles() {
     }
     assert_eq!(plans.len(), 4);
 }
+
+#[cfg(test)]
+mod differential;
