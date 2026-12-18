@@ -1,0 +1,556 @@
+//! Wire with `mod perf_tour;` in postcards.rs in both checkouts. Run alone:
+//! cargo test --offline --locked --release -j2 --bin gtt postcards::perf_tour -- --include-ignored --nocapture --test-threads=1
+//! GTT_TOUR_{REPS,FRAMES,SIZE,MODE,OUT} default to 2,60,120x40,both,target/perf-tour.
+//! MODE = solid | glyph | both. Compare parity.tsv byte for byte with the same
+//! toolchain, dependencies, size, frames and modes. Reps must agree internally.
+//! One authority tick and one terminal frame at 30 Hz, unpaced. Cold = first
+//! frame on a fresh thread/terminal (not process startup or global caches).
+//! Times include BMUX diff/encode to memory, not TTY delivery, fixture creation,
+//! input scripting, parity probes or report I/O. No changes to Game after setup
+//! except through advance. Multiplayer measures local authority, not sockets.
+use super::*;
+use bmux_tui::terminal::Terminal;
+use std::{
+    env,
+    fmt::Write,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+    time::Instant,
+};
+
+const TOUR: [&str; 24] = [
+    "idle_spawn",
+    "camera",
+    "downtown_walk",
+    "downtown_drive",
+    "highway_speed",
+    "sunhaven",
+    "canyon",
+    "mountains",
+    "helicopter",
+    "high_flight",
+    "climb",
+    "roof",
+    "interior",
+    "lift",
+    "rail",
+    "sea",
+    "storm",
+    "encounter",
+    "collision",
+    "atlas",
+    "split_near",
+    "split_far",
+    "vehicle_transitions",
+    "multiplayer",
+];
+
+// Hash the actual wire-shaped JSON bytes, not rounded poses or selected fields.
+fn state(g: &Game) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash.write(&serde_json::to_vec(g).unwrap());
+    hash.finish()
+}
+
+// Logical cells, not intern keys or the last ANSI delta. Include glyph boundaries,
+// wide continuations and all style channels even on apparently blank cells.
+fn visual(buf: &Buffer) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (buf.area().width, buf.area().height).hash(&mut hash);
+    for cell in buf.cells() {
+        cell.symbol.as_str().hash(&mut hash);
+        cell.width().hash(&mut hash);
+        cell.style.hash(&mut hash);
+    }
+    hash.finish()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    tick: u64,
+    state: u64,
+    visual: u64,
+    sim: u128,
+    paint: u128,
+    total: u128,
+}
+
+impl Sample {
+    fn parity(self) -> (u64, u64, u64) {
+        (self.tick, self.state, self.visual)
+    }
+}
+
+fn replay(case: &str, area: Rect, glyph: bool, frames: usize) -> Vec<Sample> {
+    let mut g = fixture(case);
+    let mut terminal = Terminal::new(Vec::<u8>::new(), area);
+    let mut samples = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let inputs = controls(case, frame, g.players.len());
+        terminal.writer_mut().clear();
+        let start = Instant::now();
+        crate::advance(&mut g, &inputs);
+        let sim = start.elapsed().as_nanos();
+        let mut paint = 0;
+        terminal
+            .draw(|cx| {
+                let draw = Instant::now();
+                paint_frame(cx, area, &g, case, frame, glyph);
+                paint = draw.elapsed().as_nanos();
+            })
+            .unwrap();
+        let total = start.elapsed().as_nanos();
+        samples.push(Sample {
+            tick: g.tick,
+            state: state(&g),
+            visual: visual(terminal.retained_buffer().unwrap()),
+            sim,
+            paint,
+            total,
+        });
+    }
+    samples
+}
+
+fn distribution(mut times: Vec<u128>) -> ([u128; 4], usize, usize) {
+    times.sort_unstable();
+    let ranks = [50, 95, 99, 100].map(|p| times[(times.len() * p).div_ceil(100) - 1]);
+    let misses = |hz: u128| {
+        times
+            .iter()
+            .filter(|&&ns| ns * hz > 1_000_000_000u128)
+            .count()
+    };
+    (ranks, misses(30), misses(60))
+}
+
+#[test]
+#[ignore = "world tour timing and parity; run in isolation"]
+fn world_tour() {
+    let setting = |key, fallback: &str| {
+        env::var(format!("GTT_TOUR_{key}")).unwrap_or_else(|_| fallback.into())
+    };
+    let reps: usize = setting("REPS", "2").parse().unwrap();
+    let frames: usize = setting("FRAMES", "60").parse().unwrap();
+    let size = setting("SIZE", "120x40");
+    let (w, h) = size.split_once('x').unwrap();
+    let area = Rect::new(0, 0, w.parse().unwrap(), h.parse().unwrap());
+    assert!(reps > 0 && frames >= 2 && area.width >= 48 && area.height >= 8);
+    let modes: &[bool] = match setting("MODE", "both").as_str() {
+        "solid" => &[false],
+        "glyph" => &[true],
+        "both" => &[false, true],
+        _ => panic!("GTT_TOUR_MODE must be solid, glyph or both"),
+    };
+    let out = PathBuf::from(setting("OUT", "target/perf-tour"));
+    let mut parity = String::from("size\tmode\tcase\tframe\ttick\tstate\tvisual\n");
+    let mut raw = String::from(
+        "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns\n",
+    );
+    let mut summary = String::from(
+        "size\tmode\tcase\tphase\tn\tp50_ns\tp95_ns\tp99_ns\tmax_ns\tmiss30\tmiss60\n",
+    );
+    for case in TOUR {
+        let mut authority = Vec::new();
+        for &glyph in modes {
+            let mode = if glyph { "glyph" } else { "solid" };
+            let key = format!("{size}\t{mode}\t{case}");
+            let mut reference = Vec::new();
+            let mut phases = [Vec::new(), Vec::new()];
+            for rep in 0..reps {
+                let samples = std::thread::spawn(move || replay(case, area, glyph, frames))
+                    .join()
+                    .unwrap();
+                for (i, s) in samples.into_iter().enumerate() {
+                    if rep == 0 {
+                        if authority.len() == i {
+                            authority.push(s.state);
+                        }
+                        assert_eq!(authority[i], s.state, "mode drift {key} frame {i}");
+                        reference.push(s.parity());
+                        writeln!(
+                            parity,
+                            "{key}\t{i}\t{}\t{:016x}\t{:016x}",
+                            s.tick, s.state, s.visual
+                        )
+                        .unwrap();
+                    } else {
+                        assert_eq!(reference[i], s.parity(), "{key} rep {rep} frame {i}");
+                    }
+                    phases[usize::from(i != 0)].push(s.total);
+                    writeln!(
+                        raw,
+                        "{key}\t{rep}\t{i}\t{}\t{}\t{}\t{}\t{}",
+                        s.tick,
+                        s.sim,
+                        s.paint,
+                        s.total - s.sim - s.paint,
+                        s.total
+                    )
+                    .unwrap();
+                }
+            }
+            for (phase, times) in ["cold", "warm"].into_iter().zip(phases) {
+                let n = times.len();
+                let ([p50, p95, p99, max], a, b) = distribution(times);
+                writeln!(
+                    summary,
+                    "{key}\t{phase}\t{n}\t{p50}\t{p95}\t{p99}\t{max}\t{a}\t{b}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("frames.tsv"), raw).unwrap();
+    fs::write(out.join("summary.tsv"), &summary).unwrap();
+    fs::write(out.join("parity.tsv"), parity).unwrap();
+    println!("{out:?}\n{summary}");
+}
+
+#[test]
+fn parity_controls() {
+    let mut g = crate::fresh(2);
+    let before = state(&g);
+    g.players[1].yaw = f32::from_bits(g.players[1].yaw.to_bits() + 1);
+    assert_ne!(before, state(&g));
+    let mut b = Buffer::empty(Rect::new(0, 0, 2, 1));
+    let p = Point::new(1, 0);
+    let blank = visual(&b);
+    b.set_cell(p, "X", Default::default());
+    let x = visual(&b);
+    assert_ne!(blank, x);
+    b.set_cell(
+        p,
+        "X",
+        bmux_tui::style::Style {
+            bg: Some(bmux_tui::style::Color::Rgb(0, 0, 1)),
+            ..Default::default()
+        },
+    );
+    assert_ne!(x, visual(&b));
+    let s = Sample {
+        tick: 1,
+        state: before,
+        visual: x,
+        sim: 1,
+        paint: 2,
+        total: 4,
+    };
+    assert_eq!(
+        s.parity(),
+        Sample {
+            sim: 9,
+            paint: 13,
+            total: 30,
+            ..s
+        }
+        .parity()
+    );
+    assert_eq!(
+        distribution(vec![33_333_334, 16_666_666, 33_333_333]),
+        ([33_333_333, 33_333_334, 33_333_334, 33_333_334], 1, 2)
+    );
+}
+
+fn ground(x: f32, z: f32) -> Pos {
+    Pos::new(x, world::height(x, z), z)
+}
+
+// Same street-facing masonry selection as journey::city_surveys. Search only
+// at fixture time, never correct the trajectory after the player jumps.
+fn climb_wall() -> (Pos, f32) {
+    let near = ground(3200., -6500.);
+    for (_, door) in world::urban::door_inventory().filter(|(_, p)| p.dist(near) < 350.) {
+        let Some(path) = world::urban::street_exit(door) else {
+            continue;
+        };
+        let Some(q) = path.iter().find(|p| p.dist(door) > 1.) else {
+            continue;
+        };
+        let yaw = (door.x - q.x).atan2(door.z - q.z);
+        let (s, c) = yaw.sin_cos();
+        let at = |d: f32| Pos::new(door.x + 4. * c + d * s, door.y, door.z - 4. * s + d * c);
+        if let Some(y) = world::roof(at(0.2))
+            && (9. ..30.).contains(&(y - door.y))
+            && world::roof(at(-0.2)).is_none()
+            && world::roof(at(3.)) == Some(y)
+        {
+            let p = at(-1.4);
+            return (ground(p.x, p.z), yaw);
+        }
+    }
+    panic!("no Sunhaven climbing frontage")
+}
+
+fn paint_frame(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    g: &Game,
+    case: &str,
+    frame: usize,
+    glyph: bool,
+) {
+    let seats = if case.starts_with("split_") { 2 } else { 1 };
+    for seat in 0..seats {
+        let x = area.width * seat / seats;
+        let end = if seat + 1 == seats {
+            area.width
+        } else {
+            area.width / 2
+        };
+        let view = Rect::new(x, 0, end - x, area.height);
+        let mut look = Look::default();
+        if case == "camera" {
+            let a = frame as f32 * 0.095;
+            look.yaw = 2.8 * a.sin();
+            look.pitch = 0.45 * a.cos();
+            look.zoom = 1.2 + 0.2 * a.sin();
+        } else if case == "high_flight" {
+            look.pitch = -0.65;
+        }
+        render::draw_look(
+            cx,
+            view,
+            g,
+            seat as usize,
+            glyph,
+            !matches!(
+                case,
+                "downtown_drive" | "collision" | "helicopter" | "climb"
+            ),
+            look,
+        );
+    }
+    // client::atlas is private. Exercise the real live route and floor survey
+    // over the street view, not the private client panel or a baked map.
+    if case == "atlas" {
+        let p = g.players[0].pos;
+        let floor = world::AtlasFloor::at(p).unwrap();
+        let (w, d) = floor.size();
+        let xy = |x: f32, z: f32| {
+            (
+                ((0.5 + x / w) * (area.width - 1) as f32).round() as i32,
+                ((0.5 - z / d) * (area.height - 1) as f32).round() as i32,
+            )
+        };
+        let style = bmux_tui::style::Style {
+            fg: Some(bmux_tui::style::Color::Rgb(255, 223, 135)),
+            ..Default::default()
+        };
+        floor.survey(|x, z, w, d, kind| {
+            let (left, bottom) = xy(x - w / 2., z - d / 2.);
+            let (right, top) = xy(x + w / 2., z + d / 2.);
+            for y in top..=bottom {
+                for x in left..=right {
+                    cx.replace_cell(
+                        x,
+                        i64::from(y),
+                        if kind == world::Feature::Wall {
+                            "#"
+                        } else {
+                            "+"
+                        },
+                        style,
+                    );
+                }
+            }
+        });
+        let next = floor
+            .navigate_live(p, g, false, None, false)
+            .and_then(|(_, q)| q);
+        for (q, ch) in [(next, "*"), (Some(p), "@")] {
+            if let Some(q) = q {
+                let q = floor.local(q);
+                let (x, y) = xy(q.x, q.z);
+                cx.replace_cell(x, i64::from(y), ch, style);
+            }
+        }
+    }
+}
+
+fn fixture(case: &str) -> Game {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let seats = match case {
+        "split_near" | "split_far" => 2,
+        "multiplayer" => 8,
+        _ => 1,
+    };
+    let mut g = crate::fresh(seats);
+    g.tick = DAY;
+    let p = &mut g.players[0];
+    (p.pos, p.yaw) = match case {
+        "idle_spawn" => {
+            g.tick = 0;
+            return g;
+        }
+        "atlas" | "interior" => return g,
+        "camera" | "downtown_walk" => (ground(2., 67.), 0.),
+        "sunhaven" => (ground(3200., -6500.), 0.),
+        "canyon" => (ground(-6710., 2630.), 380f32.atan2(160.)),
+        "mountains" => (ground(-3730., 2660.), 1.8),
+        "downtown_drive" | "highway_speed" | "collision" | "vehicle_transitions" => {
+            let (pos, yaw, speed) = match case {
+                "highway_speed" => (ground(-4830., -16.), -FRAC_PI_2, 42.),
+                "collision" => (ground(12., 17.8), 0., 10.),
+                _ => (
+                    ground(2., 132.),
+                    0.,
+                    if case == "downtown_drive" { 14. } else { 0. },
+                ),
+            };
+            g.cars[2] = Car {
+                pos,
+                yaw,
+                speed,
+                color: g.cars[2].color,
+                ..Default::default()
+            };
+            if case == "vehicle_transitions" {
+                (ground(3.6, 132.), yaw)
+            } else {
+                p.car = Some(2);
+                (pos, yaw)
+            }
+        }
+        "helicopter" => (Pos::new(24., world::roof(world::spawn()).unwrap(), 27.), 0.),
+        "high_flight" => {
+            // Airborne Petrel save, already at cruise (speed in tenths of m/s).
+            for (key, n) in [("mode", 2), ("origin", 1), ("speed", 1000), ("nav", 0)] {
+                g.changes.insert(format!("flight:0:{key}"), n);
+            }
+            (Pos::new(0., 650., -500.), 0.)
+        }
+        "climb" => climb_wall(),
+        "roof" => {
+            let mut q = ground(504., 26.);
+            q.y = world::roof(q).unwrap();
+            (q, 2.8)
+        }
+        "lift" => {
+            g.tick = 82;
+            (Pos::new(33., 0., 23.), 0.)
+        }
+        "rail" => {
+            g.tick = 72_400;
+            p.train = Some(0);
+            (crate::transit::passenger(g.tick, 0, 3., 0.), 0.)
+        }
+        "sea" => (Pos::new(4040., 0., -6044.), 0.),
+        "storm" => {
+            g.tick = 793_000;
+            assert!(crate::env::rain_at(g.tick, 0., 13.));
+            (ground(0., 13.), PI)
+        }
+        "encounter" => {
+            g.tick = 0;
+            (ground(-7., 45.), 0.)
+        }
+        "split_near" | "split_far" | "multiplayer" => {
+            for (i, p) in g.players.iter_mut().enumerate() {
+                p.pos = if case == "split_far" && i == 1 {
+                    ground(3200., -6500.)
+                } else {
+                    ground(2., 67. + i as f32 * 1.5)
+                };
+                p.yaw = i as f32 * 0.6;
+            }
+            return g;
+        }
+        _ => unreachable!(),
+    };
+    g
+}
+
+fn controls(case: &str, i: usize, seats: usize) -> Vec<Input> {
+    (0..seats)
+        .map(|seat| {
+            let mut cmd = Input::default();
+            match case {
+                "idle_spawn" | "camera" | "rail" => (),
+                "lift" | "encounter" => {
+                    if i == 0 {
+                        cmd.action = 'e'
+                    }
+                }
+                "vehicle_transitions" => {
+                    if matches!(i, 0 | 10 | 20 | 30) {
+                        cmd.action = 'e'
+                    }
+                }
+                "helicopter" => {
+                    if i == 0 {
+                        cmd.action = 'e'
+                    } else {
+                        cmd.strafe = 1.;
+                        if i > 30 {
+                            cmd.forward = 1.;
+                        }
+                    }
+                }
+                "climb" | "sea" => {
+                    cmd.forward = 1.;
+                    cmd.handbrake = true;
+                }
+                "split_near" | "split_far" | "multiplayer" => {
+                    cmd.forward = 1.;
+                    cmd.turn = if seat % 2 == 0 { 0.15 } else { -0.25 };
+                    cmd.run = seat % 3 == 1;
+                }
+                "atlas" => cmd.forward = if i % 100 < 50 { 1. } else { -1. },
+                "interior" => {
+                    if i < 56 {
+                        cmd.forward = 1.
+                    } else {
+                        cmd.strafe = 1.
+                    }
+                }
+                _ => cmd.forward = 1.,
+            }
+            cmd
+        })
+        .collect()
+}
+
+#[test]
+fn fixtures_reach_their_targets() {
+    for case in [
+        "climb",
+        "helicopter",
+        "high_flight",
+        "lift",
+        "rail",
+        "sea",
+        "encounter",
+        "vehicle_transitions",
+        "collision",
+    ] {
+        let mut g = fixture(case);
+        let origin = g.players[0].pos;
+        for i in 0..40 {
+            crate::advance(&mut g, &controls(case, i, 1));
+            if case == "vehicle_transitions" && i % 10 == 0 {
+                assert_eq!(
+                    g.players[0].car.is_some(),
+                    i % 20 == 0,
+                    "transition frame {i}: {:?}",
+                    g.players[0]
+                );
+            }
+        }
+        let p = &g.players[0];
+        let ok = match case {
+            "climb" => p.perched && p.pos.y > origin.y,
+            "helicopter" => crate::flight::mounted(&g, 0) && p.pos.y > origin.y + 10.,
+            "high_flight" => crate::flight::mounted(&g, 0) && p.pos.dist(origin) > 100.,
+            "lift" => p.pos.y > 1. && p.pos.z == 26.,
+            "rail" => p.train == Some(0) && p.pos.dist(origin) > 1.,
+            "sea" => crate::marine::mounted(&g, 0) && p.pos.y < -1.,
+            "encounter" => p.cash == 385,
+            "collision" => !g.changes.is_empty(),
+            _ => true,
+        };
+        assert!(ok, "{case}: {p:?}");
+    }
+}
