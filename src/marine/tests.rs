@@ -224,6 +224,31 @@ fn north_quay_sail_crosses_the_fairway_and_passes_under_lock_bridge() {
 }
 
 #[test]
+fn swim_and_dive_inside_sunhaven_spit() {
+    // Survey (270,142), inside the hooked spit, well west of the ocean.
+    let start = Pos::new(4040., 0., -6044.);
+    let mut g = at(start);
+    assert_eq!(level(start), Some(0.));
+    for _ in 0..60 {
+        tick(
+            &mut g,
+            Input {
+                forward: 1.,
+                handbrake: true,
+                ..Default::default()
+            },
+        );
+    }
+    let p = g.players[0].pos;
+    assert!(mounted(&g, 0) && p.dist(start) > 4. && p.y < -3., "{p:?}");
+    assert!(p.y >= world::height(p.x, p.z));
+    for _ in 0..150 {
+        tick(&mut g, Input::default());
+    }
+    assert!((g.players[0].pos.y - FLOAT).abs() < 0.01);
+}
+
+#[test]
 fn redstone_swims_above_sea_level_but_not_on_the_span() {
     let mut g = at(Pos::new(-6592., 110., 141.));
     assert_eq!(level(g.players[0].pos), Some(40.));
