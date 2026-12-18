@@ -8,7 +8,6 @@ fn wash(rgb: u32, gain: f32, light: f32) -> Color {
 }
 
 pub(super) fn relief(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32) -> Ink {
-    use Use::*;
     if !world::on_sheet(x, z) {
         return Ink {
             ch: ' ',
@@ -29,6 +28,23 @@ pub(super) fn relief(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32) -> Ink {
             bg: wash(0x123652, 1., 38. * shelf),
         };
     }
+    if let Some(y) = world::water_level(x, z) {
+        return Ink {
+            ch: '≈',
+            fg: RIDGE,
+            bg: wash(0x174762, 1., (h - y).clamp(-26., 0.)),
+        };
+    }
+    if geography::wet_cell(x, z, s) {
+        return geography::WATER;
+    }
+    let mut ink = land(x, z, h, dx, dy, s, grain);
+    geography::tint(x, z, &mut ink);
+    ink
+}
+
+fn land(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32, grain: i32) -> Ink {
+    use Use::*;
     let parcel = urban::ground(x, z);
     let paving = parcel.material.color(x, z);
     let slope = dx.hypot(dy);
@@ -55,7 +71,7 @@ pub(super) fn relief(x: f32, z: f32, h: f32, dx: f32, dy: f32, s: f32) -> Ink {
         Field => {
             // Tan rock faces over olive foothills. Contour strokes follow the
             // tangent; increase the interval before lines collapse at low zoom.
-            let interval = (s * 1.6).max(12.);
+            let interval = (s * 0.8).clamp(12., 80.);
             let contour = slope > 0.045 && h.rem_euclid(interval) < (s * slope).min(interval * 0.4);
             let stroke = if dx.abs() > 2. * dy.abs() {
                 '│'

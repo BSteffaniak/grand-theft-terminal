@@ -56,6 +56,7 @@ impl Layer {
         {
             Self::Below
         } else if (near(c.ground) && (!c.garage || near(world::drive_height(p.x, p.z, c.ground))))
+            || world::water_level(p.x, p.z).is_some_and(near)
             || (near(0.)
                 && (world::atlas_sea(p.x, p.z, c.ground)
                     || urban::ground(p.x, p.z).usage == Use::ChannelBed))
@@ -85,6 +86,11 @@ static SUBSURFACE_RAIL: std::sync::LazyLock<Vec<Pos>> = std::sync::LazyLock::new
         .collect()
 });
 
+pub(super) const DECK: Ink = Ink {
+    ch: '╬',
+    fg: ROAD,
+    bg: SLATE_DECK,
+};
 pub(super) const EMPTY: Ink = Ink {
     ch: ' ',
     fg: INK,
@@ -146,7 +152,7 @@ pub(super) fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
     let column = Column::at(x, z);
     let (ch, fg, bg) = if layer == Layer::Deck {
         column.upper?;
-        ('╬', ROAD, SLATE_DECK)
+        return Some(DECK);
     } else if layer == Layer::Below {
         if column.lower.is_some() {
             ('p', RIDGE, INK)
@@ -155,8 +161,10 @@ pub(super) fn surface(x: f32, z: f32, layer: Layer) -> Option<Ink> {
         } else {
             return None;
         }
-    } else if world::atlas_sea(x, z, column.ground) {
-        ('≈', RIDGE, Rgb(18, 54, 81))
+    } else if world::atlas_sea(x, z, column.ground)
+        || (world::water_level(x, z).is_some() && urban::ground(x, z).usage != Use::ChannelBed)
+    {
+        return Some(geography::WATER);
     } else if column.garage {
         if (world::drive_height(x, z, column.ground) - column.ground).abs() > 0.2 {
             return None;

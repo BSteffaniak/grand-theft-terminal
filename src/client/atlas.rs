@@ -1,4 +1,5 @@
 //! North-up survey. Static plates include a panning margin; live marks never enter the cache.
+mod geography;
 mod illustration;
 mod levels;
 use levels::{Column, surface};
@@ -269,7 +270,14 @@ impl Plate {
                         return (0., levels::EMPTY);
                     }
                     if layer != Layer::Survey {
-                        return (0., surface(x, z, layer).unwrap_or(levels::EMPTY));
+                        let mut ink = surface(x, z, layer).unwrap_or(levels::EMPTY);
+                        if layer == Layer::Ground
+                            && ink != geography::WATER
+                            && geography::wet_cell(x, z, s)
+                        {
+                            ink = geography::WATER;
+                        }
+                        return (0., ink);
                     }
                     let height = world::height(x, z);
                     let west = if i > left && world::on_sheet(x - s, z) {
@@ -304,6 +312,9 @@ impl Plate {
         }
         if layer != Layer::Survey {
             plate.levels();
+            if layer != Layer::Below {
+                plate.spans();
+            }
             return plate;
         }
         let x0 = (left * scale) as f32;
@@ -392,6 +403,7 @@ impl Plate {
                 });
             }
         }
+        plate.quarters();
         // Only project chunks whose bounds overlap this plate. The short
         // overlap at a chunk boundary preserves the connecting segment.
         for route in ROUTES.iter() {
@@ -431,6 +443,7 @@ impl Plate {
                 });
             }
         }
+        plate.spans();
         // Each dispatch leg is a separate polyline, including its own
         // platform tangent. Never draw a chord between station labels.
         for run in RAIL.iter() {
@@ -759,7 +772,7 @@ pub(super) fn map(
                     let offset = ((row + oy) * plate.w + ox) as usize;
                     // Local streets coalesce at regional scale. Allow city names
                     // over their road ink, never over a station or live mark.
-                    let city = s >= 80 && world::ATLAS_CITIES.iter().any(|c| c.0 == l.text);
+                    let city = s >= 20 && l.rank == 0 && geography::local_label(l.text);
                     if plate.tiles[offset + start as usize..offset + end as usize]
                         .iter()
                         .any(|t| {
@@ -853,7 +866,19 @@ fn level_name(p: Pos) -> String {
 pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
     let column = Column::at(p.x, p.z);
     let ground = column.ground;
-    if world::atlas_sea(p.x, p.z, ground) {
+    let water = world::water_level(p.x, p.z);
+    if let Some(y) = water
+        && column.upper.is_none()
+        && urban::ground(p.x, p.z).usage != Use::ChannelBed
+    {
+        let kind = if world::atlas_sea(p.x, p.z, ground) {
+            "ocean"
+        } else {
+            "water"
+        };
+        return format!("≈ {kind} · surface {y:+.1}m · bed {ground:+.1}m");
+    }
+    if column.upper.is_none() && world::atlas_sea(p.x, p.z, ground) {
         return format!("≈ ocean · surface 0m · bed {ground:+.1}m");
     }
     if column.garage {
@@ -883,6 +908,12 @@ pub(super) fn layer_readout(p: Pos, scale: u16) -> String {
         } else {
             "Above deck"
         };
+        if let Some(y) = water {
+            return format!(
+                "{position} · ╬ {deck:+.1}m · ≈ water {y:+.1}m · bed {ground:+.1}m · feet {:+.1}m",
+                p.y
+            );
+        }
         format!(
             "{position} · feet {:+.1}m · ╬ deck {deck:+.1}m · ground {ground:+.1}m",
             p.y

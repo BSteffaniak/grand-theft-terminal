@@ -1,6 +1,7 @@
 //! Road survey directions, separate from certified walks and timetabled trips.
 //! Only shared stakes connect roads. A crossing on the plate is not a junction.
 use super::*;
+use geography::road_point;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::LazyLock;
@@ -80,7 +81,7 @@ impl Network {
                         if a.dist(c) > a.dist(b) + 4. {
                             return false;
                         }
-                        regional::blocked(&[ground(a), ground(b)], c)
+                        regional::blocked(&[road_point(a, name), road_point(b, name)], c)
                     })
                 {
                     continue;
@@ -135,8 +136,16 @@ pub(super) fn trip(p: Pos, local: usize, stop: usize, closed: &[Pos], map: bool)
         trip.hint = "Join a surveyed road".into();
         return trip;
     };
-    let origin = ground(ROADS.points[start]);
-    if (origin.y - p.y).abs() > 2. || world::atlas_sea(p.x, p.z, origin.y) {
+    // The centreline survey is planar. Do not attach a swimmer or a
+    // vehicle below the span to the route on top of it.
+    let origin = ROADS.links[start]
+        .iter()
+        .find(|(_, name)| name.ends_with(" Bridge"))
+        .map_or_else(
+            || ground(ROADS.points[start]),
+            |&(_, name)| road_point(ROADS.points[start], name),
+        );
+    if (origin.y - p.y).abs() > 2. || world::water_level(p.x, p.z).is_some_and(|y| p.y <= y + 0.3) {
         return trip;
     }
     if start == goal {
@@ -160,12 +169,14 @@ pub(super) fn trip(p: Pos, local: usize, stop: usize, closed: &[Pos], map: bool)
         // Street HUD only needs the next bend. The map gets every surveyed
         // sample; no path is interpolated from a player to a distant stake.
         while i != goal && (map || tree.distance[start] - tree.distance[i] < 8_000) {
-            i = tree.next[i].unwrap().0;
-            trip.path.push(ground(ROADS.points[i]));
+            let (j, name) = tree.next[i].unwrap();
+            trip.path.push(road_point(ROADS.points[j], name));
+            i = j;
         }
         let (next, _) = directions(origin, &trip.path);
         let d = tree.distance[start] / 1000;
-        trip.hint = format!("{road} · {} · {d}m by road", bearing(origin, next));
+        // Put the bearing before long bridge names on split-screen HUDs.
+        trip.hint = format!("{} · {road} · {d}m by road", bearing(origin, next));
     });
     trip
 }
