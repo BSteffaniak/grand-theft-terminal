@@ -103,7 +103,8 @@ mod tests {
         assert_eq!(tx.spare().unwrap(), [998, 998]);
         let storage = painting.as_ptr();
         assert_eq!(rx.next(Some(painting)).unwrap(), [999, 999]);
-        assert_eq!(tx.spare().unwrap().as_ptr(), storage);
+        let recycled = tx.spare().unwrap();
+        assert_eq!(recycled.as_ptr(), storage);
         drop(rx);
         assert_eq!(tx.publish(vec![1000]), None);
     }
