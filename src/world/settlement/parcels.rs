@@ -8,6 +8,30 @@ mod census;
 mod frontage;
 use frontage::Face;
 
+// Flyovers aren't ground roads: reserve their pavement without creating
+// junctions or frontage. Bound every chord, including both approach ramps.
+fn under_flyover(h: House) -> bool {
+    port_routes().any(|(name, road)| {
+        if !name.ends_with(" Flyover") {
+            return false;
+        }
+        let (a, b) = (road[0], road[road.len() - 1]);
+        // These spans are straight. Skip distant decks before inspecting
+        // individual chords, allowing for the rotated plot and shoulder.
+        let reach = h.w().hypot(h.d()) / 2. + 8.;
+        if (h.c.x - h.c.x.clamp(a.x.min(b.x), a.x.max(b.x))).abs() > reach
+            || (h.c.z - h.c.z.clamp(a.z.min(b.z), a.z.max(b.z))).abs() > reach
+        {
+            return false;
+        }
+        road.windows(2).any(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            let mid = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
+            h.distance_to_edge(mid) < 6.25 + a.dist(b) * 0.5
+        })
+    })
+}
+
 // Keep whole foundation plots out of the municipal reservations, including
 // plots sold on a cross street. The two limits are in metres along each
 // local axis, not distances from a city centre.
@@ -19,21 +43,23 @@ fn reserved(h: House) -> bool {
         (-5778., 5., -0.08, 324., 55.), // transfer tracks south of Bonded Stores
         (1718., -7712., 0.177, 33., 172.), // western bluffs greenway
     ];
-    EASEMENTS.iter().any(|&(x, z, yaw, w, d)| {
-        let (dx, dz) = (x - h.c.x, z - h.c.z);
-        let (s, c) = yaw.sin_cos();
-        let (a, b) = (h.yaw - yaw).sin_cos();
-        let (u, v) = (16. * h.sx, 13. * h.sz);
-        (dx * c - dz * s).abs() < w + b.abs() * u + a.abs() * v
-            && (dx * s + dz * c).abs() < d + b.abs() * v + a.abs() * u
-    }) || [-16., -8., 0., 8., 16.].into_iter().any(|u| {
-        // Public paths can be narrower than a wall. Sample across the
-        // foundation transition as well as the occupied plate.
-        [-13., -6.5, 0., 6.5, 13.].into_iter().any(|v| {
-            let p = h.at(u, 0., v);
-            terrain::park(p.x, p.z) || super::super::urban::civic::reserve(p.x, p.z)
+    under_flyover(h)
+        || EASEMENTS.iter().any(|&(x, z, yaw, w, d)| {
+            let (dx, dz) = (x - h.c.x, z - h.c.z);
+            let (s, c) = yaw.sin_cos();
+            let (a, b) = (h.yaw - yaw).sin_cos();
+            let (u, v) = (16. * h.sx, 13. * h.sz);
+            (dx * c - dz * s).abs() < w + b.abs() * u + a.abs() * v
+                && (dx * s + dz * c).abs() < d + b.abs() * v + a.abs() * u
         })
-    })
+        || [-16., -8., 0., 8., 16.].into_iter().any(|u| {
+            // Public paths can be narrower than a wall. Sample across the
+            // foundation transition as well as the occupied plate.
+            [-13., -6.5, 0., 6.5, 13.].into_iter().any(|v| {
+                let p = h.at(u, 0., v);
+                terrain::park(p.x, p.z) || super::super::urban::civic::reserve(p.x, p.z)
+            })
+        })
 }
 
 // Retain the room key for a surviving street/number, including the original

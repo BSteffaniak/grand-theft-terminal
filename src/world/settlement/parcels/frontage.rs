@@ -54,9 +54,9 @@ impl<'a> Face<'a> {
         // Return the corner splays to the intersection. Subdivide the rest
         // independently on each bank; absorb short remnants into the last
         // garden instead of placing a partial building across the junction.
-        const MIN: f32 = 26.;
-        let mut left: f32 = 12.;
-        let end = self.length() - 12.;
+        const MIN: f32 = 22.;
+        let mut left: f32 = 11.;
+        let end = self.length() - 11.;
         let mut state = street
             ^ self.road[0].x.to_bits().rotate_left(9)
             ^ self.road[0].z.to_bits()
@@ -68,8 +68,8 @@ impl<'a> Face<'a> {
             let width = match probe.form {
                 Form::Yard => 39. + spread * 19.,
                 _ if probe.hillside() => MIN + spread * 2.5,
-                Form::Garden => 27. + spread * 8.,
-                Form::Tower => 27. + spread * 6.,
+                Form::Garden => 23. + spread * 5.,
+                Form::Tower => 26. + spread * 5.,
                 _ => MIN + spread * 4.,
             };
             let remaining = end - left;
@@ -174,7 +174,13 @@ impl Site {
         // wall plate. Keep stair and lift clearances even on narrow splits.
         let cottage = floors == 1;
         let sx = ((width - passage) / 32.).clamp(
-            if cottage { 0.65 } else { 0.8 },
+            if cottage {
+                0.65
+            } else if floors >= 8 {
+                0.76
+            } else {
+                0.68
+            },
             if cottage {
                 0.88
             } else if hillside {
