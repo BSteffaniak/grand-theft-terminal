@@ -391,6 +391,7 @@ pub(in crate::city) fn incident(changes: &mut BTreeMap<String, i32>, tick: u64, 
 struct Circuit {
     lane: Vec<Pos>,
     bends: Vec<bool>,
+    nearby: std::collections::HashMap<(i32, i32), Vec<usize>>,
 }
 
 fn lane_point(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
@@ -400,6 +401,10 @@ fn lane_point(p: Pos, a: Pos, b: Pos, side: f32, along: f32) -> Pos {
 }
 
 impl Circuit {
+    fn cell(p: Pos) -> (i32, i32) {
+        ((p.x / 16.).floor() as i32, (p.z / 16.).floor() as i32)
+    }
+
     fn build(road: &[Pos], closed: bool) -> Self {
         let mut lane = Vec::new();
         let mut bends = Vec::new();
@@ -437,14 +442,35 @@ impl Circuit {
                 }
             }
         }
-        Self { lane, bends }
+        // A winning point must pass d < 36 (six metres). Scatter into
+        // adjacent cells in survey order so ties still pick the first point.
+        let mut nearby = std::collections::HashMap::new();
+        for (i, &p) in lane.iter().enumerate() {
+            let (x, z) = Self::cell(p);
+            for a in x - 1..=x + 1 {
+                for b in z - 1..=z + 1 {
+                    nearby.entry((a, b)).or_insert_with(Vec::new).push(i);
+                }
+            }
+        }
+        Self {
+            lane,
+            bends,
+            nearby,
+        }
     }
 
     fn locate(&self, c: &Car) -> Option<usize> {
+        let points = self.nearby.get(&Self::cell(c.pos))?;
+        self.locate_in(c, points.iter().copied())
+    }
+
+    fn locate_in(&self, c: &Car, points: impl Iterator<Item = usize>) -> Option<usize> {
         let (s, k) = c.yaw.sin_cos();
         let mut best = 36.;
         let mut index = None;
-        for (i, &p) in self.lane.iter().enumerate() {
+        for i in points {
+            let p = self.lane[i];
             let dx = p.x - c.pos.x;
             let dz = p.z - c.pos.z;
             let d = dx * dx + dz * dz;
@@ -515,6 +541,35 @@ fn circuits() -> &'static [Circuit] {
         runs.push(Circuit::build(&ridge, true));
         runs
     })
+}
+
+#[test]
+fn port_index_matches_ordered_full_scan() {
+    for circuit in circuits() {
+        let lane = &circuit.lane;
+        for (i, &p) in lane.iter().enumerate() {
+            let q = lane[(i + 1) % lane.len()];
+            let yaw = (q.x - p.x).atan2(q.z - p.z);
+            for (dx, dy, dz, turn) in [
+                (0., 0., 0., 0.),
+                (5.999, 0., 0., PI),
+                (-6., 0.9, 0., 0.),
+                (0., -0.91, -5.999, PI),
+                (0., 0., 6., 0.),
+            ] {
+                let c = Car {
+                    pos: Pos::new(p.x + dx, p.y + dy, p.z + dz),
+                    yaw: yaw + turn,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    circuit.locate(&c),
+                    circuit.locate_in(&c, 0..lane.len()),
+                    "point {i}"
+                );
+            }
+        }
+    }
 }
 
 // Old checkpoints predate the port assignment. Use only unclaimed traffic
@@ -801,13 +856,12 @@ pub(super) fn step(g: &mut Game) {
     response::collect(g);
     curb::dispatch::step(g);
 }
-fn ahead(c: &Car, p: Pos) -> Option<f32> {
+fn ahead(c: &Car, p: Pos, (s, k): (f32, f32)) -> Option<f32> {
     let dx = p.x - c.pos.x;
     let dz = p.z - c.pos.z;
     if dx.abs() > 37. || dz.abs() > 37. || (p.y - c.pos.y).abs() > 2.2 {
         return None;
     }
-    let (s, k) = c.yaw.sin_cos();
     let d = dx * s + dz * k;
     (d > 0. && (dx * k - dz * s).abs() < 2.05).then_some(d)
 }
@@ -1160,20 +1214,21 @@ pub(in crate::city) fn govern_fleet(
         quay_yield(g, id, &mut cmd);
     }
     // Don't enter the box behind a stopped tail that leaves no room to exit.
+    let heading = c.yaw.sin_cos();
     let mut gap = f32::INFINITY;
     for b in &g.cars {
-        if let Some(d) = ahead(c, b.pos) {
+        if let Some(d) = ahead(c, b.pos, heading) {
             gap = gap.min(d);
         }
     }
     for (body, _) in district.iter().flatten() {
-        if let Some(d) = ahead(c, body.pos) {
+        if let Some(d) = ahead(c, body.pos, heading) {
             gap = gap.min(d);
         }
     }
     if c.pos.x.abs() < 70. && (-20.0..120.).contains(&c.pos.z) {
         for (body, _) in vehicles(g).into_iter().flatten() {
-            if let Some(d) = ahead(c, body.pos) {
+            if let Some(d) = ahead(c, body.pos, heading) {
                 gap = gap.min(d);
             }
         }
@@ -1199,7 +1254,7 @@ pub(in crate::city) fn govern_fleet(
     }
     // A car already beyond the last diversion waits for timed reopening.
     for p in response::cordons(g) {
-        if let Some(d) = ahead(c, p) {
+        if let Some(d) = ahead(c, p, heading) {
             gap = gap.min(d);
         }
     }
@@ -1215,7 +1270,7 @@ pub(in crate::city) fn govern_fleet(
             {
                 continue;
             }
-            let (s, k) = c.yaw.sin_cos();
+            let (s, k) = heading;
             let dx = j.center.x - c.pos.x;
             let dz = j.center.z - c.pos.z;
             let d = s * dx + k * dz;

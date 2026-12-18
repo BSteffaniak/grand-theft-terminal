@@ -508,9 +508,14 @@ fn advance(c: &mut Car, d: &mut Dynamics, s: Spec, input: Input, w: [Patch; 4], 
 
 // Build directed lanes once from the same chords used by the ground mesh.
 // A pose and heading identify a lane after reload; no mutable cursor per car.
+struct LanePoint {
+    pos: Pos,
+    length: f32,
+    yaw: f32,
+}
 #[derive(Default)]
 struct Lanes {
-    loops: Vec<Vec<Pos>>,
+    loops: Vec<Vec<LanePoint>>,
     bins: std::collections::HashMap<(i32, i32), Vec<(usize, usize)>>,
 }
 fn bin(p: Pos) -> (i32, i32) {
@@ -596,9 +601,23 @@ impl Lanes {
                 .or_default()
                 .push((self.loops.len(), i));
         }
-        self.loops.push(lane);
+        // Cache only the outgoing segment, including the closing edge. Keep
+        // lookahead sums in traversal order rather than subtracting prefix sums.
+        self.loops.push(
+            lane.iter()
+                .enumerate()
+                .map(|(i, &pos)| {
+                    let next = lane[(i + 1) % lane.len()];
+                    LanePoint {
+                        pos,
+                        length: pos.dist(next),
+                        yaw: (next.x - pos.x).atan2(next.z - pos.z),
+                    }
+                })
+                .collect(),
+        );
     }
-    fn nearest(&self, c: &Car) -> Option<(&[Pos], usize)> {
+    fn nearest(&self, c: &Car) -> Option<(&[LanePoint], usize)> {
         let (x, z) = bin(c.pos);
         let (s, k) = c.yaw.sin_cos();
         let mut best = 18. * 18.;
@@ -610,15 +629,15 @@ impl Lanes {
                 };
                 for &(route, n) in points {
                     let lane = &self.loops[route];
-                    let p = lane[n];
+                    let p = lane[n].pos;
                     let dx = p.x - c.pos.x;
                     let dz = p.z - c.pos.z;
                     let distance = dx * dx + dz * dz;
                     if distance >= best {
                         continue;
                     }
-                    let q = lane[(n + 1) % lane.len()];
-                    let dot = ((q.x - p.x) * s + (q.z - p.z) * k) / p.dist(q).max(0.001);
+                    let q = lane[(n + 1) % lane.len()].pos;
+                    let dot = ((q.x - p.x) * s + (q.z - p.z) * k) / lane[n].length.max(0.001);
                     // Never relocalize onto an opposing lane just because
                     // its centre line happens to be closer at a turn.
                     if dot < 0. {
@@ -703,7 +722,7 @@ pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
     let loops = &lanes().loops;
     let (town, country): (Vec<_>, Vec<_>) = loops
         .iter()
-        .partition(|lane| lane.iter().any(|p| world::downtown(p.x, p.z)));
+        .partition(|lane| lane.iter().any(|p| world::downtown(p.pos.x, p.pos.z)));
     for id in 0..141 {
         if id < 8 {
             let along = 16. + 16. * (id / 2) as f32;
@@ -750,9 +769,9 @@ pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
                 let begin = (id * 173 + lane.len() / 3) % lane.len();
                 (0..lane.len().min(96)).find_map(|n| {
                     let i = (begin + n * 7) % lane.len();
-                    let a = lane[i];
-                    let b = lane[(i + 1) % lane.len()];
-                    if a.dist(b) < 0.01 {
+                    let a = lane[i].pos;
+                    let b = lane[(i + 1) % lane.len()].pos;
+                    if lane[i].length < 0.01 {
                         return None;
                     }
                     let p = if traffic { a } else { offset(a, a, b, 3.3, 0.) };
@@ -762,32 +781,31 @@ pub(super) fn seed_routes(fleet: &mut Vec<Car>) {
                     {
                         return None;
                     }
-                    seed_candidate(fleet, p, (b.x - a.x).atan2(b.z - a.z), traffic)
+                    seed_candidate(fleet, p, lane[i].yaw, traffic)
                 })
             });
         fleet.push(car.expect("survey must supply a clear bay for each stable fleet ID"));
     }
 }
-fn follow(c: &Car, lane: &[Pos], i: usize) -> Input {
+fn follow(c: &Car, lane: &[LanePoint], i: usize) -> Input {
     let mut length = 0.;
     let mut aim = None;
     let mut angle = 0f32;
     for n in 0..lane.len() {
-        let a = lane[(i + n) % lane.len()];
-        let b = lane[(i + n + 1) % lane.len()];
-        length += a.dist(b);
+        let edge = &lane[(i + n) % lane.len()];
+        length += edge.length;
         if length >= 5. && aim.is_none() {
-            aim = Some(b);
+            aim = Some(lane[(i + n + 1) % lane.len()].pos);
         }
-        if a.dist(b) > 0.01 {
-            let yaw = (b.x - a.x).atan2(b.z - a.z);
+        if edge.length > 0.01 {
+            let yaw = edge.yaw;
             angle = angle.max(((yaw - c.yaw + PI).rem_euclid(TAU) - PI).abs());
         }
         if length > 18. {
             break;
         }
     }
-    let p = aim.unwrap_or(lane[i]);
+    let p = aim.unwrap_or(lane[i].pos);
     let angle_to = (p.x - c.pos.x).atan2(p.z - c.pos.z);
     let turn = ((angle_to - c.yaw + PI).rem_euclid(TAU) - PI) * 3.4;
     let target = if angle > 0.65 { 3.1 } else { 12. - angle * 11. };
@@ -1144,6 +1162,10 @@ impl RoadStep<'_> {
 // fleet order. Any contact invalidates the remaining path of both participants.
 type Path = Vec<(Car, Dynamics, Input)>;
 fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>> {
+    const MIN_JOBS: usize = 12;
+    if g.players.len() < MIN_JOBS {
+        return Vec::new();
+    }
     let mut jobs: Vec<_> = g
         .players
         .iter()
@@ -1154,7 +1176,7 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
             Some((id, inputs.get(i).copied().unwrap_or_default(), Vec::new()))
         })
         .collect();
-    if jobs.len() < 12 {
+    if jobs.len() < MIN_JOBS {
         return Vec::new();
     }
     let workers = std::thread::available_parallelism()

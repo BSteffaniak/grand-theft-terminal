@@ -3,6 +3,7 @@
 use super::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 
 const MODES: [Mode; 4] = [Mode::Street, Mode::Sport, Mode::Drift, Mode::Simulation];
 pub(super) fn mode(g: &Game, seat: usize) -> Mode {
@@ -34,7 +35,7 @@ pub(super) fn update<'a>(g: &mut Game, inputs: &'a [Input]) -> Cow<'a, [Input]> 
     let mut expired = Vec::new();
     for (key, ticks) in g
         .changes
-        .range_mut("service/door/".to_owned()..)
+        .range_mut::<str, _>((Included("service/door/"), Unbounded))
         .take_while(|(k, _)| k.starts_with("service/door/"))
     {
         *ticks = ticks.saturating_sub(1);
@@ -54,7 +55,7 @@ pub(super) fn update<'a>(g: &mut Game, inputs: &'a [Input]) -> Cow<'a, [Input]> 
                 let old = prev as usize - 1;
                 if old < g.cars.len() {
                     door(&mut g.changes, old);
-                    g.changes.remove(&format!("service/brake/{old}"));
+                    state::flag(&mut g.changes, old, "service/brake/", false);
                 }
             }
             let key = format!("drive/seat/{i}");
@@ -65,10 +66,9 @@ pub(super) fn update<'a>(g: &mut Game, inputs: &'a [Input]) -> Cow<'a, [Input]> 
                 g.changes.remove(&key);
             }
         }
-        let latch = format!("drive/chord/{i}");
         let Some(n) = id else {
             if changed {
-                g.changes.remove(&latch);
+                state::flag(&mut g.changes, i, "drive/chord/", false);
             }
             continue;
         };
@@ -83,21 +83,12 @@ pub(super) fn update<'a>(g: &mut Game, inputs: &'a [Input]) -> Cow<'a, [Input]> 
             inputs.to_mut()[i].handbrake = true;
         }
         let braking = boarding || cmd.handbrake || cmd.forward * c.speed < 0.;
-        let key = format!("service/brake/{n}");
-        if braking {
-            g.changes.insert(key, 1);
-        } else {
-            g.changes.remove(&key);
-        }
+        state::flag(&mut g.changes, n, "service/brake/", braking);
         // Opposite axes cancel in the rack. No moving handbrake manoeuvre
         // or normal steering input should ever toggle a preference.
         let chord = cmd.handbrake && cmd.forward == 0. && cmd.turn < -0.9 && cmd.strafe > 0.9;
-        let cycle = if chord {
-            g.changes.insert(latch, 1).is_none() && c.speed.hypot(c.lateral) < 0.25
-        } else {
-            g.changes.remove(&latch);
-            false
-        };
+        let pressed = state::flag(&mut g.changes, i, "drive/chord/", chord);
+        let cycle = pressed && c.speed.hypot(c.lateral) < 0.25;
         if cycle {
             let index = (mode(g, i) as usize + 1) % MODES.len();
             g.changes.insert(format!("drive/mode/{i}"), index as i32);

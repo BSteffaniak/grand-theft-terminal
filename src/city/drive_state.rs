@@ -60,9 +60,55 @@ impl FleetKey {
 fn fleet_key_matches_decimal_handles() {
     for id in [0, 9, 10, usize::MAX] {
         let mut handle = FleetKey::new(id);
-        for prefix in [BODY, AXLES[0], AXLES[1], WHEELS, FRACTION] {
+        for prefix in [
+            BODY,
+            AXLES[0],
+            AXLES[1],
+            WHEELS,
+            FRACTION,
+            "service/brake/",
+            "drive/chord/",
+        ] {
             assert_eq!(handle.key(prefix), format!("{prefix}{id}"));
         }
+    }
+}
+
+// Report a rising edge by key presence, even if a restored value is zero.
+// Only the first press needs an owned key.
+pub(super) fn flag(
+    changes: &mut std::collections::BTreeMap<String, i32>,
+    id: usize,
+    prefix: &str,
+    active: bool,
+) -> bool {
+    let mut handle = FleetKey::new(id);
+    let key = handle.key(prefix);
+    if !active {
+        changes.remove(key);
+    } else if let Some(value) = changes.get_mut(key) {
+        *value = 1;
+    } else {
+        changes.insert(key.to_owned(), 1);
+        return true;
+    }
+    false
+}
+
+#[test]
+fn flag_matches_owned_key_transitions() {
+    let mut before = std::collections::BTreeMap::from([("drive/chord/12".to_owned(), 0)]);
+    let mut after = before.clone();
+    for active in [true, true, false, false, true, true, false] {
+        let key = "drive/chord/12".to_owned();
+        let pressed = if active {
+            before.insert(key, 1).is_none()
+        } else {
+            before.remove(&key);
+            false
+        };
+        assert_eq!(flag(&mut after, 12, "drive/chord/", active), pressed);
+        assert_eq!(before, after);
     }
 }
 

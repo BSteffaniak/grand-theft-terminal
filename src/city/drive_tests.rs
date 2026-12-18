@@ -791,6 +791,64 @@ fn route_fleet_has_real_support_and_moves() {
     assert!(moving >= 20 && rentals >= 20 && worst < 9.);
 }
 #[test]
+fn cached_route_matches_uncached_commands_bit_for_bit() {
+    fn uncached(c: &Car, lane: &[Pos], i: usize) -> Input {
+        let mut length = 0.;
+        let mut aim = None;
+        let mut angle = 0f32;
+        for n in 0..lane.len() {
+            let a = lane[(i + n) % lane.len()];
+            let b = lane[(i + n + 1) % lane.len()];
+            length += a.dist(b);
+            if length >= 5. && aim.is_none() {
+                aim = Some(b);
+            }
+            if a.dist(b) > 0.01 {
+                let yaw = (b.x - a.x).atan2(b.z - a.z);
+                angle = angle.max(((yaw - c.yaw + PI).rem_euclid(TAU) - PI).abs());
+            }
+            if length > 18. {
+                break;
+            }
+        }
+        let p = aim.unwrap_or(lane[i]);
+        let angle_to = (p.x - c.pos.x).atan2(p.z - c.pos.z);
+        let turn = ((angle_to - c.yaw + PI).rem_euclid(TAU) - PI) * 3.4;
+        let target = if angle > 0.65 { 3.1 } else { 12. - angle * 11. };
+        Input {
+            turn: turn.clamp(-1., 1.),
+            forward: ((target - c.speed) * 0.8).clamp(-1., 1.),
+            ..Default::default()
+        }
+    }
+
+    let mut map = Lanes::default();
+    let points = vec![
+        Pos::new(0., 0., 0.),
+        Pos::new(0., 0., 0.),
+        Pos::new(0.01, 0., 0.),
+        Pos::new(0.01, 0., 5.),
+        Pos::new(0.01, 0., 18.),
+        Pos::new(0.12, 0., 21.),
+        Pos::new(-3., 0., 29.),
+    ];
+    map.index(points.clone());
+    for (i, &pos) in points.iter().enumerate() {
+        for yaw in [-PI, -0.65, 0., 0.12, 0.65, PI] {
+            let c = Car {
+                pos,
+                yaw,
+                speed: 10.5,
+                ..Default::default()
+            };
+            let before = uncached(&c, &points, i);
+            let after = follow(&c, &map.loops[0], i);
+            assert_eq!(before.forward.to_bits(), after.forward.to_bits());
+            assert_eq!(before.turn.to_bits(), after.turn.to_bits());
+        }
+    }
+}
+#[test]
 fn open_route_returns_without_cross_map_chord() {
     let mut map = Lanes::default();
     let road: Vec<_> = (0..=100)
@@ -799,7 +857,7 @@ fn open_route_returns_without_cross_map_chord() {
     map.add(&road);
     let lane = &map.loops[0];
     let mut c = Car {
-        pos: lane[80],
+        pos: lane[80].pos,
         speed: 8.,
         ..Default::default()
     };
