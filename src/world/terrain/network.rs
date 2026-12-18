@@ -203,9 +203,13 @@ impl Network {
             .iter()
             .map(|(name, points)| (*name, points.as_slice()))
     }
-    pub(super) fn nearest(&self, x: f32, z: f32, limit: f32) -> f32 {
-        let mut best = (limit * limit, 1.);
+    fn nearest_squared(&self, x: f32, z: f32, limit2: f32) -> Point {
+        let mut best = (limit2, 1.);
         self.root.search(&self.links, x, z, &mut best);
+        best
+    }
+    pub(super) fn nearest(&self, x: f32, z: f32, limit: f32) -> f32 {
+        let best = self.nearest_squared(x, z, limit * limit);
         best.0.sqrt() * best.1
     }
 }
@@ -248,8 +252,37 @@ pub(in crate::world) fn junction_arms(suburban: bool) -> Vec<(&'static [Pos], us
     arms
 }
 
+// Grade, foundations and paint often query the same ground survey point
+// with different caps. Keep the squared result: a rounded sqrt cannot tell
+// a hit just inside the cap from a miss. Port decks use a separate index.
+#[derive(Clone, Copy)]
+struct Probe {
+    key: (u32, u32),
+    limit2: f32,
+    best: Point,
+}
+
 pub(super) fn nearest(x: f32, z: f32, limit: f32) -> f32 {
-    network().nearest(x, z, limit)
+    thread_local! {
+        static LAST: std::cell::Cell<Option<Probe>> = const { std::cell::Cell::new(None) };
+    }
+    let key = (x.to_bits(), z.to_bits());
+    let limit2 = limit * limit;
+    if let Some(p) = LAST.get()
+        && p.key == key
+    {
+        // Search only replaces a strictly worse candidate, so equality
+        // retains the initial positive sign, even for a negative offset.
+        if limit2 <= p.best.0 {
+            return limit2.sqrt();
+        }
+        if p.best.0 < p.limit2 && p.best.0 < limit2 {
+            return p.best.0.sqrt() * p.best.1;
+        }
+    }
+    let best = network().nearest_squared(x, z, limit2);
+    LAST.set(Some(Probe { key, limit2, best }));
+    best.0.sqrt() * best.1
 }
 #[cfg(test)]
 pub(super) fn brute(x: f32, z: f32) -> f32 {
@@ -458,5 +491,31 @@ fn quay_jumps_recover_but_the_customs_fence_has_no_shortcut() {
         let stop = walk(start, dx, dz, 0);
         assert!(stop.dist(start) < 2., "{start:?} → {stop:?}");
         assert!(super::solid(Pos::new(x + dx / 6., 0.62, z + dz / 6.)));
+    }
+}
+
+#[test]
+fn repeated_caps_preserve_signed_chord_and_misses() {
+    for i in -45..=45 {
+        let x = i as f32 * 187.25;
+        for z in [-6400., -960., -3., -0., 0., 3., 120., 7250.] {
+            let full = network().nearest(x, z, f32::INFINITY).abs();
+            for cap in [
+                33.,
+                450.,
+                95.,
+                f32::INFINITY,
+                full,
+                full.next_up(),
+                0.,
+                285.,
+            ] {
+                assert_eq!(
+                    nearest(x, z, cap).to_bits(),
+                    network().nearest(x, z, cap).to_bits(),
+                    "{x},{z} cap {cap}"
+                );
+            }
+        }
     }
 }

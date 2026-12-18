@@ -124,6 +124,9 @@ pub fn curve_offset(x: f32, z: f32) -> f32 {
 pub(super) fn curve_distance(x: f32, z: f32) -> f32 {
     network::nearest(x, z, f32::INFINITY).abs()
 }
+pub(super) fn road_distance_within(x: f32, z: f32, limit: f32) -> f32 {
+    network::nearest(x, z, limit).abs()
+}
 pub fn road_distance(x: f32, z: f32) -> f32 {
     curve_distance(x, z)
 }
@@ -151,9 +154,18 @@ fn climb(d: f32) -> f32 {
 }
 fn corridor(x: f32, z: f32) -> f32 {
     // Distance from the three railway reservations, with finite end caps.
-    let north = (x + 480.).hypot(z - z.clamp(-928., 1472.));
-    let coast = (z + 960.).hypot((x.abs() - 1920.).max(0.));
-    z.abs().min(north).min(coast)
+    // A reservation cannot improve the minimum if either component
+    // already reaches it. Keep hypot for every possible improvement.
+    let mut distance = z.abs();
+    let dx = x + 480.;
+    if dx.abs() < distance {
+        distance = distance.min(dx.hypot(z - z.clamp(-928., 1472.)));
+    }
+    let dz = z + 960.;
+    if dz.abs() < distance {
+        distance = distance.min(dz.hypot((x.abs() - 1920.).max(0.)));
+    }
+    distance
 }
 /// This survey is also used to compile parcels. It must remain independent
 /// of all buildings, street furniture, transit simulation and height().
@@ -248,6 +260,23 @@ fn original(x: f32, z: f32) -> f32 {
 
 /// Bare ground including local foundation cuts; bridge decks are separate.
 pub fn height(x: f32, z: f32) -> f32 {
+    // Support, collision and mesh queries share immutable bare ground,
+    // never a live deck or a vehicle's choice of layer.
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u32, u32, f32)>> = const { std::cell::Cell::new(None) };
+    }
+    let key = (x.to_bits(), z.to_bits());
+    if let Some((a, b, y)) = LAST.get()
+        && (a, b) == key
+    {
+        return y;
+    }
+    let y = bare_ground(x, z);
+    LAST.set(Some((key.0, key.1, y)));
+    y
+}
+
+fn bare_ground(x: f32, z: f32) -> f32 {
     // A rotated foundation may cross the flat railway apron boundary.
     let natural = grade(x, z);
     let pad = super::foundation(x, z, natural);

@@ -2,7 +2,12 @@
 //! road survey diverts around cuttings; the old doors still face the rail.
 
 fn strip(x: f32, z: f32, a: f32, b: f32, c: f32, d: f32) -> bool {
-    (x - x.clamp(a.min(c), a.max(c))).hypot(z - z.clamp(b.min(d), b.max(d))) <= 1.85
+    let dx = x - x.clamp(a.min(c), a.max(c));
+    if dx.abs() > 1.85 {
+        return false;
+    }
+    let dz = z - z.clamp(b.min(d), b.max(d));
+    dz.abs() <= 1.85 && dx.hypot(dz) <= 1.85
 }
 
 pub(super) fn path(x: f32, z: f32) -> bool {

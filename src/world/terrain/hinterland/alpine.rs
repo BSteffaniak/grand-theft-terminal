@@ -98,7 +98,15 @@ pub(super) fn height(x: f32, z: f32, base: f32) -> f32 {
     let mut rise = 0_f32;
     for &(cx, cz, rx, rz, shear, summit) in PEAKS {
         let dz = z - cz;
-        let u = ((x - cx - shear * dz) / rx).abs();
+        // Both normalized components bound the radius from below.
+        if dz.abs() >= rz {
+            continue;
+        }
+        let dx = x - cx - shear * dz;
+        if dx.abs() >= rx {
+            continue;
+        }
+        let u = (dx / rx).abs();
         let v = (dz / rz).abs();
         let radius = u.max(v) + 0.52 * u.min(v);
         rise = rise.max(summit * (1. - radius));

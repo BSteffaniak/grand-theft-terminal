@@ -87,10 +87,11 @@ fn inland(x: f32, z: f32) -> f32 {
     let wild = wilderness(x, z);
     let mut y = base;
     if wild > 0. {
-        let mut relief = badlands::height(x, z, base);
-        if z > 4500. {
-            relief = alpine::height(x, z, base);
-        }
+        let mut relief = if z > 4500. {
+            alpine::height(x, z, base)
+        } else {
+            badlands::height(x, z, base)
+        };
         if x < -5300. && z > 3000. {
             // Folded western forest ridges above a meandering valley floor.
             let ridge = (x + 7650. + 365. * (z / 610.).sin()).abs();
@@ -123,6 +124,9 @@ fn coastal_grade(x: f32, z: f32) -> f32 {
         return city;
     }
     let shoulder = 49. + 0.04 * (x - 1300.).max(0.);
+    if city <= shoulder {
+        return city;
+    }
     let verge = smooth((network::nearest(x, z, 110.).abs() - 24.) / 86.);
     city - (city - shoulder).max(0.) * (1. - verge)
 }

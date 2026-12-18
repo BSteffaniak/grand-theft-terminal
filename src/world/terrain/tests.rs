@@ -543,3 +543,24 @@ fn box_girder_clearance_matches_both_render_lods_and_body_width() {
         }
     }
 }
+
+#[test]
+fn repeated_height_and_corridor_are_bit_exact() {
+    for x in [-7200., -1920., -480., -0., 0., 784., 1920., 4750., 5100.] {
+        for z in [-9280., -960., -928., -100., 0., 180., 250., 1472., 7200.] {
+            let north = (x + 480_f32).hypot(z - f32::clamp(z, -928., 1472.));
+            let coast = (z + 960.).hypot((x.abs() - 1920.).max(0.));
+            assert_eq!(
+                corridor(x, z).to_bits(),
+                z.abs().min(north).min(coast).to_bits()
+            );
+            let expected = bare_ground(x, z).to_bits();
+            assert_eq!(height(x, z).to_bits(), expected);
+            assert_eq!(height(x, z).to_bits(), expected);
+            assert_eq!(
+                height(x.next_up(), z).to_bits(),
+                bare_ground(x.next_up(), z).to_bits()
+            );
+        }
+    }
+}

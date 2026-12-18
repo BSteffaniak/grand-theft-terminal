@@ -476,7 +476,8 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
     if (x - 40.).abs() < 3.5 && (z - 40.).abs() < 23. {
         return Ground::new(Garden, Grass);
     }
-    if let Some(ids) = LAND.index.get(&bin(x, z))
+    let candidates = LAND.index.get(&bin(x, z));
+    if let Some(ids) = candidates
         && let Some((_, _, g)) = ids
             .iter()
             .filter_map(|&i| LAND.plots[i].sample(x, z))
@@ -505,7 +506,7 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
     }
     // Catch runoff on unclaimed land only. Never displace a public
     // footway or a neighbouring plot when a yard reaches the fields.
-    if let Some(ids) = LAND.index.get(&bin(x, z)) {
+    if let Some(ids) = candidates {
         for &id in ids {
             let plot = &LAND.plots[id];
             let h = plot.house;
@@ -540,9 +541,15 @@ fn parcel(x: f32, z: f32, d: f32) -> Ground {
 /// The ground layer only. A rail cut is a void, never a transfer to the
 /// tracks. A bridge's deck is deliberately not part of this layer.
 pub fn ground(x: f32, z: f32) -> Ground {
-    survey(x, z, road_distance(x, z)).0
+    // The garden taper is the last distance test and is strictly < 33 m.
+    sample::<false>(x, z, terrain::road_distance_within(x, z, 33.)).0
 }
+#[cfg(any(test, feature = "client"))]
 fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
+    sample::<true>(x, z, d)
+}
+
+fn sample<const FULL: bool>(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
     if crate::transit::trench(x, z) {
         return (Ground::new(Use::RailCut, Finish::Soil), None);
     }
@@ -555,6 +562,11 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
         return (hinterland(x, z, d), None);
     }
     let mut section = streets::section(x, z, d);
+    // Landings and bypasses edit only the fifth strip. Mesh callers need
+    // that strip even when sampling the centre of the road.
+    if !FULL && d <= section.strips[3].0 {
+        return (section.at(d).unwrap(), None);
+    }
     // Carry the same widened landing across the drainage strip on a
     // culvert. Do not change the carriageway, curb, or cycle reservation.
     let (outer, margin) = &mut section.strips[4];
@@ -594,7 +606,7 @@ fn survey(x: f32, z: f32, d: f32) -> (Ground, Option<streets::Section>) {
 /// terrain renderer's continuous biome shading rather than a flat swatch.
 #[cfg(any(test, feature = "client"))]
 pub fn finish(x: f32, z: f32, d: f32) -> Option<Finish> {
-    survey(x, z, d).0.finish()
+    sample::<false>(x, z, d).0.finish()
 }
 
 #[cfg(feature = "client")]
@@ -613,4 +625,25 @@ fn station_block_and_countryside() {
     }
     assert_eq!(finish(-80., 400., 40.), None);
     assert_eq!(finish(3500., 2600., 25.), None);
+}
+
+#[test]
+fn point_material_matches_uncapped_mesh_survey() {
+    for (x, z) in [
+        (-474., -945.),
+        (0., 120.),
+        (565., 13.),
+        (784., 180.),
+        (4750., 250.),
+        (-7200., 800.),
+        (3150., -6500.),
+    ] {
+        for i in -80..=80 {
+            let x = x + i as f32 * 0.5;
+            let d = road_distance(x, z);
+            let expected = survey(x, z, d).0;
+            assert_eq!(ground(x, z), expected, "{x},{z}");
+            assert_eq!(finish(x, z, d), expected.finish());
+        }
+    }
 }
