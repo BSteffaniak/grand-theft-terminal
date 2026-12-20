@@ -283,33 +283,60 @@ struct Rotation {
 }
 
 const ROTATIONS: usize = 256;
-struct Rotations([Option<Rotation>; ROTATIONS]);
+struct Rotations {
+    entries: [Option<Rotation>; ROTATIONS],
+    pending: [[u32; 3]; ROTATIONS],
+}
 impl Rotations {
     const fn new() -> Self {
-        Self([const { None }; ROTATIONS])
+        Self {
+            entries: [const { None }; ROTATIONS],
+            pending: [[0; 3]; ROTATIONS],
+        }
     }
 
+    #[inline(always)]
     fn transform(&mut self, b: &Block) -> Affine {
-        if (b.yaw == 0. && b.pitch == 0. && b.roll == 0.)
-            || !b.yaw.is_finite()
-            || !b.pitch.is_finite()
-            || !b.roll.is_finite()
-        {
+        if b.yaw == 0. && b.pitch == 0. && b.roll == 0. {
+            return Affine {
+                translation: point(b.pos),
+                matrix: [
+                    [b.size.x.into(), 0., 0.],
+                    [0., b.size.y.into(), 0.],
+                    [0., 0., b.size.z.into()],
+                ],
+            };
+        }
+        self.rotated(b)
+    }
+
+    #[inline(never)]
+    fn rotated(&mut self, b: &Block) -> Affine {
+        if !b.yaw.is_finite() || !b.pitch.is_finite() || !b.roll.is_finite() {
             return pose::transform(b);
         }
         let angles = [b.yaw, b.pitch, b.roll].map(f32::to_bits);
         let [y, p, r] = angles;
         let hash = (y ^ p.rotate_left(11) ^ r.rotate_left(22)).wrapping_mul(0x9e3779b9);
-        let slot = &mut self.0[(hash >> (32 - ROTATIONS.ilog2())) as usize];
-        let mut matrix = match slot {
-            Some(entry) if entry.angles == angles => entry.matrix,
+        let i = (hash >> (32 - ROTATIONS.ilog2())) as usize;
+        let mut matrix = match &self.entries[i] {
+            Some(entry) if entry.angles == angles => {
+                self.pending[i] = angles;
+                entry.matrix
+            }
+            // A one-off collision is cheaper to draw directly. Only replace
+            // a resident after the same challenger visits this slot twice in a row.
+            Some(_) if self.pending[i] != angles => {
+                self.pending[i] = angles;
+                return pose::transform(b);
+            }
             _ => {
                 let unit = Block {
                     size: Pos::new(1., 1., 1.),
                     ..*b
                 };
                 let matrix = pose::transform(&unit).matrix;
-                *slot = Some(Rotation { angles, matrix });
+                self.entries[i] = Some(Rotation { angles, matrix });
                 matrix
             }
         };
@@ -1062,7 +1089,25 @@ mod tests {
             b.yaw = yaw;
             let _ = rotations.transform(&b);
         }
-        assert!(rotations.0.iter().all(Option::is_none));
+        assert!(rotations.entries.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn rotation_collision_requires_a_repeat_to_replace_the_resident() {
+        let mut rotations = Rotations::new();
+        let mut b = Block::new(Pos::default(), 1., 2., 3., 0);
+        // Equal hash inputs: pitch bits rotated by 11 cancel the yaw bit change.
+        let mut other = b;
+        b.yaw = 1.;
+        other.pitch = 0.5;
+        other.yaw = f32::from_bits(b.yaw.to_bits() ^ other.pitch.to_bits().rotate_left(11));
+        for part in [&b, &other, &b, &other] {
+            assert_eq!(rotations.transform(part), pose::transform(part));
+        }
+        let resident = |r: &Rotations| r.entries.iter().flatten().next().unwrap().angles[0];
+        assert_eq!(resident(&rotations), b.yaw.to_bits());
+        assert_eq!(rotations.transform(&other), pose::transform(&other));
+        assert_eq!(resident(&rotations), other.yaw.to_bits());
     }
 
     #[test]
