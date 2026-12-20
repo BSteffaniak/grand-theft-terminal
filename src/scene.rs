@@ -7,7 +7,18 @@ pub fn blocks(g: &Game, seat: usize) -> Vec<Block> {
     with_avatar(g, seat).0
 }
 pub fn with_avatar(g: &Game, seat: usize) -> (Vec<Block>, usize) {
-    let mut out = Vec::with_capacity(2048);
+    with_avatar_reusing(g, seat, Vec::new())
+}
+
+// Reuse storage only. The previous frame may include camera edits and skyline
+// blocks; start empty before any emitter observes the output or its length.
+pub(crate) fn with_avatar_reusing(
+    g: &Game,
+    seat: usize,
+    mut out: Vec<Block>,
+) -> (Vec<Block>, usize) {
+    out.clear();
+    out.reserve(2048);
     world::blocks(g, seat, &mut out);
     surfaces::landscape(&mut out, g.players[seat].pos, g.tick);
     crate::buses::blocks(g, seat, &mut out);
@@ -89,6 +100,32 @@ fn reflections(out: &mut Vec<Block>, eye: Pos, tick: u64) {
             }
         }
     });
+}
+
+#[test]
+fn reused_scene_preserves_order_and_avatar_boundary() {
+    let mut game = crate::fresh(2);
+    game.players[1].pos = game.players[0].pos;
+    let mut scratch = Vec::new();
+    for (seat, tick, car) in [(0, 0, None), (1, 2400, Some(0)), (1, 2401, None)] {
+        game.tick = tick;
+        game.players[seat].car = car;
+        let (expected, start) = with_avatar(&game, seat);
+        scratch.push(expected[0]);
+        let (mut actual, boundary) = with_avatar_reusing(&game, seat, scratch);
+        assert_eq!(boundary, start);
+        assert_same_blocks(&actual, &expected);
+
+        // Simulate a first-person cut followed by extra render-only geometry.
+        actual.truncate(boundary);
+        actual.push(expected[0]);
+        let allocation = (actual.as_ptr(), actual.capacity());
+        let (again, boundary) = with_avatar_reusing(&game, seat, actual);
+        assert_eq!((again.as_ptr(), again.capacity()), allocation);
+        assert_eq!(boundary, start);
+        assert_same_blocks(&again, &expected);
+        scratch = again;
+    }
 }
 
 #[cfg(test)]

@@ -275,6 +275,7 @@ struct PictureCell {
 }
 
 struct Pass {
+    scene_blocks: Vec<Block>,
     picture_cells: Vec<PictureCell>,
     director: director::Director,
     motion: pose::Motion,
@@ -303,6 +304,7 @@ impl Default for Pass {
             rgb(0xffffff).rgb().unwrap(),
         );
         Self {
+            scene_blocks: Vec::new(),
             picture_cells: Vec::new(),
             director: director::Director::default(),
             motion: pose::Motion::default(),
@@ -437,7 +439,7 @@ pub fn draw_mode(
     if seat >= game.players.len() || area.width == 0 || area.height == 0 {
         return;
     }
-    let snapshot = PASSES.with_borrow_mut(|passes| {
+    let (snapshot, scratch) = PASSES.with_borrow_mut(|passes| {
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
         }
@@ -455,11 +457,11 @@ pub fn draw_mode(
             pass.bands.clear();
             pass.hold = ColorHold::new(4);
         }
-        frame
+        (frame, std::mem::take(&mut pass.scene_blocks))
     });
     let game = snapshot.as_deref().unwrap_or(game);
     let p = &game.players[seat];
-    let (mut blocks, avatar_start) = scene::with_avatar(game, seat);
+    let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
     let indoor = world::inside(p.pos) || p.train.is_some();
     let drops_allowed = !sheltered(p, &blocks[..avatar_start]);
     let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
@@ -480,6 +482,8 @@ pub fn draw_mode(
         1
     };
     let Some(view) = View::with_density(&camera, area.size(), 2., [scale, 2 * scale]) else {
+        blocks.clear();
+        PASSES.with_borrow_mut(|passes| passes[seat].scene_blocks = blocks);
         return;
     };
     if at_eye {
@@ -600,7 +604,7 @@ pub fn draw_mode(
             sun,
             p.car.and_then(|id| game.cars.get(id)),
         );
-        for b in blocks {
+        for b in blocks.drain(..) {
             if !indoor && reflections::plate(&b) {
                 continue;
             }
@@ -629,6 +633,7 @@ pub fn draw_mode(
                 &Instance::new(transform).tinted(tint),
             );
         }
+        pass.scene_blocks = blocks;
         pass.raster
             .light(&mut pass.frame, &view, &environment, &pass.lights);
         pass.raster.finish(&mut pass.frame, &environment);
@@ -1077,6 +1082,29 @@ mod tests {
         );
         tiles.retain_predictions(current, None);
         assert!(jobs.iter().all(|(_, slot)| slot.upgrade().is_none()));
+    }
+
+    #[test]
+    fn split_draws_retain_separate_scene_allocations() {
+        let game = crate::fresh(2);
+        let area = Rect::new(0, 0, 32, 16);
+        PASSES.with_borrow_mut(Vec::clear);
+        let render = |seat| {
+            let mut buffer = Buffer::empty(area);
+            let mut frame = Frame::new(&mut buffer);
+            let mut cx = PaintCx::new(&mut frame);
+            draw(&mut cx, area, &game, seat, false, true);
+            PASSES.with_borrow(|passes| {
+                let blocks = &passes[seat].scene_blocks;
+                assert!(blocks.is_empty() && blocks.capacity() > 0);
+                (blocks.as_ptr(), blocks.capacity())
+            })
+        };
+        let a = render(0);
+        let b = render(1);
+        assert_ne!(a.0, b.0);
+        assert_eq!(render(0), a);
+        assert_eq!(render(1), b);
     }
 
     #[test]
