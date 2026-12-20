@@ -152,11 +152,42 @@ fn ground_mesh(
 // within that window cannot collide. After travel or a teleport the index
 // alone says nothing about identity: always check both signed coordinates.
 const SIDE: i32 = 11;
+type NearOutput = std::sync::Arc<std::sync::OnceLock<Mesh>>;
 struct NearTile {
     key: (i32, i32),
-    center: Vec3,
+    center: std::cell::OnceCell<Vec3>,
     mesh: Option<Rc<Mesh>>,
+    pending: Option<NearOutput>,
 }
+
+impl NearTile {
+    fn center(&self) -> Vec3 {
+        // Prediction must not sample terrain on the draw thread, even for culling.
+        *self.center.get_or_init(|| {
+            let (x, z) = self.key;
+            let a = (x * 40 + 20) as f32;
+            let b = (z * 40 + 20) as f32;
+            // Culling uses the bare ground, not the excavated mesh or its bounds.
+            point(Pos::new(a, world::height(a, b), b))
+        })
+    }
+
+    fn resolve(&mut self, peer: impl FnOnce() -> Option<Rc<Mesh>>) -> &Rc<Mesh> {
+        let (x, z) = self.key;
+        self.mesh.get_or_insert_with(|| {
+            let pending = self.pending.take();
+            peer().unwrap_or_else(|| {
+                // Never wait for a worker. Taking the only owner also cancels a
+                // queued request; a late result cannot overwrite the fallback.
+                let ready = pending
+                    .and_then(|slot| std::sync::Arc::try_unwrap(slot).ok())
+                    .and_then(|slot| slot.into_inner());
+                Rc::new(ready.unwrap_or_else(|| ground(x, z)))
+            })
+        })
+    }
+}
+
 struct NearTiles([Option<NearTile>; (SIDE * SIDE) as usize]);
 
 impl NearTiles {
@@ -177,16 +208,53 @@ impl NearTiles {
         if slot.as_ref().is_some_and(|t| t.key != (x, z)) {
             *slot = None;
         }
-        slot.get_or_insert_with(|| {
-            let a = (x * 40 + 20) as f32;
-            let b = (z * 40 + 20) as f32;
-            // Culling uses the bare ground, not the excavated mesh or its bounds.
-            NearTile {
-                key: (x, z),
-                center: point(Pos::new(a, world::height(a, b), b)),
-                mesh: None,
-            }
+        slot.get_or_insert_with(|| NearTile {
+            key: (x, z),
+            center: Default::default(),
+            mesh: None,
+            pending: None,
         })
+    }
+
+    fn retain_predictions(&mut self, current: (i32, i32), next: Option<(i32, i32)>) {
+        for tile in self.0.iter_mut().flatten().filter(|t| t.pending.is_some()) {
+            let within =
+                |(x, z): (i32, i32)| tile.key.0.abs_diff(x) <= 4 && tile.key.1.abs_diff(z) <= 4;
+            if !within(current) && !next.is_some_and(within) {
+                tile.pending = None;
+            }
+        }
+    }
+
+    fn predict(
+        &mut self,
+        (tx, tz): (i32, i32),
+        (nx, nz): (i32, i32),
+        peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        submit: impl Fn((i32, i32), &NearOutput) -> bool,
+    ) {
+        for x in nx - 4..=nx + 4 {
+            for z in nz - 4..=nz + 4 {
+                if x.abs_diff(tx) <= 4 && z.abs_diff(tz) <= 4 {
+                    continue;
+                }
+                if self.0[Self::index(x, z)].as_ref().is_some_and(|entry| {
+                    entry.key == (x, z) && (entry.mesh.is_some() || entry.pending.is_some())
+                }) {
+                    continue;
+                }
+                if let Some(mesh) = peer(x, z) {
+                    self.entry(x, z).mesh = Some(mesh);
+                    continue;
+                }
+                let slot = NearOutput::default();
+                if !submit((x, z), &slot) {
+                    // Full or disconnected: retry next frame, never build ahead here.
+                    return;
+                }
+                self.entry(x, z).pending = Some(slot);
+            }
+        }
     }
 }
 
@@ -446,12 +514,11 @@ pub fn draw_mode(
         // on misses, keeping eviction, camera and temporal state seat-local.
         let (before, rest) = passes.split_at_mut(seat);
         let (pass, after) = rest.split_first_mut().unwrap();
-        let tile = |x, z| {
+        let peer_tile = |x, z| {
             before
                 .iter()
                 .chain(after.iter())
                 .find_map(|other| other.tiles.mesh(x, z).cloned())
-                .unwrap_or_else(|| Rc::new(ground(x, z)))
         };
         if pass.frame.cells() != area.size() || !glyph {
             pass.bands.clear();
@@ -461,15 +528,18 @@ pub fn draw_mode(
         let tx = (p.pos.x / 40.).floor() as i32;
         let tz = (p.pos.z / 40.).floor() as i32;
         let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
+        let last = pass.last_pose.replace((game.tick, p.pos));
+        let next = next_tile(game.tick, p, last);
+        pass.tiles.retain_predictions((tx, tz), next);
         pass.horizon.select((tx, tz), peers(), false);
         pass.horizon.alongside_ground(|| {
             for x in tx - 4..=tx + 4 {
                 for z in tz - 4..=tz + 4 {
                     let entry = pass.tiles.entry(x, z);
-                    if !view.sphere_visible(entry.center, 36.) {
+                    if !view.sphere_visible(entry.center(), 36.) {
                         continue;
                     }
-                    let mesh = entry.mesh.get_or_insert_with(|| tile(x, z));
+                    let mesh = entry.resolve(|| peer_tile(x, z));
                     // Use the exact cached height range to reject tiles above or below the lens.
                     if let Some((min, max)) = mesh.bounds()
                         && !view.box_visible(min, max)
@@ -490,21 +560,11 @@ pub fn draw_mode(
         // next boundary may already fall inside the prediction window.
         pass.horizon
             .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
-        let last = pass.last_pose.replace((game.tick, p.pos));
-        if let Some((nx, nz)) = next_tile(game.tick, p, last) {
-            pass.horizon.select((nx, nz), peers(), true);
-            if !pass.horizon.prepare() {
-                'warm: for x in nx - 4..=nx + 4 {
-                    for z in nz - 4..=nz + 4 {
-                        if ((x - tx).abs() > 4 || (z - tz).abs() > 4)
-                            && pass.tiles.mesh(x, z).is_none()
-                        {
-                            pass.tiles.entry(x, z).mesh = Some(tile(x, z));
-                            break 'warm;
-                        }
-                    }
-                }
-            }
+        if let Some(next) = next {
+            pass.horizon.select(next, peers(), true);
+            pass.horizon.prepare();
+            pass.tiles
+                .predict((tx, tz), next, peer_tile, horizon::Horizon::queue_near);
         }
         // Include the puddle tops in the ground depth snapshot. Foreground
         // silhouettes and raised glints drawn later occlude the reflection.
@@ -923,11 +983,44 @@ mod tests {
         let wrapped = tiles.entry(4, 6);
         assert!(wrapped.mesh.is_none());
         assert_eq!(
-            wrapped.center,
+            wrapped.center(),
             point(Pos::new(180., world::height(180., 260.), 260.))
         );
         assert!(tiles.mesh(-7, -5).is_none());
         assert!(tiles.mesh(-7, -4).is_some());
+    }
+
+    #[test]
+    fn near_prediction_only_queues_the_new_edge_and_cancels_on_turn() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let current = (-3, 2);
+        let next = (-2, 1);
+        let jobs = RefCell::new(Vec::new());
+        let submit = |key, slot: &NearOutput| {
+            jobs.borrow_mut()
+                .push((key, std::sync::Arc::downgrade(slot)));
+            true
+        };
+        for _ in 0..2 {
+            tiles.predict(current, next, |_, _| None, submit);
+        }
+        let jobs = jobs.into_inner();
+        assert_eq!(jobs.len(), 17);
+        for &((x, z), ref slot) in &jobs {
+            assert!(x == 2 || z == -3);
+            let entry = tiles.entry(x, z);
+            assert!(entry.center.get().is_none() && entry.mesh.is_none());
+            assert!(slot.upgrade().is_some());
+        }
+        tiles.retain_predictions(current, Some((-2, 2)));
+        assert_eq!(
+            jobs.iter()
+                .filter(|(_, slot)| slot.upgrade().is_some())
+                .count(),
+            8
+        );
+        tiles.retain_predictions(current, None);
+        assert!(jobs.iter().all(|(_, slot)| slot.upgrade().is_none()));
     }
 
     #[test]

@@ -36,22 +36,60 @@ impl Built {
     }
 }
 
-struct Job {
-    center: (i32, i32),
-    side: usize,
-    output: Weak<OnceLock<Built>>,
+enum Job {
+    Side {
+        center: (i32, i32),
+        side: usize,
+        output: Weak<OnceLock<Built>>,
+    },
+    Near {
+        key: (i32, i32),
+        output: Weak<OnceLock<Mesh>>,
+    },
 }
 
 impl Job {
     fn run(self) {
-        if let Some(slot) = self.output.upgrade() {
-            slot.get_or_init(|| Built::new(self.center, self.side));
+        match self {
+            Self::Side {
+                center,
+                side,
+                output,
+            } => {
+                if let Some(slot) = output.upgrade() {
+                    slot.get_or_init(|| Built::new(center, side));
+                }
+            }
+            Self::Near {
+                key: (x, z),
+                output,
+            } => {
+                // Keep no owner during generation. A miss can take the slot
+                // immediately, even if this worker has just started.
+                if output.strong_count() != 0 {
+                    let mesh = super::super::ground(x, z);
+                    if let Some(slot) = output.upgrade() {
+                        let _ = slot.set(mesh);
+                    }
+                }
+            }
         }
     }
 }
 
+impl super::Horizon {
+    pub(in crate::render) fn queue_near(key: (i32, i32), slot: &Arc<OnceLock<Mesh>>) -> bool {
+        QUEUE
+            .try_send(Job::Near {
+                key,
+                output: Arc::downgrade(slot),
+            })
+            .is_ok()
+    }
+}
+
 // Leave a CPU for the foreground. At most four active and four queued
-// sides, even across independent render threads. With no workers the last
+// jobs, even across independent render threads. With no workers the last
 // receiver drops, so submissions fail immediately and draw fills the gaps.
 static QUEUE: LazyLock<SyncSender<Job>> = LazyLock::new(|| {
     let (tx, rx) = sync_channel::<Job>(4);
@@ -94,7 +132,7 @@ impl Survey {
             if self.submitted[side].get() || slot.get().is_some() {
                 continue;
             }
-            let job = Job {
+            let job = Job::Side {
                 center: self.center,
                 side,
                 output: Arc::downgrade(slot),
@@ -145,12 +183,61 @@ mod tests {
     }
 
     #[test]
+    fn near_queue_retries_and_only_consumes_ready_exact_meshes() {
+        use crate::render::{NearTiles, ground, take_mesh_time};
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let (tx, rx) = sync_channel(1);
+        let predict = |tiles: &mut NearTiles| {
+            tiles.predict(
+                (-10, 9),
+                (-9, 9),
+                |_, _| None,
+                |key, slot| {
+                    tx.try_send(Job::Near {
+                        key,
+                        output: Arc::downgrade(slot),
+                    })
+                    .is_ok()
+                },
+            );
+        };
+        take_mesh_time();
+        predict(&mut tiles);
+        assert!(take_mesh_time().is_zero());
+        assert!(tiles.entry(-5, 6).pending.is_none());
+        rx.try_recv().unwrap().run();
+        predict(&mut tiles);
+        let late = rx.try_recv().unwrap();
+        tiles.retain_predictions((-9, 9), None);
+        let ready = tiles.entry(-5, 5);
+        let vertices = ready
+            .pending
+            .as_ref()
+            .unwrap()
+            .get()
+            .unwrap()
+            .vertices()
+            .as_ptr();
+        let mesh = ready.resolve(|| None);
+        assert_eq!(mesh.vertices().as_ptr(), vertices);
+        assert_eq!(mesh.as_ref(), &ground(-5, 5));
+        let missed = tiles.entry(-5, 6).resolve(|| None);
+        assert_eq!(missed.as_ref(), &ground(-5, 6));
+        take_mesh_time();
+        late.run();
+        assert!(take_mesh_time().is_zero());
+    }
+
+    #[test]
     fn abandoned_jobs_cannot_keep_a_survey_alive() {
         let (tx, rx) = sync_channel(4);
         assert!(Survey::new((120, -8)).submit(&tx));
         drop(tx);
         for job in rx {
-            assert!(job.output.upgrade().is_none());
+            let Job::Side { output, .. } = job else {
+                panic!()
+            };
+            assert!(output.upgrade().is_none());
         }
     }
 }
