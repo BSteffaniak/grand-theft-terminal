@@ -2,7 +2,10 @@
 //! Histograms report upper bounds. Pacing is between successful host presents;
 //! snapshot age is completion (native: redraw request) through successful present.
 //! No per-event allocations, event payloads, or diagnostic I/O in live play.
+//! GTT_TRACE=1: terminal only, last 2048 local ticks, joined after restore.
 use std::{
+    cell::Cell,
+    collections::VecDeque,
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -233,13 +236,137 @@ pub(super) struct Output {
     bytes: u64,
 }
 
-pub(super) struct Meter<'a, W>(pub &'a mut W, pub &'a mut Output);
+const TRACE_LIMIT: usize = 2048;
+
+// Independent preallocated tails: neither thread waits for the other to log.
+// The local input tick (not game time, which can jump) crosses the mailbox.
+pub(super) struct Tail<T>(VecDeque<T>);
+
+impl<T> Tail<T> {
+    fn new() -> Self {
+        Self(VecDeque::with_capacity(TRACE_LIMIT))
+    }
+
+    pub(super) fn push(&mut self, row: T) -> &mut T {
+        if self.0.len() == TRACE_LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back(row);
+        self.0.back_mut().unwrap()
+    }
+}
+
+pub(super) struct Simulation {
+    pub tick: u64,
+    pub sample: Instant,
+    pub step: Instant,
+    pub stepped: Instant,
+    pub publish: Option<Instant>,
+    pub replaced: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct OutputTrace {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    write: Duration,
+    flush: Duration,
+    bytes: u64,
+}
+
+pub(super) struct Display {
+    pub tick: u64,
+    pub render: Instant,
+    pub done: Instant,
+    pub output: OutputTrace,
+    pub success: bool,
+}
+
+pub(super) struct Trace {
+    origin: Instant,
+    pub simulation: Tail<Simulation>,
+    pub display: Tail<Display>,
+}
+
+impl Trace {
+    pub(super) fn new() -> Option<Self> {
+        std::env::var_os("GTT_TRACE")
+            .is_some_and(|v| v == "1")
+            .then(|| Self {
+                origin: Instant::now(),
+                simulation: Tail::new(),
+                display: Tail::new(),
+            })
+    }
+
+    pub(super) fn report(&self) {
+        let _ = self.dump(&mut io::BufWriter::new(io::stderr().lock()));
+    }
+
+    fn dump(&self, out: &mut impl Write) -> io::Result<()> {
+        let us = |t: Instant| t.duration_since(self.origin).as_micros();
+        let mut displays = self.display.0.iter().peekable();
+        for sim in &self.simulation.0 {
+            write!(
+                out,
+                "GTT_TRACE terminal tick={} sample_us={} tick_start_us={} tick_end_us={}",
+                sim.tick,
+                us(sim.sample),
+                us(sim.step),
+                us(sim.stepped)
+            )?;
+            if let Some(publish) = sim.publish {
+                write!(
+                    out,
+                    " publish_us={} replaced_pending={}",
+                    us(publish),
+                    sim.replaced
+                )?;
+            }
+            // A slow presenter may retain older rows than the simulation.
+            while displays.next_if(|d| d.tick < sim.tick).is_some() {}
+            if let Some(d) = displays.next_if(|d| d.tick == sim.tick) {
+                let io = d.output;
+                write!(out, " render_us={}", us(d.render))?;
+                if let (Some(first), Some(last)) = (io.first, io.last) {
+                    write!(
+                        out,
+                        " output_start_us={} output_end_us={} write_total_us={} flush_total_us={} bytes={}",
+                        us(first),
+                        us(last),
+                        io.write.as_micros(),
+                        io.flush.as_micros(),
+                        io.bytes
+                    )?;
+                }
+                write!(out, " done_us={} success={}", us(d.done), d.success)?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Meter<'a, W>(
+    pub &'a mut W,
+    pub &'a mut Output,
+    pub Option<&'a Cell<OutputTrace>>,
+);
 
 impl<W: Write> Write for Meter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let start = Instant::now();
         let result = self.0.write(bytes);
-        self.1.write.add(start.elapsed());
+        let end = Instant::now();
+        self.1.write.add(end - start);
+        if let Some(cell) = self.2 {
+            let mut row = cell.get();
+            row.first.get_or_insert(start);
+            row.last = Some(end);
+            row.write += end - start;
+            row.bytes += result.as_ref().copied().unwrap_or_default() as u64;
+            cell.set(row);
+        }
         if let Ok(n) = &result {
             self.1.bytes += *n as u64;
         }
@@ -249,7 +376,15 @@ impl<W: Write> Write for Meter<'_, W> {
     fn flush(&mut self) -> io::Result<()> {
         let start = Instant::now();
         let result = self.0.flush();
-        self.1.flush.add(start.elapsed());
+        let end = Instant::now();
+        self.1.flush.add(end - start);
+        if let Some(cell) = self.2 {
+            let mut row = cell.get();
+            row.first.get_or_insert(start);
+            row.last = Some(end);
+            row.flush += end - start;
+            cell.set(row);
+        }
         result
     }
 }
@@ -257,6 +392,50 @@ impl<W: Write> Write for Meter<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_joins_only_matching_ticks_in_the_last_2048() {
+        let origin = Instant::now();
+        let mut trace = Trace {
+            origin,
+            simulation: Tail::new(),
+            display: Tail::new(),
+        };
+        for tick in 0..2050 {
+            let sample = origin + Duration::from_micros(tick * 10);
+            trace.simulation.push(Simulation {
+                tick,
+                sample,
+                step: sample + Duration::from_micros(1),
+                stepped: sample + Duration::from_micros(2),
+                publish: Some(sample + Duration::from_micros(3)),
+                replaced: tick == 3,
+            });
+            if tick == 1 || tick == 3 {
+                trace.display.push(Display {
+                    tick,
+                    render: sample + Duration::from_micros(4),
+                    done: sample + Duration::from_micros(7),
+                    output: OutputTrace {
+                        first: Some(sample + Duration::from_micros(5)),
+                        last: Some(sample + Duration::from_micros(6)),
+                        ..Default::default()
+                    },
+                    success: true,
+                });
+            }
+        }
+        let mut buf = Vec::new();
+        trace.dump(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 2048);
+        assert_eq!(text.matches("render_us=").count(), 1);
+        assert!(text.lines().next().unwrap().contains("tick=2 sample_us=20"));
+        let row = text.lines().nth(1).unwrap();
+        assert!(row.contains("tick=3 sample_us=30 tick_start_us=31 tick_end_us=32 publish_us=33 replaced_pending=true render_us=34 output_start_us=35 output_end_us=36"));
+        assert!(row.ends_with("done_us=37 success=true"));
+        assert!(text.lines().last().unwrap().contains("tick=2049 "));
+    }
 
     #[test]
     fn deadlines_are_exact_even_inside_the_same_bucket() {
@@ -332,13 +511,18 @@ mod tests {
         assert!(stats.start().is_none());
         let mut buffer = [0; 3];
         let mut sink = &mut buffer[..];
-        let mut writer = Meter(&mut sink, &mut stats.output);
+        let trace = Cell::default();
+        let mut writer = Meter(&mut sink, &mut stats.output, Some(&trace));
         assert_eq!(
             writer.write_all(b"secret").unwrap_err().kind(),
             io::ErrorKind::WriteZero
         );
         writer.flush().unwrap();
         assert_eq!(buffer, *b"sec");
+        let row = trace.take();
+        assert_eq!(row.bytes, 3);
+        assert!(row.last.unwrap() >= row.first.unwrap());
+        assert_eq!(trace.get().bytes, 0);
         let mut summary = Vec::new();
         stats.summary(&mut summary, "test").unwrap();
         let line = String::from_utf8(summary).unwrap();

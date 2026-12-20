@@ -500,6 +500,7 @@ impl Snapshot {
 }
 
 struct Delivery {
+    tick: u64,
     frame: Snapshot,
     sampled: Option<Instant>,
     ready: Option<Instant>,
@@ -510,12 +511,17 @@ fn present(
     seats: &[usize],
     mut next: impl FnMut(Option<Delivery>) -> Option<Delivery>,
     perf: &mut Perf,
+    mut trace: Option<(
+        &mut perf::Tail<perf::Display>,
+        &std::cell::Cell<perf::OutputTrace>,
+    )>,
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
         let start = perf.start();
+        let render = trace.as_ref().map(|_| start.unwrap_or_else(Instant::now));
         perf.queue.begin(delivery.ready, start);
         let frame = &delivery.frame;
         let Size { width, height } = frame.size;
@@ -528,7 +534,7 @@ fn present(
             area = Rect::new(0, 0, width, height);
             terminal.resize(area);
         }
-        terminal.draw(|cx| {
+        let result = terminal.draw(|cx| {
             if resize_hint(cx, area, seats.len()) {
                 return;
             }
@@ -551,7 +557,17 @@ fn present(
                     },
                 );
             }
-        })?;
+        });
+        if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
+            tail.push(perf::Display {
+                tick: delivery.tick,
+                render,
+                done: Instant::now(),
+                output: output.take(),
+                success: result.is_ok(),
+            });
+        }
+        result?;
         perf.delivered(start, delivery.sampled);
         finished = Some(delivery);
     }
@@ -628,6 +644,7 @@ fn drive(
     mut frames: mailbox::Sender<Delivery>,
     presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     perf: &mut Perf,
+    mut trace: Option<&mut perf::Tail<perf::Simulation>>,
 ) -> io::Result<()> {
     let mut desk = Desk {
         mouse: Default::default(),
@@ -695,9 +712,21 @@ fn drive(
         let mut inputs = desk.camera_inputs(tick, &session.game, &session.seats);
         perf.sample.finish(sampled);
         let step = perf.start();
+        let trace_step = trace.as_ref().map(|_| step.unwrap_or_else(Instant::now));
         apply_wait(&mut session.game, &mut inputs, desk.seats[0].view.wait);
         session.step(inputs)?;
         perf.tick.finish(step);
+        let mut row = trace.as_deref_mut().zip(trace_step).map(|(tail, step)| {
+            tail.push(perf::Simulation {
+                tick,
+                sample: now,
+                step,
+                stepped: Instant::now(),
+                publish: None,
+                replaced: false,
+            })
+        });
+        let frame_tick = tick;
         tick += 1;
         next += STEP;
         // Don't replay seconds of stale movement after suspension or time skip.
@@ -716,11 +745,20 @@ fn drive(
         let start = perf.start();
         let frame = Snapshot::capture(frames.spare().map(|d| d.frame), &session.game, &desk);
         perf.snapshot.finish(start);
-        match frames.publish(Delivery {
+        let ready = perf.start();
+        if let Some(row) = &mut row {
+            row.publish = Some(ready.unwrap_or_else(Instant::now));
+        }
+        let published = frames.publish(Delivery {
+            tick: frame_tick,
             frame,
             sampled,
-            ready: perf.start(),
-        }) {
+            ready,
+        });
+        if let Some(row) = row {
+            row.replaced = published == Some(true);
+        }
+        match published {
             Some(true) => perf.dropped += 1,
             Some(false) => (),
             None => return Ok(()),
@@ -735,6 +773,7 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     }
     let mut simulation_perf = Perf::new();
     let mut display_perf = Perf::new();
+    let mut trace = perf::Trace::new();
     let mut guard = TerminalGuard::enter(io::stdout())?;
     let writer = guard.writer_mut().expect("terminal owns stdout");
     let result = writer
@@ -745,22 +784,32 @@ pub fn run(session: crate::Session) -> io::Result<()> {
             thread::scope(|scope| {
                 let (tx, mut rx) = mailbox::latest();
                 let next = move |finished| rx.next(finished);
+                let (sim_trace, display_trace) = match &mut trace {
+                    Some(t) => (Some(&mut t.simulation), Some(&mut t.display)),
+                    None => (None, None),
+                };
                 let presenter = scope.spawn(|| {
-                    if display_perf.enabled {
+                    if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
+                        let timing = std::cell::Cell::default();
                         let result = present(
-                            &mut perf::Meter(&mut *writer, &mut output),
+                            &mut perf::Meter(
+                                &mut *writer,
+                                &mut output,
+                                display_trace.as_ref().map(|_| &timing),
+                            ),
                             &seats,
                             next,
                             &mut display_perf,
+                            display_trace.map(|tail| (tail, &timing)),
                         );
                         display_perf.output = output;
                         result
                     } else {
-                        present(writer, &seats, next, &mut display_perf)
+                        present(writer, &seats, next, &mut display_perf, None)
                     }
                 });
-                let simulation = drive(session, tx, &presenter, &mut simulation_perf);
+                let simulation = drive(session, tx, &presenter, &mut simulation_perf, sim_trace);
                 let displayed = presenter
                     .join()
                     .map_err(|_| io::Error::other("presenter panicked"))?;
@@ -774,6 +823,9 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     let restored = guard.leave().map(|_| ());
     simulation_perf.report("terminal-sim");
     display_perf.report("terminal-display");
+    if let Some(trace) = trace {
+        trace.report();
+    }
     result.and(shown).and(restored)
 }
 
@@ -1666,12 +1718,14 @@ mod tests {
             seats,
             |_| {
                 frames.next().map(|frame| Delivery {
+                    tick: 0,
                     frame,
                     sampled: None,
                     ready: None,
                 })
             },
             &mut Perf::default(),
+            None,
         )
     }
     fn desk() -> Desk {
@@ -1802,6 +1856,7 @@ mod tests {
         }
         let (mut tx, mut rx) = mailbox::latest();
         let make = || Delivery {
+            tick: 0,
             frame: Snapshot {
                 size: Size::new(22, 4),
                 game: Game::default(),
@@ -1814,10 +1869,11 @@ mod tests {
         assert_eq!(tx.publish(make()), Some(false));
         let mut output = perf::Output::default();
         let error = super::present(
-            &mut perf::Meter(&mut Broken, &mut output),
+            &mut perf::Meter(&mut Broken, &mut output, None),
             &[0],
             move |done| rx.next(done),
             &mut Perf::default(),
+            None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
