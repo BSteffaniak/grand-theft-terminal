@@ -840,14 +840,31 @@ fn style(fg: Color, bg: Color) -> Style {
     Style::new().fg(fg).bg(bg)
 }
 fn text(cx: &mut PaintCx<'_, '_>, x: u16, y: u16, s: &str, fg: Color, bg: Color) {
-    for (i, ch) in s.chars().take(cx.clip().width as usize).enumerate() {
-        if !ch.is_control() {
-            cx.replace_cell(
-                i32::from(x) + i as i32,
-                y.into(),
-                ch.encode_utf8(&mut [0; 4]),
-                style(fg, bg),
-            );
+    // Printable ASCII is one cell per byte. Keep the existing one-column
+    // advance for other scalars, including the holes left by controls.
+    let style = style(fg, bg);
+    let mut rest = s;
+    let mut left = usize::from(cx.clip().width);
+    let mut column = i32::from(x);
+    while left > 0 && !rest.is_empty() {
+        let n = rest
+            .bytes()
+            .take(left)
+            .take_while(|b| matches!(b, 0x20..=0x7e))
+            .count();
+        if n > 0 {
+            cx.replace_ascii_run(column, y.into(), &rest.as_bytes()[..n], style);
+            rest = &rest[n..];
+            left -= n;
+            column += n as i32;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            if !ch.is_control() {
+                cx.replace_cell(column, y.into(), &rest[..ch.len_utf8()], style);
+            }
+            rest = &rest[ch.len_utf8()..];
+            left -= 1;
+            column += 1;
         }
     }
 }
@@ -875,19 +892,26 @@ fn rider_rows(text: &str, width: u16) -> (&str, &str) {
     (&text[..split], text[split..].trim_start())
 }
 fn seat_text(s: &str, local: Legend) -> String {
-    s.split(' ')
-        .map(|word| match word {
-            "Tab" => label(local, Key::Tab),
-            "Esc" => label(local, Key::Escape),
-            "Space" => label(local, Key::Space),
-            _ if word.len() == 1 && "EFLJBHXKCMVG".contains(word) => label(
-                local,
-                Key::Char(word.as_bytes()[0].to_ascii_lowercase() as char),
-            ),
-            _ => word.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for (i, word) in s.split(' ').enumerate() {
+        if i != 0 {
+            out.push(' ');
+        }
+        let key = match word {
+            "Tab" => Key::Tab,
+            "Esc" => Key::Escape,
+            "Space" => Key::Space,
+            _ if word.len() == 1 && "EFLJBHXKCMVG".contains(word) => {
+                Key::Char(word.as_bytes()[0].to_ascii_lowercase() as char)
+            }
+            _ => {
+                out.push_str(word);
+                continue;
+            }
+        };
+        out.push_str(&label(local, key));
+    }
+    out
 }
 impl Floor {
     fn label(self) -> String {
@@ -2262,6 +2286,59 @@ mod tests {
             assert!(output.contains(s), "missing {s}");
         }
     }
+    #[test]
+    fn hud_text_matches_scalar_paint_across_clips_and_control_holes() {
+        fn encoded(batched: bool) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 44, 2));
+            for line in [
+                "plain HUD",
+                "A  ·  B\tC\x7fD →  café  123456789",
+                "\nÉ→XYZ",
+                "",
+            ] {
+                terminal
+                    .draw(|cx| {
+                        cx.with_child(5, 1, LocalRect::new(0, 0, 22, 1), |cx| {
+                            cx.replace_blanks(0, 0, 22, style(INK, GOLD));
+                            if batched {
+                                text(cx, 1, 0, line, PAPER, SLATE);
+                            } else {
+                                for (i, ch) in line.chars().take(22).enumerate() {
+                                    if !ch.is_control() {
+                                        cx.replace_cell(
+                                            1 + i as i32,
+                                            0,
+                                            ch.encode_utf8(&mut [0; 4]),
+                                            style(PAPER, SLATE),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    })
+                    .unwrap();
+            }
+            drop(terminal);
+            bytes
+        }
+        assert_eq!(encoded(true), encoded(false));
+    }
+
+    #[test]
+    fn seat_text_preserves_spacing_and_only_maps_whole_commands() {
+        for legend in [Legend::Primary, Legend::SharedSecond, Legend::PairedSecond] {
+            assert_eq!(
+                seat_text("  Tab   E é E!  ", legend),
+                format!(
+                    "  {}   {} é E!  ",
+                    label(legend, Key::Tab),
+                    label(legend, Key::Char('e'))
+                )
+            );
+        }
+    }
+
     #[test]
     fn street_pictures_respect_split_hud_and_glyphs() {
         use bmux_tui::{
