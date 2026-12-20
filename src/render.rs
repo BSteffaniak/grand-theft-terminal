@@ -43,6 +43,8 @@ pub(crate) mod pose;
 mod reflections;
 mod sky;
 #[cfg(test)]
+pub(crate) mod tour_cpu;
+#[cfg(test)]
 use pose::camera;
 
 const MARKS: usize = 21;
@@ -520,6 +522,8 @@ pub fn draw_mode(
     if seat >= game.players.len() || area.width == 0 || area.height == 0 {
         return;
     }
+    #[cfg(test)]
+    tour_cpu::lap(|t, ns| t.paint += ns);
     let (snapshot, scratch) = PASSES.with_borrow_mut(|passes| {
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
@@ -626,6 +630,8 @@ pub fn draw_mode(
         if pass.frame.cells() != area.size() || !glyph {
             pass.bands.clear();
         }
+        #[cfg(test)]
+        tour_cpu::lap(|t, ns| t.scene += ns);
         pass.frame.resize_pixels(view.pixels());
         pass.raster.begin(&mut pass.frame, &view, &environment);
         let tx = (p.pos.x / 40.).floor() as i32;
@@ -669,6 +675,8 @@ pub fn draw_mode(
             pass.tiles
                 .predict((tx, tz), next, peer_tile, horizon::Horizon::queue_near);
         }
+        #[cfg(test)]
+        tour_cpu::lap(|t, ns| t.terrain += ns);
         // Include the puddle tops in the ground depth snapshot. Foreground
         // silhouettes and raised glints drawn later occlude the reflection.
         if !indoor {
@@ -716,10 +724,14 @@ pub fn draw_mode(
                 );
             }
         });
+        #[cfg(test)]
+        tour_cpu::lap(|t, ns| t.objects += ns);
         pass.scene_blocks = blocks;
         pass.raster
             .light(&mut pass.frame, &view, &environment, &pass.lights);
         pass.raster.finish(&mut pass.frame, &environment);
+        #[cfg(test)]
+        tour_cpu::lap(|t, ns| t.lighting += ns);
         #[cfg(test)]
         let start = std::time::Instant::now();
         let night_sun = (!indoor && sun < 0.5).then_some(sun);
@@ -732,6 +744,7 @@ pub fn draw_mode(
         #[cfg(test)]
         {
             pass.conversion = start.elapsed();
+            tour_cpu::lap(|t, ns| t.conversion += ns);
         }
     });
 }

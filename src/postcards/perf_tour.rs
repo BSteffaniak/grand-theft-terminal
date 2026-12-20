@@ -11,6 +11,10 @@
 //! Cell times include BMUX diff/encode to memory, not TTY delivery, fixture creation,
 //! input scripting, parity probes or report I/O. No changes to Game after setup
 //! except through advance. Multiplayer measures local authority, not sockets.
+//! GTT_TOUR_CPU=1 on macOS also writes cpu.tsv (join frames.tsv on the first
+//! six fields for wall times). CPU is the replay thread only, excluding worker
+//! compute and waits. Renderer stages are subsets of paint, summed over seats;
+//! picture frames have no terminal backend. Probes stop before hashing.
 use super::*;
 use bmux_tui::{
     image::{ImageContribution, ImagePayload},
@@ -18,6 +22,7 @@ use bmux_tui::{
     paint::LocalRect,
     terminal::Terminal,
 };
+use render::tour_cpu;
 use std::{
     env,
     fmt::Write,
@@ -151,6 +156,7 @@ struct Sample {
     sim: u128,
     paint: u128,
     total: u128,
+    cpu: Option<tour_cpu::Times>,
 }
 
 impl Sample {
@@ -159,7 +165,7 @@ impl Sample {
     }
 }
 
-fn replay(case: &str, area: Rect, mode: &str, frames: usize) -> Vec<Sample> {
+fn replay(case: &str, area: Rect, mode: &str, frames: usize, profile: bool) -> Vec<Sample> {
     let mut g = fixture(case);
     let mut terminal = Terminal::new(Vec::<u8>::new(), area);
     let mut pictures = (mode == "picture").then(|| Buffer::empty(area));
@@ -167,14 +173,20 @@ fn replay(case: &str, area: Rect, mode: &str, frames: usize) -> Vec<Sample> {
     for frame in 0..frames {
         let inputs = controls(case, frame, g.players.len());
         terminal.writer_mut().clear();
+        if profile {
+            tour_cpu::begin();
+        }
         let start = Instant::now();
         crate::advance(&mut g, &inputs);
         let sim = start.elapsed().as_nanos();
-        let (paint, total, digest) = if let Some(buf) = &mut pictures {
+        tour_cpu::lap(|t, ns| t.sim += ns);
+        let (paint, total, cpu, digest) = if let Some(buf) = &mut pictures {
             let draw = Instant::now();
             let picture = picture_frame(buf, &g, case, frame);
             let paint = draw.elapsed().as_nanos();
             let total = start.elapsed().as_nanos();
+            tour_cpu::lap(|t, ns| t.paint += ns);
+            let cpu = tour_cpu::finish();
             let seats = if case.starts_with("split_") { 2 } else { 1 };
             assert_eq!(
                 picture.images().len(),
@@ -190,19 +202,24 @@ fn replay(case: &str, area: Rect, mode: &str, frames: usize) -> Vec<Sample> {
                     matches!(&p.payload, ImagePayload::Pixels { bytes, .. } if !bytes.is_empty())
                 );
             }
-            (paint, total, picture_visual(&picture))
+            (paint, total, cpu, picture_visual(&picture))
         } else {
             let mut paint = 0;
             terminal
                 .draw(|cx| {
+                    tour_cpu::lap(|t, ns| t.backend += ns);
                     let draw = Instant::now();
                     paint_frame(cx, area, &g, case, frame, mode == "glyph");
                     paint = draw.elapsed().as_nanos();
+                    tour_cpu::lap(|t, ns| t.paint += ns);
                 })
                 .unwrap();
+            let total = start.elapsed().as_nanos();
+            tour_cpu::lap(|t, ns| t.backend += ns);
             (
                 paint,
-                start.elapsed().as_nanos(),
+                total,
+                tour_cpu::finish(),
                 visual(terminal.retained_buffer().unwrap()),
             )
         };
@@ -210,6 +227,7 @@ fn replay(case: &str, area: Rect, mode: &str, frames: usize) -> Vec<Sample> {
             tick: g.tick,
             state: state(&g),
             visual: digest,
+            cpu,
             sim,
             paint,
             total,
@@ -252,6 +270,15 @@ fn world_tour() {
     };
     let out = PathBuf::from(setting("OUT", "target/perf-tour"));
     let mut parity = String::from("size\tmode\tcase\tframe\ttick\tstate\tvisual\n");
+    let profile = match setting("CPU", "0").as_str() {
+        "0" => false,
+        "1" if cfg!(target_os = "macos") => true,
+        _ => panic!("GTT_TOUR_CPU must be 0 or 1 (macOS only)"),
+    };
+    let mut cpu_rows = String::from(concat!(
+        "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns",
+        "\tscene_ns\tterrain_ns\tobjects_ns\tlighting_ns\tconversion_ns\n"
+    ));
     let mut raw = String::from(
         "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns\n",
     );
@@ -265,7 +292,7 @@ fn world_tour() {
             let mut reference = Vec::new();
             let mut phases = [Vec::new(), Vec::new()];
             for rep in 0..reps {
-                let samples = std::thread::spawn(move || replay(case, area, mode, frames))
+                let samples = std::thread::spawn(move || replay(case, area, mode, frames, profile))
                     .join()
                     .unwrap();
                 for (i, s) in samples.into_iter().enumerate() {
@@ -283,6 +310,23 @@ fn world_tour() {
                         .unwrap();
                     } else {
                         assert_eq!(reference[i], s.parity(), "{key} rep {rep} frame {i}");
+                    }
+                    if let Some(c) = s.cpu {
+                        writeln!(
+                            cpu_rows,
+                            "{key}\t{rep}\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            s.tick,
+                            c.sim,
+                            c.paint,
+                            c.backend,
+                            c.total(),
+                            c.scene,
+                            c.terrain,
+                            c.objects,
+                            c.lighting,
+                            c.conversion
+                        )
+                        .unwrap();
                     }
                     phases[usize::from(i != 0)].push(s.total);
                     writeln!(
@@ -309,6 +353,9 @@ fn world_tour() {
         }
     }
     fs::create_dir_all(&out).unwrap();
+    if profile {
+        fs::write(out.join("cpu.tsv"), cpu_rows).unwrap();
+    }
     fs::write(out.join("frames.tsv"), raw).unwrap();
     fs::write(out.join("summary.tsv"), &summary).unwrap();
     fs::write(out.join("parity.tsv"), parity).unwrap();
@@ -391,6 +438,7 @@ fn parity_controls() {
         sim: 1,
         paint: 2,
         total: 4,
+        cpu: None,
     };
     assert_eq!(
         s.parity(),
@@ -398,6 +446,10 @@ fn parity_controls() {
             sim: 9,
             paint: 13,
             total: 30,
+            cpu: Some(tour_cpu::Times {
+                paint: 7,
+                ..Default::default()
+            }),
             ..s
         }
         .parity()
