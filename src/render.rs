@@ -268,7 +268,14 @@ impl NearTiles {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PictureCell {
+    centers: [[u8; 3]; 2],
+    drop: bool,
+}
+
 struct Pass {
+    picture_cells: Vec<PictureCell>,
     director: director::Director,
     motion: pose::Motion,
     frame: FrameBuffer,
@@ -296,6 +303,7 @@ impl Default for Pass {
             rgb(0xffffff).rgb().unwrap(),
         );
         Self {
+            picture_cells: Vec::new(),
             director: director::Director::default(),
             motion: pose::Motion::default(),
             frame: FrameBuffer::new(),
@@ -883,11 +891,23 @@ impl Pass {
                     > 1.
         };
         if scale > 1 {
-            // Use the unquantized lit pixels, not an enlarged half-block grid.
+            // One entry per fallback cell, bounded by the picture pixel budget.
+            let cells = &mut self.picture_cells;
+            cells.resize(w * usize::from(area.height), PictureCell::default());
+            for row in 0..area.height {
+                for x in 0..area.width {
+                    cells[usize::from(row) * w + usize::from(x)].drop = drop_at(x, row);
+                }
+            }
             let payload = frame.image_payload_shaded(|x, y, _| {
                 let c = pixel(x, y);
-                if weather.drops && drop_at(x / scale, y / (2 * scale)) {
-                    let step = y % (2 * scale);
+                let step = y % (2 * scale);
+                let index = || usize::from(y / (2 * scale)) * w + usize::from(x / scale);
+                // ColorHold needs the exact shaded samples before either rain overlay.
+                if y % scale == scale / 2 && x % scale == scale / 2 {
+                    cells[index()].centers[usize::from(step >= scale)] = [c.r, c.g, c.b];
+                }
+                if weather.drops && cells[index()].drop {
                     let streak = scale / 2 + 1 - step / 4;
                     let left = streak.min(scale - 1);
                     if x % scale == if wind > 0. { scale - 1 - left } else { left } {
@@ -906,11 +926,19 @@ impl Pass {
         for row in 0..area.height {
             let y = 2 * row;
             for x in 0..area.width {
-                let sample = |py| pixel(x * scale + scale / 2, py * scale + scale / 2);
-                let [upper, lower] = self.hold.hold(x, row, [sample(y), sample(y + 1)]);
+                let (samples, drop) = if scale > 1 {
+                    let cell = self.picture_cells[usize::from(row) * w + usize::from(x)];
+                    (
+                        cell.centers
+                            .map(|[r, g, b]| Color::Rgb(r, g, b).rgb().unwrap()),
+                        cell.drop,
+                    )
+                } else {
+                    ([pixel(x, y), pixel(x, y + 1)], drop_at(x, row))
+                };
+                let [upper, lower] = self.hold.hold(x, row, samples);
                 let [mut a, mut b] = [upper, lower]
                     .map(|c| (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b));
-                let drop = drop_at(x, row);
                 let (ch, style) = if glyph {
                     let band = &mut self.bands[usize::from(row) * w + usize::from(x)];
                     let line = edge(&self.frame, x, y);
@@ -1113,6 +1141,64 @@ mod tests {
         });
         assert_eq!(rain.sky(east), rain.sky(west));
         assert_eq!(rain.haze(0, 3000., east, 0.), rain.haze(0, 3000., west, 0.));
+    }
+
+    #[test]
+    fn picture_hold_matches_direct_centers_before_rain() {
+        let area = Rect::new(0, 0, 7, 3);
+        let camera = bmux_tui_components::world::Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.));
+        let mut pass = Pass {
+            image_key: Some(bmux_tui::image::ImageKey::new("test")),
+            ..Pass::default()
+        };
+        let mut expected = ColorHold::new(4);
+        expected.resize(area.size());
+        let mut front = env::front(0, 0., 0.);
+        front.wind = [0., 0.];
+        front.rain = 1.;
+        for scale in 2..=5 {
+            let view = View::with_density(&camera, area.size(), 2., [scale, 2 * scale]).unwrap();
+            pass.raster
+                .begin(&mut pass.frame, &view, &Environment::default());
+            let lens = view.lens();
+            for drops in [true, false] {
+                // At tick zero the first cell always gets a streak when rain is enabled.
+                let sky = || Weather::from_front(0, 0.5, 0xb8a0ff, front, drops);
+                let mut buffer = Buffer::empty(area);
+                pass.paint(
+                    &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                    area,
+                    &view,
+                    false,
+                    sky(),
+                    None,
+                );
+                assert_eq!(pass.picture_cells[0].drop, drops);
+                let weather = sky();
+                for row in 0..area.height {
+                    for x in 0..area.width {
+                        let samples = [2 * row, 2 * row + 1].map(|py| {
+                            let px = x * scale + scale / 2;
+                            let py = py * scale + scale / 2;
+                            let ray = lens
+                                .basis
+                                .forward
+                                .add_scaled(
+                                    lens.basis.right,
+                                    (f64::from(px) + 0.5 - lens.cx) / lens.fx,
+                                )
+                                .add_scaled(
+                                    lens.basis.up,
+                                    (lens.cy - f64::from(py) - 0.5) / lens.fy,
+                                );
+                            rgb(weather.sky(ray)).rgb().unwrap()
+                        });
+                        let _ = expected.hold(x, row, samples);
+                    }
+                }
+                assert_eq!(pass.hold, expected);
+            }
+        }
     }
 
     #[test]
