@@ -233,11 +233,17 @@ impl NearTiles {
         peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
         submit: impl Fn((i32, i32), &NearOutput) -> bool,
     ) {
-        for x in nx - 4..=nx + 4 {
-            for z in nz - 4..=nz + 4 {
-                if x.abs_diff(tx) <= 4 && z.abs_diff(tz) <= 4 {
-                    continue;
-                }
+        // Share the survey pool: alternate leading edges from their midpoints
+        // outward, and charge only successful submissions against this frame.
+        let mut remaining = 2;
+        let dx = nx - tx;
+        let dz = nz - tz;
+        for offset in [0, -1, 1, -2, 2, -3, 3, -4, 4] {
+            let column = (dx != 0).then_some((nx + 4 * dx, nz + offset));
+            // The column already covers the shared corner on diagonal moves.
+            let row =
+                (dz != 0 && (dx == 0 || offset != 4 * dx)).then_some((nx + offset, nz + 4 * dz));
+            for (x, z) in column.into_iter().chain(row) {
                 if self.0[Self::index(x, z)].as_ref().is_some_and(|entry| {
                     entry.key == (x, z) && (entry.mesh.is_some() || entry.pending.is_some())
                 }) {
@@ -253,6 +259,10 @@ impl NearTiles {
                     return;
                 }
                 self.entry(x, z).pending = Some(slot);
+                remaining -= 1;
+                if remaining == 0 {
+                    return;
+                }
             }
         }
     }
@@ -991,6 +1001,23 @@ mod tests {
     }
 
     #[test]
+    fn near_prediction_skips_cached_tiles_without_spending_the_budget() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        tiles.entry(0, -5).mesh = Some(Rc::new(Mesh::new()));
+        let jobs = RefCell::new(Vec::new());
+        tiles.predict(
+            (0, 0),
+            (0, -1),
+            |_, _| None,
+            |key, _| {
+                jobs.borrow_mut().push(key);
+                true
+            },
+        );
+        assert_eq!(jobs.into_inner(), [(-1, -5), (1, -5)]);
+    }
+
+    #[test]
     fn near_prediction_only_queues_the_new_edge_and_cancels_on_turn() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
         let current = (-3, 2);
@@ -1001,11 +1028,12 @@ mod tests {
                 .push((key, std::sync::Arc::downgrade(slot)));
             true
         };
-        for _ in 0..2 {
+        for frame in 1..=10 {
             tiles.predict(current, next, |_, _| None, submit);
+            assert_eq!(jobs.borrow().len(), (frame * 2).min(17));
         }
         let jobs = jobs.into_inner();
-        assert_eq!(jobs.len(), 17);
+        assert_eq!([jobs[0].0, jobs[1].0], [(2, 1), (-2, -3)]);
         for &((x, z), ref slot) in &jobs {
             assert!(x == 2 || z == -3);
             let entry = tiles.entry(x, z);
