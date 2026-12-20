@@ -2,12 +2,13 @@
 //! Split seats share a bounded cache of pages built from surveyed lots and roads.
 use super::*;
 use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 pub(super) const DETAIL: f32 = 1050.;
 const REACH: f32 = 3400.;
+const BAND: f32 = 240.;
 
 pub(super) fn detail_radius(h: House) -> f32 {
     if h.modern() {
@@ -49,8 +50,17 @@ pub(super) fn landmarks(eye: Pos, out: &mut Vec<Block>) {
 struct Mass {
     block: Block,
     roof: Option<Block>,
+}
+
+struct Lot {
+    house: &'static House,
     start: f32,
     end: f32,
+    model: OnceLock<Mass>,
+}
+
+fn horizon(h: House) -> f32 {
+    REACH - 700. + (h.seed % 700) as f32 + (h.floors.min(10) as f32 * 45.)
 }
 
 // Sloped roof sheets carry most of their rise on the local X axis.
@@ -60,11 +70,10 @@ fn peak(b: &Block) -> f32 {
     b.pos.y + 0.5 * ((s.abs() * b.size.x + c.abs() * b.size.y) * q.abs() + p.abs() * b.size.z)
 }
 
-fn mass(h: House, parts: &mut Vec<Block>) -> Mass {
+fn mass(h: House, start: f32, parts: &mut Vec<Block>) -> Mass {
     // Sample the actual last elevation once. This includes address variants,
     // quarter overrides and the occupied terrace above the last floor.
     parts.clear();
-    let start = detail_radius(h);
     if h.modern() {
         frontages::emit(h, h.point(0., h.c.y, -start), parts);
     } else {
@@ -109,13 +118,7 @@ fn mass(h: House, parts: &mut Vec<Block>) -> Mass {
         parts[0].color,
     );
     block.yaw = h.yaw;
-    let end = REACH - 700. + (h.seed % 700) as f32 + (h.floors.min(10) as f32 * 45.);
-    Mass {
-        block,
-        roof,
-        start,
-        end,
-    }
+    Mass { block, roof }
 }
 
 // One page covers four settlement cells per axis. Only chord endpoints are
@@ -130,8 +133,8 @@ fn page(v: f32) -> i32 {
 
 #[derive(Default)]
 struct Page {
-    city: Vec<Mass>,
-    roads: Vec<Block>,
+    city: Vec<Lot>,
+    roads: Vec<(&'static (Pos, Pos), OnceLock<Block>)>,
 }
 impl Page {
     fn len(&self) -> usize {
@@ -139,15 +142,19 @@ impl Page {
     }
     fn load(key: Key) -> Self {
         let mut result = Self::default();
-        let mut parts = Vec::new();
         let cells = |k: i32| {
             (k * PAGE).max(settlement::CELLS.start)..((k + 1) * PAGE).min(settlement::CELLS.end)
         };
         for i in cells(key.0) {
             for j in cells(key.1) {
-                for &h in settlement::lots(i, j) {
-                    if h.landmark().is_none() {
-                        result.city.push(mass(h, &mut parts));
+                for house in settlement::lots(i, j) {
+                    if house.landmark().is_none() {
+                        result.city.push(Lot {
+                            house,
+                            start: detail_radius(*house),
+                            end: horizon(*house),
+                            model: OnceLock::new(),
+                        });
                     }
                 }
             }
@@ -155,42 +162,88 @@ impl Page {
         if let Some(chords) = CHORDS.get(&key) {
             result
                 .roads
-                .extend(chords.iter().map(|&(a, b)| strip(a, b)));
+                .extend(chords.iter().map(|pair| (pair, OnceLock::new())));
         }
         result
     }
 }
 
+type View = Arc<[Arc<Page>]>;
+
 #[derive(Default)]
 struct Cache {
-    pages: HashMap<Key, (u64, Page)>,
-    clock: u64,
+    pages: HashMap<Key, Arc<Page>>,
+    order: VecDeque<Key>,
+    views: VecDeque<(Vec<Key>, View)>,
     entries: usize,
+    evictions: u64,
 }
 impl Cache {
-    // Do not evict pages already used by this view. A city larger than
-    // the entire budget would otherwise flush the cache on every frame.
-    fn visit(&mut self, key: Key, draw: impl FnOnce(&Page)) {
-        if let Some((stamp, p)) = self.pages.get_mut(&key) {
-            *stamp = self.clock;
-            draw(p);
-            return;
+    fn snapshot(shared: &Mutex<Self>, keys: Vec<Key>) -> View {
+        debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        // Declare before the guard so evicted geometry is freed after unlock.
+        let mut retired = Vec::new();
+        let mut old_views = VecDeque::new();
+        let mut cache = shared.lock().unwrap();
+        // Split seats often revisit exactly the same ordered page list even
+        // while moving. Never reuse eye-dependent visibility or clipping.
+        if let Some((_, pages)) = cache.views.iter().find(|(old, _)| *old == keys) {
+            return pages.clone();
         }
-        let value = Page::load(key);
-        draw(&value);
-        while self.entries + value.len() >= BUDGET || self.pages.len() >= 1024 {
-            let Some((&oldest, _)) = self
-                .pages
-                .iter()
-                .filter(|(_, (stamp, _))| *stamp != self.clock)
-                .min_by_key(|(_, (stamp, _))| *stamp)
-            else {
-                return;
-            };
-            self.entries -= self.pages.remove(&oldest).unwrap().1.len();
+        let mut slots: Vec<_> = keys.iter().map(|k| cache.pages.get(k).cloned()).collect();
+        if slots.iter().any(Option::is_none) {
+            let generation = cache.evictions;
+            drop(cache);
+            let mut missing = Vec::new();
+            for (index, slot) in slots.iter_mut().enumerate() {
+                if slot.is_none() {
+                    missing.push(index);
+                    *slot = Some(Arc::new(Page::load(keys[index])));
+                }
+            }
+            cache = shared.lock().unwrap();
+            // Reconcile only misses unless another seat evicted a hit during load.
+            if generation != cache.evictions {
+                missing = (0..keys.len()).collect();
+            }
+            // Walk the FIFO only once, protecting the entire ordered view.
+            let mut remaining = cache.order.len();
+            for index in missing {
+                let key = keys[index];
+                if let Some(existing) = cache.pages.get(&key) {
+                    slots[index] = Some(existing.clone());
+                    continue;
+                }
+                let page = slots[index].as_ref().unwrap();
+                while cache.entries + page.len() >= BUDGET || cache.pages.len() >= 1024 {
+                    if remaining == 0 {
+                        // Oversized view: draw every page, but don't pin overflow.
+                        drop(cache);
+                        return slots.into_iter().map(Option::unwrap).collect();
+                    }
+                    remaining -= 1;
+                    let old = cache.order.pop_front().unwrap();
+                    if keys.binary_search(&old).is_ok() {
+                        cache.order.push_back(old);
+                    } else {
+                        cache.evictions += 1;
+                        old_views.append(&mut cache.views);
+                        let evicted = cache.pages.remove(&old).unwrap();
+                        cache.entries -= evicted.len();
+                        retired.push(evicted);
+                    }
+                }
+                cache.entries += page.len();
+                cache.pages.insert(key, page.clone());
+                cache.order.push_back(key);
+            }
         }
-        self.entries += value.len();
-        self.pages.insert(key, (self.clock, value));
+        let pages: View = slots.into_iter().map(Option::unwrap).collect();
+        if cache.views.len() == 4 {
+            old_views.push_back(cache.views.pop_front().unwrap());
+        }
+        cache.views.push_back((keys, pages.clone()));
+        pages
     }
 }
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
@@ -252,38 +305,47 @@ fn strip(mut a: Pos, mut b: Pos) -> Block {
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
+    draw(&Cache::snapshot(&CACHE, visible_keys(eye)), eye, out);
+}
+
+fn draw(pages: &[Arc<Page>], eye: Pos, out: &mut Vec<Block>) {
     let tile = |v: f32| (v / 40.).floor() * 40. + 20.;
     let (cx, cz) = (tile(eye.x), tile(eye.z));
-    let mut cache = CACHE.lock().unwrap();
-    cache.clock += 1;
+    let mut parts = Vec::new();
+    for page in pages {
+        emit_page(page, eye, cx, cz, &mut parts, out);
+    }
+}
+
+fn visible_keys(eye: Pos) -> Vec<Key> {
     // Tallest ordinary lots extend up to 450 m beyond REACH. Test the
     // page rectangle, not its centre, including negative edge cells.
     const LIMIT: f32 = REACH + 450.;
     let span = |v| page(v - LIMIT)..=page(v + LIMIT);
     let gap =
         |v: f32, i: i32| (v - (i as f32 + 0.5) * METRES).abs().max(METRES * 0.5) - METRES * 0.5;
+    let mut keys = Vec::with_capacity(span(eye.x).count() * span(eye.z).count());
     for i in span(eye.x) {
         for j in span(eye.z) {
             let distance = gap(eye.x, i).hypot(gap(eye.z, j));
             if distance > LIMIT {
                 continue;
             }
-            let key = (i, j);
-            cache.visit(key, |p| emit_page(p, eye, cx, cz, out));
+            keys.push((i, j));
         }
     }
+    keys
 }
-fn emit_page(p: &Page, eye: Pos, cx: f32, cz: f32, out: &mut Vec<Block>) {
+fn emit_page(p: &Page, eye: Pos, cx: f32, cz: f32, parts: &mut Vec<Block>, out: &mut Vec<Block>) {
     for m in &p.city {
-        let x = m.block.pos.x - eye.x;
-        let z = m.block.pos.z - eye.z;
+        let x = m.house.c.x - eye.x;
+        let z = m.house.c.z - eye.z;
         let d2 = x * x + z * z;
         // Use the same hypot as skyline at the inclusive boundary, not a
         // separately rounded squared comparison. Reject distant lots cheaply.
         if d2 >= m.end * m.end {
             continue;
         }
-        const BAND: f32 = 240.;
         let d = if d2 > (m.start + BAND).powi(2) {
             m.start + BAND
         } else {
@@ -292,68 +354,186 @@ fn emit_page(p: &Page, eye: Pos, cx: f32, cz: f32, out: &mut Vec<Block>) {
         if d < m.start {
             continue;
         }
-        let mut body = m.block;
-        if let Some(mut roof) = m.roof {
-            // Converge on one volume halfway between eaves and ridge. Only
-            // a narrow annulus pays for a second block; no abrupt roof loss.
-            let fold = ((d - m.start) / BAND).min(1.);
-            let lift = roof.size.y * 0.5 * fold;
-            body.size.y += lift;
-            body.pos.y += lift * 0.5;
-            roof.size.y *= 1. - fold;
-            if roof.size.y > 0.01 {
-                out.push(roof);
-            }
-        }
-        out.push(body);
+        let model = m.model.get_or_init(|| mass(*m.house, m.start, parts));
+        emit_mass(model, m.start, d, out);
     }
-    for &road in &p.roads {
-        let x = road.pos.x - cx;
-        let z = road.pos.z - cz;
+    for (pair, graded) in &p.roads {
+        let (a, b) = **pair;
+        let x = (a.x + b.x) * 0.5 - cx;
+        let z = (a.z + b.z) * 0.5 - cz;
         if x * x + z * z > REACH * REACH {
             continue;
         }
-        let range = x.abs().max(z.abs());
-        if range > EDGE + road.size.z * 0.5 {
-            out.push(road);
-            continue;
+        let road = *graded.get_or_init(|| strip(a, b));
+        emit_road(road, x, z, out);
+    }
+}
+
+fn emit_mass(model: &Mass, start: f32, d: f32, out: &mut Vec<Block>) {
+    let mut body = model.block;
+    if let Some(mut roof) = model.roof {
+        // Converge on one volume halfway between eaves and ridge. Only
+        // a narrow annulus pays for a second block; no abrupt roof loss.
+        let fold = ((d - start) / BAND).min(1.);
+        let lift = roof.size.y * 0.5 * fold;
+        body.size.y += lift;
+        body.pos.y += lift * 0.5;
+        roof.size.y *= 1. - fold;
+        if roof.size.y > 0.01 {
+            out.push(roof);
         }
-        if range < EDGE - road.size.z * 0.5 {
-            continue;
+    }
+    out.push(body);
+}
+
+fn emit_road(road: Block, x: f32, z: f32, out: &mut Vec<Block>) {
+    let range = x.abs().max(z.abs());
+    if range > EDGE + road.size.z * 0.5 {
+        out.push(road);
+        return;
+    }
+    if range < EDGE - road.size.z * 0.5 {
+        return;
+    }
+    let axis = Pos::new(0., 0., 1.).rotated(road.yaw, road.pitch, 0.);
+    // Intersect the segment with both tile-square slabs. Only the two
+    // disjoint tails outside that interval belong to the horizon.
+    let half = road.size.z * 0.5;
+    let mut lo = -half;
+    let mut hi = half;
+    for (p, v) in [(x, axis.x), (z, axis.z)] {
+        if v.abs() < 0.0001 {
+            if p.abs() > EDGE {
+                lo = half;
+            }
+        } else {
+            let a = (-EDGE - p) / v;
+            let b = (EDGE - p) / v;
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
         }
-        let axis = Pos::new(0., 0., 1.).rotated(road.yaw, road.pitch, 0.);
-        // Intersect the segment with both tile-square slabs. Only the two
-        // disjoint tails outside that interval belong to the horizon.
-        let half = road.size.z * 0.5;
-        let mut lo = -half;
-        let mut hi = half;
-        for (p, v) in [(x, axis.x), (z, axis.z)] {
-            if v.abs() < 0.0001 {
-                if p.abs() > EDGE {
-                    lo = half;
+    }
+    if lo >= hi {
+        out.push(road);
+        return;
+    }
+    for (a, b) in [(-half, lo), (hi, half)] {
+        if b - a > 0.1 {
+            let mut cut = road;
+            let shift = (a + b) * 0.5;
+            cut.pos.x += axis.x * shift;
+            cut.pos.y += axis.y * shift;
+            cut.pos.z += axis.z * shift;
+            cut.size.z = b - a;
+            out.push(cut);
+        }
+    }
+}
+
+#[cfg(test)]
+fn eager(eye: Pos) -> Vec<Block> {
+    // Reference traversal evaluates every profile and grade before testing range.
+    let mut out = Vec::new();
+    let mut parts = Vec::new();
+    let tile = |v: f32| (v / 40.).floor() * 40. + 20.;
+    for (i, j) in visible_keys(eye) {
+        for x in i * PAGE..(i + 1) * PAGE {
+            for z in j * PAGE..(j + 1) * PAGE {
+                for &h in settlement::lots(x, z) {
+                    if h.landmark().is_some() {
+                        continue;
+                    }
+                    let start = detail_radius(h);
+                    let model = mass(h, start, &mut parts);
+                    let dx = model.block.pos.x - eye.x;
+                    let dz = model.block.pos.z - eye.z;
+                    let squared = dx * dx + dz * dz;
+                    if squared >= horizon(h).powi(2) {
+                        continue;
+                    }
+                    let d = if squared > (start + BAND).powi(2) {
+                        start + BAND
+                    } else {
+                        dx.hypot(dz)
+                    };
+                    if d >= start {
+                        emit_mass(&model, start, d, &mut out);
+                    }
                 }
-            } else {
-                let a = (-EDGE - p) / v;
-                let b = (EDGE - p) / v;
-                lo = lo.max(a.min(b));
-                hi = hi.min(a.max(b));
             }
         }
-        if lo >= hi {
-            out.push(road);
-            continue;
-        }
-        for (a, b) in [(-half, lo), (hi, half)] {
-            if b - a > 0.1 {
-                let mut cut = road;
-                let shift = (a + b) * 0.5;
-                cut.pos.x += axis.x * shift;
-                cut.pos.y += axis.y * shift;
-                cut.pos.z += axis.z * shift;
-                cut.size.z = b - a;
-                out.push(cut);
+        if let Some(chords) = CHORDS.get(&(i, j)) {
+            for &(a, b) in chords {
+                let road = strip(a, b);
+                let x = road.pos.x - tile(eye.x);
+                let z = road.pos.z - tile(eye.z);
+                if x * x + z * z <= REACH * REACH {
+                    emit_road(road, x, z, &mut out);
+                }
             }
         }
+    }
+    out
+}
+
+#[cfg(test)]
+fn assert_ordered(actual: &[Block], expected: &[Block]) {
+    let bits = |b: &Block| {
+        (
+            b.shape,
+            b.color,
+            b.wheel,
+            [
+                b.pos.x, b.pos.y, b.pos.z, b.size.x, b.size.y, b.size.z, b.yaw, b.pitch, b.roll,
+            ]
+            .map(f32::to_bits),
+        )
+    };
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(bits(a), bits(b), "block {i}");
+    }
+}
+
+#[test]
+fn cold_and_reused_views_match_eager_block_order() {
+    let cache = Mutex::new(Cache::default());
+    for eye in [
+        Pos::new(-320.01, 0., -40.01),
+        Pos::new(-320., 0., -40.),
+        sites()[0].c,
+    ] {
+        let expected = eager(eye);
+        assert!(!expected.is_empty());
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            draw(
+                &Cache::snapshot(&cache, visible_keys(eye)),
+                eye,
+                &mut actual,
+            );
+            assert_ordered(&actual, &expected);
+        }
+    }
+}
+
+#[test]
+fn held_view_survives_eviction_without_pinning_resident_pages() {
+    let cache = Mutex::new(Cache::default());
+    let keys = vec![(0, 0), (0, 1)];
+    let view = Cache::snapshot(&cache, keys.clone());
+    assert!(Arc::ptr_eq(&view, &Cache::snapshot(&cache, keys.clone())));
+    let eye = Pos::new(-600., 0., 0.);
+    let mut before = Vec::new();
+    draw(&view, eye, &mut before);
+    Cache::snapshot(&cache, (100..1124).map(|i| (i, 0)).collect());
+    assert_eq!(cache.lock().unwrap().pages.len(), 1024);
+    let reloaded = Cache::snapshot(&cache, keys);
+    assert!(!Arc::ptr_eq(&view[0], &reloaded[0]));
+    for pages in [view, reloaded] {
+        let mut after = Vec::new();
+        draw(&pages, eye, &mut after);
+        assert_ordered(&after, &before);
     }
 }
 
@@ -373,9 +553,9 @@ fn ordinary_pavilion_lod_tracks_span_instead_of_storeys() {
     assert!(detail_radius(wide) > detail_radius(tower));
     let mut parts = Vec::new();
     for h in [lot, tower, wide] {
-        let m = mass(h, &mut parts);
-        assert_eq!(m.start, detail_radius(h));
-        assert!((392. ..500.).contains(&m.start));
+        let start = detail_radius(h);
+        let m = mass(h, start, &mut parts);
+        assert!((392. ..500.).contains(&start));
         assert!(m.roof.is_some());
     }
 }
@@ -394,7 +574,7 @@ fn skyline_cache_budget_and_tile_handoff() {
         emit(eye, &mut blocks);
         peak = peak.max(blocks.len());
         let cache = CACHE.lock().unwrap();
-        let size = cache.pages.values().map(|(_, p)| p.len()).sum::<usize>();
+        let size = cache.pages.values().map(|p| p.len()).sum::<usize>();
         assert_eq!(size, cache.entries);
         resident = resident.max(size);
         drop(cache);
@@ -453,10 +633,11 @@ fn ordinary_profiles_keep_their_wall_and_ridge_at_handoff() {
     let mut shapes = std::collections::BTreeSet::new();
     let pages =
         settlement::CELLS.start.div_euclid(PAGE)..=(settlement::CELLS.end - 1).div_euclid(PAGE);
-    for m in pages
+    for lot in pages
         .clone()
         .flat_map(|i| pages.clone().flat_map(move |j| Page::load((i, j)).city))
     {
+        let m = mass(*lot.house, lot.start, &mut sections);
         let p = m.block.pos;
         let h = settlement::lots(cell(p.x), cell(p.z))
             .iter()
@@ -468,7 +649,7 @@ fn ordinary_profiles_keep_their_wall_and_ridge_at_handoff() {
             continue;
         }
         sections.clear();
-        frontages::emit(h, h.point(m.start - 1., h.c.y, 0.), &mut sections);
+        frontages::emit(h, h.point(lot.start - 1., h.c.y, 0.), &mut sections);
         assert_eq!(m.block.color, sections[0].color);
         let roof = m.roof.unwrap();
         assert!(roof.size.y > 0.);
