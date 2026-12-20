@@ -360,6 +360,8 @@ thread_local! {static BOX_ROTATIONS: RefCell<Rotations> = const { RefCell::new(R
 struct Pass {
     scene_blocks: Vec<Block>,
     picture_cells: Vec<PictureCell>,
+    picture_columns: Vec<Vec3>,
+    picture_rows: Vec<f64>,
     director: director::Director,
     motion: pose::Motion,
     frame: FrameBuffer,
@@ -389,6 +391,8 @@ impl Default for Pass {
         Self {
             scene_blocks: Vec::new(),
             picture_cells: Vec::new(),
+            picture_columns: Vec::new(),
+            picture_rows: Vec::new(),
             director: director::Director::default(),
             motion: pose::Motion::default(),
             frame: FrameBuffer::new(),
@@ -938,32 +942,36 @@ impl Pass {
             lights: &self.lights,
             weather: &weather,
         };
+        let column = |x: u16| {
+            lens.basis
+                .forward
+                .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
+        };
+        let row_factor = |y: u16| (lens.cy - f64::from(y) - 0.5) / lens.fy;
+        let clear = night_sun.is_none() && !reflective;
+        let shade = |x: u16, py: u16, ray: Vec3, depth: f64, mut color: u32| {
+            if let Some(sun) = night_sun {
+                color = lighting::night_shadows(color, sun, depth, ray.y);
+            }
+            if reflective {
+                color = self
+                    .surfaces
+                    .shade(&reflection_view, [x, py], ray, depth, color);
+            }
+            if depth > clear_depth {
+                color = weather.haze(color, depth, ray, lens.camera.eye.y);
+            }
+            rgb(color).rgb().unwrap()
+        };
         let pixel = |x: u16, py: u16| {
-            let ray = || {
-                lens.basis
-                    .forward
-                    .add_scaled(lens.basis.right, (f64::from(x) + 0.5 - lens.cx) / lens.fx)
-                    .add_scaled(lens.basis.up, (lens.cy - f64::from(py) - 0.5) / lens.fy)
-            };
+            let ray = || column(x).add_scaled(lens.basis.up, row_factor(py));
             if let Some(depth) = frame.depth(x, py) {
                 let c = frame.pixel(x, py).unwrap();
-                if depth <= clear_depth && night_sun.is_none() && !reflective {
+                if depth <= clear_depth && clear {
                     return c;
                 }
-                let mut color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                let ray = ray();
-                if let Some(sun) = night_sun {
-                    color = lighting::night_shadows(color, sun, depth, ray.y);
-                }
-                if reflective {
-                    color = self
-                        .surfaces
-                        .shade(&reflection_view, [x, py], ray, depth, color);
-                }
-                if depth > clear_depth {
-                    color = weather.haze(color, depth, ray, lens.camera.eye.y);
-                }
-                rgb(color).rgb().unwrap()
+                let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                shade(x, py, ray(), depth, color)
             } else {
                 rgb(weather.sky(ray())).rgb().unwrap()
             }
@@ -1000,18 +1008,49 @@ impl Pass {
                     cells[usize::from(row) * w + usize::from(x)].drop = drop_at(x, row);
                 }
             }
-            let payload = frame.image_payload_shaded(|x, y, _| {
-                let c = pixel(x, y);
+            // Preserve both fused adds in order. Only their inputs are separable:
+            // scaling up by the row factor first would round the ray differently.
+            let columns = &mut self.picture_columns;
+            columns.clear();
+            columns.extend((0..pixels.width).map(column));
+            let rows = &mut self.picture_rows;
+            rows.clear();
+            rows.extend((0..pixels.height).map(row_factor));
+            let flat_horizon = weather.twilight * (1. - weather.overcast) == 0.;
+            let payload = frame.image_payload_shaded(|x, y, scene| {
+                let ray =
+                    || columns[usize::from(x)].add_scaled(lens.basis.up, rows[usize::from(y)]);
+                // The payload walk already read coverage and color. Only covered
+                // pixels need a depth lookup; sky never needs a framebuffer read.
+                let c = if let Some(c) = scene {
+                    let depth = frame.depth(x, y).unwrap();
+                    if depth <= clear_depth && clear {
+                        c
+                    } else {
+                        let color = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        shade(x, y, ray(), depth, color)
+                    }
+                } else {
+                    let ray = ray();
+                    // Normalization cannot turn a downward ray upward.
+                    let sky = if flat_horizon && ray.y <= 0. {
+                        weather.horizon
+                    } else {
+                        weather.sky(ray)
+                    };
+                    rgb(sky).rgb().unwrap()
+                };
                 let step = y % (2 * scale);
                 let index = || usize::from(y / (2 * scale)) * w + usize::from(x / scale);
                 // ColorHold needs the exact shaded samples before either rain overlay.
-                if y % scale == scale / 2 && x % scale == scale / 2 {
+                if (step == scale / 2 || step == scale + scale / 2) && x % scale == scale / 2 {
                     cells[index()].centers[usize::from(step >= scale)] = [c.r, c.g, c.b];
                 }
-                if weather.drops && cells[index()].drop {
+                if weather.drops {
                     let streak = scale / 2 + 1 - step / 4;
                     let left = streak.min(scale - 1);
-                    if x % scale == if wind > 0. { scale - 1 - left } else { left } {
+                    let offset = if wind > 0. { scale - 1 - left } else { left };
+                    if x % scale == offset && cells[index()].drop {
                         let base = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
                         return rgb(rain_streak(base, step >= scale, night)).rgb().unwrap();
                     }
