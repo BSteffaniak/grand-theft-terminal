@@ -116,6 +116,15 @@ impl Network {
     }
 }
 static VERGES: LazyLock<Network> = LazyLock::new(|| {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6);
+    survey_verges(workers)
+});
+
+fn survey_verges(workers: usize) -> Network {
+    // Resolve crossing lazies and the road network on the initializing thread.
+    // Workers only probe terrain and cuts, never walks, ground or VERGES.
     let mut net = Network::default();
     for &ends in TABLES
         .iter()
@@ -126,51 +135,99 @@ static VERGES: LazyLock<Network> = LazyLock::new(|| {
             net.insert((x, z));
         }
     }
-    for (_, road) in road_routes() {
-        let mut last: [Option<(f32, f32, bool)>; 2] = [None; 2];
-        for pair in road.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let len = a.dist(b);
-            if len < 0.01 {
-                continue;
+    if workers == 1 {
+        for (_, road) in road_routes() {
+            survey_road(road, |point| net.insert(point));
+        }
+        return net;
+    }
+
+    // Roads vary in length. Claim a whole road (including both shoulders'
+    // transition history) at a time; hold the lock only to take its slot.
+    let mut roads: Vec<_> = road_routes().map(|(_, road)| (road, Vec::new())).collect();
+    let jobs = std::sync::Mutex::new(roads.iter_mut());
+    let work = || loop {
+        let job = jobs.lock().unwrap().next();
+        let Some((road, points)) = job else { break };
+        survey_road(road, |point| points.push(point));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // If a helper cannot start, the caller still drains the queue.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
             }
-            let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
-            for j in 0..len.ceil() as usize {
-                let p = Pos::new(a.x + j as f32 * dx, 0., a.z + j as f32 * dz);
-                for (old, side) in last.iter_mut().zip([-1., 1.]) {
-                    let (x, z) = offset(p, dx, dz, side);
-                    if terrain::park(x, z) && terrain::downtown(p.x, p.z) {
-                        net.insert((p.x + side * dz * 7., p.z - side * dx * 7.));
-                    }
-                    let target = if terrain::downtown(x, z) { 7.55 } else { 7. };
-                    let open = road_distance(x, z) > target - 0.025;
-                    if let Some((u, v, other)) = *old
-                        && other != open
-                    {
-                        let mut a = 0.;
-                        let mut b = 1.;
-                        for _ in 0..9 {
-                            let t = (a + b) * 0.5;
-                            if (road_distance(x + t * (u - x), z + t * (v - z)) > target - 0.025)
-                                == open
-                            {
-                                a = t;
-                            } else {
-                                b = t;
-                            }
+        }
+        work();
+    });
+    // First point within 45 cm wins; node IDs also break route ties.
+    for (_, points) in roads {
+        for point in points {
+            net.insert(point);
+        }
+    }
+    net
+}
+
+fn survey_road(road: &[Pos], mut emit: impl FnMut(Point)) {
+    let mut last: [Option<(f32, f32, bool)>; 2] = [None; 2];
+    for pair in road.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let len = a.dist(b);
+        if len < 0.01 {
+            continue;
+        }
+        let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
+        for j in 0..len.ceil() as usize {
+            let p = Pos::new(a.x + j as f32 * dx, 0., a.z + j as f32 * dz);
+            for (old, side) in last.iter_mut().zip([-1., 1.]) {
+                let (x, z) = offset(p, dx, dz, side);
+                if terrain::park(x, z) && terrain::downtown(p.x, p.z) {
+                    emit((p.x + side * dz * 7., p.z - side * dx * 7.));
+                }
+                let target = if terrain::downtown(x, z) { 7.55 } else { 7. };
+                let distance = road_distance(x, z);
+                let open = distance > target - 0.025;
+                if let Some((u, v, other)) = *old
+                    && other != open
+                {
+                    let mut a = 0.;
+                    let mut b = 1.;
+                    for _ in 0..9 {
+                        let t = (a + b) * 0.5;
+                        if (road_distance(x + t * (u - x), z + t * (v - z)) > target - 0.025)
+                            == open
+                        {
+                            a = t;
+                        } else {
+                            b = t;
                         }
-                        net.insert((x + a * (u - x), z + a * (v - z)));
                     }
-                    *old = Some((x, z, open));
-                    if road_distance(x, z) >= 6.9 && !crate::transit::trench(x, z) {
-                        net.insert((x, z));
-                    }
+                    emit((x + a * (u - x), z + a * (v - z)));
+                }
+                *old = Some((x, z, open));
+                if distance >= 6.9 && !crate::transit::trench(x, z) {
+                    emit((x, z));
                 }
             }
         }
     }
-    net
-});
+}
+
+#[test]
+fn parallel_verges_match_direct_insertion() {
+    let serial = survey_verges(1);
+    let parallel = survey_verges(3);
+    assert_eq!(serial.nodes.len(), parallel.nodes.len());
+    let bits = |p: &Pos| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+    for (i, (a, b)) in serial.nodes.iter().zip(&parallel.nodes).enumerate() {
+        assert_eq!(bits(a), bits(b), "verge node {i}");
+    }
+    assert_eq!(serial.index, parallel.index);
+}
 
 // Cheap rejection only. The full sweep still checks every proposed leg.
 fn plausible(a: Pos, b: Pos) -> bool {
