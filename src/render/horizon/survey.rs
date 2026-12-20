@@ -208,12 +208,12 @@ mod tests {
         take_mesh_time();
         predict(&mut tiles);
         assert!(take_mesh_time().is_zero());
-        assert!(tiles.entry(-5, 6).pending.is_none());
+        assert!(tiles.entry(-5, 8).pending.is_none());
         rx.try_recv().unwrap().run();
         predict(&mut tiles);
         let late = rx.try_recv().unwrap();
         tiles.retain_predictions((-9, 9), None);
-        let ready = tiles.entry(-5, 5);
+        let ready = tiles.entry(-5, 9);
         let vertices = ready
             .pending
             .as_ref()
@@ -224,9 +224,9 @@ mod tests {
             .as_ptr();
         let mesh = ready.resolve(|| None);
         assert_eq!(mesh.vertices().as_ptr(), vertices);
-        assert_eq!(mesh.as_ref(), &ground(-5, 5));
-        let missed = tiles.entry(-5, 6).resolve(|| None);
-        assert_eq!(missed.as_ref(), &ground(-5, 6));
+        assert_eq!(mesh.as_ref(), &ground(-5, 9));
+        let missed = tiles.entry(-5, 8).resolve(|| None);
+        assert_eq!(missed.as_ref(), &ground(-5, 8));
         take_mesh_time();
         late.run();
         assert!(take_mesh_time().is_zero());
