@@ -14,7 +14,8 @@
 //! GTT_TOUR_CPU=1 on macOS also writes cpu.tsv (join frames.tsv on the first
 //! six fields for wall times). CPU is the replay thread only, excluding worker
 //! compute and waits. Renderer stages are subsets of paint, summed over seats;
-//! picture frames have no terminal backend. Probes stop before hashing.
+//! near/far are subsets of terrain (tile loop and horizon draw respectively,
+//! including synchronous cache misses); picture frames have no terminal backend. Probes stop before hashing.
 use super::*;
 use bmux_tui::{
     image::{ImageContribution, ImagePayload},
@@ -277,7 +278,7 @@ fn world_tour() {
     };
     let mut cpu_rows = String::from(concat!(
         "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns",
-        "\tscene_ns\tterrain_ns\tobjects_ns\tlighting_ns\tconversion_ns\n"
+        "\tscene_ns\tterrain_ns\tobjects_ns\tlighting_ns\tconversion_ns\tnear_ns\tfar_ns\n"
     ));
     let mut raw = String::from(
         "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns\n",
@@ -314,7 +315,7 @@ fn world_tour() {
                     if let Some(c) = s.cpu {
                         writeln!(
                             cpu_rows,
-                            "{key}\t{rep}\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            "{key}\t{rep}\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                             s.tick,
                             c.sim,
                             c.paint,
@@ -324,7 +325,9 @@ fn world_tour() {
                             c.terrain,
                             c.objects,
                             c.lighting,
-                            c.conversion
+                            c.conversion,
+                            c.near,
+                            c.far
                         )
                         .unwrap();
                     }

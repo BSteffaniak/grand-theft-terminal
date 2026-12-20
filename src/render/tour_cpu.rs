@@ -23,6 +23,8 @@ pub(crate) struct Times {
     pub paint: u64,
     pub scene: u64,
     pub terrain: u64,
+    pub near: u64,
+    pub far: u64,
     pub objects: u64,
     pub lighting: u64,
     pub conversion: u64,
@@ -69,6 +71,7 @@ pub(crate) fn lap(charge: impl FnOnce(&mut Times, u64)) {
 
 pub(crate) fn finish() -> Option<Times> {
     let mut times = PROBE.take()?.times;
+    times.terrain += times.near + times.far;
     times.paint += times.scene + times.terrain + times.objects + times.lighting + times.conversion;
     assert!(times.total() > 0, "thread CPU clock unavailable");
     Some(times)
