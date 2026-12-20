@@ -202,6 +202,7 @@ struct Pass {
     last_pose: Option<(u64, Pos)>,
     tiles: NearTiles,
     bands: Vec<u8>,
+    scanline: Vec<bmux_tui::paint::SizedCell<'static>>,
     image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
     lights: Vec<PointLight>,
@@ -228,6 +229,7 @@ impl Default for Pass {
             last_pose: None,
             tiles: NearTiles(std::array::from_fn(|_| None)),
             bands: Vec::new(),
+            scanline: Vec::new(),
             image_key: None,
             hold: ColorHold::new(4),
             lights: Vec::new(),
@@ -871,13 +873,19 @@ impl Pass {
                         ("▀", Style::new().fg(upper).bg(lower))
                     }
                 };
-                cx.replace_cell(
-                    i32::from(area.x) + i32::from(x),
-                    i64::from(area.y) + i64::from(row),
-                    ch,
+                self.scanline.push(bmux_tui::paint::SizedCell {
+                    symbol: ch,
+                    width: 1,
                     style,
-                );
+                });
             }
+            // Evaluate every sample before clipping: held colors and glyph bands
+            // must advance even for cells outside the current visible region.
+            cx.replace_cells(
+                i32::from(area.x),
+                i64::from(area.y) + i64::from(row),
+                self.scanline.drain(..),
+            );
         }
     }
 }
