@@ -16,6 +16,14 @@ A 30 Hz miss is one gap strictly over 1/30 s; excess_30hz_ms sums only
 positive overruns. Pre/post exclude the single resize gap from the last
 completion before resize sent_ns to the first at or after it. This is
 timing attribution, not proof the resize caused a delay.
+
+--independent-reader keeps draining while the scheduler writes or resizes.
+Both modes record event wake_ns (first observed due), syscall_start_ns and
+syscall_end_ns (write or set size), then sent_ns (includes resize verification).
+The >=100 ms deadline still covers planned_ns through sent_ns. wake_late_ns
+and syscall_ns give wake minus planned and call duration respectively. read_timing
+pairs [select_ready_ns, read_start_ns] with each reads entry; its stamp is
+read completion. These are wall-clock call boundaries, not kernel CPU time.
 """
 import argparse
 import bisect
@@ -65,9 +73,39 @@ def trace(seconds):
     yield seconds * 1000, '\x03'
 
 
-def capture(master, raw, result, start, schedule):
+def send_event(master, result, start, action, planned, wake):
+    event = dict(action=action, planned_ns=planned, wake_ns=wake, wake_late_ns=wake - planned)
+    result['events'].append(event)
+    if action == 'resize':
+        result['resize_started_ns'] = wake
+        call, arg = termios.tcsetwinsize, RESIZED
+    else:
+        call, arg = os.write, action.encode('ascii')
+    event['syscall_start_ns'] = time.monotonic_ns() - start
+    try:
+        written = call(master, arg)
+    finally:
+        event['syscall_end_ns'] = time.monotonic_ns() - start
+        event['syscall_ns'] = event['syscall_end_ns'] - event['syscall_start_ns']
+    if action == 'resize':
+        event['verify_start_ns'] = time.monotonic_ns() - start
+        try:
+            size = termios.tcgetwinsize(master)
+        finally:
+            event['verify_end_ns'] = time.monotonic_ns() - start
+        if size != RESIZED:
+            raise RuntimeError('PTY resize failed')
+    elif written != len(arg):
+        raise RuntimeError('short PTY input write')
+    event['sent_ns'] = time.monotonic_ns() - start
+    if event['sent_ns'] - planned >= 100 * MS:
+        raise RuntimeError('input deadline missed by >=100 ms')
+
+
+def drain(master, raw, result, start, schedule, ready=None, cancel=None):
     reads, events = result['reads'], result['events']
-    os.set_blocking(master, False)
+    timing = result['read_timing'] = []
+    sources = [master] if cancel is None else [master, cancel]
     tail = b''
     origin = None
     deadline = STARTUP_S * NS
@@ -76,27 +114,20 @@ def capture(master, raw, result, start, schedule):
         if now >= deadline:
             raise RuntimeError('timeout waiting for ' + ('first frame' if origin is None else 'exit'))
         wake = deadline
-        if origin is not None and len(events) < len(schedule):
+        if ready is None and origin is not None and len(events) < len(schedule):
             ms, action = schedule[len(events)]
             wake = origin + ms * MS
             if now >= wake:
-                if action == 'resize':
-                    result['resize_started_ns'] = now
-                    termios.tcsetwinsize(master, RESIZED)
-                    if termios.tcgetwinsize(master) != RESIZED:
-                        raise RuntimeError('PTY resize failed')
-                else:
-                    data = action.encode('ascii')
-                    if os.write(master, data) != len(data):
-                        raise RuntimeError('short PTY input write')
-                sent = time.monotonic_ns() - start
-                events.append(dict(action=action, planned_ns=wake, sent_ns=sent))
-                if sent - wake >= 100 * MS:
-                    raise RuntimeError('input deadline missed by >=100 ms')
+                send_event(master, result, start, action, wake, now)
                 continue
-        if not select.select([master], [], [], (wake - now) / NS)[0]:
+        readable = select.select(sources, [], [], (wake - now) / NS)[0]
+        selected = time.monotonic_ns() - start
+        if cancel in readable:
+            return
+        if not readable:
             continue
         try:
+            read_start = time.monotonic_ns() - start
             chunk = os.read(master, 65536)
         except BlockingIOError:
             continue
@@ -109,13 +140,65 @@ def capture(master, raw, result, start, schedule):
             break
         raw.write(chunk)
         reads.append((raw.tell(), stamp))  # exclusive byte offsets
+        timing.append((selected, read_start))
         if origin is None:
             tail += chunk
             if END in tail:
                 origin = result['origin_ns'] = stamp + NS  # one second warmup
                 deadline = origin + schedule[-1][0] * MS + EXIT_S * NS
+                if ready is not None:
+                    ready.set()
             tail = tail[1 - len(END):]
-    if len(events) != len(schedule):
+
+
+def capture(master, raw, result, start, schedule, independent_reader=False):
+    os.set_blocking(master, False)
+    if not independent_reader:
+        drain(master, raw, result, start, schedule)
+    else:
+        # Only the reader owns raw and reads. Notify the scheduler on first
+        # frame AND on exit, including EOF/errors before the first marker.
+        ready, finished = threading.Event(), threading.Event()
+        errors = []
+        cancel, wake_reader = os.pipe()
+
+        def reader():
+            try:
+                drain(master, raw, result, start, schedule, ready, cancel)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+                ready.set()
+
+        thread = threading.Thread(target=reader, name='pty-reader')
+        try:
+            thread.start()
+            ready.wait()
+            if 'origin_ns' in result:
+                origin = result['origin_ns']
+                deadline = origin + schedule[-1][0] * MS + EXIT_S * NS
+                for ms, action in schedule:
+                    planned = origin + ms * MS
+                    now = time.monotonic_ns() - start
+                    while now < planned and not finished.wait((planned - now) / NS):
+                        now = time.monotonic_ns() - start
+                    if finished.is_set():
+                        break
+                    if now >= deadline:
+                        raise RuntimeError('timeout waiting for exit')
+                    send_event(master, result, start, action, planned, now)
+            finished.wait()
+            if errors:
+                raise errors[0]
+        finally:
+            # A failed input or KeyboardInterrupt must wake select immediately,
+            # not wait for the child's exit deadline or race master fd reuse.
+            os.close(wake_reader)
+            if thread.ident is not None:
+                thread.join()
+            os.close(cancel)
+    if len(result['events']) != len(schedule):
         raise RuntimeError('early PTY hangup')
 
 
@@ -169,7 +252,7 @@ def parse_perf(stderr):
     return reports
 
 
-def run(binary, home, folder, result, schedule, env):
+def run(binary, home, folder, result, schedule, env, independent_reader=False):
     env = dict(env, HOME=home, TMPDIR=home, XDG_CONFIG_HOME=home + '/config',
                XDG_DATA_HOME=home + '/data', XDG_STATE_HOME=home + '/state',
                XDG_CACHE_HOME=home + '/cache')
@@ -202,7 +285,7 @@ def run(binary, home, folder, result, schedule, env):
             try:
                 guard.start()
                 try:
-                    capture(master, raw, result, start, schedule)
+                    capture(master, raw, result, start, schedule, independent_reader)
                     failed = False
                 finally:
                     stopped.set()
@@ -327,6 +410,8 @@ def main():
     parser.add_argument('--seconds', type=int, default=8, help='measured seconds per run (minimum 2)')
     parser.add_argument('--perf', '--gtt-perf', action='store_true',
                         help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
+    parser.add_argument('--independent-reader', action='store_true',
+                        help='drain the PTY on a dedicated thread during input and resize')
     args = parser.parse_args()
     env = dict(ENV, GTT_PERF='1') if args.perf else ENV
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
@@ -342,7 +427,7 @@ def main():
     save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=env,
          platform=platform.platform(), python=sys.version, harness_sha256=digest(Path(__file__)),
          repeat=args.repeat, seconds=args.seconds, sizes_rows_cols=[INITIAL, RESIZED],
-         schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
+         independent_reader=args.independent_reader, schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
     runs = {label: [] for label in binaries}
     for i in range(args.repeat):
         for label in (reversed(binaries) if i % 2 else binaries):
@@ -354,7 +439,7 @@ def main():
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed')
                 with tempfile.TemporaryDirectory(prefix='gtt-pty-') as home:
-                    run(binary, home, folder, result, schedule, env)
+                    run(binary, home, folder, result, schedule, env, args.independent_reader)
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed during run')
                 metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds)
