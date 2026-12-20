@@ -1,15 +1,23 @@
 //! Wire with `mod perf_tour;` in postcards.rs in both checkouts. Run alone:
 //! cargo test --offline --locked --release -j2 --bin gtt postcards::perf_tour -- --include-ignored --nocapture --test-threads=1
 //! GTT_TOUR_{REPS,FRAMES,SIZE,MODE,OUT} default to 2,60,120x40,both,target/perf-tour.
-//! MODE = solid | glyph | both. Compare parity.tsv byte for byte with the same
+//! MODE = solid | glyph | both (unchanged cell digests) | picture | all.
+//! Picture measures BMUX frame production, not native presentation or ANSI
+//! encoding. It requires supersampling (at most 80,000 cells per view).
+//! Compare parity.tsv byte for byte with the same
 //! toolchain, dependencies, size, frames and modes. Reps must agree internally.
 //! One authority tick and one terminal frame at 30 Hz, unpaced. Cold = first
 //! frame on a fresh thread/terminal (not process startup or global caches).
-//! Times include BMUX diff/encode to memory, not TTY delivery, fixture creation,
+//! Cell times include BMUX diff/encode to memory, not TTY delivery, fixture creation,
 //! input scripting, parity probes or report I/O. No changes to Game after setup
 //! except through advance. Multiplayer measures local authority, not sockets.
 use super::*;
-use bmux_tui::terminal::Terminal;
+use bmux_tui::{
+    image::{ImageContribution, ImagePayload},
+    native_picture::PictureCapabilities,
+    paint::LocalRect,
+    terminal::Terminal,
+};
 use std::{
     env,
     fmt::Write,
@@ -66,6 +74,75 @@ fn visual(buf: &Buffer) -> u64 {
     hash.finish()
 }
 
+// Pre-composition parity: hash fallback cells and ordered image operations,
+// not pointer identities, upload deltas or a sample of the supersampled RGB.
+fn picture_visual(frame: &Frame<'_>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    let rect = |r: Rect| (r.x, r.y, r.width, r.height);
+    visual(frame.buffer()).hash(&mut hash);
+    frame.images_declared().hash(&mut hash);
+    frame.images().len().hash(&mut hash);
+    for op in frame.images() {
+        std::mem::discriminant(op).hash(&mut hash);
+        match op {
+            ImageContribution::Remove(key) => key.as_str().hash(&mut hash),
+            ImageContribution::Present(p) => {
+                p.key.as_str().hash(&mut hash);
+                rect(p.destination).hash(&mut hash);
+                rect(p.clip).hash(&mut hash);
+                p.allocation
+                    .map(|a| (a.x, a.y, a.width, a.height))
+                    .hash(&mut hash);
+                (p.fit as u8, p.lifecycle as u8, p.z).hash(&mut hash);
+                std::mem::discriminant(&p.payload).hash(&mut hash);
+                let (bytes, width, height) = match &p.payload {
+                    ImagePayload::Pixels {
+                        bytes,
+                        width,
+                        height,
+                        format,
+                    } => {
+                        (*format as u8).hash(&mut hash);
+                        (bytes, width, height)
+                    }
+                    ImagePayload::Png {
+                        bytes,
+                        width,
+                        height,
+                    } => (bytes, width, height),
+                };
+                (width, height, bytes.as_ref()).hash(&mut hash);
+            }
+        }
+    }
+    frame.occlusions().len().hash(&mut hash);
+    for &(before, area) in frame.occlusions() {
+        (before, rect(area)).hash(&mut hash);
+    }
+    hash.finish()
+}
+
+fn picture_frame<'a>(buffer: &'a mut Buffer, g: &Game, case: &str, i: usize) -> Frame<'a> {
+    let area = buffer.area();
+    buffer.reset(area);
+    let mut frame = Frame::new(buffer);
+    frame.set_picture_capabilities(PictureCapabilities::CELLS_ONLY.with_pixel_fallback(true));
+    let mut cx = PaintCx::new(&mut frame);
+    cx.declare_images();
+    // Exercise a partial clip without changing the camera's allocation.
+    if case == "camera" {
+        cx.with_child(
+            0,
+            0,
+            LocalRect::new(1, 1, area.width - 2, area.height - 2),
+            |cx| paint_frame(cx, area, g, case, i, false),
+        );
+    } else {
+        paint_frame(&mut cx, area, g, case, i, false);
+    }
+    frame
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     tick: u64,
@@ -82,9 +159,10 @@ impl Sample {
     }
 }
 
-fn replay(case: &str, area: Rect, glyph: bool, frames: usize) -> Vec<Sample> {
+fn replay(case: &str, area: Rect, mode: &str, frames: usize) -> Vec<Sample> {
     let mut g = fixture(case);
     let mut terminal = Terminal::new(Vec::<u8>::new(), area);
+    let mut pictures = (mode == "picture").then(|| Buffer::empty(area));
     let mut samples = Vec::with_capacity(frames);
     for frame in 0..frames {
         let inputs = controls(case, frame, g.players.len());
@@ -92,19 +170,46 @@ fn replay(case: &str, area: Rect, glyph: bool, frames: usize) -> Vec<Sample> {
         let start = Instant::now();
         crate::advance(&mut g, &inputs);
         let sim = start.elapsed().as_nanos();
-        let mut paint = 0;
-        terminal
-            .draw(|cx| {
-                let draw = Instant::now();
-                paint_frame(cx, area, &g, case, frame, glyph);
-                paint = draw.elapsed().as_nanos();
-            })
-            .unwrap();
-        let total = start.elapsed().as_nanos();
+        let (paint, total, digest) = if let Some(buf) = &mut pictures {
+            let draw = Instant::now();
+            let picture = picture_frame(buf, &g, case, frame);
+            let paint = draw.elapsed().as_nanos();
+            let total = start.elapsed().as_nanos();
+            let seats = if case.starts_with("split_") { 2 } else { 1 };
+            assert_eq!(
+                picture.images().len(),
+                seats,
+                "{case}: missing picture; check pixel budget"
+            );
+            for op in picture.images() {
+                let ImageContribution::Present(p) = op else {
+                    panic!("{case}: unexpected image removal")
+                };
+                assert!(!p.clip.is_empty());
+                assert!(
+                    matches!(&p.payload, ImagePayload::Pixels { bytes, .. } if !bytes.is_empty())
+                );
+            }
+            (paint, total, picture_visual(&picture))
+        } else {
+            let mut paint = 0;
+            terminal
+                .draw(|cx| {
+                    let draw = Instant::now();
+                    paint_frame(cx, area, &g, case, frame, mode == "glyph");
+                    paint = draw.elapsed().as_nanos();
+                })
+                .unwrap();
+            (
+                paint,
+                start.elapsed().as_nanos(),
+                visual(terminal.retained_buffer().unwrap()),
+            )
+        };
         samples.push(Sample {
             tick: g.tick,
             state: state(&g),
-            visual: visual(terminal.retained_buffer().unwrap()),
+            visual: digest,
             sim,
             paint,
             total,
@@ -137,11 +242,13 @@ fn world_tour() {
     let (w, h) = size.split_once('x').unwrap();
     let area = Rect::new(0, 0, w.parse().unwrap(), h.parse().unwrap());
     assert!(reps > 0 && frames >= 2 && area.width >= 48 && area.height >= 8);
-    let modes: &[bool] = match setting("MODE", "both").as_str() {
-        "solid" => &[false],
-        "glyph" => &[true],
-        "both" => &[false, true],
-        _ => panic!("GTT_TOUR_MODE must be solid, glyph or both"),
+    let modes: &[&str] = match setting("MODE", "both").as_str() {
+        "solid" => &["solid"],
+        "glyph" => &["glyph"],
+        "both" => &["solid", "glyph"],
+        "picture" => &["picture"],
+        "all" => &["solid", "glyph", "picture"],
+        _ => panic!("GTT_TOUR_MODE must be solid, glyph, both, picture or all"),
     };
     let out = PathBuf::from(setting("OUT", "target/perf-tour"));
     let mut parity = String::from("size\tmode\tcase\tframe\ttick\tstate\tvisual\n");
@@ -153,13 +260,12 @@ fn world_tour() {
     );
     for case in TOUR {
         let mut authority = Vec::new();
-        for &glyph in modes {
-            let mode = if glyph { "glyph" } else { "solid" };
+        for &mode in modes {
             let key = format!("{size}\t{mode}\t{case}");
             let mut reference = Vec::new();
             let mut phases = [Vec::new(), Vec::new()];
             for rep in 0..reps {
-                let samples = std::thread::spawn(move || replay(case, area, glyph, frames))
+                let samples = std::thread::spawn(move || replay(case, area, mode, frames))
                     .join()
                     .unwrap();
                 for (i, s) in samples.into_iter().enumerate() {
@@ -207,6 +313,54 @@ fn world_tour() {
     fs::write(out.join("summary.tsv"), &summary).unwrap();
     fs::write(out.join("parity.tsv"), parity).unwrap();
     println!("{out:?}\n{summary}");
+}
+
+#[test]
+fn picture_parity_controls() {
+    use bmux_tui::image::{ImageFit, ImageKey, ImageLifecycle, ImagePixelFormat, ImagePlacement};
+    let area = Rect::new(0, 0, 3, 2);
+    let digest = |last: u8, clip: Rect, mask: bool| {
+        let mut buffer = Buffer::empty(area);
+        let mut frame = Frame::new(&mut buffer);
+        let mut cx = PaintCx::new(&mut frame);
+        cx.declare_images();
+        cx.push_image(ImageContribution::Present(ImagePlacement {
+            key: ImageKey::new("view"),
+            destination: area,
+            clip,
+            allocation: Some(area.into()),
+            fit: ImageFit::Stretch,
+            lifecycle: ImageLifecycle::Frame,
+            z: 0,
+            payload: ImagePayload::Pixels {
+                bytes: vec![1, 2, 3, 4, 5, last].into(),
+                width: 2,
+                height: 1,
+                format: ImagePixelFormat::Rgb8,
+            },
+        }));
+        if mask {
+            cx.occlude_images(LocalRect::new(0, 0, 1, 1));
+        }
+        picture_visual(&frame)
+    };
+    let original = digest(6, area, false);
+    assert_eq!(original, digest(6, area, false));
+    assert_ne!(original, digest(7, area, false));
+    assert_ne!(original, digest(6, Rect::new(1, 0, 2, 2), false));
+    assert_ne!(original, digest(6, area, true));
+}
+
+#[test]
+fn picture_camera_keeps_unclipped_destination() {
+    let area = Rect::new(0, 0, 81, 24);
+    let mut buffer = Buffer::empty(area);
+    let frame = picture_frame(&mut buffer, &fixture("camera"), "camera", 0);
+    let [ImageContribution::Present(p)] = frame.images() else {
+        panic!("missing camera picture")
+    };
+    assert_eq!(p.destination, area);
+    assert_eq!(p.clip, Rect::new(1, 1, 79, 22));
 }
 
 #[test]
