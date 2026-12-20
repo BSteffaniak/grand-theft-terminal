@@ -20,6 +20,7 @@ timing attribution, not proof the resize caused a delay.
 import argparse
 import bisect
 import errno
+import faulthandler
 import hashlib
 import json
 import math
@@ -33,6 +34,7 @@ import statistics
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 NS = 1_000_000_000
@@ -43,6 +45,9 @@ INITIAL = (40, 120)  # rows, columns
 RESIZED = (54, 180)
 ENV = dict(TERM='xterm-256color', COLORTERM='truecolor', LANG='en_US.UTF-8', TZ='UTC')
 ARGS = ['play', '--world', 'world']
+STARTUP_S = 60
+EXIT_S = 10
+REAP_S = 2
 
 
 def trace(seconds):
@@ -65,7 +70,7 @@ def capture(master, raw, result, start, schedule):
     os.set_blocking(master, False)
     tail = b''
     origin = None
-    deadline = 60 * NS
+    deadline = STARTUP_S * NS
     while True:
         now = time.monotonic_ns() - start
         if now >= deadline:
@@ -76,6 +81,7 @@ def capture(master, raw, result, start, schedule):
             wake = origin + ms * MS
             if now >= wake:
                 if action == 'resize':
+                    result['resize_started_ns'] = now
                     termios.tcsetwinsize(master, RESIZED)
                     if termios.tcgetwinsize(master) != RESIZED:
                         raise RuntimeError('PTY resize failed')
@@ -107,14 +113,64 @@ def capture(master, raw, result, start, schedule):
             tail += chunk
             if END in tail:
                 origin = result['origin_ns'] = stamp + NS  # one second warmup
-                deadline = origin + schedule[-1][0] * MS + 10 * NS
+                deadline = origin + schedule[-1][0] * MS + EXIT_S * NS
             tail = tail[1 - len(END):]
     if len(events) != len(schedule):
         raise RuntimeError('early PTY hangup')
 
 
-def run(binary, home, folder, result, schedule):
-    env = dict(ENV, HOME=home, TMPDIR=home, XDG_CONFIG_HOME=home + '/config',
+def watchdog(pid, stopped, result, start, duration_ns):
+    # A stalled PTY syscall (notably resize) can't check capture's deadline.
+    # The parent joins us before wait4, so the PID cannot be reused here.
+    while not stopped.wait(1):
+        origin = result.get('origin_ns')
+        limit = STARTUP_S * NS if origin is None else origin + duration_ns + EXIT_S * NS
+        if time.monotonic_ns() - start >= limit:
+            result['watchdog_ns'] = time.monotonic_ns() - start
+            os.kill(pid, signal.SIGKILL)
+            return
+
+
+def reap(pid, failed):
+    # The caller has already killed a failed capture and closed the PTY.
+    for attempt in range(1 if failed else 2):
+        if attempt:
+            os.kill(pid, signal.SIGKILL)
+        limit = time.monotonic() + REAP_S
+        while True:
+            done, status, usage = os.wait4(pid, os.WNOHANG)
+            if done:
+                return status, usage
+            if time.monotonic() >= limit:
+                break
+            time.sleep(.01)
+    raise RuntimeError('timeout reaping child after SIGKILL')
+
+
+def parse_perf(stderr):
+    reports = {}
+    for host in ('terminal-sim', 'terminal-display'):
+        prefix = f'GTT_PERF {host} count/mean/max'.encode()
+        fields = rb'(?: [a-z0-9_]+=[0-9]+(?:/[0-9]+/[0-9]+)?)*'
+        line = stderr.readline(4096)
+        if not re.fullmatch(prefix + fields + rb' bytes=[0-9]+ dropped=[0-9]+ skipped=[0-9]+\n', line):
+            raise RuntimeError(f'missing or invalid {host} telemetry; inspect stderr')
+        report = reports[host] = {}
+        for field in line.decode().split()[3:]:
+            key, value = field.split('=')
+            if key in report:
+                raise RuntimeError(f'duplicate telemetry field {key}')
+            if '/' in value:
+                report[key] = dict(zip(('count', 'mean', 'max'), map(int, value.split('/')), strict=True))
+            else:
+                report[key] = int(value)
+    if stderr.read(1):
+        raise RuntimeError('unexpected stderr after telemetry')
+    return reports
+
+
+def run(binary, home, folder, result, schedule, env):
+    env = dict(env, HOME=home, TMPDIR=home, XDG_CONFIG_HOME=home + '/config',
                XDG_DATA_HOME=home + '/data', XDG_STATE_HOME=home + '/state',
                XDG_CACHE_HOME=home + '/cache')
     with (folder / 'pty.bin').open('wb') as raw, (folder / 'stderr').open('wb') as err:
@@ -135,20 +191,33 @@ def run(binary, home, folder, result, schedule):
                     os._exit(127)
             os.close(slave)
             slave = None
+            duration_ns = schedule[-1][0] * MS
+            # Start watchdogs only after fork. If even killing the child can't
+            # unblock a syscall, dump the stalled stack and fail the harness.
+            limit = STARTUP_S + 1 + duration_ns / NS + EXIT_S + 2 * REAP_S + 5
+            faulthandler.dump_traceback_later(limit, exit=True)
+            stopped = threading.Event()
+            guard = threading.Thread(target=watchdog, args=(pid, stopped, result, start, duration_ns))
+            failed = True
             try:
-                capture(master, raw, result, start, schedule)
+                guard.start()
+                try:
+                    capture(master, raw, result, start, schedule)
+                    failed = False
+                finally:
+                    stopped.set()
+                    guard.join()
+                    if 'watchdog_ns' in result:
+                        failed = True
+                        raise RuntimeError('PTY watchdog timeout')
             finally:
-                # Closing stdout does not guarantee process exit.
-                limit = time.monotonic() + 2
-                while True:
-                    done, status, usage = os.wait4(pid, os.WNOHANG)
-                    if done:
-                        break
-                    if time.monotonic() >= limit:
-                        os.kill(pid, signal.SIGKILL)
-                        _, status, usage = os.wait4(pid, 0)
-                        break
-                    time.sleep(.01)
+                # On Darwin an undrained PTY can hold up child exit even
+                # after SIGKILL. Release the master *before* waiting.
+                if failed:
+                    os.kill(pid, signal.SIGKILL)
+                os.close(master)
+                master = None
+                status, usage = reap(pid, failed)
                 wall = (time.monotonic_ns() - start) / NS
                 cpu = usage.ru_utime + usage.ru_stime
                 result.update(exit_code=os.waitstatus_to_exitcode(status), wall_s=wall,
@@ -157,11 +226,18 @@ def run(binary, home, folder, result, schedule):
                               peak_rss_bytes=usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024),
                               total_pty_bytes=raw.tell())
         finally:
-            os.close(master)
+            if master is not None:
+                os.close(master)
             if slave is not None:
                 os.close(slave)
-    if result['exit_code'] or (folder / 'stderr').stat().st_size:
-        raise RuntimeError('nonzero exit or stderr output; inspect run directory')
+            faulthandler.cancel_dump_traceback_later()
+    if result['exit_code']:
+        raise RuntimeError('nonzero exit; inspect run directory')
+    with (folder / 'stderr').open('rb') as stderr:
+        if 'GTT_PERF' in env:
+            result['gtt_perf'] = parse_perf(stderr)
+        elif stderr.read(1):
+            raise RuntimeError('stderr output; inspect run directory')
 
 
 def frames(data, reads):
@@ -249,7 +325,10 @@ def main():
     parser.add_argument('--out', type=Path, required=True, help='new results directory')
     parser.add_argument('--repeat', type=int, default=3, help='runs per binary, alternating AB/BA')
     parser.add_argument('--seconds', type=int, default=8, help='measured seconds per run (minimum 2)')
+    parser.add_argument('--perf', '--gtt-perf', action='store_true',
+                        help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
     args = parser.parse_args()
+    env = dict(ENV, GTT_PERF='1') if args.perf else ENV
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
         parser.error('need positive repeats, >=2 seconds and a new output path')
     binaries = {}
@@ -260,7 +339,7 @@ def main():
             binaries[label] = dict(path=str(binary.resolve()), sha256=digest(binary))
     args.out.mkdir(mode=0o700, parents=True)
     schedule = list(trace(args.seconds))
-    save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=ENV,
+    save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=env,
          platform=platform.platform(), python=sys.version, harness_sha256=digest(Path(__file__)),
          repeat=args.repeat, seconds=args.seconds, sizes_rows_cols=[INITIAL, RESIZED],
          schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
@@ -275,7 +354,7 @@ def main():
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed')
                 with tempfile.TemporaryDirectory(prefix='gtt-pty-') as home:
-                    run(binary, home, folder, result, schedule)
+                    run(binary, home, folder, result, schedule, env)
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed during run')
                 metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds)
