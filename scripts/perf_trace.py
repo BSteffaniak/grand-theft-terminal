@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Explain terminal completion gaps in one GTT_TRACE=1 stderr capture.
+
+    python3 scripts/perf_trace.py stderr [--pty run.json] > gaps.json
+
+Includes warmup and only the retained tail. Thresholds are strict, applied to
+integer timestamps. Each event ends at a successful done_us. Stages describe
+that frame, not a sum: simulation and queue wait can overlap the preceding
+presentation. in_gap_us clips those stages at the previous completion. Tick
+work across ALL samples is reported separately. Render ends at first output;
+output includes encoding between writes. Write/flush totals are wall time,
+not CPU time. Progress on the simulation thread during output and long PTY
+read intervals are clues to blocking/descheduling, not proof of either.
+
+Optional perf_pty.py run.json: match synchronized frames by order and byte
+count, not absolute timestamps (different clock origins). PTY gaps use marker
+receipt, not display time. Reads can coalesce; only intervals between reads
+of the same frame enter max_read_gap_ns. No terminal payloads are needed.
+Events include gaps over 1/30 s on either clock, with separate >100 ms flags.
+Tick intervals may overlap rendering; they are not additional gap components.
+"""
+import argparse
+import bisect
+import json
+from pathlib import Path
+import sys
+
+
+SAMPLE = ('tick', 'sample_us', 'tick_start_us', 'tick_end_us')
+PUBLISH = ('publish_us', 'replaced_pending')
+DISPLAY = ('render_us', 'done_us', 'success')
+OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
+BOOL = {'success', 'replaced_pending'}
+FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
+          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT))
+
+
+def parse(lines):
+    rows = []
+    last_done = 0
+    for number, line in enumerate(lines, 1):
+        tokens = line.split()
+        if tokens[:1] != ['GTT_TRACE']:
+            continue
+        error = ValueError(f'invalid or out-of-order terminal trace at line {number}')
+        if tokens[:2] != ['GTT_TRACE', 'terminal']:
+            raise error
+        row = {}
+        for token in tokens[2:]:
+            key, _, value = token.partition('=')
+            if key in row:
+                raise error
+            if key in BOOL and value in ('true', 'false'):
+                row[key] = value == 'true'
+            elif key in FIELDS[-1] - BOOL and value.isascii() and value.isdecimal():
+                row[key] = int(value)
+            else:
+                raise error
+        if row.keys() not in FIELDS:
+            raise error
+        times = [row[k] for k in ('sample_us', 'tick_start_us', 'tick_end_us', 'publish_us',
+                                  'render_us', 'output_start_us', 'output_end_us', 'done_us') if k in row]
+        if times != sorted(times):
+            raise error
+        if rows:
+            prev = rows[-1]
+            if row['tick'] != prev['tick'] + 1 or row['sample_us'] < prev.get('publish_us', prev['tick_end_us']):
+                raise error
+        if 'render_us' in row:
+            if row['render_us'] < last_done:
+                raise error
+            last_done = row['done_us']
+        rows.append(row)
+    if not rows:
+        raise ValueError('no GTT_TRACE terminal records')
+    return rows
+
+
+def pty_events(run, frames, truncated):
+    markers, reads = run['frames'], run['reads']
+    if len(markers) < len(frames) or (not truncated and len(markers) != len(frames)):
+        raise ValueError('PTY frame count does not match trace')
+    offset = stamp = 0
+    for end, ns in reads:
+        if end <= offset or ns < stamp:
+            raise ValueError('unordered PTY reads')
+        offset, stamp = end, ns
+    previous = None
+    last_end = 0
+    events = {}
+    for frame, (a, b, ns) in zip(frames, markers[len(markers) - len(frames):], strict=True):
+        first = bisect.bisect_right(reads, a, key=lambda r: r[0])
+        last = bisect.bisect_left(reads, b, key=lambda r: r[0])
+        if (a < last_end or b <= a or b - a != frame.get('bytes') or last >= len(reads)
+                or reads[last][1] != ns):
+            raise ValueError(f'PTY frame mismatch at tick {frame["tick"]}')
+        if previous is not None:
+            gap = ns - previous
+            events[frame['tick']] = dict(gap_ns=gap, over_30hz=gap * 30 > 1_000_000_000,
+                                         over_100ms=gap > 100_000_000, reads=last - first + 1,
+                                         max_read_gap_ns=max((reads[i][1] - reads[i-1][1]
+                                                              for i in range(first+1, last+1)), default=0))
+        previous, last_end = ns, b
+    return events
+
+
+def analyze(rows, run=None):
+    frames = [r for r in rows if r.get('success')]
+    pty = pty_events(run, frames, rows[0]['tick'] != 0) if run is not None else {}
+    samples = [r['sample_us'] for r in rows]
+    events = []
+    for prev, r in zip(frames, frames[1:]):
+        start, end = prev['done_us'], r['done_us']
+        gap = end - start
+        receipt = pty.get(r['tick'])
+        if gap * 30 <= 1_000_000 and not (receipt and receipt['over_30hz']):
+            continue
+        stages = {'sample': (r['sample_us'], r['tick_start_us']),
+                  'tick': (r['tick_start_us'], r['tick_end_us']),
+                  'snapshot': (r['tick_end_us'], r['publish_us']),
+                  'queue': (r['publish_us'], r['render_us']),
+                  'render': (r['render_us'], r.get('output_start_us', end))}
+        if 'output_start_us' in r:
+            stages['output'] = (r['output_start_us'], r['output_end_us'])
+            stages['finish'] = (r['output_end_us'], end)
+        clipped = {k: max(0, b - max(a, start)) for k, (a, b) in stages.items()}
+        clipped['before_sample'] = max(0, r['sample_us'] - start)
+        # The next sample may be visible before this frame finishes drawing.
+        lo = max(0, bisect.bisect_right(samples, start) - 1)
+        hi = bisect.bisect_left(samples, end)
+        ticks = []
+        for t in rows[lo:hi]:
+            overlap = min(end, t['tick_end_us']) - max(start, t['tick_start_us'])
+            if overlap > 0:
+                ticks.append(dict(tick=t['tick'], overlap_us=overlap, published='publish_us' in t,
+                                  replaced_pending=t.get('replaced_pending', False)))
+        event = dict(previous_tick=prev['tick'], tick=r['tick'], gap_us=gap,
+                     over_30hz=gap * 30 > 1_000_000, over_100ms=gap > 100_000,
+                     intervening_ticks=r['tick'] - prev['tick'] - 1,
+                     frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
+                     ticks=ticks, **{k: r[k] for k in OUTPUT if k in r})
+        if 'output' in stages:
+            a, b = stages['output']
+            event['samples_during_output'] = bisect.bisect_left(samples, b) - bisect.bisect_left(samples, a)
+        if receipt:
+            event['pty'] = receipt
+        events.append(event)
+    result = dict(ticks=len(rows), successful=len(frames), failed=sum(r.get('success') is False for r in rows),
+                  gaps=max(0, len(frames)-1), over_30hz=sum(e['over_30hz'] for e in events),
+                  over_100ms=sum(e['over_100ms'] for e in events), events=events)
+    if run is not None:
+        result['pty_over_30hz'] = sum(e['over_30hz'] for e in pty.values())
+        result['pty_over_100ms'] = sum(e['over_100ms'] for e in pty.values())
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('stderr', type=Path)
+    parser.add_argument('--pty', type=Path, help='matching perf_pty run.json')
+    args = parser.parse_args()
+    try:
+        with args.stderr.open(encoding='utf-8') as lines:
+            rows = parse(lines)
+        run = json.loads(args.pty.read_text()) if args.pty else None
+        json.dump(analyze(rows, run), sys.stdout, indent=2)
+        print()
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == '__main__':
+    main()

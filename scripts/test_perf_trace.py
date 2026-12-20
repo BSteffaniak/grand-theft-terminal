@@ -1,0 +1,77 @@
+import unittest
+
+if __package__:
+    from .perf_trace import analyze, parse
+else:
+    from perf_trace import analyze, parse
+
+
+def sample(tick, start):
+    return (f'GTT_TRACE terminal tick={tick} sample_us={start} tick_start_us={start+1} '
+            f'tick_end_us={start+3}')
+
+
+def frame(tick, start, done, render=None):
+    return (sample(tick, start) + f' publish_us={start+4} replaced_pending=false '
+            f'render_us={start+5 if render is None else render} output_start_us={done-10} '
+            f'output_end_us={done-1} write_total_us=7 flush_total_us=1 bytes=30 '
+            f'done_us={done} success=true')
+
+
+class TraceTests(unittest.TestCase):
+    def test_strict_thresholds_and_first_frame(self):
+        times = [200000, 233333, 266667, 366667, 466668]
+        report = analyze(parse(['GTT_PERF terminal-sim count/mean/max'] +
+                               [frame(i, t-100, t) for i, t in enumerate(times)]))
+        self.assertEqual((report['gaps'], report['over_30hz'], report['over_100ms']), (4, 3, 1))
+        self.assertEqual([e['gap_us'] for e in report['events']], [33334, 100000, 100001])
+
+    def test_parallel_work_clipped_and_failures_not_presented(self):
+        rows = parse([frame(80, 0, 1000), sample(81, 100),
+                      sample(82, 200) + ' publish_us=204 replaced_pending=false',
+                      frame(83, 300, 110000, 1100).replace('pending=false', 'pending=true'),
+                      sample(84, 109991), frame(85, 120000, 250000).replace('success=true', 'success=false')])
+        report = analyze(rows)
+        self.assertEqual((report['successful'], report['failed']), (2, 1))
+        event, = report['events']
+        self.assertEqual(event['intervening_ticks'], 2)
+        self.assertEqual(event['frame_us']['queue'], 796)
+        self.assertEqual(event['in_gap_us']['queue'], 100)
+        self.assertEqual(sum(event['in_gap_us'].values()), event['gap_us'])
+        self.assertEqual(event['samples_during_output'], 1)
+        self.assertEqual(event['ticks'][0]['tick'], 84)
+        self.assertEqual(event['ticks'][0]['overlap_us'], 2)
+        self.assertEqual(event['write_total_us'], 7)
+
+    def test_no_output_and_intervening_tick(self):
+        rows = parse([frame(0, 0, 100), sample(1, 200), sample(2, 300) +
+                      ' publish_us=304 replaced_pending=false render_us=305 done_us=40100 success=true'])
+        event, = analyze(rows)['events']
+        self.assertNotIn('output', event['frame_us'])
+        self.assertEqual([t['published'] for t in event['ticks']], [False, True])
+        self.assertEqual(event['in_gap_us']['before_sample'], 200)
+
+    def test_pty_tail_coalesced_and_split_reads(self):
+        rows = parse([frame(10, 0, 100), frame(11, 200, 300), frame(12, 400, 105000)])
+        run = dict(frames=[[0, 20, 1], [20, 50, 2], [50, 80, 100000002], [80, 110, 100000002]],
+                   reads=[[20, 1], [50, 2], [60, 22], [110, 100000002]])
+        report = analyze(rows, run)
+        a, b = report['events']
+        self.assertFalse(a['over_30hz'])
+        self.assertEqual(a['pty']['max_read_gap_ns'], 99999980)
+        self.assertEqual(b['pty']['gap_ns'], 0)
+        self.assertEqual((report['pty_over_30hz'], report['pty_over_100ms']), (1, 0))
+        run['frames'][-1][0] += 1
+        with self.assertRaises(ValueError):
+            analyze(rows, run)
+
+    def test_reject_incomplete_or_reordered_input(self):
+        for lines in [[], [sample(0, 0) + ' render_us=10'], [sample(0, 0) + ' tick=1'],
+                      [frame(0, 0, 100), frame(1, 20, 200)], [sample(0, 20), sample(1, 10)],
+                      [sample(0, 0), sample(2, 10)], [frame(0, 0, 100).replace('true', '1')]]:
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                parse(lines)
+
+
+if __name__ == '__main__':
+    unittest.main()
