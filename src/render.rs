@@ -11,8 +11,8 @@ use bmux_tui::{
 };
 use bmux_tui_components::{
     raster3d::{
-        ColorHold, DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material, Mesh,
-        PointLight, Rasterizer, View,
+        Affine, ColorHold, DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material,
+        Mesh, PointLight, Rasterizer, View,
     },
     world::Vec3,
 };
@@ -273,6 +273,60 @@ struct PictureCell {
     centers: [[u8; 3]; 2],
     drop: bool,
 }
+
+// Far seats assemble different geometry, but buildings and multipart models
+// repeat orientations. Only the unscaled rotation is independent of both the
+// eye and the part. Never reuse translation, LOD-dependent size or visibility.
+struct Rotation {
+    angles: [u32; 3],
+    matrix: [[f64; 3]; 3],
+}
+
+const ROTATIONS: usize = 256;
+struct Rotations([Option<Rotation>; ROTATIONS]);
+impl Rotations {
+    const fn new() -> Self {
+        Self([const { None }; ROTATIONS])
+    }
+
+    fn transform(&mut self, b: &Block) -> Affine {
+        if (b.yaw == 0. && b.pitch == 0. && b.roll == 0.)
+            || !b.yaw.is_finite()
+            || !b.pitch.is_finite()
+            || !b.roll.is_finite()
+        {
+            return pose::transform(b);
+        }
+        let angles = [b.yaw, b.pitch, b.roll].map(f32::to_bits);
+        let [y, p, r] = angles;
+        let hash = (y ^ p.rotate_left(11) ^ r.rotate_left(22)).wrapping_mul(0x9e3779b9);
+        let slot = &mut self.0[(hash >> (32 - ROTATIONS.ilog2())) as usize];
+        let mut matrix = match slot {
+            Some(entry) if entry.angles == angles => entry.matrix,
+            _ => {
+                let unit = Block {
+                    size: Pos::new(1., 1., 1.),
+                    ..*b
+                };
+                let matrix = pose::transform(&unit).matrix;
+                *slot = Some(Rotation { angles, matrix });
+                matrix
+            }
+        };
+        // BMUX Transform::affine scales columns last. Multiplication by one
+        // above is exact, including signed zero; retain the same final products.
+        for row in &mut matrix {
+            row[0] *= f64::from(b.size.x);
+            row[1] *= f64::from(b.size.y);
+            row[2] *= f64::from(b.size.z);
+        }
+        Affine {
+            matrix,
+            translation: point(b.pos),
+        }
+    }
+}
+thread_local! {static BOX_ROTATIONS: RefCell<Rotations> = const { RefCell::new(Rotations::new()) };}
 
 struct Pass {
     scene_blocks: Vec<Block>,
@@ -604,35 +658,37 @@ pub fn draw_mode(
             sun,
             p.car.and_then(|id| game.cars.get(id)),
         );
-        for b in blocks.drain(..) {
-            if !indoor && reflections::plate(&b) {
-                continue;
+        BOX_ROTATIONS.with_borrow_mut(|rotations| {
+            for b in blocks.drain(..) {
+                if !indoor && reflections::plate(&b) {
+                    continue;
+                }
+                let pos = point(b.pos);
+                let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
+                if !view.sphere_visible(pos, scale.length() * 0.5) {
+                    continue;
+                }
+                if crate::mesh::emit(&b, &mut pass.raster, &mut pass.frame, &view, &environment) {
+                    continue;
+                }
+                let transform = rotations.transform(&b);
+                let tint = rgb(b.color).rgb().unwrap();
+                let luminous = lighting::luminous(b.color);
+                pass.raster.draw(
+                    &mut pass.frame,
+                    &view,
+                    &environment,
+                    if b.wheel {
+                        &pass.wheel
+                    } else if luminous {
+                        &pass.glow
+                    } else {
+                        &pass.cube
+                    },
+                    &Instance::new(transform).tinted(tint),
+                );
             }
-            let pos = point(b.pos);
-            let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
-            if !view.sphere_visible(pos, scale.length() * 0.5) {
-                continue;
-            }
-            if crate::mesh::emit(&b, &mut pass.raster, &mut pass.frame, &view, &environment) {
-                continue;
-            }
-            let transform = pose::transform(&b);
-            let tint = rgb(b.color).rgb().unwrap();
-            let luminous = lighting::luminous(b.color);
-            pass.raster.draw(
-                &mut pass.frame,
-                &view,
-                &environment,
-                if b.wheel {
-                    &pass.wheel
-                } else if luminous {
-                    &pass.glow
-                } else {
-                    &pass.cube
-                },
-                &Instance::new(transform).tinted(tint),
-            );
-        }
+        });
         pass.scene_blocks = blocks;
         pass.raster
             .light(&mut pass.frame, &view, &environment, &pass.lights);
@@ -997,6 +1053,58 @@ impl Pass {
 mod tests {
     use super::*;
     use bmux_tui::{buffer::Buffer, frame::Frame, geometry::Point};
+
+    #[test]
+    fn invalid_angles_and_axis_aligned_boxes_bypass_rotation_cache() {
+        let mut rotations = Rotations::new();
+        let mut b = Block::new(Pos::default(), 1., 2., 3., 0);
+        for yaw in [-0., f32::INFINITY, f32::NAN] {
+            b.yaw = yaw;
+            let _ = rotations.transform(&b);
+        }
+        assert!(rotations.0.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn split_rotations_match_direct_transforms_bit_for_bit() {
+        let mut rotations = Rotations::new();
+        let bits = |a: Affine| {
+            let t = a.translation;
+            (
+                a.matrix.map(|row| row.map(f64::to_bits)),
+                [t.x, t.y, t.z].map(f64::to_bits),
+            )
+        };
+        let mut check = |b: &Block| {
+            assert_eq!(bits(rotations.transform(b)), bits(pose::transform(b)));
+        };
+        // Force replacements and alternate sizes, signs and translations on hits.
+        for i in 0..=ROTATIONS * 2 {
+            let yaw = i as f32 * 0.013;
+            for pitch in [0., -0., -0.17] {
+                let mut b = Block::new(Pos::new(-0., 3., 0.), 1., 2., 3., 0);
+                b.yaw = yaw;
+                b.pitch = pitch;
+                b.roll = pitch * 2.;
+                check(&b);
+                b.size = Pos::new(0.01, -0., 8.75);
+                b.pos = Pos::new(3200., -4., -6500.);
+                check(&b);
+            }
+        }
+        let mut g = crate::fresh(2);
+        for (seat, (x, z)) in [(2., 67.), (3200., -6500.)].into_iter().enumerate() {
+            let eye = Pos::new(x, world::height(x, z), z);
+            g.players[seat].pos = eye;
+        }
+        for seat in [0, 1, 0] {
+            let mut blocks = scene::blocks(&g, seat);
+            world::skyline(g.players[seat].pos, &mut blocks);
+            for b in &blocks {
+                check(b);
+            }
+        }
+    }
 
     #[test]
     fn warm_first_edge_before_fast_or_diagonal_crossings() {
