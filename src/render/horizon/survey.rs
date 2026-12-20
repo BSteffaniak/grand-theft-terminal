@@ -146,6 +146,10 @@ impl Survey {
         sent
     }
 
+    pub(super) fn ready(&self, side: usize) -> bool {
+        self.sides[side].get().is_some()
+    }
+
     pub(super) fn side(&self, side: usize) -> &Mesh {
         // A queued job holds no lock. Take over immediately unless this
         // exact side is already running; never wait for another prediction.

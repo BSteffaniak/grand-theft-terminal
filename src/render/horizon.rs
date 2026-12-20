@@ -1,7 +1,7 @@
 //! Survey-backed terrain beyond the detailed street tiles. Square rings share
 //! vertices across changes in resolution, including the exact paving perimeter.
 use super::{
-    Environment, FrameBuffer, Instance, Mesh, Pos, Rasterizer, View, marks, mix, point, rgb,
+    Environment, FrameBuffer, Instance, Mesh, Pos, Rasterizer, Vec3, View, marks, mix, point, rgb,
     smooth, world,
 };
 
@@ -162,6 +162,12 @@ impl Horizon {
     ) {
         let survey = self.current.as_ref().unwrap();
         for side in 0..4 {
+            if !survey.ready(side) {
+                let (min, max) = side_bounds(survey.center, side);
+                if !view.box_visible(min, max) {
+                    continue;
+                }
+            }
             let mesh = survey.side(side);
             if let Some((a, b)) = mesh.bounds()
                 && view.box_visible(a, b)
@@ -170,6 +176,31 @@ impl Horizon {
             }
         }
     }
+}
+
+const INNER: i32 = 180;
+const MAX_STEP: i32 = 480;
+
+// The last ring can overshoot FAR by one step. Its corners span the
+// transverse axis (including the surveyed inner marks and road strip).
+// Keep the entire finite height domain: pitched views may need the exact
+// mesh, but no terrain or foundation height estimate can hide a side.
+fn side_bounds((tx, tz): (i32, i32), side: usize) -> (Vec3, Vec3) {
+    let x = (tx * 40 + 20) as f32;
+    let z = (tz * 40 + 20) as f32;
+    let near = INNER as f32;
+    let far = (FAR as i32 + MAX_STEP) as f32;
+    let (left, right, south, north) = match side {
+        0 => (x - far, x + far, z + near, z + far),
+        1 => (x + near, x + far, z - far, z + far),
+        2 => (x - far, x + far, z - far, z - near),
+        _ => (x - far, x - near, z - far, z + far),
+    };
+    // point reflects Z, so north is the minimum raster Z.
+    (
+        point(Pos::new(left, f32::MIN, north)),
+        point(Pos::new(right, f32::MAX, south)),
+    )
 }
 
 fn side_mesh(tx: i32, tz: i32, side: usize) -> Mesh {
@@ -183,7 +214,7 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
     let white = rgb(0xffffff).rgb().unwrap();
     let mut inner: Vec<(f32, u32)> = Vec::new();
     let mut outer = Vec::new();
-    let mut radius = 180;
+    let mut radius = INNER;
     loop {
         // Each edge runs clockwise in X/Z; its endpoints are the exact corners
         // used by the two adjacent sides.
@@ -206,7 +237,7 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
             let id = mesh.push_vertex(point(Pos::new(x, y, z)), white);
             outer.push((u / r, id));
         };
-        if radius == 180 {
+        if radius == INNER {
             let axis = if side.is_multiple_of(2) { tx } else { tz };
             let origin = (axis * 40 + 20) as f32;
             let reverse = side == 1 || side == 2;
@@ -287,7 +318,7 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
         }
         std::mem::swap(&mut inner, &mut outer);
         outer.clear();
-        radius += (radius / 11).clamp(12, 480);
+        radius += (radius / 11).clamp(12, MAX_STEP);
     }
     mesh
 }
@@ -295,6 +326,34 @@ fn mesh_with_strip(tx: i32, tz: i32, side: usize, strip: i32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_draw_skips_rear_side_until_turn_and_matches_warm_draw() {
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_components::world::Camera;
+
+        let mut horizon = Horizon::default();
+        horizon.select((0, 0), std::iter::empty(), false);
+        let survey = horizon.current.as_ref().unwrap();
+        let draw = |direction| {
+            let eye = point(Pos::new(20., 12., 20.));
+            let camera = Camera::new(eye, eye.add_scaled(Vec3::Z, direction)).clip(0.08, FAR);
+            let view = View::new(&camera, Rect::new(0, 0, 80, 24).size(), 2.).unwrap();
+            let mut raster = Rasterizer::new();
+            let mut frame = FrameBuffer::new();
+            let env = Environment::default();
+            raster.begin(&mut frame, &view, &env);
+            horizon.draw(&mut raster, &mut frame, &view, &env);
+            frame
+        };
+        let north = draw(-1.);
+        assert!(survey.ready(0));
+        assert!(!survey.ready(2));
+        let south = draw(1.);
+        assert!(survey.ready(2));
+        assert_eq!(north, draw(-1.));
+        assert_eq!(south, draw(1.));
+    }
 
     #[test]
     fn shared_prediction_and_unpredicted_crossing_match_serial() {
@@ -313,7 +372,12 @@ mod tests {
             a.alongside_ground(|| {});
             let survey = a.current.as_ref().unwrap();
             for side in 0..4 {
-                assert!(*survey.side(side) == side_mesh(center.0, center.1, side));
+                let mesh = survey.side(side);
+                assert!(*mesh == side_mesh(center.0, center.1, side));
+                let (lo, hi) = side_bounds(center, side);
+                let (a, b) = mesh.bounds().unwrap();
+                assert!(lo.x <= a.x && lo.y <= a.y && lo.z <= a.z);
+                assert!(hi.x >= b.x && hi.y >= b.y && hi.z >= b.z);
             }
         }
         assert!(Rc::ptr_eq(
