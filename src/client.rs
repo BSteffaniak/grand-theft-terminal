@@ -790,7 +790,7 @@ pub fn run(session: crate::Session) -> io::Result<()> {
                 };
                 let presenter = scope.spawn(|| {
                     #[cfg(target_os = "macos")]
-                    crate::render::scheduling::presenter();
+                    crate::render::scheduling::interactive();
                     if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
                         let timing = std::cell::Cell::default();
@@ -811,7 +811,22 @@ pub fn run(session: crate::Session) -> io::Result<()> {
                         present(writer, &seats, next, &mut display_perf, None)
                     }
                 });
-                let simulation = drive(session, tx, &presenter, &mut simulation_perf, sim_trace);
+                // Give input and publication the same latency class as drawing.
+                // A dedicated Darwin thread keeps the caller's scheduling policy
+                // intact even on error. Other platforms need no extra thread.
+                let run = || drive(session, tx, &presenter, &mut simulation_perf, sim_trace);
+                #[cfg(target_os = "macos")]
+                let simulation = thread::scope(|workers| {
+                    workers
+                        .spawn(move || {
+                            crate::render::scheduling::interactive();
+                            run()
+                        })
+                        .join()
+                })
+                .map_err(|_| io::Error::other("simulation panicked"))?;
+                #[cfg(not(target_os = "macos"))]
+                let simulation = run();
                 let displayed = presenter
                     .join()
                     .map_err(|_| io::Error::other("presenter panicked"))?;

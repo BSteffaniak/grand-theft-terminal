@@ -11,7 +11,7 @@ fn request(class: u32) {
     }
 }
 
-pub(crate) fn presenter() {
+pub(crate) fn interactive() {
     const USER_INTERACTIVE: u32 = 0x21;
     request(USER_INTERACTIVE);
 }
