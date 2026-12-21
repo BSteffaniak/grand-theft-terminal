@@ -151,6 +151,12 @@ impl Survey {
                 break;
             }
             slot.pending.replace(Some(pending));
+            #[cfg(test)]
+            super::STREAM_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts[0] += 1;
+                cell.set(counts);
+            });
             sent = true;
         }
         sent
@@ -172,10 +178,24 @@ impl Survey {
         // an already-running worker can neither block nor replace our mesh.
         let slot = &self.sides[side];
         let built = slot.resolved.get_or_init(|| {
-            slot.pending
-                .take()
-                .and_then(|p| p.get().cloned())
-                .unwrap_or_else(|| Arc::new(Built::new(self.center, side)))
+            let pending = slot.pending.take();
+            let ready = pending.as_ref().and_then(|p| p.get().cloned());
+            #[cfg(test)]
+            super::STREAM_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                if ready.is_some() {
+                    counts[1] += 1;
+                } else {
+                    counts[2] += 1;
+                    // Queued jobs hold only Weak; only a claimed job has a second owner.
+                    if pending.as_ref().is_some_and(|p| Arc::strong_count(p) > 1) {
+                        counts[3] += 1;
+                    }
+                }
+                cell.set(counts);
+            });
+            drop(pending);
+            ready.unwrap_or_else(|| Arc::new(Built::new(self.center, side)))
         });
         // Charge cumulative build time once on consumption, not as draw latency.
         #[cfg(test)]
@@ -188,10 +208,12 @@ impl Survey {
 
 #[cfg(test)]
 mod tests {
+    use super::super::take_stream_counts;
     use super::*;
 
     #[test]
     fn stalled_prediction_never_blocks_preparation_or_draw() {
+        take_stream_counts();
         let survey = Survey::new((-2, 1));
         let (tx, rx) = sync_channel(4);
         assert!(survey.submit(&tx));
@@ -223,14 +245,17 @@ mod tests {
         assert!(survey.ready(side));
         assert!(!survey.submit(&tx));
         assert!(std::ptr::eq(mesh, survey.side(side)));
+        assert_eq!(take_stream_counts(), [4, 0, 1, 1]);
         release.send(()).unwrap();
         worker.join().unwrap();
         assert!(std::ptr::eq(mesh, survey.side(side)));
         assert!(*mesh == side_mesh(center.0, center.1, side));
+        assert_eq!(take_stream_counts(), [0; 4]);
     }
 
     #[test]
     fn saturated_queue_and_late_completion_match_serial_meshes() {
+        take_stream_counts();
         let (tx, rx) = sync_channel(2);
         let survey = Survey::new((-2, 1));
         assert!(survey.submit(&tx));
@@ -252,6 +277,7 @@ mod tests {
         assert!(std::ptr::eq(mesh, survey.side(3)));
         assert!(!survey.submit(&tx));
         assert!(rx.try_recv().is_err());
+        assert_eq!(take_stream_counts(), [2, 1, 3, 0]);
     }
 
     #[test]

@@ -104,7 +104,15 @@ pub(super) fn material(x: f32, z: f32, y: f32, slope: f32) -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static STREAM_COUNTS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
     pub(super) static SURVEY_TIME: std::cell::Cell<std::time::Duration> = const {std::cell::Cell::new(std::time::Duration::ZERO)};
+}
+
+/// Drain this presenter's horizon sides: accepted jobs, ready results consumed,
+/// synchronous builds, and the subset of builds with a worker holding the ticket.
+#[cfg(test)]
+pub(in crate::render) fn take_stream_counts() -> [u64; 4] {
+    STREAM_COUNTS.take()
 }
 
 #[derive(Default)]
