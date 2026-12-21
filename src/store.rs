@@ -379,6 +379,10 @@ fn decode(bytes: &[u8]) -> io::Result<Game> {
 }
 
 fn read_checkpoint(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_slot(dir, None)
+}
+
+fn read_slot(dir: &Path, generation: Option<u8>) -> io::Result<Option<Vec<u8>>> {
     let path = dir.join(DB);
     if !path.try_exists()? {
         return Ok(None);
@@ -387,15 +391,27 @@ fn read_checkpoint(dir: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(io::Error::other)?;
     let tx = db.transaction().map_err(io::Error::other)?;
-    let exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gtt_checkpoint')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(io::Error::other)?;
-    if !exists {
+    let table = if generation.is_some() {
+        "gtt_local_history"
+    } else {
+        "gtt_checkpoint"
+    };
+    if !table_exists(&tx, table)? {
         return Ok(None);
+    }
+    if let Some(n) = generation {
+        use rusqlite::OptionalExtension;
+        return tx
+            .query_row(
+                "SELECT CASE WHEN length(data)<=?1 THEN data END FROM gtt_local_history
+             ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                rusqlite::params![MAX_BYTES as i64, i64::from(n) - 1],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?
+            .map(|row| row.ok_or_else(|| invalid("oversized checkpoint")))
+            .transpose();
     }
     // Table creation and the first insert commit together. A missing row is damage.
     let bytes = tx
@@ -429,7 +445,53 @@ pub fn load(dir: &Path) -> io::Result<Option<Game>> {
     Ok(Some(game))
 }
 
+fn table_exists(db: &Connection, name: &str) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(io::Error::other)
+}
+
+enum History {
+    Keep,
+    #[cfg(feature = "client")]
+    Rotate,
+    Clear,
+}
+
+#[cfg(feature = "client")]
+fn rotate(tx: &rusqlite::Transaction<'_>, bytes: &[u8]) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gtt_local_history (
+        id INTEGER PRIMARY KEY, data BLOB NOT NULL
+    ) STRICT;",
+    )?;
+    // Repeated saves (including shutdown) don't consume a generation. When
+    // revisiting an older state, retain the other distinct predecessor.
+    tx.execute(
+        "DELETE FROM gtt_local_history WHERE data=?1
+        OR data=(SELECT data FROM gtt_checkpoint WHERE slot=1)",
+        [bytes],
+    )?;
+    tx.execute(
+        "INSERT INTO gtt_local_history(data)
+        SELECT data FROM gtt_checkpoint WHERE slot=1 AND data<>?1",
+        [bytes],
+    )?;
+    tx.execute_batch(
+        "DELETE FROM gtt_local_history WHERE id IN (
+        SELECT id FROM gtt_local_history ORDER BY id DESC LIMIT -1 OFFSET 2
+    )",
+    )
+}
+
 fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    commit_with_history(dir, bytes, History::Keep)
+}
+
+fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -470,6 +532,15 @@ fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         ],
     )
     .map_err(io::Error::other)?;
+    match history {
+        #[cfg(feature = "client")]
+        History::Rotate => rotate(&tx, bytes).map_err(io::Error::other)?,
+        History::Clear if table_exists(&tx, "gtt_local_history")? => {
+            tx.execute_batch("DELETE FROM gtt_local_history")
+                .map_err(io::Error::other)?;
+        }
+        _ => {}
+    }
     // Prevent an older binary from silently downgrading a newer world.
     let changed = tx
         .execute(
@@ -492,6 +563,11 @@ pub(crate) struct SaveSession {
 }
 
 impl SaveSession {
+    #[cfg(feature = "client")]
+    pub(crate) fn save_local(&mut self, dir: &Path, game: &Game) -> io::Result<()> {
+        encode_into(game, &mut self.bytes)?;
+        commit_with_history(dir, &self.bytes, History::Rotate)
+    }
     pub(crate) fn save(&mut self, dir: &Path, game: &Game) -> io::Result<()> {
         encode_into(game, &mut self.bytes)?;
         commit(dir, &self.bytes)
@@ -505,7 +581,24 @@ pub fn save(dir: &Path, game: &Game) -> io::Result<()> {
 pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
     let bytes = read_checkpoint(dir)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no saved game"))?;
-    decode(&bytes)?;
+    write_backup(to, &bytes)
+}
+
+#[cfg(feature = "client")]
+pub fn backup_previous(dir: &Path, to: &Path, generation: u8) -> io::Result<()> {
+    if !matches!(generation, 1 | 2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generation must be 1 or 2",
+        ));
+    }
+    let bytes = read_slot(dir, Some(generation))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such previous checkpoint"))?;
+    write_backup(to, &bytes)
+}
+
+fn write_backup(to: &Path, bytes: &[u8]) -> io::Result<()> {
+    decode(bytes)?;
     // Only replace our own backup files (in particular, never rename over the DB).
     if to.try_exists()? {
         let mut magic = [0; 4];
@@ -534,7 +627,7 @@ pub fn backup(dir: &Path, to: &Path) -> io::Result<()> {
     }
     let mut out = options.write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        out.write_all(&bytes)?;
+        out.write_all(bytes)?;
         out.sync_all()?;
         drop(out);
         fs::rename(&tmp, to)
@@ -555,10 +648,9 @@ pub fn restore(dir: &Path, from: &Path) -> io::Result<()> {
         .read_to_end(&mut bytes)?;
     let game = decode(&bytes)?;
     if !bytes.starts_with(MAGIC) {
-        save(dir, &game)
-    } else {
-        commit(dir, &bytes)
+        encode_into(&game, &mut bytes)?;
     }
+    commit_with_history(dir, &bytes, History::Clear)
 }
 
 #[cfg(test)]
@@ -717,6 +809,62 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Other);
         drop(session);
         assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&sold())?);
+        Ok(())
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn local_history_is_distinct_atomic_and_reset_by_restore() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let file = dir.join("previous.gtt");
+        let mut session = SaveSession::default();
+        let game = |tick| Game { tick, ..sold() };
+        let check = |generation, tick| -> io::Result<()> {
+            backup_previous(dir, &file, generation)?;
+            assert_eq!(fs::read(&file)?, encode(&game(tick))?);
+            Ok(())
+        };
+        for n in [0, 3, 255] {
+            assert_eq!(
+                backup_previous(dir, &file, n).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        session.save(dir, &game(1))?;
+        session.save(dir, &game(2))?;
+        assert_eq!(
+            backup_previous(dir, &file, 1).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for tick in [3, 4, 5, 5] {
+            session.save_local(dir, &game(tick))?;
+        }
+        check(1, 4)?;
+        check(2, 3)?;
+        session.save_local(dir, &game(4))?;
+        check(1, 5)?;
+        check(2, 3)?;
+
+        let db = Connection::open(dir.join(DB)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject BEFORE UPDATE ON gtt_checkpoint
+            BEGIN SELECT RAISE(ABORT,'reject'); END;",
+        )
+        .unwrap();
+        assert!(session.save_local(dir, &game(6)).is_err());
+        assert!(restore(dir, &file).is_err());
+        assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&game(4))?);
+        check(1, 5)?;
+        check(2, 3)?;
+        db.execute_batch("DROP TRIGGER reject").unwrap();
+        restore(dir, &file)?;
+        assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&game(3))?);
+        for n in [1, 2] {
+            assert_eq!(
+                backup_previous(dir, &file, n).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
         Ok(())
     }
 
