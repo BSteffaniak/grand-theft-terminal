@@ -87,26 +87,53 @@ impl Job {
 }
 
 impl super::Horizon {
+    /// Gate prediction before allocating a future survey or near-tile slot.
+    pub(in crate::render) fn workers_enabled() -> bool {
+        QUEUE.is_some()
+    }
+
     pub(in crate::render) fn queue_near(key: (i32, i32), slot: &Arc<OnceLock<Mesh>>) -> bool {
-        QUEUE
-            .try_send(Job::Near {
-                key,
-                output: Arc::downgrade(slot),
-            })
-            .is_ok()
+        QUEUE.as_ref().is_some_and(|queue| {
+            queue
+                .try_send(Job::Near {
+                    key,
+                    output: Arc::downgrade(slot),
+                })
+                .is_ok()
+        })
     }
 }
 
-// Leave a CPU for the foreground. At most four active and four queued
-// jobs, even across independent render threads. With no workers the last
-// receiver drops, so submissions fail immediately and draw fills the gaps.
-static QUEUE: LazyLock<SyncSender<Job>> = LazyLock::new(|| {
-    let (tx, rx) = sync_channel::<Job>(4);
-    let rx = Arc::new(Mutex::new(rx));
+const MAX_WORKERS: usize = 4;
+
+// By default leave room for presentation and simulation. An explicit budget
+// can reclaim one CPU, but never the presenter's or more than four workers.
+fn worker_count(cpus: usize, setting: Option<&str>) -> usize {
+    setting
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| cpus.saturating_sub(2))
+        .min(cpus.saturating_sub(1))
+        .min(MAX_WORKERS)
+}
+
+// One process-wide budget, read once on first use. No channel, receiver or
+// prediction tickets on synchronous-only hosts.
+static QUEUE: LazyLock<Option<SyncSender<Job>>> = LazyLock::new(|| {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    for i in 0..cpus.saturating_sub(1).min(4) {
+    let setting = std::env::var("GTT_TERRAIN_WORKERS").ok();
+    start_workers(worker_count(cpus, setting.as_deref()))
+});
+
+fn start_workers(workers: usize) -> Option<SyncSender<Job>> {
+    if workers == 0 {
+        return None;
+    }
+    let (tx, rx) = sync_channel::<Job>(MAX_WORKERS);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut started = false;
+    for i in 0..workers {
         let rx = rx.clone();
-        let _ = std::thread::Builder::new()
+        let result = std::thread::Builder::new()
             .name(format!("horizon-{i}"))
             .spawn(move || {
                 #[cfg(target_os = "macos")]
@@ -118,9 +145,10 @@ static QUEUE: LazyLock<SyncSender<Job>> = LazyLock::new(|| {
                     job.run();
                 }
             });
+        started |= result.is_ok();
     }
-    tx
-});
+    started.then_some(tx)
+}
 
 impl Survey {
     pub(super) fn new(center: (i32, i32)) -> Self {
@@ -131,10 +159,11 @@ impl Survey {
     }
 
     pub(super) fn schedule(&self) -> bool {
-        self.submit(&QUEUE)
+        self.submit(QUEUE.as_ref())
     }
 
-    fn submit(&self, queue: &SyncSender<Job>) -> bool {
+    fn submit(&self, queue: Option<&SyncSender<Job>>) -> bool {
+        let Some(queue) = queue else { return false };
         let mut sent = false;
         // Draw needs side zero first. Leave it to the caller if there's
         // little lead time or not enough capacity for all four sides.
@@ -214,11 +243,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrain_budget_reserves_foreground_and_bounds_overrides() {
+        assert_eq!(
+            [1, 2, 3, 4, 8].map(|n| worker_count(n, None)),
+            [0, 0, 1, 2, 4]
+        );
+        assert_eq!(worker_count(1, Some("4")), 0);
+        assert_eq!(worker_count(2, Some("4")), 1);
+        assert_eq!(worker_count(16, Some("99")), 4);
+        assert_eq!(worker_count(16, Some(" 1 ")), 1);
+        for invalid in ["", "-1", "auto"] {
+            assert_eq!(worker_count(4, Some(invalid)), worker_count(4, None));
+        }
+    }
+
+    #[test]
+    fn zero_workers_skip_predictions_and_resolve_exact_sides_once() {
+        let queue = start_workers(worker_count(16, Some("0")));
+        assert!(queue.is_none());
+        take_stream_counts();
+        let survey = Survey::new((-2, 1));
+        for side in 0..4 {
+            assert!(!survey.submit(queue.as_ref()));
+            assert!(survey.sides[side].pending.borrow().is_none());
+            assert!(!survey.ready(side));
+            let mesh = survey.side(side);
+            assert!(*mesh == side_mesh(-2, 1, side));
+            assert!(std::ptr::eq(mesh, survey.side(side)));
+        }
+        assert_eq!(take_stream_counts(), [0, 0, 4, 0]);
+    }
+
+    #[test]
+    fn zero_near_budget_skips_prediction_and_fringe() {
+        use crate::render::{NearTiles, ground};
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let peer = |_, _| -> Option<std::rc::Rc<Mesh>> { panic!("unexpected speculative lookup") };
+        let submit = |_, _: &Arc<OnceLock<Mesh>>| -> bool { panic!("unexpected submission") };
+        let mut remaining = 0;
+        tiles.predict((-10, 9), (-9, 9), peer, submit, &mut remaining);
+        tiles.fringe((-10, 9), [1; 9], peer, submit, &mut remaining);
+        assert!(tiles.0.iter().all(Option::is_none));
+        let mesh = tiles.entry(-5, 9).resolve(|| None);
+        assert_eq!(mesh.as_ref(), &ground(-5, 9));
+    }
+
+    #[test]
     fn stalled_prediction_never_blocks_preparation_or_draw() {
         take_stream_counts();
         let survey = Survey::new((-2, 1));
         let (tx, rx) = sync_channel(4);
-        assert!(survey.submit(&tx));
+        assert!(survey.submit(Some(&tx)));
         let Job::Side {
             side,
             output,
@@ -242,10 +317,10 @@ mod tests {
         });
         entered.recv().unwrap();
         assert!(!survey.ready(side));
-        assert!(!survey.submit(&tx));
+        assert!(!survey.submit(Some(&tx)));
         let mesh = survey.side(side);
         assert!(survey.ready(side));
-        assert!(!survey.submit(&tx));
+        assert!(!survey.submit(Some(&tx)));
         assert!(std::ptr::eq(mesh, survey.side(side)));
         assert_eq!(take_stream_counts(), [4, 0, 1, 1]);
         release.send(()).unwrap();
@@ -260,8 +335,8 @@ mod tests {
         take_stream_counts();
         let (tx, rx) = sync_channel(2);
         let survey = Survey::new((-2, 1));
-        assert!(survey.submit(&tx));
-        assert!(!survey.submit(&tx));
+        assert!(survey.submit(Some(&tx)));
+        assert!(!survey.submit(Some(&tx)));
         let last = rx.recv().unwrap();
         let prepared = rx.recv().unwrap();
         let Job::Side { output, .. } = &prepared else {
@@ -277,7 +352,7 @@ mod tests {
         let mesh = survey.side(3);
         last.run();
         assert!(std::ptr::eq(mesh, survey.side(3)));
-        assert!(!survey.submit(&tx));
+        assert!(!survey.submit(Some(&tx)));
         assert!(rx.try_recv().is_err());
         assert_eq!(take_stream_counts(), [2, 1, 3, 0]);
     }
@@ -332,7 +407,7 @@ mod tests {
     #[test]
     fn abandoned_jobs_cannot_keep_a_survey_alive() {
         let (tx, rx) = sync_channel(4);
-        assert!(Survey::new((120, -8)).submit(&tx));
+        assert!(Survey::new((120, -8)).submit(Some(&tx)));
         drop(tx);
         for job in rx {
             let Job::Side { output, .. } = job else {
