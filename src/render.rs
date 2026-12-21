@@ -307,16 +307,48 @@ impl NearTiles {
         }
     }
 
+    fn warm(
+        &mut self,
+        (x, z): (i32, i32),
+        peer: &impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        submit: &impl Fn((i32, i32), &NearOutput) -> bool,
+        remaining: &mut u8,
+    ) {
+        if self.0[Self::index(x, z)].as_ref().is_some_and(|entry| {
+            entry.key == (x, z) && (entry.mesh.is_some() || entry.pending.is_some())
+        }) {
+            return;
+        }
+        if let Some(mesh) = peer(x, z) {
+            #[cfg(test)]
+            count_near(|c| c.predicted_peer += 1);
+            self.entry(x, z).mesh = Some(mesh);
+            return;
+        }
+        let slot = NearOutput::default();
+        if !submit((x, z), &slot) {
+            #[cfg(test)]
+            count_near(|c| c.rejected += 1);
+            // Do not retry a saturated queue with lower priority work.
+            *remaining = 0;
+            return;
+        }
+        #[cfg(test)]
+        count_near(|c| c.queued += 1);
+        self.entry(x, z).pending = Some(slot);
+        *remaining -= 1;
+    }
+
     fn predict(
         &mut self,
         (tx, tz): (i32, i32),
         (nx, nz): (i32, i32),
         peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
         submit: impl Fn((i32, i32), &NearOutput) -> bool,
+        remaining: &mut u8,
     ) {
         // Share the survey pool: alternate leading edges from their midpoints
         // outward, and charge only successful submissions against this frame.
-        let mut remaining = 2;
         let dx = nx - tx;
         let dz = nz - tz;
         for offset in [0, -1, 1, -2, 2, -3, 3, -4, 4] {
@@ -325,31 +357,34 @@ impl NearTiles {
             let row =
                 (dz != 0 && (dx == 0 || offset != 4 * dx)).then_some((nx + offset, nz + 4 * dz));
             for (x, z) in column.into_iter().chain(row) {
-                if self.0[Self::index(x, z)].as_ref().is_some_and(|entry| {
-                    entry.key == (x, z) && (entry.mesh.is_some() || entry.pending.is_some())
-                }) {
-                    continue;
-                }
-                if let Some(mesh) = peer(x, z) {
-                    #[cfg(test)]
-                    count_near(|c| c.predicted_peer += 1);
-                    self.entry(x, z).mesh = Some(mesh);
-                    continue;
-                }
-                let slot = NearOutput::default();
-                if !submit((x, z), &slot) {
-                    #[cfg(test)]
-                    count_near(|c| c.rejected += 1);
-                    // Full or disconnected: retry next frame, never build ahead here.
+                if *remaining == 0 {
                     return;
                 }
-                #[cfg(test)]
-                count_near(|c| c.queued += 1);
-                self.entry(x, z).pending = Some(slot);
-                remaining -= 1;
-                if remaining == 0 {
-                    return;
-                }
+                self.warm((x, z), &peer, &submit, remaining);
+            }
+        }
+    }
+
+    // The mask records exactly which sphere tests demanded a mesh, not
+    // which tiles happen to be cached from an earlier camera direction.
+    fn fringe(
+        &mut self,
+        (tx, tz): (i32, i32),
+        visible: [u16; 9],
+        peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        submit: impl Fn((i32, i32), &NearOutput) -> bool,
+        remaining: &mut u8,
+    ) {
+        for (i, &row) in visible.iter().enumerate() {
+            if *remaining == 0 {
+                return;
+            }
+            let adjacent = row | visible[i.saturating_sub(1)] | visible[(i + 1).min(8)];
+            let mut candidates = (adjacent | adjacent << 1 | adjacent >> 1) & !row & 0x1ff;
+            while candidates != 0 && *remaining != 0 {
+                let j = candidates.trailing_zeros() as i32;
+                candidates &= candidates - 1;
+                self.warm((tx + i as i32 - 4, tz + j - 4), &peer, &submit, remaining);
             }
         }
     }
@@ -499,6 +534,11 @@ impl Default for Pass {
         }
     }
 }
+// All split views present the same live tick, even during replay. Share
+// two near requests; repeated paints of a frozen tick cannot flood the pool.
+thread_local! {
+    static NEAR_BUDGET: std::cell::Cell<(u64, u8)> = const { std::cell::Cell::new((0, 2)) };
+}
 thread_local! {static PASSES:RefCell<Vec<Pass>>=const {RefCell::new(Vec::new())};}
 
 // Roof tests use the actual overlapping deck segments and station canopies,
@@ -633,6 +673,9 @@ pub fn draw_mode(
         }
         (frame, std::mem::take(&mut pass.scene_blocks))
     });
+    let live_tick = game.tick;
+    let (tick, spare) = NEAR_BUDGET.get();
+    let mut remaining = if tick == live_tick { spare } else { 2 };
     let game = snapshot.as_deref().unwrap_or(game);
     let p = &game.players[seat];
     // Start the current survey before scene assembly, not immediately before
@@ -661,7 +704,9 @@ pub fn draw_mode(
                         .find_map(|other| other.tiles.mesh(x, z).cloned())
                 },
                 horizon::Horizon::queue_near,
+                &mut remaining,
             );
+            NEAR_BUDGET.set((live_tick, remaining));
         }
     });
     let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
@@ -753,6 +798,7 @@ pub fn draw_mode(
         pass.frame.resize_pixels(view.pixels());
         pass.raster.begin(&mut pass.frame, &view, &environment);
         pass.last_pose = Some((game.tick, p.pos));
+        let mut visible = [0u16; 9];
         pass.horizon.alongside_ground(|| {
             #[cfg(test)]
             tour_cpu::lap(|t, ns| t.terrain += ns);
@@ -762,6 +808,7 @@ pub fn draw_mode(
                     if !view.sphere_visible(entry.center(), 36.) {
                         continue;
                     }
+                    visible[(x - tx + 4) as usize] |= 1 << (z - tz + 4);
                     let mesh = entry.resolve(|| peer_tile(x, z));
                     // Use the exact cached height range to reject tiles above or below the lens.
                     if let Some((min, max)) = mesh.bounds()
@@ -779,6 +826,16 @@ pub fn draw_mode(
                 }
             }
         });
+        if remaining != 0 {
+            pass.tiles.fringe(
+                (tx, tz),
+                visible,
+                peer_tile,
+                horizon::Horizon::queue_near,
+                &mut remaining,
+            );
+            NEAR_BUDGET.set((live_tick, remaining));
+        }
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.near += ns);
         pass.horizon
@@ -1419,6 +1476,7 @@ mod tests {
                 }
                 true
             },
+            &mut 2,
         );
         for z in [-1, 1, 2, 2] {
             tiles.entry(5, z).resolve(|| None);
@@ -1440,6 +1498,41 @@ mod tests {
     }
 
     #[test]
+    fn fringe_uses_only_spare_requests_and_clips_at_signed_window_edges() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let current = (-12, -7);
+        let mut visible = [0u16; 9];
+        visible[0] = 1 << 8;
+        // A wrapped mesh must not suppress the exact invisible neighbour.
+        tiles.entry(-5, -4).mesh = Some(Rc::new(Mesh::new()));
+        let jobs = RefCell::new(Vec::new());
+        let submit = |key, _: &NearOutput| {
+            jobs.borrow_mut().push(key);
+            true
+        };
+        let mut remaining = 2;
+        tiles.predict(
+            current,
+            (-11, -7),
+            |_, z| (z != -7).then(|| Rc::new(Mesh::new())),
+            submit,
+            &mut remaining,
+        );
+        assert_eq!(remaining, 1);
+        tiles.fringe(current, visible, |_, _| None, submit, &mut remaining);
+        assert_eq!(remaining, 0);
+        assert_eq!(jobs.borrow().as_slice(), &[(-7, -7), (-16, -4)]);
+        // A second view cannot restart the budget. Next frame skips pending
+        // neighbours and does not wrap the mask into the opposite edge.
+        tiles.fringe(current, visible, |_, _| None, submit, &mut remaining);
+        assert_eq!(jobs.borrow().len(), 2);
+        tiles.fringe(current, visible, |_, _| None, submit, &mut 2);
+        assert_eq!(&jobs.borrow()[2..], &[(-15, -4), (-15, -3)]);
+        tiles.fringe(current, visible, |_, _| None, submit, &mut 2);
+        assert_eq!(jobs.borrow().len(), 4);
+    }
+
+    #[test]
     fn near_prediction_skips_cached_tiles_without_spending_the_budget() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
         tiles.entry(0, -5).mesh = Some(Rc::new(Mesh::new()));
@@ -1452,6 +1545,7 @@ mod tests {
                 jobs.borrow_mut().push(key);
                 true
             },
+            &mut 2,
         );
         assert_eq!(jobs.into_inner(), [(-1, -5), (1, -5)]);
     }
@@ -1468,7 +1562,7 @@ mod tests {
             true
         };
         for frame in 1..=10 {
-            tiles.predict(current, next, |_, _| None, submit);
+            tiles.predict(current, next, |_, _| None, submit, &mut 2);
             assert_eq!(jobs.borrow().len(), (frame * 2).min(17));
         }
         let jobs = jobs.into_inner();
