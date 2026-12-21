@@ -115,7 +115,7 @@ pub(in crate::render) fn take_stream_counts() -> [u64; 4] {
     STREAM_COUNTS.take()
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Horizon {
     current: Option<Rc<Survey>>,
     next: Option<Rc<Survey>>,

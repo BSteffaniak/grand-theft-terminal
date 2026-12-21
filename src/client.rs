@@ -45,6 +45,8 @@ enum Panel {
 }
 #[derive(Default, Clone, Copy)]
 struct View {
+    // Set only on a disposable terminal paint, never on a sampled view.
+    subframe: bool,
     second_keyboard: bool,
     native: bool,
     look: crate::model::Look,
@@ -522,7 +524,7 @@ fn present(
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
     // The trace schema joins one display to one local tick. Keep the first
-    // paint just like the director; aggregate perf still counts every draw.
+    // paint for latency; aggregate perf still counts every draw.
     let mut traced_tick = None;
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
@@ -1317,7 +1319,12 @@ fn draw(
                 if v.cinematic() {
                     look.yaw += v.orbit;
                 }
-                crate::render::draw_mode(cx, scene, g, id, v.glyph || v.contrast, camera, look);
+                let render = if v.subframe {
+                    crate::render::draw_subframe
+                } else {
+                    crate::render::draw_mode
+                };
+                render(cx, scene, g, id, v.glyph || v.contrast, camera, look);
                 if camera != CameraMode::Chase {
                     let name = match camera {
                         CameraMode::Photo => "PHOTO",

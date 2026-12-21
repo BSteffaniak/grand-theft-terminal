@@ -49,11 +49,14 @@ fn source_with_clock(
             deadline + period
         };
         if let Some(new) = incoming {
+            // If output never finishes a pair before the next publication,
+            // prefer a fresh endpoint over starving camera/replay history.
+            let interrupted = target.is_some();
             let old = target.take().or_else(|| finished.take());
             phase = 0;
             rx.recycle(prior.take());
             let Some(old) = old else { return Some(new) };
-            if !continuous(&old, &new) {
+            if interrupted || !continuous(&old, &new) {
                 rx.recycle(Some(old));
                 return Some(new);
             }
@@ -86,6 +89,7 @@ fn source_with_clock(
         blend(
             &mut out.frame,
             &prior.as_ref()?.frame,
+            &new.frame.game,
             phase as f32 / count as f32,
         );
         Some(out)
@@ -126,7 +130,10 @@ fn continuous(a: &Delivery, b: &Delivery) -> bool {
                 && x.glyph == y.glyph
                 && x.contrast == y.contrast
         })
-        && y.views.iter().any(|v| {
+        // Both seats see one game. Never feed a panel, calm map, still or
+        // replay even a single fractional pose from the other viewport.
+        && !y.views.is_empty()
+        && y.views.iter().all(|v| {
             v.panel == Panel::Street
                 && !v.calm
                 && !matches!(v.camera, CameraMode::Replay | CameraMode::Photo)
@@ -147,7 +154,7 @@ fn supported(g: &Game, i: usize) -> bool {
         || c.get("service/lookout/rider") == Some(&(i as i32 + 1))
 }
 
-fn blend(out: &mut Snapshot, previous: &Snapshot, t: f32) {
+fn blend(out: &mut Snapshot, previous: &Snapshot, endpoint: &Game, t: f32) {
     let lerp = |a: f32, b: f32| a + (b - a) * t;
     let angle = |a: f32, b: f32| a + ((b - a + PI).rem_euclid(TAU) - PI) * t;
     let position = |a: Pos, b: Pos| Pos::new(lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.z, b.z));
@@ -163,7 +170,13 @@ fn blend(out: &mut Snapshot, previous: &Snapshot, t: f32) {
             *flag = true;
         }
     }
-    for ((a, b), cut) in old.cars.iter().zip(&mut game.cars).zip(&mut cut) {
+    for (id, ((a, b), cut)) in old
+        .cars
+        .iter()
+        .zip(&mut game.cars)
+        .zip(&mut cut)
+        .enumerate()
+    {
         *cut |= a.color != b.color
             || a.traffic != b.traffic
             || a.pos.dist(b.pos) > 5.
@@ -174,6 +187,22 @@ fn blend(out: &mut Snapshot, previous: &Snapshot, t: f32) {
         b.pos = position(a.pos, b.pos);
         b.yaw = angle(a.yaw, b.yaw);
         b.spin = angle(a.spin, b.spin);
+        // Four independently wrapping byte offsets relative to mean spin.
+        // Read both endpoints, not the previous paint's scratch offsets.
+        let key = format!("service/wheels/{id}");
+        let from = old.changes.get(&key);
+        let to = endpoint.changes.get(&key);
+        if from != to {
+            let mut bytes = from.copied().unwrap_or_default().to_le_bytes();
+            for (byte, end) in bytes
+                .iter_mut()
+                .zip(to.copied().unwrap_or_default().to_le_bytes())
+            {
+                let delta = end.wrapping_sub(*byte) as i8;
+                *byte = byte.wrapping_add_signed((delta as f32 * t).round() as i8);
+            }
+            game.changes.insert(key, i32::from_le_bytes(bytes));
+        }
         b.pitch = lerp(a.pitch, b.pitch);
         b.roll = lerp(a.roll, b.roll);
         b.steer = lerp(a.steer, b.steer);
@@ -218,6 +247,7 @@ fn blend(out: &mut Snapshot, previous: &Snapshot, t: f32) {
             .wrapping_add_signed((delta as f32 * t).round() as i16);
     }
     for (a, b) in previous.views.iter().zip(&mut out.views) {
+        b.subframe = true;
         if b.panel == Panel::Street && !b.calm && !b.cinematic() {
             b.look.yaw = angle(a.look.yaw, b.look.yaw);
             b.look.pitch = lerp(a.look.pitch, b.look.pitch);

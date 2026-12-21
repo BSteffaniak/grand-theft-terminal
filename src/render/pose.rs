@@ -87,6 +87,7 @@ fn clip(o: Pos, d: Pos, size: Pos, clearance: f32) -> f32 {
 // Keep presentation history in the viewport pass, not at a Player address:
 // network snapshots may replace the entire player vector between paints.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Boom {
     anchor: Pos,
     indoor: f32,
@@ -97,6 +98,7 @@ struct Boom {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Sample {
     tick: u64,
     pos: Pos,
@@ -106,6 +108,7 @@ struct Sample {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Action {
     Door {
         foot: Pos,
@@ -115,7 +118,8 @@ enum Action {
     Land(f32),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Motion {
     boom: Option<Boom>,
     sample: Option<Sample>,

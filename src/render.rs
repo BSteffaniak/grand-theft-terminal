@@ -697,6 +697,47 @@ pub fn draw_mode(
     mode: CameraMode,
     look: Look,
 ) {
+    draw_pass::<false>(cx, area, game, seat, glyph, mode, look);
+}
+
+/// Preview a live pose against the last completed camera sample. Reuse render
+/// buffers and geometry, but discard temporal and survey selection changes.
+pub(crate) fn draw_subframe(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    game: &Game,
+    seat: usize,
+    glyph: bool,
+    mode: CameraMode,
+    look: Look,
+) {
+    debug_assert!(!matches!(mode, CameraMode::Replay | CameraMode::Photo));
+    if seat >= game.players.len() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let saved = PASSES.with_borrow_mut(|passes| {
+        if passes.len() <= seat {
+            passes.resize_with(seat + 1, Pass::default);
+        }
+        let pass = &passes[seat];
+        (pass.horizon.clone(), pass.bands.clone(), pass.hold.clone())
+    });
+    draw_pass::<true>(cx, area, game, seat, glyph, mode, look);
+    PASSES.with_borrow_mut(|passes| {
+        let pass = &mut passes[seat];
+        (pass.horizon, pass.bands, pass.hold) = saved;
+    });
+}
+
+fn draw_pass<const SUBFRAME: bool>(
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    game: &Game,
+    seat: usize,
+    glyph: bool,
+    mode: CameraMode,
+    look: Look,
+) {
     if seat >= game.players.len() || area.width == 0 || area.height == 0 {
         return;
     }
@@ -708,7 +749,11 @@ pub fn draw_mode(
         }
         let (before, rest) = passes.split_at_mut(seat);
         let (pass, after) = rest.split_first_mut().unwrap();
-        let (frame, cut) = if before.is_empty() && after.is_empty() {
+        // The director retains the first observation per tick. Never offer
+        // it a preview, even if a slow writer later skips the endpoint.
+        let (frame, cut) = if SUBFRAME {
+            (None, false)
+        } else if before.is_empty() && after.is_empty() {
             pass.director.select(game, mode)
         } else {
             let peers = before.iter().chain(after.iter()).map(|p| &p.director);
@@ -743,6 +788,11 @@ pub fn draw_mode(
             let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
             pass.horizon.select((tx, tz), peers(), false);
             pass.horizon.start_current();
+            // Preview draws can demand the current tile, but only endpoints
+            // may change the prediction window or spend the shared budget.
+            if SUBFRAME || pass.last_pose == Some((game.tick, p.pos)) {
+                return;
+            }
             let next = next_tile(game.tick, p, pass.last_pose);
             pass.tiles.retain_predictions((tx, tz), next);
             if let Some(next) = next {
@@ -767,7 +817,15 @@ pub fn draw_mode(
     let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
     let drops_allowed = !sheltered(p, &blocks[..avatar_start]);
     let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
-        let motion = &mut passes[seat].motion;
+        // Every preview starts from the same endpoint. In particular it
+        // cannot consume the elapsed tick needed for the real boom update.
+        let mut preview;
+        let motion = if SUBFRAME {
+            preview = passes[seat].motion.clone();
+            &mut preview
+        } else {
+            &mut passes[seat].motion
+        };
         motion.animate(game.tick, p, seat, &mut blocks, avatar_start);
         director::lens(motion, game, p, &mut blocks, avatar_start, mode, look)
     });
@@ -850,7 +908,9 @@ pub fn draw_mode(
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.scene += ns);
 
-        pass.last_pose = Some((game.tick, p.pos));
+        if !SUBFRAME {
+            pass.last_pose = Some((game.tick, p.pos));
+        }
         lighting::collect(
             &mut pass.lights,
             &blocks,
@@ -906,7 +966,7 @@ pub fn draw_mode(
             } else {
                 draw_ground();
             }
-            if remaining != 0 {
+            if !SUBFRAME && remaining != 0 {
                 pass.tiles.fringe(
                     (tx, tz),
                     visible,
@@ -1698,6 +1758,87 @@ mod tests {
             out
         };
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn previews_leave_replay_camera_and_prediction_at_the_last_endpoint() {
+        let area = Rect::new(0, 0, 32, 16);
+        let paint = |game: &Game, preview: bool| {
+            let mut buffer = Buffer::empty(area);
+            let mut frame = Frame::new(&mut buffer);
+            let mut cx = PaintCx::new(&mut frame);
+            let draw = if preview { draw_subframe } else { draw_mode };
+            draw(
+                &mut cx,
+                area,
+                game,
+                0,
+                true,
+                CameraMode::Chase,
+                Look::default(),
+            );
+        };
+        let mut game = crate::fresh(1);
+        game.tick = 10;
+        PASSES.with_borrow_mut(Vec::clear);
+        paint(&game, false);
+        let state = || {
+            PASSES.with_borrow(|passes| {
+                let p = &passes[0];
+                (
+                    p.motion.clone(),
+                    p.last_pose,
+                    p.bands.clone(),
+                    p.hold.clone(),
+                )
+            })
+        };
+        let pos = game.players[0].pos;
+        let edge = (
+            (pos.x / 40.).floor() as i32 + 5,
+            (pos.z / 40.).floor() as i32,
+        );
+        let request = NearOutput::default();
+        PASSES.with_borrow_mut(|passes| {
+            passes[0].tiles.entry(edge.0, edge.1).pending = Some(request.clone());
+        });
+        // Repainting an unchanged endpoint must not interpret zero elapsed
+        // ticks as a request to cancel the predicted edge either.
+        paint(&game, false);
+        assert_eq!(std::sync::Arc::strong_count(&request), 2);
+        let before = state();
+        let budget = NEAR_BUDGET.get();
+        game.tick += 1;
+        for offset in [0.1, 0.2] {
+            game.players[0].pos.x = pos.x + offset;
+            paint(&game, true);
+            assert_eq!(state(), before);
+            assert_eq!(NEAR_BUDGET.get(), budget);
+            assert_eq!(std::sync::Arc::strong_count(&request), 2);
+        }
+        game.players[0].pos.x = pos.x + 0.4;
+        paint(&game, false);
+        let after = state();
+        assert_eq!(after.1, Some((11, game.players[0].pos)));
+        PASSES.with_borrow_mut(|passes| {
+            let director = &mut passes[0].director;
+            let first = director.select(&game, CameraMode::Replay).0.unwrap();
+            assert_eq!(first.tick, 10);
+            game.tick += 4;
+            let replay = director.select(&game, CameraMode::Replay).0.unwrap();
+            assert_eq!(replay.tick, 11);
+            assert_eq!(replay.players[0].pos, game.players[0].pos);
+        });
+        // Compare the endpoint's actual camera history with 30 Hz alone.
+        PASSES.with_borrow_mut(Vec::clear);
+        game.tick = 10;
+        game.players[0].pos = pos;
+        paint(&game, false);
+        paint(&game, false);
+        game.tick = 11;
+        game.players[0].pos.x += 0.4;
+        paint(&game, false);
+        assert_eq!(state().0, after.0);
     }
 
     #[test]

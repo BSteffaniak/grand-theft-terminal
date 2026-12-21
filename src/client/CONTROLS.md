@@ -4,7 +4,7 @@ Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to 
 
 ## Terminal presentation
 
-Set `GTT_PRESENT_HZ=60` or `GTT_PRESENT_HZ=120` before launching to interpolate live street views between completed snapshots. Unset, `30`, and other values keep the original 30 Hz path. Input and simulation still run at 30 Hz. This trades up to about one tick of pose latency for smoother motion. Slow output skips display slots; cuts, missing ticks and time jumps snap to the newest snapshot. The rate is a target, not a guarantee. `GTT_PERF=1` counts all successful draws; `GTT_TRACE=1` records only the first draw per local tick.
+Set `GTT_PRESENT_HZ=60` or `GTT_PRESENT_HZ=120` before launching to interpolate live street views between completed snapshots. Both seats must be in live street views; opening a panel, calm mode, photo or replay in either seat disables interpolation for both. Only completed endpoints enter camera and replay history. Unset, `30`, and other values keep the original 30 Hz path. Input and simulation still run at 30 Hz. This trades up to about one tick of pose latency for smoother motion. Slow output skips display slots; cuts, missing ticks and time jumps snap to the newest snapshot. The rate is a target, not a guarantee. `GTT_PERF=1` counts all successful draws; `GTT_TRACE=1` records only the first draw per local tick.
 
 ## Movement and traversal
 
