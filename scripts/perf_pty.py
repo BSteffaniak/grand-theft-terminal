@@ -58,7 +58,10 @@ EXIT_S = 10
 REAP_S = 2
 
 
-def trace(seconds):
+def trace(seconds, idle=False):
+    if idle:
+        yield seconds * 1000, '\x03'
+        return
     # Plain key taps refresh GTT's six-tick fallback hold. Mirror the same
     # sequence at each size. Schedule against wall time, never frame count.
     half = seconds * 500
@@ -230,7 +233,7 @@ def reap(pid, failed):
     raise RuntimeError('timeout reaping child after SIGKILL')
 
 
-def parse_perf(stderr):
+def parse_perf(stderr, *, trace_enabled=False):
     reports = {}
     for host in ('terminal-sim', 'terminal-display'):
         prefix = f'GTT_PERF {host} count/mean/max'.encode()
@@ -247,9 +250,28 @@ def parse_perf(stderr):
                 report[key] = dict(zip(('count', 'mean', 'max'), map(int, value.split('/')), strict=True))
             else:
                 report[key] = int(value)
-    if stderr.read(1):
+    if not trace_enabled and stderr.read(1):
         raise RuntimeError('unexpected stderr after telemetry')
     return reports
+
+
+def parse_trace(stderr):
+    if __package__:
+        from . import perf_trace
+    else:
+        import perf_trace
+
+    def lines():
+        for line in stderr:
+            # perf_trace normally ignores unrelated diagnostics; PTY runs must not.
+            if not line.startswith(b'GTT_TRACE terminal ') or not line.endswith(b'\n'):
+                raise RuntimeError('unexpected stderr in terminal trace')
+            yield line.decode('ascii')
+
+    try:
+        return perf_trace.parse(lines())
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def run(binary, home, folder, result, schedule, env, independent_reader=False):
@@ -318,8 +340,10 @@ def run(binary, home, folder, result, schedule, env, independent_reader=False):
         raise RuntimeError('nonzero exit; inspect run directory')
     with (folder / 'stderr').open('rb') as stderr:
         if 'GTT_PERF' in env:
-            result['gtt_perf'] = parse_perf(stderr)
-        elif stderr.read(1):
+            result['gtt_perf'] = parse_perf(stderr, trace_enabled='GTT_TRACE' in env)
+        if 'GTT_TRACE' in env:
+            result['gtt_trace'] = parse_trace(stderr)
+        elif 'GTT_PERF' not in env and stderr.read(1):
             raise RuntimeError('stderr output; inspect run directory')
 
 
@@ -350,7 +374,7 @@ def cadence(gaps):
                 excess_30hz_ms=sum(excess) / (30 * MS))
 
 
-def analyze(data, result, seconds):
+def analyze(data, result, seconds, idle=False):
     parsed = result['frames'] = list(frames(data, result['reads']))
     if not parsed or b'\x1b[?1049h' not in data[:parsed[0][0]] or b'\x1b[?1049l' not in data[parsed[-1][1]:]:
         raise RuntimeError('missing terminal entry, frames or restoration')
@@ -359,16 +383,20 @@ def analyze(data, result, seconds):
             raise RuntimeError(f'unexpected BMUX frame envelope at byte {a}')
     start = result['origin_ns']
     stop = start + seconds * NS
-    resize = next(e['sent_ns'] for e in result['events'] if e['action'] == 'resize')
+    phases = [(start, stop, INITIAL)]
+    if not idle:
+        resize = next(e['sent_ns'] for e in result['events'] if e['action'] == 'resize')
+        phases = [(start, resize, INITIAL), (resize, stop, RESIZED)]
     measured = [(a, b, t) for a, b, t in parsed if start <= t < stop]
-    for lo, hi, size in [(start, resize, INITIAL), (resize, stop, RESIZED)]:
+    for lo, hi, size in phases:
         times = [t for _, _, t in measured if lo <= t < hi]
         if len(set(times)) < 3 or times[0] - lo > NS or hi - times[-1] > NS:
             raise RuntimeError(f'insufficient frame coverage at {size}')
-    # Full BMUX repaints explicitly position the cursor at each row.
-    for lo, hi, rows in [(0, resize, INITIAL[0]), (resize, stop, RESIZED[0])]:
+        # The initial full repaint may be in warmup.
+        rows = size[0]
+        repaint_start = 0 if size == INITIAL else lo
         last_row = f'\x1b[{rows};1H'.encode()
-        if not any(last_row in data[a:b] for a, b, t in parsed if lo <= t < hi):
+        if not any(last_row in data[a:b] for a, b, t in parsed if repaint_start <= t < hi):
             raise RuntimeError(f'no repaint through row {rows}')
     times = [t for _, _, t in measured]
     gaps = result['gaps_ns'] = [b - a for a, b in zip(times, times[1:])]
@@ -379,12 +407,14 @@ def analyze(data, result, seconds):
         missed = sum(g > budget * MS for g in gaps)
         metrics[f'over_{budget}ms'] = missed
         metrics[f'over_{budget}ms_pct'] = 100 * missed / len(gaps)
-    # Coverage checks ensure each side has at least two internal gaps.
-    crossing = bisect.bisect_left(times, resize) - 1
-    metrics.update(cadence(gaps), resize_gap_ms=gaps[crossing] / MS)
-    for phase, group in [('pre_resize', gaps[:crossing]), ('resize', [gaps[crossing]]),
-                         ('post_resize', gaps[crossing + 1:])]:
-        metrics.update({f'{phase}_{key}': value for key, value in cadence(group).items()})
+    metrics.update(cadence(gaps))
+    if not idle:
+        # Coverage checks ensure each side has at least two internal gaps.
+        crossing = bisect.bisect_left(times, resize) - 1
+        metrics['resize_gap_ms'] = gaps[crossing] / MS
+        for phase, group in [('pre_resize', gaps[:crossing]), ('resize', [gaps[crossing]]),
+                             ('post_resize', gaps[crossing + 1:])]:
+            metrics.update({f'{phase}_{key}': value for key, value in cadence(group).items()})
     wire = sum(b - a for a, b, _ in measured)
     metrics.update(frames=len(times), fps=len(times) / seconds, max_ms=max(gaps) / MS,
                    coalesced=gaps.count(0), frame_bytes=wire, bytes_per_frame=wire / len(times),
@@ -412,8 +442,14 @@ def main():
                         help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
     parser.add_argument('--independent-reader', action='store_true',
                         help='drain the PTY on a dedicated thread during input and resize')
+    parser.add_argument('--idle', action='store_true',
+                        help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
+    parser.add_argument('--trace', '--gtt-trace', action='store_true',
+                        help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
     args = parser.parse_args()
     env = dict(ENV, GTT_PERF='1') if args.perf else ENV
+    if args.trace:
+        env = dict(env, GTT_TRACE='1')
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
         parser.error('need positive repeats, >=2 seconds and a new output path')
     binaries = {}
@@ -423,10 +459,11 @@ def main():
                 parser.error(f'not executable: {binary}')
             binaries[label] = dict(path=str(binary.resolve()), sha256=digest(binary))
     args.out.mkdir(mode=0o700, parents=True)
-    schedule = list(trace(args.seconds))
+    schedule = list(trace(args.seconds, args.idle))
     save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=env,
          platform=platform.platform(), python=sys.version, harness_sha256=digest(Path(__file__)),
-         repeat=args.repeat, seconds=args.seconds, sizes_rows_cols=[INITIAL, RESIZED],
+         repeat=args.repeat, seconds=args.seconds, idle=args.idle,
+         sizes_rows_cols=[INITIAL] if args.idle else [INITIAL, RESIZED],
          independent_reader=args.independent_reader, schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
     runs = {label: [] for label in binaries}
     for i in range(args.repeat):
@@ -442,7 +479,7 @@ def main():
                     run(binary, home, folder, result, schedule, env, args.independent_reader)
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed during run')
-                metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds)
+                metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds, args.idle)
                 result['metrics'] = metrics
                 runs[label].append(metrics)
                 print(folder.name, json.dumps(metrics), flush=True)
