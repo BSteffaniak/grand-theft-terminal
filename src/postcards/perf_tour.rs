@@ -2,6 +2,10 @@
 //! cargo test --offline --locked --release -j2 --bin gtt postcards::perf_tour -- --include-ignored --nocapture --test-threads=1
 //! GTT_TOUR_{REPS,FRAMES,SIZE,MODE,OUT} default to 2,60,120x40,both,target/perf-tour.
 //! MODE = solid | glyph | both (unchanged cell digests) | picture | all.
+//! GTT_TOUR_BYTES=1 adds bytes.tsv for solid/glyph, keyed like frames.tsv.
+//! Counts cover BMUX's exact in-memory delta after each draw (before PTY delivery),
+//! outside timing. Compare like ticks with matching parity.tsv across revisions;
+//! for solid vs glyph match state, not visual. Filter frame > 0 for warm means.
 //! Picture measures BMUX frame production, not native presentation or ANSI
 //! encoding. It requires supersampling (at most 80,000 cells per view).
 //! Compare parity.tsv byte for byte with the same
@@ -32,6 +36,8 @@ use std::{
     path::PathBuf,
     time::Instant,
 };
+
+mod wire;
 
 const TOUR: [&str; 24] = [
     "idle_spawn",
@@ -158,6 +164,7 @@ struct Sample {
     paint: u128,
     total: u128,
     cpu: Option<tour_cpu::Times>,
+    bytes: Option<wire::Bytes>,
 }
 
 impl Sample {
@@ -166,7 +173,14 @@ impl Sample {
     }
 }
 
-fn replay(case: &str, area: Rect, mode: &str, frames: usize, profile: bool) -> Vec<Sample> {
+fn replay(
+    case: &str,
+    area: Rect,
+    mode: &str,
+    frames: usize,
+    profile: bool,
+    classify: bool,
+) -> Vec<Sample> {
     let mut g = fixture(case);
     let mut terminal = Terminal::new(Vec::<u8>::new(), area);
     let mut pictures = (mode == "picture").then(|| Buffer::empty(area));
@@ -228,6 +242,7 @@ fn replay(case: &str, area: Rect, mode: &str, frames: usize, profile: bool) -> V
             tick: g.tick,
             state: state(&g),
             visual: digest,
+            bytes: (classify && pictures.is_none()).then(|| wire::classify(terminal.writer_mut())),
             cpu,
             sim,
             paint,
@@ -276,6 +291,16 @@ fn world_tour() {
         "1" if cfg!(target_os = "macos") => true,
         _ => panic!("GTT_TOUR_CPU must be 0 or 1 (macOS only)"),
     };
+    let classify = match setting("BYTES", "0").as_str() {
+        "0" => false,
+        "1" => true,
+        _ => panic!("GTT_TOUR_BYTES must be 0 or 1"),
+    };
+    let mut warm = std::collections::BTreeMap::<&str, (usize, wire::Bytes)>::new();
+    let mut byte_rows = String::from(concat!(
+        "size\tmode\tcase\trep\tframe\ttick",
+        "\tsgr_bytes\tcursor_bytes\ttext_bytes\tother_bytes\ttotal_bytes\n"
+    ));
     let mut cpu_rows = String::from(concat!(
         "size\tmode\tcase\trep\tframe\ttick\tsim_ns\tpaint_ns\tbackend_ns\ttotal_ns",
         "\tscene_ns\tterrain_ns\tobjects_ns\tlighting_ns\tconversion_ns\tnear_ns\tfar_ns\n"
@@ -293,16 +318,17 @@ fn world_tour() {
             let mut reference = Vec::new();
             let mut phases = [Vec::new(), Vec::new()];
             for rep in 0..reps {
-                let samples = std::thread::spawn(move || replay(case, area, mode, frames, profile))
-                    .join()
-                    .unwrap();
+                let samples =
+                    std::thread::spawn(move || replay(case, area, mode, frames, profile, classify))
+                        .join()
+                        .unwrap();
                 for (i, s) in samples.into_iter().enumerate() {
                     if rep == 0 {
                         if authority.len() == i {
                             authority.push(s.state);
                         }
                         assert_eq!(authority[i], s.state, "mode drift {key} frame {i}");
-                        reference.push(s.parity());
+                        reference.push((s.parity(), s.bytes));
                         writeln!(
                             parity,
                             "{key}\t{i}\t{}\t{:016x}\t{:016x}",
@@ -310,7 +336,32 @@ fn world_tour() {
                         )
                         .unwrap();
                     } else {
-                        assert_eq!(reference[i], s.parity(), "{key} rep {rep} frame {i}");
+                        assert_eq!(
+                            reference[i],
+                            (s.parity(), s.bytes),
+                            "{key} rep {rep} frame {i}"
+                        );
+                    }
+                    if let Some(b) = s.bytes {
+                        if i != 0 {
+                            let (n, sum) = warm.entry(mode).or_default();
+                            *n += 1;
+                            sum.sgr += b.sgr;
+                            sum.cursor += b.cursor;
+                            sum.text += b.text;
+                            sum.other += b.other;
+                        }
+                        writeln!(
+                            byte_rows,
+                            "{key}\t{rep}\t{i}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            s.tick,
+                            b.sgr,
+                            b.cursor,
+                            b.text,
+                            b.other,
+                            b.total()
+                        )
+                        .unwrap();
                     }
                     if let Some(c) = s.cpu {
                         writeln!(
@@ -356,6 +407,20 @@ fn world_tour() {
         }
     }
     fs::create_dir_all(&out).unwrap();
+    if classify {
+        fs::write(out.join("bytes.tsv"), byte_rows).unwrap();
+        for (mode, (n, sum)) in warm {
+            let mean = |bytes: usize| bytes as f64 / n as f64;
+            println!(
+                "{mode} warm bytes/frame n={n} sgr={:.2} cursor={:.2} text={:.2} other={:.2} total={:.2}",
+                mean(sum.sgr),
+                mean(sum.cursor),
+                mean(sum.text),
+                mean(sum.other),
+                mean(sum.total())
+            );
+        }
+    }
     if profile {
         fs::write(out.join("cpu.tsv"), cpu_rows).unwrap();
     }
@@ -363,6 +428,32 @@ fn world_tour() {
     fs::write(out.join("summary.tsv"), &summary).unwrap();
     fs::write(out.join("parity.tsv"), parity).unwrap();
     println!("{out:?}\n{summary}");
+}
+
+#[test]
+#[ignore = "world tour opt-in parity check; run in isolation"]
+fn byte_probe_parity() {
+    for mode in ["solid", "glyph", "picture"] {
+        let run = |enabled| {
+            std::thread::spawn(move || {
+                replay(
+                    "idle_spawn",
+                    Rect::new(0, 0, 120, 40),
+                    mode,
+                    3,
+                    false,
+                    enabled,
+                )
+            })
+            .join()
+            .unwrap()
+        };
+        for (plain, measured) in run(false).into_iter().zip(run(true)) {
+            assert_eq!(plain.parity(), measured.parity(), "{mode}");
+            assert!(plain.bytes.is_none());
+            assert_eq!(measured.bytes.is_some(), mode != "picture");
+        }
+    }
 }
 
 #[test]
@@ -442,6 +533,7 @@ fn parity_controls() {
         paint: 2,
         total: 4,
         cpu: None,
+        bytes: None,
     };
     assert_eq!(
         s.parity(),
