@@ -583,6 +583,35 @@ pub fn draw_mode(
     });
     let game = snapshot.as_deref().unwrap_or(game);
     let p = &game.players[seat];
+    // Start the current survey before scene assembly, not immediately before
+    // rasterization. A sudden turn or missed prediction now gets the entire
+    // scene and camera pass to finish its background work.
+    let tx = (p.pos.x / 40.).floor() as i32;
+    let tz = (p.pos.z / 40.).floor() as i32;
+    PASSES.with_borrow_mut(|passes| {
+        let (before, rest) = passes.split_at_mut(seat);
+        let (pass, after) = rest.split_first_mut().unwrap();
+        let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
+        pass.horizon.select((tx, tz), peers(), false);
+        pass.horizon.start_current();
+        let next = next_tile(game.tick, p, pass.last_pose);
+        pass.tiles.retain_predictions((tx, tz), next);
+        if let Some(next) = next {
+            pass.horizon.select(next, peers(), true);
+            pass.horizon.prepare();
+            pass.tiles.predict(
+                (tx, tz),
+                next,
+                |x, z| {
+                    before
+                        .iter()
+                        .chain(after.iter())
+                        .find_map(|other| other.tiles.mesh(x, z).cloned())
+                },
+                horizon::Horizon::queue_near,
+            );
+        }
+    });
     let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
     let indoor = world::inside(p.pos) || p.train.is_some();
     let drops_allowed = !sheltered(p, &blocks[..avatar_start]);
@@ -671,13 +700,7 @@ pub fn draw_mode(
         tour_cpu::lap(|t, ns| t.scene += ns);
         pass.frame.resize_pixels(view.pixels());
         pass.raster.begin(&mut pass.frame, &view, &environment);
-        let tx = (p.pos.x / 40.).floor() as i32;
-        let tz = (p.pos.z / 40.).floor() as i32;
-        let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
-        let last = pass.last_pose.replace((game.tick, p.pos));
-        let next = next_tile(game.tick, p, last);
-        pass.tiles.retain_predictions((tx, tz), next);
-        pass.horizon.select((tx, tz), peers(), false);
+        pass.last_pose = Some((game.tick, p.pos));
         pass.horizon.alongside_ground(|| {
             #[cfg(test)]
             tour_cpu::lap(|t, ns| t.terrain += ns);
@@ -706,18 +729,10 @@ pub fn draw_mode(
         });
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.near += ns);
-        // Consume the prepared survey before looking ahead again. At speed the
-        // next boundary may already fall inside the prediction window.
         pass.horizon
             .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.far += ns);
-        if let Some(next) = next {
-            pass.horizon.select(next, peers(), true);
-            pass.horizon.prepare();
-            pass.tiles
-                .predict((tx, tz), next, peer_tile, horizon::Horizon::queue_near);
-        }
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.terrain += ns);
         // Include the puddle tops in the ground depth snapshot. Foreground

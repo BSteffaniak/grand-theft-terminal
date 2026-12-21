@@ -140,10 +140,13 @@ impl Horizon {
         }
     }
 
-    // Also overlap the street pass on a missed prediction or teleport.
-    // Do not join here: draw consumes each exact side in submission order.
-    pub(super) fn alongside_ground(&self, ground: impl FnOnce()) {
+    pub(super) fn start_current(&self) {
         self.current.as_ref().unwrap().schedule();
+    }
+
+    // Retry any submissions that could not fit before scene assembly.
+    pub(super) fn alongside_ground(&self, ground: impl FnOnce()) {
+        self.start_current();
         ground();
     }
 
