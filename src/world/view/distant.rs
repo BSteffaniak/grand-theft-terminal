@@ -169,25 +169,64 @@ impl Page {
 }
 
 type View = Arc<[Arc<Page>]>;
+type Snapshot = (Vec<Key>, View);
+
+thread_local! {
+    // One bounded ordered survey per render thread, never clipped blocks.
+    static LATEST: std::cell::RefCell<Option<Snapshot>> = const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Default)]
 struct Cache {
     pages: HashMap<Key, Arc<Page>>,
     order: VecDeque<Key>,
-    views: VecDeque<(Vec<Key>, View)>,
+    views: VecDeque<Snapshot>,
     entries: usize,
     evictions: u64,
 }
 impl Cache {
-    fn snapshot(shared: &Mutex<Self>, keys: Vec<Key>) -> View {
+    fn render_view(shared: &Mutex<Self>, keys: Vec<Key>) -> View {
+        LATEST.with_borrow_mut(|latest| {
+            if let Some((old, pages)) = latest.as_ref()
+                && *old == keys
+            {
+                return pages.clone();
+            }
+            let pages = Self::snapshot(shared, &keys, latest.as_ref(), Page::load);
+            *latest = (pages.len() <= 1024
+                && pages.iter().map(|p| p.len()).sum::<usize>() < BUDGET)
+                .then(|| (keys, pages.clone()));
+            pages
+        })
+    }
+
+    fn snapshot(
+        shared: &Mutex<Self>,
+        keys: &[Key],
+        latest: Option<&Snapshot>,
+        mut load: impl FnMut(Key) -> Page,
+    ) -> View {
         debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         // Declare before the guard so evicted geometry is freed after unlock.
         let mut retired = Vec::new();
         let mut old_views = VecDeque::new();
-        let mut cache = shared.lock().unwrap();
+        let Ok(mut cache) = shared.try_lock() else {
+            // Another seat is publishing. Reuse only exact page matches;
+            // fill gaps locally in the new view's traversal order.
+            return keys
+                .iter()
+                .map(|&key| {
+                    latest
+                        .and_then(|(old, pages)| {
+                            old.binary_search(&key).ok().map(|i| pages[i].clone())
+                        })
+                        .unwrap_or_else(|| Arc::new(load(key)))
+                })
+                .collect();
+        };
         // Split seats often revisit exactly the same ordered page list even
         // while moving. Never reuse eye-dependent visibility or clipping.
-        if let Some((_, pages)) = cache.views.iter().find(|(old, _)| *old == keys) {
+        if let Some((_, pages)) = cache.views.iter().find(|(old, _)| old.as_slice() == keys) {
             return pages.clone();
         }
         let mut slots: Vec<_> = keys.iter().map(|k| cache.pages.get(k).cloned()).collect();
@@ -198,10 +237,14 @@ impl Cache {
             for (index, slot) in slots.iter_mut().enumerate() {
                 if slot.is_none() {
                     missing.push(index);
-                    *slot = Some(Arc::new(Page::load(keys[index])));
+                    *slot = Some(Arc::new(load(keys[index])));
                 }
             }
-            cache = shared.lock().unwrap();
+            // All slots are ready. Publishing is optional, drawing is not.
+            let Ok(publisher) = shared.try_lock() else {
+                return slots.into_iter().map(Option::unwrap).collect();
+            };
+            cache = publisher;
             // Reconcile only misses unless another seat evicted a hit during load.
             if generation != cache.evictions {
                 missing = (0..keys.len()).collect();
@@ -242,7 +285,7 @@ impl Cache {
         if cache.views.len() == 4 {
             old_views.push_back(cache.views.pop_front().unwrap());
         }
-        cache.views.push_back((keys, pages.clone()));
+        cache.views.push_back((keys.to_vec(), pages.clone()));
         pages
     }
 }
@@ -305,7 +348,7 @@ fn strip(mut a: Pos, mut b: Pos) -> Block {
 }
 
 pub(super) fn emit(eye: Pos, out: &mut Vec<Block>) {
-    draw(&Cache::snapshot(&CACHE, visible_keys(eye)), eye, out);
+    draw(&Cache::render_view(&CACHE, visible_keys(eye)), eye, out);
 }
 
 fn draw(pages: &[Arc<Page>], eye: Pos, out: &mut Vec<Block>) {
@@ -508,7 +551,7 @@ fn cold_and_reused_views_match_eager_block_order() {
         for _ in 0..2 {
             let mut actual = Vec::new();
             draw(
-                &Cache::snapshot(&cache, visible_keys(eye)),
+                &Cache::render_view(&cache, visible_keys(eye)),
                 eye,
                 &mut actual,
             );
@@ -518,17 +561,53 @@ fn cold_and_reused_views_match_eager_block_order() {
 }
 
 #[test]
+fn busy_cache_draws_exact_view_and_reuses_only_matching_pages() {
+    let cache = Mutex::new(Cache::default());
+    let guard = cache.lock().unwrap();
+    // Keep the guard on this thread throughout: a blocking lookup cannot finish.
+    let first = Cache::render_view(&cache, vec![(0, 0), (0, 1)]);
+    let repeat = Cache::render_view(&cache, vec![(0, 0), (0, 1)]);
+    assert!(Arc::ptr_eq(&first, &repeat));
+    let eye = Pos::new(-320.01, 0., -40.01);
+    let keys = visible_keys(eye);
+    let index = keys.binary_search(&(0, 0)).unwrap();
+    let pages = Cache::render_view(&cache, keys);
+    assert!(Arc::ptr_eq(&first[0], &pages[index]));
+    let mut blocks = Vec::new();
+    draw(&pages, eye, &mut blocks);
+    assert_ordered(&blocks, &eager(eye));
+    assert!(guard.pages.is_empty());
+}
+
+#[test]
+fn busy_publication_keeps_loaded_pages_in_order() {
+    let cache = Mutex::new(Cache::default());
+    let eye = sites()[0].c;
+    let mut guard = None;
+    let pages = Cache::snapshot(&cache, &visible_keys(eye), None, |key| {
+        // Acquire after the initial lookup and hold through publication.
+        guard.get_or_insert_with(|| cache.lock().unwrap());
+        Page::load(key)
+    });
+    let mut blocks = Vec::new();
+    draw(&pages, eye, &mut blocks);
+    assert_ordered(&blocks, &eager(eye));
+    assert!(guard.unwrap().pages.is_empty());
+}
+
+#[test]
 fn held_view_survives_eviction_without_pinning_resident_pages() {
     let cache = Mutex::new(Cache::default());
     let keys = vec![(0, 0), (0, 1)];
-    let view = Cache::snapshot(&cache, keys.clone());
-    assert!(Arc::ptr_eq(&view, &Cache::snapshot(&cache, keys.clone())));
+    let snapshot = |keys: &[Key]| Cache::snapshot(&cache, keys, None, Page::load);
+    let view = snapshot(&keys);
+    assert!(Arc::ptr_eq(&view, &snapshot(&keys)));
     let eye = Pos::new(-600., 0., 0.);
     let mut before = Vec::new();
     draw(&view, eye, &mut before);
-    Cache::snapshot(&cache, (100..1124).map(|i| (i, 0)).collect());
+    snapshot(&(100..1124).map(|i| (i, 0)).collect::<Vec<_>>());
     assert_eq!(cache.lock().unwrap().pages.len(), 1024);
-    let reloaded = Cache::snapshot(&cache, keys);
+    let reloaded = snapshot(&keys);
     assert!(!Arc::ptr_eq(&view[0], &reloaded[0]));
     for pages in [view, reloaded] {
         let mut after = Vec::new();
