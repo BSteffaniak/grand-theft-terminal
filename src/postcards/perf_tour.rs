@@ -1,6 +1,8 @@
 //! Wire with `mod perf_tour;` in postcards.rs in both checkouts. Run alone:
 //! cargo test --offline --locked --release -j2 --bin gtt postcards::perf_tour -- --include-ignored --nocapture --test-threads=1
 //! GTT_TOUR_{REPS,FRAMES,SIZE,MODE,OUT} default to 2,60,120x40,both,target/perf-tour.
+//! GTT_TOUR_CASE=idle_chase or idle_spawn runs just that view from tick zero
+//! with default inputs (300 frames unless GTT_TOUR_FRAMES overrides it).
 //! MODE = solid | glyph | both (unchanged cell digests) | picture | all.
 //! GTT_TOUR_BYTES=1 adds bytes.tsv for solid/glyph, keyed like frames.tsv.
 //! Counts cover BMUX's exact in-memory delta after each draw (before PTY delivery),
@@ -271,7 +273,14 @@ fn world_tour() {
         env::var(format!("GTT_TOUR_{key}")).unwrap_or_else(|_| fallback.into())
     };
     let reps: usize = setting("REPS", "2").parse().unwrap();
-    let frames: usize = setting("FRAMES", "60").parse().unwrap();
+    let cases: &[&str] = match setting("CASE", "").as_str() {
+        "" => &TOUR,
+        "idle_chase" => &["idle_chase"],
+        "idle_spawn" => &["idle_spawn"],
+        _ => panic!("GTT_TOUR_CASE must be idle_chase or idle_spawn"),
+    };
+    let default_frames = if cases.len() == 1 { "300" } else { "60" };
+    let frames: usize = setting("FRAMES", default_frames).parse().unwrap();
     let size = setting("SIZE", "120x40");
     let (w, h) = size.split_once('x').unwrap();
     let area = Rect::new(0, 0, w.parse().unwrap(), h.parse().unwrap());
@@ -311,7 +320,7 @@ fn world_tour() {
     let mut summary = String::from(
         "size\tmode\tcase\tphase\tn\tp50_ns\tp95_ns\tp99_ns\tmax_ns\tmiss30\tmiss60\n",
     );
-    for case in TOUR {
+    for &case in cases {
         let mut authority = Vec::new();
         for &mode in modes {
             let key = format!("{size}\t{mode}\t{case}");
@@ -619,7 +628,7 @@ fn paint_frame(
             glyph,
             !matches!(
                 case,
-                "downtown_drive" | "collision" | "helicopter" | "climb"
+                "idle_chase" | "downtown_drive" | "collision" | "helicopter" | "climb"
             ),
             look,
         );
@@ -682,7 +691,7 @@ fn fixture(case: &str) -> Game {
     g.tick = DAY;
     let p = &mut g.players[0];
     (p.pos, p.yaw) = match case {
-        "idle_spawn" => {
+        "idle_spawn" | "idle_chase" => {
             g.tick = 0;
             return g;
         }
@@ -769,7 +778,7 @@ fn controls(case: &str, i: usize, seats: usize) -> Vec<Input> {
         .map(|seat| {
             let mut cmd = Input::default();
             match case {
-                "idle_spawn" | "camera" | "rail" => (),
+                "idle_spawn" | "idle_chase" | "camera" | "rail" => (),
                 "lift" | "encounter" => {
                     if i == 0 {
                         cmd.action = 'e'
