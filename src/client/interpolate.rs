@@ -86,6 +86,7 @@ fn source_with_clock(
         } else {
             new.clone()
         };
+        out.lag_quarters = ((count - phase) * 4 / count) as u8;
         blend(
             &mut out.frame,
             &prior.as_ref()?.frame,

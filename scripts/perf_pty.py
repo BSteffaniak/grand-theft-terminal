@@ -424,6 +424,24 @@ def analyze(data, result, seconds, idle=False):
         if key in display:
             for stat, value in display[key].items():
                 metrics[f'host_{key}_{stat}'] = value
+    rows = result.get('gtt_trace', [])
+    if any('presentation' in r for r in rows):
+        if __package__:
+            from . import perf_trace
+        else:
+            import perf_trace
+        draws = [r for r in rows if r.get('success')]
+        try:
+            perf_trace.pty_events(result, draws, rows[0]['tick'] != 0)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        # Never report a partial tail as a measured-window statistic.
+        delays = sorted(r['interpolation_delay_us'] for r in draws
+                        if start <= parsed[r['presentation']][2] < stop)
+        if len(delays) == len(measured):
+            metrics['interpolated_frames'] = sum(d > 0 for d in delays)
+            for p in (50, 95, 99, 100):
+                metrics[f'p{p}_interpolation_delay_us'] = delays[(len(delays)*p - 1)//100]
     return metrics
 
 
@@ -497,10 +515,11 @@ def main():
                 return 1
             finally:
                 save(folder / 'run.json', result)
-    summary = {label: {k: statistics.median(r[k] for r in group) for k in group[0]}
-               for label, group in runs.items()}
+    # Optional trace fields can differ across binary versions and tail coverage.
+    summary = {label: {k: statistics.median(r[k] for r in group) for k in group[0]
+                       if all(k in r for r in group)} for label, group in runs.items()}
     if 'B' in summary:
-        summary['B_minus_A'] = {k: summary['B'][k] - v for k, v in summary['A'].items()}
+        summary['B_minus_A'] = {k: summary['B'][k] - v for k, v in summary['A'].items() if k in summary['B']}
     save(args.out / 'medians.json', summary)
     print('Run medians:', json.dumps(summary, indent=2))
     return 0

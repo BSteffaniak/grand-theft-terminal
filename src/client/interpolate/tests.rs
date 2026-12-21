@@ -5,6 +5,7 @@ use std::{cell::Cell, time::Duration};
 
 fn frame(tick: u64, ready: Instant) -> Delivery {
     Delivery {
+        lag_quarters: 0,
         tick,
         ready: Some(ready),
         sampled: Some(ready),
@@ -87,6 +88,7 @@ fn two_publications_produce_real_subframes_without_advancing_ticks() {
             let d = next(done).unwrap();
             let g = &d.frame.game;
             let alpha = slot as f32 / count as f32;
+            assert_eq!(d.lag_quarters as u32, (count - slot) * 4 / count);
             assert_eq!((d.tick, g.tick), (1, 101));
             assert_eq!(d.sampled, Some(t + STEP));
             assert_eq!(g.cars[0].pos.x, 2. * alpha);

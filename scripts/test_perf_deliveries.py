@@ -81,12 +81,38 @@ class DeliveryTests(unittest.TestCase):
         display = dict(delivery_us=dict(count=4, mean=20, max=42), snapshot_age_us=dict(count=4, mean=15, max=31))
         run = dict(reads=reads, origin_ns=1, cpu_pct=0, user_s=0, system_s=0, peak_rss_bytes=0,
                    gtt_perf={'terminal-display': display})
+        run['gtt_trace'] = [dict(tick=1, presentation=i, interpolation_delay_us=delay,
+                                 bytes=len(payload), success=True)
+                            for i, delay in enumerate((25000, 16666, 8333, 0))]
         metrics = perf_pty.analyze(data, run, 1, idle=True)
+        self.assertEqual(metrics['interpolated_frames'], 2)
+        self.assertEqual(metrics['p100_interpolation_delay_us'], 16666)
         self.assertEqual(metrics['host_delivery_us_count'], 4)
         self.assertEqual(metrics['host_snapshot_age_us_mean'], 15)
         self.assertEqual(metrics['fps'], 3)
         self.assertEqual(metrics['over_120hz'], 2)
         self.assertEqual(metrics['over_60hz'], 1)
+
+    def test_exact_tail_ordinals_and_sub_microsecond_budget(self):
+        lines = [frame(7, 0, 100) + ' presentation=1 interpolation_delay_us=25000 done_ns=100000',
+                 frame(7, 0, 8433, 110) + ' presentation=2 interpolation_delay_us=8333 done_ns=8433334',
+                 frame(7, 0, 16766, 8500) + ' presentation=3 interpolation_delay_us=0 done_ns=16766667']
+        rows = perf_trace.parse(lines)
+        run = capture([0, 100, 200, 300], 120)
+        run.update(origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90))
+        report = perf_jitter.analyze(rows, run, events=True)
+        self.assertEqual(report['done']['over_120hz'], 1)
+        self.assertEqual(report['interpolated_frames'], 2)
+        self.assertEqual(report['interpolation_delay_us']['p50'], 8333)
+        self.assertEqual(report['events'][0]['presentation'], 2)
+        self.assertEqual(report['frame_bytes'], 90)
+        with self.assertRaisesRegex(ValueError, 'frame count'):
+            perf_trace.analyze(rows, capture([0, 100, 200], 120))
+        for bad in [lines[1].replace('presentation=2', 'presentation=3'),
+                    lines[1].replace('us=8333', 'us=25000'), lines[1].replace('8433334', '8434000'),
+                    frame(7, 0, 8433, 110)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                perf_trace.parse([lines[0], bad])
 
     def test_ambiguous_or_inconsistent_repeats(self):
         first = frame(8, 0, 100)

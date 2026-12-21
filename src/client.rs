@@ -505,6 +505,8 @@ impl Snapshot {
 
 #[derive(Clone)]
 struct Delivery {
+    // Remaining quarter-ticks behind the published endpoint (zero for cuts).
+    lag_quarters: u8,
     tick: u64,
     frame: Snapshot,
     sampled: Option<Instant>,
@@ -523,9 +525,7 @@ fn present(
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
-    // The trace schema joins one display to one local tick. Keep the first
-    // paint for latency; aggregate perf still counts every draw.
-    let mut traced_tick = None;
+    let mut presentation = 0;
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
         let start = perf.start();
@@ -567,16 +567,16 @@ fn present(
             }
         });
         if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
-            let output = output.take();
-            if traced_tick.replace(delivery.tick) != Some(delivery.tick) {
-                tail.push(perf::Display {
-                    tick: delivery.tick,
-                    render,
-                    done: Instant::now(),
-                    output,
-                    success: result.is_ok(),
-                });
-            }
+            tail.push(perf::Display {
+                tick: delivery.tick,
+                presentation,
+                lag_quarters: delivery.lag_quarters,
+                render,
+                done: Instant::now(),
+                output: output.take(),
+                success: result.is_ok(),
+            });
+            presentation += 1;
         }
         result?;
         perf.delivered(start, delivery.sampled);
@@ -762,6 +762,7 @@ fn drive(
             row.publish = Some(ready.unwrap_or_else(Instant::now));
         }
         let published = frames.publish(Delivery {
+            lag_quarters: 0,
             tick: frame_tick,
             frame,
             sampled,
@@ -1787,6 +1788,7 @@ mod tests {
             seats,
             |_| {
                 frames.next().map(|frame| Delivery {
+                    lag_quarters: 0,
                     tick: 0,
                     frame,
                     sampled: None,
@@ -1925,6 +1927,7 @@ mod tests {
         }
         let (mut tx, mut rx) = mailbox::latest();
         let make = || Delivery {
+            lag_quarters: 0,
             tick: 0,
             frame: Snapshot {
                 size: Size::new(22, 4),

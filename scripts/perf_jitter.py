@@ -15,7 +15,9 @@ Attribution and abs_jitter_us retain the 30 Hz reference. Done and receipt
 also score every delivered gap at 30/60/120 Hz. Repeated ticks reuse the
 source sample; input age includes that hold. Span rates count deliveries
 after the first over first-to-last time, unlike whole-window PTY throughput.
-Use run.json for matched data: stderr alone cannot detect omitted draws.
+Use run.json for matched data. Presentation is zero-based from launch;
+interpolation_delay_us is the nominal pose lag behind the source tick, not
+additional wall time. Endpoint and cut draws have zero delay.
 """
 import argparse
 from collections import Counter
@@ -103,7 +105,10 @@ def analyze(rows, run=None, events=False):
     details = []
     for i, (a, b) in enumerate(zip(frames, frames[1:])):
         for key, gaps in clocks.items():
-            gaps.append(run['gaps_ns'][i]*30 if key == 'receipt' else (b[key+'_us']-a[key+'_us'])*US)
+            if key == 'done':
+                gaps.append((perf_trace.completion_ns(b) - perf_trace.completion_ns(a)) * 30)
+            else:
+                gaps.append(run['gaps_ns'][i]*30 if key == 'receipt' else (b[key+'_us']-a[key+'_us'])*US)
         skipped = range(a['tick']+1, b['tick'])
         before, after = durations(a), durations(b)
         parts = dict(missing_ticks=len(skipped)*SECOND,
@@ -112,6 +117,8 @@ def analyze(rows, run=None, events=False):
             # There is no simulation interval or sample drift on a repeat.
             parts.update(sample_drift=0, repeat_baseline=-SECOND)
         parts.update({k: (after[k]-before[k])*US for k in NAMES})
+        # Completion has ns precision; other stages retain the legacy us clock.
+        parts['finish'] += clocks['done'][-1] - (b['done_us']-a['done_us'])*US
         leaders = {}
         for key, counts in dominant.items():
             gap = clocks[key][-1]
@@ -129,6 +136,7 @@ def analyze(rows, run=None, events=False):
                        for k, x, y in zip(NAMES, STAGES[:-1], STAGES[1:])}
             clipped['before_sample'] = max(0, b['sample_us']-a['done_us'])
             details.append(dict(delivery_index=i+1, previous_tick=a['tick'], tick=b['tick'],
+                                **{k: b[k] for k in perf_trace.PRESENT if k in b},
                                 repeated=a['tick'] == b['tick'], bytes=b['bytes'],
                                 missing={t: missing[t] for t in skipped}, dominant=leaders,
                                 gaps_us={k: v[-1]/US for k, v in clocks.items()},
@@ -142,6 +150,10 @@ def analyze(rows, run=None, events=False):
                   dominant_over_100ms=long,
                   snapshot_age_us=distribution((r['done_us']-r['publish_us'])*US for r in frames),
                   input_age_us=distribution((r['done_us']-r['sample_us'])*US for r in frames))
+    if 'presentation' in frames[0]:
+        result.update(first_presentation=frames[0]['presentation'], last_presentation=frames[-1]['presentation'],
+                      interpolated_frames=sum(r['interpolation_delay_us'] > 0 for r in frames),
+                      interpolation_delay_us=distribution(r['interpolation_delay_us']*US for r in frames))
     wire = sum(r['bytes'] for r in frames)
     distinct = len({r['tick'] for r in frames})
     result.update(delivered_ticks=distinct, repeated_frames=len(frames)-distinct,

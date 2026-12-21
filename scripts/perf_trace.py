@@ -33,14 +33,17 @@ SAMPLE = ('tick', 'sample_us', 'tick_start_us', 'tick_end_us')
 PUBLISH = ('publish_us', 'replaced_pending')
 DISPLAY = ('render_us', 'done_us', 'success')
 OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
+PRESENT = ('presentation', 'interpolation_delay_us', 'done_ns')
 BOOL = {'success', 'replaced_pending'}
 FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
-          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT))
+          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT), set(SAMPLE + PUBLISH + DISPLAY + PRESENT),
+          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT))
 
 
 def parse(lines):
     rows = []
     last_done = 0
+    last_display = None
     for number, line in enumerate(lines, 1):
         tokens = line.split()
         if tokens[:1] != ['GTT_TRACE']:
@@ -77,11 +80,31 @@ def parse(lines):
         if 'render_us' in row:
             if row['render_us'] < last_done:
                 raise error
+            exact = 'presentation' in row
+            if last_display is not None and (not last_display['success'] or
+                                             exact != ('presentation' in last_display)):
+                raise error
+            if exact:
+                delay = row['interpolation_delay_us']
+                first_tick = rows[0]['tick'] if rows else row['tick']
+                if (row['done_ns'] // 1000 != row['done_us'] or delay not in (0, 8333, 16666, 25000)
+                        or (last_display is None and first_tick == 0 and row['presentation'])):
+                    raise error
+                if last_display is not None and (
+                        row['presentation'] != last_display['presentation'] + 1
+                        or row['done_ns'] < last_display['done_ns']
+                        or (row['tick'] == last_display['tick'] and delay >= last_display['interpolation_delay_us'])):
+                    raise error
+            last_display = row
             last_done = row['done_us']
         rows.append(row)
     if not rows:
         raise ValueError('no GTT_TRACE terminal records')
     return rows
+
+
+def completion_ns(row):
+    return row.get('done_ns', row['done_us'] * 1000)
 
 
 def simulations(rows):
@@ -93,7 +116,11 @@ def pty_events(run, frames, truncated):
     # A missing repeat can look just like a discarded prefix, even when
     # all byte counts agree. Only use legacy suffix matching at single rate.
     repeated = any(a['tick'] == b['tick'] for a, b in zip(frames, frames[1:]))
-    if repeated or run.get('present_hz') in (60, 120):
+    if frames and 'presentation' in frames[0]:
+        truncated = frames[0]['presentation'] > 0
+        if frames[-1]['presentation'] + 1 != len(markers):
+            raise ValueError('PTY frame count does not match presentation ordinals')
+    elif repeated or run.get('present_hz') in (60, 120):
         truncated = False
     if len(markers) < len(frames) or (not truncated and len(markers) != len(frames)):
         raise ValueError('PTY frame count does not match trace')
@@ -131,9 +158,9 @@ def analyze(rows, run=None):
     events = []
     for index, (prev, r) in enumerate(zip(frames, frames[1:]), 1):
         start, end = prev['done_us'], r['done_us']
-        gap = end - start
+        gap_ns = completion_ns(r) - completion_ns(prev)
         receipt = pty.get(index)
-        if gap * 30 <= 1_000_000 and not (receipt and receipt['over_30hz']):
+        if gap_ns * 30 <= 1_000_000_000 and not (receipt and receipt['over_30hz']):
             continue
         stages = {'sample': (r['sample_us'], r['tick_start_us']),
                   'tick': (r['tick_start_us'], r['tick_end_us']),
@@ -154,11 +181,11 @@ def analyze(rows, run=None):
             if overlap > 0:
                 ticks.append(dict(tick=t['tick'], overlap_us=overlap, published='publish_us' in t,
                                   replaced_pending=t.get('replaced_pending', False)))
-        event = dict(previous_tick=prev['tick'], tick=r['tick'], gap_us=gap,
-                     over_30hz=gap * 30 > 1_000_000, over_100ms=gap > 100_000,
+        event = dict(previous_tick=prev['tick'], tick=r['tick'], gap_us=gap_ns / 1000,
+                     over_30hz=gap_ns * 30 > 1_000_000_000, over_100ms=gap_ns > 100_000_000,
                      delivery_index=index, intervening_ticks=max(0, r['tick'] - prev['tick'] - 1),
                      frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
-                     ticks=ticks, **{k: r[k] for k in OUTPUT if k in r})
+                     ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT if k in r})
         if 'output' in stages:
             a, b = stages['output']
             event['samples_during_output'] = bisect.bisect_left(samples, b) - bisect.bisect_left(samples, a)

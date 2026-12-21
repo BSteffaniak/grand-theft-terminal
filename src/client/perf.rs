@@ -243,12 +243,12 @@ const TRACE_LIMIT: usize = 2048;
 pub(super) struct Tail<T>(VecDeque<T>);
 
 impl<T> Tail<T> {
-    fn new() -> Self {
-        Self(VecDeque::with_capacity(TRACE_LIMIT))
+    fn new(limit: usize) -> Self {
+        Self(VecDeque::with_capacity(limit))
     }
 
     pub(super) fn push(&mut self, row: T) -> &mut T {
-        if self.0.len() == TRACE_LIMIT {
+        if self.0.len() == self.0.capacity() {
             self.0.pop_front();
         }
         self.0.push_back(row);
@@ -275,6 +275,8 @@ pub(super) struct OutputTrace {
 }
 
 pub(super) struct Display {
+    pub presentation: u64,
+    pub lag_quarters: u8,
     pub tick: u64,
     pub render: Instant,
     pub done: Instant,
@@ -292,11 +294,16 @@ impl Trace {
     pub(super) fn new() -> Option<Self> {
         std::env::var_os("GTT_TRACE")
             .is_some_and(|v| v == "1")
-            .then(|| Self {
-                origin: Instant::now(),
-                simulation: Tail::new(),
-                display: Tail::new(),
-            })
+            .then(|| Self::at(Instant::now()))
+    }
+
+    fn at(origin: Instant) -> Self {
+        Self {
+            origin,
+            simulation: Tail::new(TRACE_LIMIT),
+            // Up to four draws for each retained local tick at 120 Hz.
+            display: Tail::new(4 * TRACE_LIMIT),
+        }
     }
 
     pub(super) fn report(&self) {
@@ -307,25 +314,29 @@ impl Trace {
         let us = |t: Instant| t.duration_since(self.origin).as_micros();
         let mut displays = self.display.0.iter().peekable();
         for sim in &self.simulation.0 {
-            write!(
-                out,
-                "GTT_TRACE terminal tick={} sample_us={} tick_start_us={} tick_end_us={}",
-                sim.tick,
-                us(sim.sample),
-                us(sim.step),
-                us(sim.stepped)
-            )?;
-            if let Some(publish) = sim.publish {
-                write!(
-                    out,
-                    " publish_us={} replaced_pending={}",
-                    us(publish),
-                    sim.replaced
-                )?;
-            }
             // A slow presenter may retain older rows than the simulation.
             while displays.next_if(|d| d.tick < sim.tick).is_some() {}
-            if let Some(d) = displays.next_if(|d| d.tick == sim.tick) {
+            loop {
+                write!(
+                    out,
+                    "GTT_TRACE terminal tick={} sample_us={} tick_start_us={} tick_end_us={}",
+                    sim.tick,
+                    us(sim.sample),
+                    us(sim.step),
+                    us(sim.stepped)
+                )?;
+                if let Some(publish) = sim.publish {
+                    write!(
+                        out,
+                        " publish_us={} replaced_pending={}",
+                        us(publish),
+                        sim.replaced
+                    )?;
+                }
+                let Some(d) = displays.next_if(|d| d.tick == sim.tick) else {
+                    writeln!(out)?;
+                    break;
+                };
                 let io = d.output;
                 write!(out, " render_us={}", us(d.render))?;
                 if let (Some(first), Some(last)) = (io.first, io.last) {
@@ -339,9 +350,21 @@ impl Trace {
                         io.bytes
                     )?;
                 }
-                write!(out, " done_us={} success={}", us(d.done), d.success)?;
+                // Pose time relative to the target, not queue or output latency.
+                let delay_us = u32::from(d.lag_quarters) * 1_000_000 / 120;
+                writeln!(
+                    out,
+                    " presentation={} interpolation_delay_us={} done_ns={} done_us={} success={}",
+                    d.presentation,
+                    delay_us,
+                    d.done.duration_since(self.origin).as_nanos(),
+                    us(d.done),
+                    d.success
+                )?;
+                if displays.peek().is_none_or(|next| next.tick != sim.tick) {
+                    break;
+                }
             }
-            writeln!(out)?;
         }
         Ok(())
     }
@@ -396,11 +419,7 @@ mod tests {
     #[test]
     fn trace_joins_only_matching_ticks_in_the_last_2048() {
         let origin = Instant::now();
-        let mut trace = Trace {
-            origin,
-            simulation: Tail::new(),
-            display: Tail::new(),
-        };
+        let mut trace = Trace::at(origin);
         for tick in 0..2050 {
             let sample = origin + Duration::from_micros(tick * 10);
             trace.simulation.push(Simulation {
@@ -413,6 +432,8 @@ mod tests {
             });
             if tick == 1 || tick == 3 {
                 trace.display.push(Display {
+                    presentation: tick / 2,
+                    lag_quarters: 0,
                     tick,
                     render: sample + Duration::from_micros(4),
                     done: sample + Duration::from_micros(7),
@@ -435,6 +456,45 @@ mod tests {
         assert!(row.contains("tick=3 sample_us=30 tick_start_us=31 tick_end_us=32 publish_us=33 replaced_pending=true render_us=34 output_start_us=35 output_end_us=36"));
         assert!(row.ends_with("done_us=37 success=true"));
         assert!(text.lines().last().unwrap().contains("tick=2049 "));
+    }
+
+    #[test]
+    fn repeated_draws_keep_their_own_bytes_delay_and_failure() {
+        let origin = Instant::now();
+        let mut trace = Trace::at(origin);
+        trace.simulation.push(Simulation {
+            tick: 1,
+            sample: origin,
+            step: origin,
+            stepped: origin,
+            publish: Some(origin),
+            replaced: false,
+        });
+        for (presentation, lag_quarters) in [(0, 3), (1, 1), (2, 0)] {
+            let render = origin + Duration::from_micros(presentation);
+            trace.display.push(Display {
+                presentation,
+                lag_quarters,
+                tick: 1,
+                render,
+                done: render + Duration::from_nanos(700),
+                output: OutputTrace {
+                    first: Some(render),
+                    last: Some(render),
+                    bytes: 10 + presentation,
+                    ..Default::default()
+                },
+                success: presentation != 2,
+            });
+        }
+        let mut buf = Vec::new();
+        trace.dump(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("bytes=10 presentation=0 interpolation_delay_us=25000 done_ns=700"));
+        assert!(text.contains("bytes=11 presentation=1 interpolation_delay_us=8333 done_ns=1700"));
+        assert!(text.contains("bytes=12 presentation=2 interpolation_delay_us=0 done_ns=2700"));
+        assert!(text.ends_with("done_us=2 success=false\n"));
     }
 
     #[test]
