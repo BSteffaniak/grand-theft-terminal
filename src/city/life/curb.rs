@@ -3,7 +3,6 @@
 use super::*;
 pub(crate) fn reserved(g: &Game, p: Pos) -> bool {
     dispatch::vehicles(g)
-        .into_iter()
         .flatten()
         .any(|(car, _)| car.pos.dist(p) < 5.5 && (car.pos.y - p.y).abs() < 2.)
         || dispatch::reserved(g, p)

@@ -51,6 +51,8 @@ fn get(g: &Game, k: &str) -> i32 {
 fn set(g: &mut Game, k: &str, n: i32) {
     if n == 0 {
         g.changes.remove(k);
+    } else if let Some(value) = g.changes.get_mut(k) {
+        *value = n;
     } else {
         g.changes.insert(k.into(), n);
     }

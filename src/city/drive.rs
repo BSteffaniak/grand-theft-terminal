@@ -10,6 +10,9 @@ const R: f32 = 0.34;
 mod catalog;
 #[path = "drive_controls.rs"]
 mod controls;
+#[path = "drive_fleet.rs"]
+mod fleet;
+pub(super) use fleet::HEADWAY;
 #[path = "drive_handling.rs"]
 mod handling;
 use handling::Mode;
@@ -1254,9 +1257,25 @@ pub(super) fn step(g: &mut Game, inputs: &[Input], trains: &[Pos]) {
     resolve(g, &inputs, trains, paths);
 }
 
-fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option<Path>>) {
+fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], paths: Vec<Option<Path>>) {
+    resolve_fleet(g, inputs, trains, paths, fleet::Fleet::new(&g.cars));
+}
+
+fn resolve_fleet(
+    g: &mut Game,
+    inputs: &[Input],
+    trains: &[Pos],
+    mut paths: Vec<Option<Path>>,
+    mut fleet: fleet::Fleet,
+) {
     let service = life::vehicles(g);
-    let district = life::curb::dispatch::vehicles(g);
+    // Five scheduled rounds fit inline. Keep the exact snapshot (including
+    // empty slots) if regional responders extend it.
+    let rounds = life::curb::dispatch::round_bodies(g);
+    let mut district = std::borrow::Cow::Borrowed(&rounds[..]);
+    for body in life::curb::dispatch::responders(g) {
+        district.to_mut().push(body);
+    }
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
         let c = &g.cars[id];
@@ -1287,7 +1306,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                 ..Default::default()
             }
         } else {
-            life::govern_fleet(g, id, pilot(c, g.tick), &district)
+            life::govern_fleet(g, id, pilot(c, g.tick), &district, fleet.nearby(c.pos, 0))
         };
         let steps = if near || parked { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
@@ -1326,7 +1345,7 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                     .flatten()
                     .any(|(body, _)| car.pos.dist(body.pos) < 7.)
             {
-                for (body, class) in service.iter().chain(&district).flatten() {
+                for (body, class) in service.iter().chain(district.iter()).flatten() {
                     if let Some(h) = contact(&car, s, body, spec(*class)) {
                         predicted = None;
                         let closing = velocity(&car, h, 0.);
@@ -1342,8 +1361,13 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                     }
                 }
             }
-            for (j, b) in g.cars.iter_mut().enumerate() {
-                if j == id || (b.pos.x - car.pos.x).abs() > PAIR_REACH {
+            let mut candidates = fleet.nearby(car.pos, 0);
+            while let Some(j) = candidates.next() {
+                let b = &mut g.cars[j];
+                if j == id
+                    || (b.pos.x - car.pos.x).abs() > PAIR_REACH
+                    || (b.pos.z - car.pos.z).abs() > PAIR_REACH
+                {
                     continue;
                 }
                 if let Some(h) = contact(&car, s, b, spec(j)) {
@@ -1358,11 +1382,16 @@ fn resolve(g: &mut Game, inputs: &[Input], trains: &[Pos], mut paths: Vec<Option
                         *path = None;
                     }
                     collide(&mut car, s, b, spec(j), h);
+                    fleet.record(j, b.pos);
+                    // Correction can move us across a bin boundary. Resume
+                    // strictly after j, just like the original ordered scan.
+                    candidates = fleet.nearby(car.pos, j + 1);
                 }
             }
         }
         controls::damage(&mut g.changes, id, d.impact);
         d.save(g, id, &car);
+        fleet.record(id, car.pos);
         g.cars[id] = car;
     }
     for p in &mut g.players {

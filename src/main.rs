@@ -66,21 +66,31 @@ fn clean(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1., 1.) } else { 0. }
 }
 fn advance(g: &mut Game, inputs: &[Input]) {
-    let controls: Vec<_> = (0..g.players.len())
-        .map(|i| {
-            let mut cmd = inputs.get(i).copied().unwrap_or_default();
-            cmd.turn = clean(cmd.turn);
-            cmd.look_yaw = if cmd.look_yaw.is_finite() {
-                cmd.look_yaw
-                    .clamp(-std::f32::consts::PI, std::f32::consts::PI)
-            } else {
-                0.
-            };
-            cmd.forward = clean(cmd.forward);
-            cmd.strafe = clean(cmd.strafe);
-            cmd
-        })
-        .collect();
+    // Keep ordinary rosters on the stack, but don't truncate larger saves.
+    let mut inline = [Input::default(); 16];
+    let mut overflow;
+    let controls = if let Some(slice) = inline.get_mut(..g.players.len()) {
+        slice
+    } else {
+        overflow = vec![Input::default(); g.players.len()];
+        &mut overflow[..]
+    };
+    for (out, input) in controls.iter_mut().zip(inputs) {
+        let mut cmd = *input;
+        cmd.turn = clean(cmd.turn);
+        cmd.look_yaw = if cmd.look_yaw.is_finite() {
+            cmd.look_yaw
+                .clamp(-std::f32::consts::PI, std::f32::consts::PI)
+        } else {
+            0.
+        };
+        cmd.forward = clean(cmd.forward);
+        cmd.strafe = clean(cmd.strafe);
+        *out = cmd;
+    }
+    advance_controls(g, controls);
+}
+fn advance_controls(g: &mut Game, controls: &[Input]) {
     g.tick += 1;
     buses::advance(g);
     districts::advance(g);
@@ -188,7 +198,7 @@ fn advance(g: &mut Game, inputs: &[Input]) {
             places::select(g, i);
         }
     }
-    city::tick(g, &controls);
+    city::tick(g, controls);
     for seat in 0..g.players.len() {
         places::visit(g, seat);
     }
@@ -515,6 +525,45 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_controls_match_collected_every_tick() {
+        for count in [1, 16, 17] {
+            let mut game = fresh(count);
+            let mut reference = game.clone();
+            for supplied in [count + 1, 0, count - 1, count] {
+                let inputs = vec![
+                    Input {
+                        turn: f32::NAN,
+                        look_yaw: 5.,
+                        forward: 2.,
+                        strafe: f32::NEG_INFINITY,
+                        ..Default::default()
+                    };
+                    supplied
+                ];
+                let expected: Vec<_> = (0..count)
+                    .map(|i| {
+                        if i < supplied {
+                            Input {
+                                forward: 1.,
+                                look_yaw: std::f32::consts::PI,
+                                ..Default::default()
+                            }
+                        } else {
+                            Input::default()
+                        }
+                    })
+                    .collect();
+                advance(&mut game, &inputs);
+                advance_controls(&mut reference, &expected);
+                assert!(
+                    serde_json::to_vec(&game).unwrap() == serde_json::to_vec(&reference).unwrap(),
+                    "{count} seats, {supplied} supplied"
+                );
+            }
+        }
+    }
+
     #[test]
     fn gait_controls_and_mid_blend_replay() {
         let mut game = fresh(1);

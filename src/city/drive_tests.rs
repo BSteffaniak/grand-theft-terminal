@@ -942,6 +942,34 @@ fn commuter_uses_shared_character_at_carriage_feet() {
 }
 
 #[test]
+fn indexed_fleet_matches_linear_every_tick() {
+    let mut game = crate::fresh(3);
+    // Straddle zero and both mask word boundaries. A correction can move
+    // a later driver before it gets its own turn.
+    for (seat, id) in [0, 64, 128].into_iter().enumerate() {
+        game.players[seat].car = Some(id);
+        game.cars[id].pos = ground(seat as f32 - 1.01, 40.);
+        game.cars[id].yaw = FRAC_PI_2;
+        game.cars[id].speed = 22. - 10. * seat as f32;
+        game.players[seat].pos = game.cars[id].pos;
+    }
+    let mut reference = game.clone();
+    for tick in 1..=32 {
+        let inputs = [crate::script(tick, 0), gas(-1.), gas(1.)];
+        game.tick = tick;
+        reference.tick = tick;
+        step(&mut game, &inputs, &[]);
+        let inputs = controls::update(&mut reference, &inputs);
+        let linear = fleet::Fleet::linear(&reference.cars);
+        resolve_fleet(&mut reference, &inputs, &[], vec![], linear);
+        assert!(
+            serde_json::to_vec(&game).unwrap() == serde_json::to_vec(&reference).unwrap(),
+            "tick {tick}"
+        );
+    }
+}
+
+#[test]
 fn driver_paths_preserve_ordered_impacts() {
     let mut game = crate::fresh(16);
     for (i, p) in game.players.iter_mut().enumerate() {

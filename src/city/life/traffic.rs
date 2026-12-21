@@ -117,7 +117,6 @@ pub(in crate::city) fn vehicles(g: &Game) -> [Option<(Car, usize)>; 5] {
 }
 pub(super) fn service_obstacle(g: &Game, p: Pos) -> bool {
     if curb::dispatch::vehicles(g)
-        .into_iter()
         .flatten()
         .any(|(c, _)| p.dist(c.pos) < 2.8 && (p.y - c.pos.y).abs() < 2.)
     {
@@ -859,7 +858,7 @@ pub(super) fn step(g: &mut Game) {
 fn ahead(c: &Car, p: Pos, (s, k): (f32, f32)) -> Option<f32> {
     let dx = p.x - c.pos.x;
     let dz = p.z - c.pos.z;
-    if dx.abs() > 37. || dz.abs() > 37. || (p.y - c.pos.y).abs() > 2.2 {
+    if dx.abs() > drive::HEADWAY || dz.abs() > drive::HEADWAY || (p.y - c.pos.y).abs() > 2.2 {
         return None;
     }
     let d = dx * s + dz * k;
@@ -1185,13 +1184,20 @@ fn regional_completed_court_turnover_tracks_peak_and_weekend() {
 
 #[cfg(test)]
 pub(in crate::city) fn govern(g: &Game, id: usize, cmd: Input) -> Input {
-    govern_fleet(g, id, cmd, &curb::dispatch::vehicles(g))
+    govern_fleet(
+        g,
+        id,
+        cmd,
+        &curb::dispatch::vehicles(g).collect::<Vec<_>>(),
+        0..g.cars.len(),
+    )
 }
 pub(in crate::city) fn govern_fleet(
     g: &Game,
     id: usize,
     mut cmd: Input,
     district: &[Option<(Car, usize)>],
+    nearby: impl Iterator<Item = usize>,
 ) -> Input {
     let c = &g.cars[id];
     if id == COPPER {
@@ -1216,8 +1222,8 @@ pub(in crate::city) fn govern_fleet(
     // Don't enter the box behind a stopped tail that leaves no room to exit.
     let heading = c.yaw.sin_cos();
     let mut gap = f32::INFINITY;
-    for b in &g.cars {
-        if let Some(d) = ahead(c, b.pos, heading) {
+    for j in nearby {
+        if let Some(d) = ahead(c, g.cars[j].pos, heading) {
             gap = gap.min(d);
         }
     }

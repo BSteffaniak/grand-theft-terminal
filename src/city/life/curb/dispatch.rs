@@ -395,18 +395,19 @@ pub(in crate::city) fn step(g: &mut Game) {
         r.advance(g);
     }
 }
-pub(in crate::city::life) fn round_bodies(g: &Game) -> [Option<(Car, usize)>; 5] {
+pub(in crate::city) fn round_bodies(g: &Game) -> [Option<(Car, usize)>; 5] {
     ROUNDS.map(|r| {
         r.site(g)
             .map(|s| (r.body(s, get(g, r.keys()[0])), usize::from(r != Court)))
     })
 }
 
-pub(in crate::city) fn vehicles(g: &Game) -> Vec<Option<(Car, usize)>> {
-    round_bodies(g)
-        .into_iter()
-        .chain(response::regional_units(g).map(|c| Some((c, 1))))
-        .collect()
+pub(in crate::city::life) fn vehicles(g: &Game) -> impl Iterator<Item = Option<(Car, usize)>> + '_ {
+    round_bodies(g).into_iter().chain(responders(g))
+}
+
+pub(in crate::city) fn responders(g: &Game) -> impl Iterator<Item = Option<(Car, usize)>> + '_ {
+    response::regional_units(g).map(|c| Some((c, 1)))
 }
 pub(super) fn draw(g: &Game, eye: Pos, out: &mut Vec<Block>) {
     for c in response::regional_units(g) {
