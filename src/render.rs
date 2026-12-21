@@ -36,6 +36,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 
 mod director;
 pub use director::CameraMode;
+mod checkpoint;
 mod horizon;
 mod lighting;
 mod paving;
@@ -477,7 +478,13 @@ impl Rotations {
 }
 thread_local! {static BOX_ROTATIONS: RefCell<Rotations> = const { RefCell::new(Rotations::new()) };}
 
+fn visible_block(view: &View, b: &Block) -> bool {
+    let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
+    view.sphere_visible(point(b.pos), scale.length() * 0.5)
+}
+
 struct Pass {
+    checkpoint: checkpoint::Checkpoint,
     scene_blocks: Vec<Block>,
     picture_cells: Vec<PictureCell>,
     picture_columns: Vec<Vec3>,
@@ -501,6 +508,45 @@ struct Pass {
     #[cfg(test)]
     conversion: std::time::Duration,
 }
+impl Pass {
+    fn draw_blocks(
+        &mut self,
+        batch: &[Block],
+        indoor: bool,
+        view: &View,
+        environment: &Environment,
+        rotations: &mut Rotations,
+    ) {
+        for b in batch {
+            if !indoor && reflections::plate(b) {
+                continue;
+            }
+            if !indoor && !visible_block(view, b) {
+                continue;
+            }
+            if crate::mesh::emit(b, &mut self.raster, &mut self.frame, view, environment) {
+                continue;
+            }
+            let transform = rotations.transform(b);
+            let tint = rgb(b.color).rgb().unwrap();
+            let luminous = lighting::luminous(b.color);
+            self.raster.draw(
+                &mut self.frame,
+                view,
+                environment,
+                if b.wheel {
+                    &self.wheel
+                } else if luminous {
+                    &self.glow
+                } else {
+                    &self.cube
+                },
+                &Instance::new(transform).tinted(tint),
+            );
+        }
+    }
+}
+
 impl Default for Pass {
     fn default() -> Self {
         let cube = Mesh::cuboid(
@@ -509,6 +555,7 @@ impl Default for Pass {
             rgb(0xffffff).rgb().unwrap(),
         );
         Self {
+            checkpoint: Default::default(),
             scene_blocks: Vec::new(),
             picture_cells: Vec::new(),
             picture_columns: Vec::new(),
@@ -795,63 +842,8 @@ pub fn draw_mode(
         }
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.scene += ns);
-        pass.frame.resize_pixels(view.pixels());
-        pass.raster.begin(&mut pass.frame, &view, &environment);
+
         pass.last_pose = Some((game.tick, p.pos));
-        let mut visible = [0u16; 9];
-        pass.horizon.alongside_ground(|| {
-            #[cfg(test)]
-            tour_cpu::lap(|t, ns| t.terrain += ns);
-            for x in tx - 4..=tx + 4 {
-                for z in tz - 4..=tz + 4 {
-                    let entry = pass.tiles.entry(x, z);
-                    if !view.sphere_visible(entry.center(), 36.) {
-                        continue;
-                    }
-                    visible[(x - tx + 4) as usize] |= 1 << (z - tz + 4);
-                    let mesh = entry.resolve(|| peer_tile(x, z));
-                    // Use the exact cached height range to reject tiles above or below the lens.
-                    if let Some((min, max)) = mesh.bounds()
-                        && (!view.box_visible(min, max) || misses_rows(&view, min, max))
-                    {
-                        continue;
-                    }
-                    pass.raster.draw(
-                        &mut pass.frame,
-                        &view,
-                        &environment,
-                        mesh,
-                        &Instance::IDENTITY,
-                    );
-                }
-            }
-        });
-        if remaining != 0 {
-            pass.tiles.fringe(
-                (tx, tz),
-                visible,
-                peer_tile,
-                horizon::Horizon::queue_near,
-                &mut remaining,
-            );
-            NEAR_BUDGET.set((live_tick, remaining));
-        }
-        #[cfg(test)]
-        tour_cpu::lap(|t, ns| t.near += ns);
-        pass.horizon
-            .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
-        #[cfg(test)]
-        tour_cpu::lap(|t, ns| t.far += ns);
-        #[cfg(test)]
-        tour_cpu::lap(|t, ns| t.terrain += ns);
-        // Include the puddle tops in the ground depth snapshot. Foreground
-        // silhouettes and raised glints drawn later occlude the reflection.
-        if !indoor {
-            for b in blocks.iter().filter(|b| reflections::plate(b)) {
-                crate::mesh::emit(b, &mut pass.raster, &mut pass.frame, &view, &environment);
-            }
-        }
-        pass.surfaces.prepare(&blocks, &pass.frame, indoor);
         lighting::collect(
             &mut pass.lights,
             &blocks,
@@ -860,37 +852,89 @@ pub fn draw_mode(
             sun,
             p.car.and_then(|id| game.cars.get(id)),
         );
-        BOX_ROTATIONS.with_borrow_mut(|rotations| {
-            for b in blocks.drain(..) {
-                if !indoor && reflections::plate(&b) {
-                    continue;
+        // Reflections need the unfiltered outdoor scene. Inside, discard
+        // invisible geometry before comparing the ordered raster inputs.
+        if indoor {
+            blocks.retain(|b| visible_block(&view, b));
+        }
+        let plan = pass.checkpoint.plan(
+            indoor,
+            view,
+            environment,
+            (tx, tz),
+            &blocks,
+            &mut pass.frame,
+        );
+        if !matches!(plan, checkpoint::Plan::Resume(_)) {
+            pass.raster.begin(&mut pass.frame, &view, &environment);
+            let mut visible = [0u16; 9];
+            pass.horizon.alongside_ground(|| {
+                #[cfg(test)]
+                tour_cpu::lap(|t, ns| t.terrain += ns);
+                for x in tx - 4..=tx + 4 {
+                    for z in tz - 4..=tz + 4 {
+                        let entry = pass.tiles.entry(x, z);
+                        if !view.sphere_visible(entry.center(), 36.) {
+                            continue;
+                        }
+                        visible[(x - tx + 4) as usize] |= 1 << (z - tz + 4);
+                        let mesh = entry.resolve(|| peer_tile(x, z));
+                        // Use the exact cached height range to reject tiles above or below the lens.
+                        if let Some((min, max)) = mesh.bounds()
+                            && (!view.box_visible(min, max) || misses_rows(&view, min, max))
+                        {
+                            continue;
+                        }
+                        pass.raster.draw(
+                            &mut pass.frame,
+                            &view,
+                            &environment,
+                            mesh,
+                            &Instance::IDENTITY,
+                        );
+                    }
                 }
-                let pos = point(b.pos);
-                let scale = Vec3::new(b.size.x.into(), b.size.y.into(), b.size.z.into());
-                if !view.sphere_visible(pos, scale.length() * 0.5) {
-                    continue;
-                }
-                if crate::mesh::emit(&b, &mut pass.raster, &mut pass.frame, &view, &environment) {
-                    continue;
-                }
-                let transform = rotations.transform(&b);
-                let tint = rgb(b.color).rgb().unwrap();
-                let luminous = lighting::luminous(b.color);
-                pass.raster.draw(
-                    &mut pass.frame,
-                    &view,
-                    &environment,
-                    if b.wheel {
-                        &pass.wheel
-                    } else if luminous {
-                        &pass.glow
-                    } else {
-                        &pass.cube
-                    },
-                    &Instance::new(transform).tinted(tint),
+            });
+            if remaining != 0 {
+                pass.tiles.fringe(
+                    (tx, tz),
+                    visible,
+                    peer_tile,
+                    horizon::Horizon::queue_near,
+                    &mut remaining,
                 );
+                NEAR_BUDGET.set((live_tick, remaining));
             }
+            #[cfg(test)]
+            tour_cpu::lap(|t, ns| t.near += ns);
+            pass.horizon
+                .draw(&mut pass.raster, &mut pass.frame, &view, &environment);
+            #[cfg(test)]
+            tour_cpu::lap(|t, ns| t.far += ns);
+            #[cfg(test)]
+            tour_cpu::lap(|t, ns| t.terrain += ns);
+        }
+        // Include the puddle tops in the ground depth snapshot. Foreground
+        // silhouettes and raised glints drawn later occlude the reflection.
+        if !indoor {
+            for b in blocks.iter().filter(|b| reflections::plate(b)) {
+                crate::mesh::emit(b, &mut pass.raster, &mut pass.frame, &view, &environment);
+            }
+        }
+        pass.surfaces.prepare(&blocks, &pass.frame, indoor);
+        BOX_ROTATIONS.with_borrow_mut(|rotations| {
+            let start = match plan {
+                checkpoint::Plan::Draw => 0,
+                checkpoint::Plan::Capture(n) => {
+                    pass.draw_blocks(&blocks[..n], indoor, &view, &environment, rotations);
+                    pass.checkpoint.capture(&pass.frame);
+                    n
+                }
+                checkpoint::Plan::Resume(n) => n,
+            };
+            pass.draw_blocks(&blocks[start..], indoor, &view, &environment, rotations);
         });
+        blocks.clear();
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.objects += ns);
         pass.scene_blocks = blocks;
@@ -1582,6 +1626,52 @@ mod tests {
         );
         tiles.retain_predictions(current, None);
         assert!(jobs.iter().all(|(_, slot)| slot.upgrade().is_none()));
+    }
+
+    #[test]
+    fn checkpoint_matches_full_rgb_and_depth_through_motion_and_resize() {
+        let run = |reuse: bool| {
+            PASSES.with_borrow_mut(Vec::clear);
+            let mut game = crate::fresh(1);
+            let mut out = Vec::new();
+            let mut hits = 0;
+            for i in 0..18 {
+                crate::advance(&mut game, &[]);
+                if i == 6 {
+                    game.players[0].yaw += 0.5;
+                }
+                if i == 15 {
+                    game.players[0].pos = Pos::new(2., 0., 67.);
+                }
+                let area = Rect::new(0, 0, if i < 10 { 64 } else { 80 }, 24);
+                if !reuse {
+                    PASSES.with_borrow_mut(|passes| {
+                        if let Some(p) = passes.first_mut() {
+                            p.checkpoint = Default::default();
+                        }
+                    });
+                }
+                let mut buffer = Buffer::empty(area);
+                draw(
+                    &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                    area,
+                    &game,
+                    0,
+                    false,
+                    false,
+                );
+                PASSES.with_borrow(|passes| {
+                    let pass = &passes[0];
+                    hits += pass.checkpoint.hits;
+                    out.push(pass.frame.digest());
+                });
+            }
+            if reuse {
+                assert!(hits > 0);
+            }
+            out
+        };
+        assert_eq!(run(false), run(true));
     }
 
     #[test]
