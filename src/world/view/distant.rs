@@ -172,8 +172,10 @@ type View = Arc<[Arc<Page>]>;
 type Snapshot = (Vec<Key>, View);
 
 thread_local! {
-    // One bounded ordered survey per render thread, never clipped blocks.
-    static LATEST: std::cell::RefCell<Option<Snapshot>> = const { std::cell::RefCell::new(None) };
+    // The presenter alternates two seats on one thread. A regional view can
+    // exceed the shared FIFO by itself, so retain two independently capped
+    // surveys, never clipped blocks. Count even shared pages against each cap.
+    static RECENT: std::cell::RefCell<VecDeque<Snapshot>> = const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
 #[derive(Default)]
@@ -186,16 +188,25 @@ struct Cache {
 }
 impl Cache {
     fn render_view(shared: &Mutex<Self>, keys: Vec<Key>) -> View {
-        LATEST.with_borrow_mut(|latest| {
-            if let Some((old, pages)) = latest.as_ref()
-                && *old == keys
-            {
-                return pages.clone();
+        RECENT.with_borrow_mut(|recent| {
+            if let Some(i) = recent.iter().position(|(old, _)| *old == keys) {
+                recent.swap(0, i);
+                return recent[0].1.clone();
             }
-            let pages = Self::snapshot(shared, &keys, latest.as_ref(), Page::load);
-            *latest = (pages.len() <= 1024
-                && pages.iter().map(|p| p.len()).sum::<usize>() < BUDGET)
-                .then(|| (keys, pages.clone()));
+            // A moving seat usually changes just a few fringe keys. Recover
+            // evicted pages from either survey before rebuilding geometry.
+            let pages = Self::snapshot(shared, &keys, |key| {
+                recent
+                    .iter()
+                    .find_map(|(old, pages)| old.binary_search(&key).ok().map(|i| pages[i].clone()))
+                    .unwrap_or_else(|| Arc::new(Page::load(key)))
+            });
+            if pages.len() <= 1024 && pages.iter().map(|p| p.len()).sum::<usize>() <= 2 * BUDGET {
+                if recent.len() == 2 {
+                    recent.pop_back();
+                }
+                recent.push_front((keys, pages.clone()));
+            }
             pages
         })
     }
@@ -203,8 +214,7 @@ impl Cache {
     fn snapshot(
         shared: &Mutex<Self>,
         keys: &[Key],
-        latest: Option<&Snapshot>,
-        mut load: impl FnMut(Key) -> Page,
+        mut load: impl FnMut(Key) -> Arc<Page>,
     ) -> View {
         debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         // Declare before the guard so evicted geometry is freed after unlock.
@@ -213,16 +223,7 @@ impl Cache {
         let Ok(mut cache) = shared.try_lock() else {
             // Another seat is publishing. Reuse only exact page matches;
             // fill gaps locally in the new view's traversal order.
-            return keys
-                .iter()
-                .map(|&key| {
-                    latest
-                        .and_then(|(old, pages)| {
-                            old.binary_search(&key).ok().map(|i| pages[i].clone())
-                        })
-                        .unwrap_or_else(|| Arc::new(load(key)))
-                })
-                .collect();
+            return keys.iter().copied().map(load).collect();
         };
         // Split seats often revisit exactly the same ordered page list even
         // while moving. Never reuse eye-dependent visibility or clipping.
@@ -237,7 +238,7 @@ impl Cache {
             for (index, slot) in slots.iter_mut().enumerate() {
                 if slot.is_none() {
                     missing.push(index);
-                    *slot = Some(Arc::new(load(keys[index])));
+                    *slot = Some(load(keys[index]));
                 }
             }
             // All slots are ready. Publishing is optional, drawing is not.
@@ -561,6 +562,52 @@ fn cold_and_reused_views_match_eager_block_order() {
 }
 
 #[test]
+fn split_far_keeps_both_ordered_surveys_across_shared_eviction() {
+    // Same alternating render thread and starting positions as perf_tour.
+    let cache = Mutex::new(Cache::default());
+    let a = Pos::new(2., 0., 67.);
+    let b = Pos::new(3200., 0., -6500.);
+    let first = Cache::render_view(&cache, visible_keys(a));
+    let second = Cache::render_view(&cache, visible_keys(b));
+    let mut union = HashMap::new();
+    for (eye, pages) in [(a, &first), (b, &second)] {
+        union.extend(
+            visible_keys(eye)
+                .into_iter()
+                .zip(pages.iter().map(|p| p.len())),
+        );
+    }
+    let entries = union.values().sum::<usize>();
+    assert!(entries >= BUDGET, "split survey now fits: {entries}");
+    assert!(cache.lock().unwrap().entries < BUDGET);
+    for (eye, original) in [(a, &first), (b, &second)] {
+        let warm = Cache::render_view(&cache, visible_keys(eye));
+        assert!(Arc::ptr_eq(original, &warm));
+        let mut actual = Vec::new();
+        draw(&warm, eye, &mut actual);
+        assert_ordered(&actual, &eager(eye));
+    }
+
+    // Cross a page boundary with an empty FIFO. Even pages that never fit
+    // the shared cache must retain their initialized models and road grades.
+    let moved = Pos::new(a.x + METRES, 0., a.z);
+    let old = visible_keys(a);
+    let new = visible_keys(moved);
+    assert_ne!(old, new);
+    *cache.lock().unwrap() = Cache::default();
+    let shifted = Cache::render_view(&cache, new.clone());
+    for (i, key) in new.iter().enumerate() {
+        if let Ok(j) = old.binary_search(key) {
+            assert!(Arc::ptr_eq(&first[j], &shifted[i]));
+        }
+    }
+    let mut actual = Vec::new();
+    draw(&shifted, moved, &mut actual);
+    assert_ordered(&actual, &eager(moved));
+    RECENT.with_borrow(|recent| assert_eq!(recent.len(), 2));
+}
+
+#[test]
 fn busy_cache_draws_exact_view_and_reuses_only_matching_pages() {
     let cache = Mutex::new(Cache::default());
     let guard = cache.lock().unwrap();
@@ -584,10 +631,10 @@ fn busy_publication_keeps_loaded_pages_in_order() {
     let cache = Mutex::new(Cache::default());
     let eye = sites()[0].c;
     let mut guard = None;
-    let pages = Cache::snapshot(&cache, &visible_keys(eye), None, |key| {
+    let pages = Cache::snapshot(&cache, &visible_keys(eye), |key| {
         // Acquire after the initial lookup and hold through publication.
         guard.get_or_insert_with(|| cache.lock().unwrap());
-        Page::load(key)
+        Arc::new(Page::load(key))
     });
     let mut blocks = Vec::new();
     draw(&pages, eye, &mut blocks);
@@ -599,7 +646,7 @@ fn busy_publication_keeps_loaded_pages_in_order() {
 fn held_view_survives_eviction_without_pinning_resident_pages() {
     let cache = Mutex::new(Cache::default());
     let keys = vec![(0, 0), (0, 1)];
-    let snapshot = |keys: &[Key]| Cache::snapshot(&cache, keys, None, Page::load);
+    let snapshot = |keys: &[Key]| Cache::snapshot(&cache, keys, |key| Arc::new(Page::load(key)));
     let view = snapshot(&keys);
     assert!(Arc::ptr_eq(&view, &snapshot(&keys)));
     let eye = Pos::new(-600., 0., 0.);
