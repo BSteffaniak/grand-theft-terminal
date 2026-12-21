@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attribute 30 Hz terminal jitter from perf_pty run.json or GTT_TRACE stderr.
+"""Measure terminal deliveries from perf_pty run.json or GTT_TRACE stderr.
 
     python3 scripts/perf_jitter.py target/speed/idle-final/*/run.json
     python3 scripts/perf_jitter.py --events stderr
@@ -11,6 +11,11 @@ completion gap - period = missing periods + sample drift over those ticks +
 changes in each sample-to-done stage duration. Negative values absorb delay.
 A PTY receipt adds the difference of the two gaps, not an absolute latency.
 Largest positive contribution is timing evidence, not a CPU or blocking claim.
+Attribution and abs_jitter_us retain the 30 Hz reference. Done and receipt
+also score every delivered gap at 30/60/120 Hz. Repeated ticks reuse the
+source sample; input age includes that hold. Span rates count deliveries
+after the first over first-to-last time, unlike whole-window PTY throughput.
+Use run.json for matched data: stderr alone cannot detect omitted draws.
 """
 import argparse
 from collections import Counter
@@ -19,9 +24,10 @@ from pathlib import Path
 
 if __package__:
     from . import perf_trace
+    from .perf_cadence import cadence
 else:
     import perf_trace
-
+    from perf_cadence import cadence
 
 # Integer units of 1/30 ns keep boundary comparisons and attribution exact.
 SECOND = 1_000_000_000
@@ -33,6 +39,8 @@ NAMES = ('sample', 'tick', 'snapshot', 'queue', 'render', 'output', 'finish')
 
 def distribution(values):
     ordered = sorted(values)
+    if not ordered:
+        return None
     return {f'p{p}': ordered[(len(ordered)*p + 99)//100 - 1] / US for p in (50, 95, 99, 100)}
 
 
@@ -49,13 +57,20 @@ def measured(run, rows, frames):
     stamps = [t for _, _, t in run['frames']]
     first = next(i for i, t in enumerate(stamps) if t >= run['origin_ns'])
     end = first + len(run['gaps_ns']) + 1
+    stop = (run['origin_ns'] + run['seconds'] * SECOND if 'seconds' in run else
+            next((e['planned_ns'] for e in run.get('events', []) if e['action'] == '\x03'), None))
+    if stop is not None and sum(run['origin_ns'] <= t < stop for t in stamps) != end - first:
+        raise ValueError('incorrect measured window length')
     offset = len(stamps) - len(frames)
     if first < offset or end > len(stamps):
         raise ValueError('trace tail does not cover the measured window')
     stamps = stamps[first:end]
     if [b-a for a, b in zip(stamps, stamps[1:])] != run['gaps_ns'] or len(stamps) != run['metrics']['frames']:
         raise ValueError('measured receipt gaps disagree with run.json')
-    return frames[first-offset:end-offset]
+    matched = frames[first-offset:end-offset]
+    if 'frame_bytes' in run['metrics'] and sum(r['bytes'] for r in matched) != run['metrics']['frame_bytes']:
+        raise ValueError('measured bytes disagree with run.json')
+    return matched
 
 
 def analyze(rows, run=None, events=False):
@@ -66,7 +81,7 @@ def analyze(rows, run=None, events=False):
         frames = measured(run, rows, frames)
     if len(frames) < 2:
         raise ValueError('need two successful frames')
-    window = rows[frames[0]['tick']-rows[0]['tick']:frames[-1]['tick']-rows[0]['tick']+1]
+    window = [r for r in perf_trace.simulations(rows) if frames[0]['tick'] <= r['tick'] <= frames[-1]['tick']]
     missing = {}
     pending = None
     for r in window:
@@ -93,6 +108,9 @@ def analyze(rows, run=None, events=False):
         before, after = durations(a), durations(b)
         parts = dict(missing_ticks=len(skipped)*SECOND,
                      sample_drift=clocks['sample'][-1] - (len(skipped)+1)*SECOND)
+        if a['tick'] == b['tick']:
+            # There is no simulation interval or sample drift on a repeat.
+            parts.update(sample_drift=0, repeat_baseline=-SECOND)
         parts.update({k: (after[k]-before[k])*US for k in NAMES})
         leaders = {}
         for key, counts in dominant.items():
@@ -110,21 +128,40 @@ def analyze(rows, run=None, events=False):
             clipped = {k: max(0, b[y]-max(a['done_us'], b[x]))
                        for k, x, y in zip(NAMES, STAGES[:-1], STAGES[1:])}
             clipped['before_sample'] = max(0, b['sample_us']-a['done_us'])
-            details.append(dict(previous_tick=a['tick'], tick=b['tick'],
+            details.append(dict(delivery_index=i+1, previous_tick=a['tick'], tick=b['tick'],
+                                repeated=a['tick'] == b['tick'], bytes=b['bytes'],
                                 missing={t: missing[t] for t in skipped}, dominant=leaders,
                                 gaps_us={k: v[-1]/US for k, v in clocks.items()},
                                 contributions_us={k: v/US for k, v in parts.items()},
                                 in_done_gap_us=clipped, frame_us=after,
+                                snapshot_age_us=b['done_us']-b['publish_us'],
                                 input_age_us=b['done_us']-b['sample_us']))
     result = dict(window='measured' if run is not None else 'retained', first_tick=frames[0]['tick'],
                   last_tick=frames[-1]['tick'], frames=len(frames), missing_ticks=len(missing),
                   missing_by_reason=Counter(missing.values()), dominant_over_30hz=dominant,
                   dominant_over_100ms=long,
+                  snapshot_age_us=distribution((r['done_us']-r['publish_us'])*US for r in frames),
                   input_age_us=distribution((r['done_us']-r['sample_us'])*US for r in frames))
+    wire = sum(r['bytes'] for r in frames)
+    distinct = len({r['tick'] for r in frames})
+    result.update(delivered_ticks=distinct, repeated_frames=len(frames)-distinct,
+                  frame_bytes=wire, bytes_per_frame=wire/len(frames))
+    if run is not None:
+        result['present_hz'] = run.get('present_hz')
+        if 'seconds' in run:
+            result.update(fps=len(frames)/run['seconds'], bytes_per_s=wire/run['seconds'])
+        else:
+            result.update(fps=run['metrics'].get('fps'), bytes_per_s=run['metrics'].get('bytes_per_s'))
     clocks['all_samples'] = [(b['sample_us']-a['sample_us'])*US for a, b in zip(window, window[1:])]
     for key, gaps in clocks.items():
         result[key] = dict(gap_us=distribution(gaps), abs_jitter_us=distribution(abs(g-SECOND) for g in gaps),
                            over_30hz=sum(g > SECOND for g in gaps), over_100ms=sum(g > 100_000*US for g in gaps))
+        if key in ('done', 'receipt'):
+            ns = [gap // 30 for gap in gaps]
+            span = sum(ns)
+            result[key].update(cadence(ns), gaps=len(ns), coalesced=ns.count(0),
+                               span_fps=len(ns)*SECOND/span if span else None,
+                               span_bytes_per_s=(wire-frames[0]['bytes'])*SECOND/span if span else None)
     if events:
         result['events'] = details
     return result

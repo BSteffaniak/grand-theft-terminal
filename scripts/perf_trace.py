@@ -17,6 +17,9 @@ count, not absolute timestamps (different clock origins). PTY gaps use marker
 receipt, not display time. Reads can coalesce; only intervals between reads
 of the same frame enter max_read_gap_ns. No terminal payloads are needed.
 Events include gaps over 1/30 s on either clock, with separate >100 ms flags.
+Repeated ticks must carry identical simulation/publication data and distinct,
+ordered presentations. A legacy trace with one display per tick cannot restore
+unlogged deliveries: do not pair an unmatched marker stream by tick or time.
 Tick intervals may overlap rendering; they are not additional gap components.
 """
 import argparse
@@ -64,7 +67,12 @@ def parse(lines):
             raise error
         if rows:
             prev = rows[-1]
-            if row['tick'] != prev['tick'] + 1 or row['sample_us'] < prev.get('publish_us', prev['tick_end_us']):
+            if row['tick'] == prev['tick']:
+                if (not prev.get('success') or 'render_us' not in row or row == prev
+                        or any(row[k] != prev[k] for k in SAMPLE + PUBLISH)):
+                    raise error
+            elif (row['tick'] != prev['tick'] + 1
+                  or row['sample_us'] < prev.get('publish_us', prev['tick_end_us'])):
                 raise error
         if 'render_us' in row:
             if row['render_us'] < last_done:
@@ -76,8 +84,17 @@ def parse(lines):
     return rows
 
 
+def simulations(rows):
+    return [r for i, r in enumerate(rows) if not i or r['tick'] != rows[i-1]['tick']]
+
+
 def pty_events(run, frames, truncated):
     markers, reads = run['frames'], run['reads']
+    # A missing repeat can look just like a discarded prefix, even when
+    # all byte counts agree. Only use legacy suffix matching at single rate.
+    repeated = any(a['tick'] == b['tick'] for a, b in zip(frames, frames[1:]))
+    if repeated or run.get('present_hz') in (60, 120):
+        truncated = False
     if len(markers) < len(frames) or (not truncated and len(markers) != len(frames)):
         raise ValueError('PTY frame count does not match trace')
     offset = stamp = 0
@@ -88,7 +105,8 @@ def pty_events(run, frames, truncated):
     previous = None
     last_end = 0
     events = {}
-    for frame, (a, b, ns) in zip(frames, markers[len(markers) - len(frames):], strict=True):
+    tail = markers[len(markers) - len(frames):]
+    for index, (frame, (a, b, ns)) in enumerate(zip(frames, tail, strict=True)):
         first = bisect.bisect_right(reads, a, key=lambda r: r[0])
         last = bisect.bisect_left(reads, b, key=lambda r: r[0])
         if (a < last_end or b <= a or b - a != frame.get('bytes') or last >= len(reads)
@@ -96,7 +114,7 @@ def pty_events(run, frames, truncated):
             raise ValueError(f'PTY frame mismatch at tick {frame["tick"]}')
         if previous is not None:
             gap = ns - previous
-            events[frame['tick']] = dict(gap_ns=gap, over_30hz=gap * 30 > 1_000_000_000,
+            events[index] = dict(gap_ns=gap, over_30hz=gap * 30 > 1_000_000_000,
                                          over_100ms=gap > 100_000_000, reads=last - first + 1,
                                          max_read_gap_ns=max((reads[i][1] - reads[i-1][1]
                                                               for i in range(first+1, last+1)), default=0))
@@ -107,12 +125,14 @@ def pty_events(run, frames, truncated):
 def analyze(rows, run=None):
     frames = [r for r in rows if r.get('success')]
     pty = pty_events(run, frames, rows[0]['tick'] != 0) if run is not None else {}
+    failed = sum(r.get('success') is False for r in rows)
+    rows = simulations(rows)
     samples = [r['sample_us'] for r in rows]
     events = []
-    for prev, r in zip(frames, frames[1:]):
+    for index, (prev, r) in enumerate(zip(frames, frames[1:]), 1):
         start, end = prev['done_us'], r['done_us']
         gap = end - start
-        receipt = pty.get(r['tick'])
+        receipt = pty.get(index)
         if gap * 30 <= 1_000_000 and not (receipt and receipt['over_30hz']):
             continue
         stages = {'sample': (r['sample_us'], r['tick_start_us']),
@@ -136,7 +156,7 @@ def analyze(rows, run=None):
                                   replaced_pending=t.get('replaced_pending', False)))
         event = dict(previous_tick=prev['tick'], tick=r['tick'], gap_us=gap,
                      over_30hz=gap * 30 > 1_000_000, over_100ms=gap > 100_000,
-                     intervening_ticks=r['tick'] - prev['tick'] - 1,
+                     delivery_index=index, intervening_ticks=max(0, r['tick'] - prev['tick'] - 1),
                      frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
                      ticks=ticks, **{k: r[k] for k in OUTPUT if k in r})
         if 'output' in stages:
@@ -145,7 +165,7 @@ def analyze(rows, run=None):
         if receipt:
             event['pty'] = receipt
         events.append(event)
-    result = dict(ticks=len(rows), successful=len(frames), failed=sum(r.get('success') is False for r in rows),
+    result = dict(ticks=len(rows), successful=len(frames), failed=failed,
                   gaps=max(0, len(frames)-1), over_30hz=sum(e['over_30hz'] for e in events),
                   over_100ms=sum(e['over_100ms'] for e in events), events=events)
     if run is not None:

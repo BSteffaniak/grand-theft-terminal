@@ -7,12 +7,15 @@ BMUX wraps each draw in DEC 2026 synchronized output immediately before
 flushing. Timestamp receipt of the closing marker, NOT writes, simulation
 steps, emulator rendering or physical display. Reader scheduling and PTY
 buffering contribute to gaps; coalesced completions share a timestamp.
-CPU and peak RSS cover the entire child, including startup and saving.
+CPU, peak RSS and --perf host_* fields cover the entire child, including
+warmup. Host delivery and snapshot ages include repeated draws even when a
+legacy trace logs only the first per tick. They are not measured-window ages.
 Run JSON stores monotonic ns relative to launch: reads [end_offset, ns],
 frames [start_offset, exclusive_end, ns]. Frame bytes include both markers.
 Nearest-rank percentiles and strict >33/>100 ms counts use consecutive
 completions inside the measured window, including the resize transition.
-A 30 Hz miss is one gap strictly over 1/30 s; excess_30hz_ms sums only
+All runs score actual receipts against 30/60/120 Hz, regardless of requested
+--present-hz. A miss is one gap strictly over the period; excess_30hz_ms sums only
 positive overruns. Pre/post exclude the single resize gap from the last
 completion before resize sent_ns to the first at or after it. This is
 timing attribution, not proof the resize caused a delay.
@@ -45,8 +48,11 @@ import termios
 import threading
 import time
 
-NS = 1_000_000_000
-MS = 1_000_000
+if __package__:
+    from .perf_cadence import MS, NS, RATES, cadence
+else:
+    from perf_cadence import MS, NS, RATES, cadence
+
 END = b'\x1b[?2026l'
 MARKER = re.compile(rb'\x1b\[\?2026([hl])')
 INITIAL = (40, 120)  # rows, columns
@@ -367,13 +373,6 @@ def frames(data, reads):
         raise RuntimeError('truncated synchronized update')
 
 
-def cadence(gaps):
-    # Keep overruns in scaled integer units until the final conversion.
-    excess = [30 * gap - NS for gap in gaps if 30 * gap > NS]
-    return dict(over_30hz=len(excess), over_30hz_pct=100 * len(excess) / len(gaps),
-                excess_30hz_ms=sum(excess) / (30 * MS))
-
-
 def analyze(data, result, seconds, idle=False):
     parsed = result['frames'] = list(frames(data, result['reads']))
     if not parsed or b'\x1b[?1049h' not in data[:parsed[0][0]] or b'\x1b[?1049l' not in data[parsed[-1][1]:]:
@@ -420,6 +419,11 @@ def analyze(data, result, seconds, idle=False):
                    coalesced=gaps.count(0), frame_bytes=wire, bytes_per_frame=wire / len(times),
                    bytes_per_s=wire / seconds, cpu_pct=result['cpu_pct'],
                    cpu_s=result['user_s'] + result['system_s'], peak_rss_bytes=result['peak_rss_bytes'])
+    display = result.get('gtt_perf', {}).get('terminal-display', {})
+    for key in ('delivery_us', 'snapshot_age_us'):
+        if key in display:
+            for stat, value in display[key].items():
+                metrics[f'host_{key}_{stat}'] = value
     return metrics
 
 
@@ -446,8 +450,12 @@ def main():
                         help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
                         help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
+    parser.add_argument('--present-hz', type=int, choices=RATES,
+                        help='request GTT_PRESENT_HZ for both binaries (not proof of delivery rate)')
     args = parser.parse_args()
     env = dict(ENV, GTT_PERF='1') if args.perf else ENV
+    if args.present_hz:
+        env = dict(env, GTT_PRESENT_HZ=str(args.present_hz))
     if args.trace:
         env = dict(env, GTT_TRACE='1')
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
@@ -470,7 +478,7 @@ def main():
         for label in (reversed(binaries) if i % 2 else binaries):
             folder = args.out / f'{i + 1:02d}-{label}'
             folder.mkdir()
-            result = dict(reads=[], events=[])
+            result = dict(reads=[], events=[], seconds=args.seconds, present_hz=args.present_hz)
             binary = Path(binaries[label]['path'])
             try:
                 if digest(binary) != binaries[label]['sha256']:
