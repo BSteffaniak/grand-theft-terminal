@@ -1,19 +1,28 @@
 //! One bounded queue for every view. A request owns neither the survey nor
 //! the output: replacing a prediction cancels its queued work by dropping it.
 use super::{Mesh, side_mesh};
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
-    cell::Cell,
+    cell::{OnceCell, RefCell},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
         mpsc::{SyncSender, sync_channel},
     },
 };
 
+type Prediction = OnceLock<Arc<Built>>;
+
+#[derive(Default)]
+struct Side {
+    pending: RefCell<Option<Arc<Prediction>>>,
+    resolved: OnceCell<Arc<Built>>,
+}
+
 #[derive(Default)]
 pub(super) struct Survey {
     pub(super) center: (i32, i32),
-    sides: [Arc<OnceLock<Built>>; 4],
-    submitted: [Cell<bool>; 4],
+    sides: [Side; 4],
     #[cfg(test)]
     counted: [Cell<bool>; 4],
 }
@@ -40,7 +49,7 @@ enum Job {
     Side {
         center: (i32, i32),
         side: usize,
-        output: Weak<OnceLock<Built>>,
+        output: Weak<Prediction>,
     },
     Near {
         key: (i32, i32),
@@ -57,7 +66,7 @@ impl Job {
                 output,
             } => {
                 if let Some(slot) = output.upgrade() {
-                    slot.get_or_init(|| Built::new(center, side));
+                    slot.get_or_init(|| Arc::new(Built::new(center, side)));
                 }
             }
             Self::Near {
@@ -129,31 +138,45 @@ impl Survey {
         // little lead time or not enough capacity for all four sides.
         for side in (0..4).rev() {
             let slot = &self.sides[side];
-            if self.submitted[side].get() || slot.get().is_some() {
+            if slot.resolved.get().is_some() || slot.pending.borrow().is_some() {
                 continue;
             }
+            let pending = Arc::new(Prediction::new());
             let job = Job::Side {
                 center: self.center,
                 side,
-                output: Arc::downgrade(slot),
+                output: Arc::downgrade(&pending),
             };
             if queue.try_send(job).is_err() {
                 break;
             }
-            self.submitted[side].set(true);
+            slot.pending.replace(Some(pending));
             sent = true;
         }
         sent
     }
 
     pub(super) fn ready(&self, side: usize) -> bool {
-        self.sides[side].get().is_some()
+        let slot = &self.sides[side];
+        slot.resolved.get().is_some()
+            || slot
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.get().is_some())
     }
 
     pub(super) fn side(&self, side: usize) -> &Mesh {
-        // A queued job holds no lock. Take over immediately unless this
-        // exact side is already running; never wait for another prediction.
-        let built = self.sides[side].get_or_init(|| Built::new(self.center, side));
+        // Only the presenter writes resolved. Poll the worker once and drop
+        // the ticket before building locally: queued work then expires and
+        // an already-running worker can neither block nor replace our mesh.
+        let slot = &self.sides[side];
+        let built = slot.resolved.get_or_init(|| {
+            slot.pending
+                .take()
+                .and_then(|p| p.get().cloned())
+                .unwrap_or_else(|| Arc::new(Built::new(self.center, side)))
+        });
         // Charge cumulative build time once on consumption, not as draw latency.
         #[cfg(test)]
         if !self.counted[side].replace(true) {
@@ -168,13 +191,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stalled_prediction_never_blocks_preparation_or_draw() {
+        let survey = Survey::new((-2, 1));
+        let (tx, rx) = sync_channel(4);
+        assert!(survey.submit(&tx));
+        let Job::Side {
+            side,
+            output,
+            center,
+        } = rx.recv().unwrap()
+        else {
+            panic!()
+        };
+        let (started, entered) = sync_channel(0);
+        let (release, resume) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let slot = output.upgrade().unwrap();
+            slot.get_or_init(|| {
+                started.send(()).unwrap();
+                // Watchdog only: the handshake, not a sleep, orders the race.
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                Arc::new(Built::new(center, side))
+            });
+        });
+        entered.recv().unwrap();
+        assert!(!survey.ready(side));
+        assert!(!survey.submit(&tx));
+        let mesh = survey.side(side);
+        assert!(survey.ready(side));
+        assert!(!survey.submit(&tx));
+        assert!(std::ptr::eq(mesh, survey.side(side)));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(std::ptr::eq(mesh, survey.side(side)));
+        assert!(*mesh == side_mesh(center.0, center.1, side));
+    }
+
+    #[test]
     fn saturated_queue_and_late_completion_match_serial_meshes() {
         let (tx, rx) = sync_channel(2);
         let survey = Survey::new((-2, 1));
         assert!(survey.submit(&tx));
         assert!(!survey.submit(&tx));
         let last = rx.recv().unwrap();
-        rx.recv().unwrap().run();
+        let prepared = rx.recv().unwrap();
+        let Job::Side { output, .. } = &prepared else {
+            panic!()
+        };
+        let ticket = output.upgrade().unwrap();
+        prepared.run();
+        assert!(std::ptr::eq(&ticket.get().unwrap().mesh, survey.side(2)));
         // One prepared, one queued, two rejected. Draw before the late job.
         for side in 0..4 {
             assert!(*survey.side(side) == side_mesh(-2, 1, side));
