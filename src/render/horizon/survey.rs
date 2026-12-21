@@ -109,6 +109,8 @@ static QUEUE: LazyLock<SyncSender<Job>> = LazyLock::new(|| {
         let _ = std::thread::Builder::new()
             .name(format!("horizon-{i}"))
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                crate::render::scheduling::worker();
                 loop {
                     // Release the receiver before doing any mesh work.
                     let job = rx.lock().unwrap().recv();

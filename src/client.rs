@@ -789,6 +789,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
                     None => (None, None),
                 };
                 let presenter = scope.spawn(|| {
+                    #[cfg(target_os = "macos")]
+                    crate::render::scheduling::presenter();
                     if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
                         let timing = std::cell::Cell::default();

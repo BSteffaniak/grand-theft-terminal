@@ -42,6 +42,8 @@ mod lighting;
 mod paving;
 pub(crate) mod pose;
 mod reflections;
+#[cfg(target_os = "macos")]
+pub(crate) mod scheduling;
 mod sky;
 #[cfg(test)]
 pub(crate) mod tour_cpu;
