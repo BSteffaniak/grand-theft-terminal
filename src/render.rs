@@ -191,6 +191,35 @@ fn misses_rows(view: &View, min: Vec3, max: Vec3) -> bool {
 // within that window cannot collide. After travel or a teleport the index
 // alone says nothing about identity: always check both signed coordinates.
 const SIDE: i32 = 11;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NearCounts {
+    queued: u64,
+    rejected: u64,
+    predicted_peer: u64,
+    ready: u64,
+    peer: u64,
+    pub(crate) not_requested: u64,
+    pub(crate) pending: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEAR_COUNTS: std::cell::Cell<NearCounts> = Default::default();
+}
+
+#[cfg(test)]
+fn count_near(update: impl FnOnce(&mut NearCounts)) {
+    let mut counts = NEAR_COUNTS.get();
+    update(&mut counts);
+    NEAR_COUNTS.set(counts);
+}
+
+#[cfg(test)]
+pub(crate) fn take_near_counts() -> NearCounts {
+    NEAR_COUNTS.take()
+}
+
 type NearOutput = std::sync::Arc<std::sync::OnceLock<Mesh>>;
 struct NearTile {
     key: (i32, i32),
@@ -215,12 +244,25 @@ impl NearTile {
         let (x, z) = self.key;
         self.mesh.get_or_insert_with(|| {
             let pending = self.pending.take();
-            peer().unwrap_or_else(|| {
+            let peer_mesh = peer();
+            #[cfg(test)]
+            if peer_mesh.is_some() {
+                count_near(|c| c.peer += 1);
+            }
+            peer_mesh.unwrap_or_else(|| {
+                #[cfg(test)]
+                let requested = pending.is_some();
                 // Never wait for a worker. Taking the only owner also cancels a
                 // queued request; a late result cannot overwrite the fallback.
                 let ready = pending
                     .and_then(|slot| std::sync::Arc::try_unwrap(slot).ok())
                     .and_then(|slot| slot.into_inner());
+                #[cfg(test)]
+                count_near(|c| match (ready.is_some(), requested) {
+                    (true, _) => c.ready += 1,
+                    (false, true) => c.pending += 1,
+                    (false, false) => c.not_requested += 1,
+                });
                 Rc::new(ready.unwrap_or_else(|| ground(x, z)))
             })
         })
@@ -289,14 +331,20 @@ impl NearTiles {
                     continue;
                 }
                 if let Some(mesh) = peer(x, z) {
+                    #[cfg(test)]
+                    count_near(|c| c.predicted_peer += 1);
                     self.entry(x, z).mesh = Some(mesh);
                     continue;
                 }
                 let slot = NearOutput::default();
                 if !submit((x, z), &slot) {
+                    #[cfg(test)]
+                    count_near(|c| c.rejected += 1);
                     // Full or disconnected: retry next frame, never build ahead here.
                     return;
                 }
+                #[cfg(test)]
+                count_near(|c| c.queued += 1);
                 self.entry(x, z).pending = Some(slot);
                 remaining -= 1;
                 if remaining == 0 {
@@ -1355,6 +1403,40 @@ mod tests {
         );
         assert!(tiles.mesh(-7, -5).is_none());
         assert!(tiles.mesh(-7, -4).is_some());
+    }
+
+    #[test]
+    fn near_counts_classify_first_resolution_only() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        take_near_counts();
+        tiles.predict(
+            (0, 0),
+            (1, 0),
+            |_, z| (z == 0).then(|| Rc::new(Mesh::new())),
+            |(_, z), slot| {
+                if z == -1 {
+                    slot.set(Mesh::new()).unwrap();
+                }
+                true
+            },
+        );
+        for z in [-1, 1, 2, 2] {
+            tiles.entry(5, z).resolve(|| None);
+        }
+        tiles.entry(5, 3).resolve(|| Some(Rc::new(Mesh::new())));
+        assert_eq!(
+            take_near_counts(),
+            NearCounts {
+                queued: 2,
+                rejected: 0,
+                predicted_peer: 1,
+                ready: 1,
+                peer: 1,
+                pending: 1,
+                not_requested: 1
+            }
+        );
+        assert_eq!(take_near_counts(), NearCounts::default());
     }
 
     #[test]

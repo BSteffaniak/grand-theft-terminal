@@ -186,6 +186,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     let mut cold = Duration::ZERO;
     let mut streams = Vec::with_capacity(201);
     crate::render::take_stream_counts();
+    crate::render::take_near_counts();
     for frame in 0..=200 {
         for _ in 0..3 {
             let now = Instant::now();
@@ -212,6 +213,7 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
             tile != current,
             elapsed,
             crate::render::take_stream_counts(),
+            crate::render::take_near_counts(),
         ));
         let data = terminal.writer_mut();
         if live {
@@ -260,10 +262,18 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     assert!(crossings > 0 && bytes > 0);
     let hitch = hitch.expect("missing tile transition at tick 72550");
     // Report after the drive so stdout cannot give workers extra lead time.
-    for (tick, crossing, elapsed, counts) in streams {
-        if crossing || counts != [0; 4] || elapsed.as_nanos() * 30 > 1_000_000_000 {
+    for (frame, (tick, crossing, elapsed, counts, near)) in streams.into_iter().enumerate() {
+        let cold = frame == 0;
+        // A missing ticket and a ticket not consumable at draw both call ground().
+        let sync = near.not_requested + near.pending;
+        if cold
+            || crossing
+            || counts != [0; 4]
+            || near != Default::default()
+            || elapsed.as_nanos() * 30 > 1_000_000_000
+        {
             println!(
-                "stream {mode} tick={tick} crossing={crossing} draw_us={} queued/ready/fallback/inflight={counts:?}",
+                "stream {mode} tick={tick} crossing={crossing} draw_us={} queued/ready/fallback/inflight={counts:?} cold={cold} near_sync={sync} near={near:?}",
                 elapsed.as_micros()
             );
         }
