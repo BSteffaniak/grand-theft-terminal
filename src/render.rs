@@ -59,6 +59,10 @@ pub(crate) fn take_mesh_time() -> std::time::Duration {
     MESH_TIME.take()
 }
 #[cfg(test)]
+pub(crate) fn take_stream_counts() -> [u64; 4] {
+    horizon::take_stream_counts()
+}
+#[cfg(test)]
 pub(crate) fn take_survey_time() -> std::time::Duration {
     horizon::SURVEY_TIME.take()
 }

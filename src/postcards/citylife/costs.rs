@@ -184,6 +184,8 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     let mut tile = (g.players[0].pos.x / 40.).floor();
     let mut peak_reserved = 0;
     let mut cold = Duration::ZERO;
+    let mut streams = Vec::with_capacity(201);
+    crate::render::take_stream_counts();
     for frame in 0..=200 {
         for _ in 0..3 {
             let now = Instant::now();
@@ -205,6 +207,12 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
         let backend = now.elapsed() - elapsed;
         mesh.push(crate::render::take_mesh_time());
         survey.push(crate::render::take_survey_time());
+        streams.push((
+            g.tick,
+            tile != current,
+            elapsed,
+            crate::render::take_stream_counts(),
+        ));
         let data = terminal.writer_mut();
         if live {
             let mut stdout = io::stdout().lock();
@@ -251,6 +259,15 @@ fn measure(seats: usize, glyph: bool, live: bool) -> (String, String) {
     let crossings = crossing_draw.len();
     assert!(crossings > 0 && bytes > 0);
     let hitch = hitch.expect("missing tile transition at tick 72550");
+    // Report after the drive so stdout cannot give workers extra lead time.
+    for (tick, crossing, elapsed, counts) in streams {
+        if crossing || counts != [0; 4] || elapsed.as_nanos() * 30 > 1_000_000_000 {
+            println!(
+                "stream {mode} tick={tick} crossing={crossing} draw_us={} queued/ready/fallback/inflight={counts:?}",
+                elapsed.as_micros()
+            );
+        }
+    }
     println!("72550 draw={hitch:?} peak summed scene Vec capacity={peak_reserved} bytes");
     println!(
         "120x40 seats={seats} glyph={glyph} cold draw={cold:?} tile crossings={crossings} worst(draw,tick,x)={worst:?} ANSI bytes/steady frame={}",
