@@ -246,12 +246,16 @@ fn section(x: f32, z: f32, pad: f32) -> Option<Section> {
 /// Upper support is reachable only from its own elevation. A blocked lower
 /// approach keeps its ground reference for the vehicle's body probes; a
 /// wheel touching a retaining wall must not hoist the car above that wall.
-pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
+/// Return support and whether a drivable span covers this column. Its pavement
+/// applies even when the wheel is too low to reach the upper support.
+pub(super) fn tyre(x: f32, z: f32, y: f32) -> (Option<f32>, bool) {
     if let Some(court) = garage::section(x, z) {
-        return Some(court.floor(y, 0.65));
+        // The garage apron supplies pavement independently of spans.
+        return (Some(court.floor(y, 0.65)), false);
     }
-    section(x, z, 0.)
-        .filter(|s| !s.foot_only && y >= s.top - 0.65)
+    let deck = section(x, z, 0.).filter(|s| !s.foot_only);
+    let support = deck
+        .filter(|s| y >= s.top - 0.65)
         .map(|s| s.top)
         .or_else(|| {
             // Embedded freight rails cross the paved yard slips at grade.
@@ -261,7 +265,70 @@ pub(super) fn tyre(x: f32, z: f32, y: f32) -> Option<f32> {
                 return None;
             }
             Some(rail)
-        })
+        });
+    (support, deck.is_some())
+}
+
+#[test]
+fn tyre_contact_matches_separate_probes() {
+    use super::{drive_height, tyre_contact, wet_surface};
+
+    let check = |p: Pos| {
+        // Independent pre-combination support selection, including the rail
+        // exception. The height-only API now shares code with tyre_contact.
+        let Pos { x, y, z } = p;
+        let expected = if let Some(court) = garage::section(x, z) {
+            court.floor(y, 0.65)
+        } else if let Some(s) = section(x, z, 0.).filter(|s| !s.foot_only && y >= s.top - 0.65) {
+            s.top
+        } else if let Some(rail) = rail_support(p)
+            && !(port::paved(x, z) && (rail - height(x, z)).abs() <= 0.13)
+        {
+            rail
+        } else {
+            height(x, z)
+        };
+        let (support, material) = tyre_contact(p);
+        assert_eq!(support.to_bits(), expected.to_bits(), "contact {p:?}");
+        assert_eq!(
+            drive_height(x, z, y).to_bits(),
+            expected.to_bits(),
+            "height {p:?}"
+        );
+        for wet in [0., 0.375, 1.] {
+            let (mu, drag) = material.contact(wet);
+            let (old_mu, old_drag) = wet_surface(x, z, wet);
+            assert_eq!(
+                [mu.to_bits(), drag.to_bits()],
+                [old_mu.to_bits(), old_drag.to_bits()],
+                "{p:?} wet={wet}"
+            );
+        }
+    };
+    for (_, route) in super::road_routes().chain(super::port_routes()) {
+        for &p in route.iter().step_by(17) {
+            check(p);
+        }
+    }
+    for span in [LEGACY].into_iter().chain(SPANS) {
+        let threshold = span.top(0.) - 0.65;
+        for y in [0., threshold.next_down(), threshold, threshold.next_up()] {
+            check(Pos::new(span.x, y, span.z));
+        }
+    }
+    // Garage floors, ramp and apron, rail bed, pedestrian stairs and grass.
+    for (x, z) in [
+        (-84., -32.),
+        (-76., -56.),
+        (-84., -72.),
+        (0., 0.),
+        (4548.5, 261.),
+        (40., 40.),
+    ] {
+        for y in [-4., 0., 4.] {
+            check(Pos::new(x, y, z));
+        }
+    }
 }
 
 pub(super) fn blocked(p: Pos) -> bool {
@@ -349,5 +416,9 @@ pub(in crate::world) fn support(p: Pos, airborne: bool) -> Option<f32> {
 }
 
 pub(super) fn paved(x: f32, z: f32) -> bool {
-    garage::apron(x, z) || section(x, z, 0.).is_some_and(|s| !s.foot_only) || port::paved(x, z)
+    paved_with_deck(x, z, || section(x, z, 0.).is_some_and(|s| !s.foot_only))
+}
+
+pub(super) fn paved_with_deck(x: f32, z: f32, deck: impl FnOnce() -> bool) -> bool {
+    garage::apron(x, z) || deck() || port::paved(x, z)
 }

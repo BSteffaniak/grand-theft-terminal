@@ -307,18 +307,30 @@ pub fn surface(x: f32, z: f32) -> (f32, f32) {
     wet_surface(x, z, 0.)
 }
 pub fn wet_surface(x: f32, z: f32, wet: f32) -> (f32, f32) {
-    let material = if layers::paved(x, z) {
+    finish(x, z, layers::paved(x, z)).contact(wet)
+}
+
+fn finish(x: f32, z: f32, paved: bool) -> super::urban::Finish {
+    if paved {
         super::urban::Finish::Asphalt
     } else {
         super::urban::ground(x, z).material
-    };
-    material.contact(wet)
+    }
+}
+
+pub(crate) fn tyre_contact(p: Pos) -> (f32, super::urban::Finish) {
+    let (support, deck) = layers::tyre(p.x, p.z, p.y);
+    let y = support.unwrap_or_else(|| height(p.x, p.z));
+    let paved = layers::paved_with_deck(p.x, p.z, || deck);
+    (y, finish(p.x, p.z, paved))
 }
 
 /// Follow the same support through a crossing, without snapping a vehicle
 /// on the lower street to the span above. Ramps are solid embankments.
 pub fn drive_height(x: f32, z: f32, previous_y: f32) -> f32 {
-    layers::tyre(x, z, previous_y).unwrap_or_else(|| height(x, z))
+    layers::tyre(x, z, previous_y)
+        .0
+        .unwrap_or_else(|| height(x, z))
 }
 
 fn road_height(x: f32, z: f32) -> f32 {

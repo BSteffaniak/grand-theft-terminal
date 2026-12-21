@@ -96,13 +96,39 @@ struct Patch {
     drag: f32,
 }
 fn patch(p: Pos, t: u64) -> Patch {
-    let y = world::drive_height(p.x, p.z, p.y);
+    let (y, material) = world::tyre_contact(p);
     let mut wet = env::wet(t, p.x, p.z);
     if wet > 0. && env::covered(Pos::new(p.x, y, p.z)) {
         wet = 0.;
     }
-    let (mu, drag) = world::wet_surface(p.x, p.z, wet);
+    let (mu, drag) = material.contact(wet);
     Patch { y, mu, drag }
+}
+
+#[test]
+fn combined_patch_matches_independent_weather_probes() {
+    for p in [
+        Pos::new(0., 0., 120.),
+        Pos::new(0., 5., 120.),
+        Pos::new(-84., -4., -32.),
+        Pos::new(40., 0., 40.),
+        Pos::new(4680., 5.8, 100.),
+    ] {
+        for tick in [0, 3000, 7200] {
+            let y = world::drive_height(p.x, p.z, p.y);
+            let mut wet = env::wet(tick, p.x, p.z);
+            if wet > 0. && env::covered(Pos::new(p.x, y, p.z)) {
+                wet = 0.;
+            }
+            let (mu, drag) = world::wet_surface(p.x, p.z, wet);
+            let q = patch(p, tick);
+            assert_eq!(
+                [q.y, q.mu, q.drag].map(f32::to_bits),
+                [y, mu, drag].map(f32::to_bits),
+                "{p:?} tick={tick}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -161,6 +161,7 @@ pub fn neighborhood(p: Pos) -> &'static str {
 pub(crate) use terrain::mesh_height;
 #[cfg(test)]
 pub use terrain::surface;
+pub(crate) use terrain::tyre_contact;
 pub use terrain::{
     drive_height, height, port_routes, road_distance, road_routes, solid, wet_surface,
 };
