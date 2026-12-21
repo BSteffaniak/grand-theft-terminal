@@ -106,14 +106,13 @@ impl super::Horizon {
 
 const MAX_WORKERS: usize = 4;
 
-// By default leave room for presentation and simulation. An explicit budget
-// can reclaim one CPU, but never the presenter's or more than four workers.
+// Always reserve a CPU for presentation. The setting can only lower the cap.
 fn worker_count(cpus: usize, setting: Option<&str>) -> usize {
     setting
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| cpus.saturating_sub(2))
-        .min(cpus.saturating_sub(1))
+        .unwrap_or(MAX_WORKERS)
         .min(MAX_WORKERS)
+        .min(cpus.saturating_sub(1))
 }
 
 // One process-wide budget, read once on first use. No channel, receiver or
@@ -246,7 +245,7 @@ mod tests {
     fn terrain_budget_reserves_foreground_and_bounds_overrides() {
         assert_eq!(
             [1, 2, 3, 4, 8].map(|n| worker_count(n, None)),
-            [0, 0, 1, 2, 4]
+            [0, 1, 2, 3, 4]
         );
         assert_eq!(worker_count(1, Some("4")), 0);
         assert_eq!(worker_count(2, Some("4")), 1);

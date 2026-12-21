@@ -723,43 +723,48 @@ pub fn draw_mode(
         (frame, std::mem::take(&mut pass.scene_blocks))
     });
     let live_tick = game.tick;
-    let (tick, spare) = NEAR_BUDGET.get();
-    let mut remaining = if tick == live_tick { spare } else { 2 };
     let game = snapshot.as_deref().unwrap_or(game);
     let p = &game.players[seat];
+    let indoor = world::inside(p.pos) || p.train.is_some();
+    // Indoor checkpoint misses still draw exact terrain, but don't need a pool.
+    let workers = !indoor && horizon::Horizon::workers_enabled();
+    let mut remaining = 0;
     // Start the current survey before scene assembly, not immediately before
     // rasterization. A sudden turn or missed prediction now gets the entire
     // scene and camera pass to finish its background work.
     let tx = (p.pos.x / 40.).floor() as i32;
     let tz = (p.pos.z / 40.).floor() as i32;
-    PASSES.with_borrow_mut(|passes| {
-        let (before, rest) = passes.split_at_mut(seat);
-        let (pass, after) = rest.split_first_mut().unwrap();
-        let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
-        pass.horizon.select((tx, tz), peers(), false);
-        pass.horizon.start_current();
-        let next = next_tile(game.tick, p, pass.last_pose);
-        pass.tiles.retain_predictions((tx, tz), next);
-        if let Some(next) = next {
-            pass.horizon.select(next, peers(), true);
-            pass.horizon.prepare();
-            pass.tiles.predict(
-                (tx, tz),
-                next,
-                |x, z| {
-                    before
-                        .iter()
-                        .chain(after.iter())
-                        .find_map(|other| other.tiles.mesh(x, z).cloned())
-                },
-                horizon::Horizon::queue_near,
-                &mut remaining,
-            );
-            NEAR_BUDGET.set((live_tick, remaining));
-        }
-    });
+    if workers {
+        let (tick, spare) = NEAR_BUDGET.get();
+        remaining = if tick == live_tick { spare } else { 2 };
+        PASSES.with_borrow_mut(|passes| {
+            let (before, rest) = passes.split_at_mut(seat);
+            let (pass, after) = rest.split_first_mut().unwrap();
+            let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
+            pass.horizon.select((tx, tz), peers(), false);
+            pass.horizon.start_current();
+            let next = next_tile(game.tick, p, pass.last_pose);
+            pass.tiles.retain_predictions((tx, tz), next);
+            if let Some(next) = next {
+                pass.horizon.select(next, peers(), true);
+                pass.horizon.prepare();
+                pass.tiles.predict(
+                    (tx, tz),
+                    next,
+                    |x, z| {
+                        before
+                            .iter()
+                            .chain(after.iter())
+                            .find_map(|other| other.tiles.mesh(x, z).cloned())
+                    },
+                    horizon::Horizon::queue_near,
+                    &mut remaining,
+                );
+                NEAR_BUDGET.set((live_tick, remaining));
+            }
+        });
+    }
     let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
-    let indoor = world::inside(p.pos) || p.train.is_some();
     let drops_allowed = !sheltered(p, &blocks[..avatar_start]);
     let (camera, at_eye) = PASSES.with_borrow_mut(|passes| {
         let motion = &mut passes[seat].motion;
@@ -865,7 +870,11 @@ pub fn draw_mode(
         if !matches!(plan, checkpoint::Plan::Resume(_)) {
             pass.raster.begin(&mut pass.frame, &view, &environment);
             let mut visible = [0u16; 9];
-            pass.horizon.alongside_ground(|| {
+            if !workers {
+                let peers = before.iter().chain(after.iter()).map(|p| &p.horizon);
+                pass.horizon.select((tx, tz), peers, false);
+            }
+            let mut draw_ground = || {
                 #[cfg(test)]
                 tour_cpu::lap(|t, ns| t.terrain += ns);
                 for x in tx - 4..=tx + 4 {
@@ -891,7 +900,12 @@ pub fn draw_mode(
                         );
                     }
                 }
-            });
+            };
+            if workers {
+                pass.horizon.alongside_ground(draw_ground);
+            } else {
+                draw_ground();
+            }
             if remaining != 0 {
                 pass.tiles.fringe(
                     (tx, tz),

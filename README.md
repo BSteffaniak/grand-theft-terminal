@@ -13,6 +13,8 @@ cargo run --release --locked -- play --split
 
 Or run `./target/release/gtt` after building. Use `play --world .gtt/another` for a new save. Menus do **not** pause the city. Escape backs out of seat one's pending confirmation, panel or pointer capture; on an idle solo street it quits. Delete backs out for seat two. Use Ctrl+C to exit either layout. See [controls and remapping](src/client/CONTROLS.md). Let the program exit normally to save your most recent position.
 
+For low-core machines, set `GTT_TERRAIN_WORKERS=1` to limit background terrain generation to one worker, or `GTT_TERRAIN_WORKERS=0` to build the same terrain on demand without a worker queue. The default is one fewer than the available CPUs, capped at four. Larger settings cannot exceed that default. All views share the pool, which starts on the first outdoor view.
+
 | Action | Player 1 | Player 2 |
 |---|---|---|
 | Walk / reverse and turn | W S / A D | Up Down / Left Right |
