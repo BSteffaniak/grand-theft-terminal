@@ -361,14 +361,15 @@ type Pose = (
     bool,
     crate::model::Gait,
 );
+#[cfg(any(feature = "client", test))]
 #[derive(Serialize, Deserialize)]
-struct Public<W = BTreeMap<String, i32>> {
+struct Public {
     tick: u64,
     pvp: bool,
     poses: Vec<Pose>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     perched: Vec<usize>,
-    world: W,
+    world: BTreeMap<String, i32>,
 }
 struct Observation {
     public: Arc<Vec<u8>>,
@@ -433,6 +434,9 @@ struct Publication<'a> {
     world: Vec<(&'a str, i32, Audience)>,
     sites: Vec<Pos>,
     hidden_car: Vec<u8>,
+    poses: Vec<u8>,
+    pose_ranges: Vec<std::ops::Range<usize>>,
+    hidden_pose: Vec<u8>,
 }
 
 enum Audience {
@@ -558,8 +562,23 @@ impl<'a> Publication<'a> {
                 ..Default::default()
             },
         )?;
+        // A dispersed lobby can have a different mask for every peer. Encode
+        // each public tuple once into a tick-local arena, not once per mask.
+        let hidden: Pose = (HIDDEN, 0., None, None, 0, false, Default::default());
+        let hidden_pose = serde_json::to_vec(&hidden)?;
+        let mut poses = Vec::with_capacity(160 * game.players.len().min(MAX_CAP));
+        let mut pose_ranges = Vec::with_capacity(game.players.len().min(MAX_CAP));
+        for p in &game.players {
+            let start = poses.len();
+            let pose: Pose = (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait);
+            append_json(&mut poses, &pose, SNAPSHOT)?;
+            pose_ranges.push(start..poses.len());
+        }
         Ok(Self {
             game,
+            poses,
+            pose_ranges,
+            hidden_pose,
             world,
             sites,
             hidden_car,
@@ -572,38 +591,15 @@ impl<'a> Publication<'a> {
 
     fn encode(&self, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
         let game = self.game;
-        let public = Public {
-            tick: game.tick,
-            pvp: game.pvp,
-            poses: game
-                .players
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    if visible.is_none_or(|m| m.player(i)) {
-                        (p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait)
-                    } else {
-                        (HIDDEN, 0., None, None, 0, false, Default::default())
-                    }
-                })
-                .collect(),
-            perched: game
-                .players
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    (p.perched && visible.is_none_or(|mask| mask.player(i))).then_some(i)
-                })
-                .collect(),
-            world: VisibleWorld {
-                entries: &self.world,
-                mask: visible,
-            },
-        };
         // Reserve room for typical pose JSON as well as the binary prefix so
         // the first JSON token doesn't force a reallocation of the whole fleet.
-        let capacity =
-            4 + CAR_BYTES * game.cars.len() + 128 * game.players.len().min(MAX_CAP) + 512;
+        let capacity = 4
+            + CAR_BYTES * game.cars.len()
+            + self
+                .poses
+                .len()
+                .max(self.hidden_pose.len() * self.pose_ranges.len())
+            + 512;
         let mut body = Vec::with_capacity(capacity.min(SNAPSHOT));
         body.extend((game.cars.len() as u32).to_be_bytes());
         for (i, car) in game.cars.iter().enumerate() {
@@ -613,7 +609,43 @@ impl<'a> Publication<'a> {
                 body.extend_from_slice(&self.hidden_car);
             }
         }
-        append_json(&mut body, &public, SNAPSHOT)?;
+        // Match Public's compact v9 field order and omitted empty perched list.
+        // Only copy complete serde-generated values; never patch a visible
+        // frame in place (a shorter replacement could leak stale pose bytes).
+        let mut frame = Frame(&mut body, SNAPSHOT);
+        write!(
+            frame,
+            r#"{{"tick":{},"pvp":{},"poses":["#,
+            game.tick, game.pvp
+        )?;
+        let mut perched = Vec::new();
+        for (i, range) in self.pose_ranges.iter().enumerate() {
+            if i != 0 {
+                frame.write_all(b",")?;
+            }
+            if visible.is_none_or(|mask| mask.player(i)) {
+                frame.write_all(&self.poses[range.clone()])?;
+                if game.players[i].perched {
+                    perched.push(i);
+                }
+            } else {
+                frame.write_all(&self.hidden_pose)?;
+            }
+        }
+        frame.write_all(b"]")?;
+        if !perched.is_empty() {
+            frame.write_all(br#","perched":"#)?;
+            serde_json::to_writer(&mut frame, &perched)?;
+        }
+        frame.write_all(br#","world":"#)?;
+        serde_json::to_writer(
+            &mut frame,
+            &VisibleWorld {
+                entries: &self.world,
+                mask: visible,
+            },
+        )?;
+        frame.write_all(b"}")?;
         Ok(Arc::new(body))
     }
 }
@@ -674,19 +706,20 @@ fn observation(game: &Game, seats: &[usize], public: Arc<Vec<u8>>) -> io::Result
     Ok(Observation { public, private })
 }
 
-fn append_json(body: &mut Vec<u8>, view: &impl Serialize, limit: usize) -> io::Result<()> {
-    struct Frame<'a>(&'a mut Vec<u8>, usize);
-    impl Write for Frame<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.1.saturating_sub(self.0.len()) {
-                return Err(io::Error::other("world exceeds GTT snapshot limit"));
-            }
-            self.0.write(bytes)
+struct Frame<'a>(&'a mut Vec<u8>, usize);
+impl Write for Frame<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.1.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("world exceeds GTT snapshot limit"));
         }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+        self.0.write(bytes)
     }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn append_json(body: &mut Vec<u8>, view: &impl Serialize, limit: usize) -> io::Result<()> {
     serde_json::to_writer(Frame(body, limit), view)?;
     Ok(())
 }
@@ -2077,6 +2110,53 @@ mod tests {
             };
             expected.extend(serde_json::to_vec(&public)?);
             assert_eq!(publication.encode(Some(&mask))?.as_slice(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispersed_pose_bytes_match_v9_for_split_and_full_views() -> io::Result<()> {
+        let mut game = Game {
+            tick: u64::MAX,
+            pvp: true,
+            players: vec![Default::default(); 100],
+            ..Default::default()
+        };
+        for (i, p) in game.players.iter_mut().enumerate() {
+            p.pos.x = i as f32 * 500.;
+            p.yaw = -(i as f32) / 3.;
+            p.car = Some(i);
+            p.moving = true;
+            p.stride = i as u16;
+            p.gait.heading = -(i as i8);
+            p.perched = i % 2 == 0;
+        }
+        let publication = Publication::new(&game)?;
+        for seats in [Some(&[98, 0][..]), Some(&[55][..]), None, Some(&[][..])] {
+            let mask = seats.map(|seats| publication.mask(seats));
+            let mut expected = Public {
+                tick: game.tick,
+                pvp: game.pvp,
+                poses: Vec::new(),
+                perched: Vec::new(),
+                world: BTreeMap::new(),
+            };
+            for (i, p) in game.players.iter().enumerate() {
+                if seats.is_none_or(|s| s.contains(&i)) {
+                    expected
+                        .poses
+                        .push((p.pos, p.yaw, p.car, p.train, p.stride, p.moving, p.gait));
+                    if p.perched {
+                        expected.perched.push(i);
+                    }
+                } else {
+                    expected
+                        .poses
+                        .push((HIDDEN, 0., None, None, 0, false, Default::default()));
+                }
+            }
+            let body = publication.encode(mask.as_ref())?;
+            assert_eq!(&body[4..], serde_json::to_vec(&expected)?);
         }
         Ok(())
     }
