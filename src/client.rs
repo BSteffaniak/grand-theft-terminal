@@ -467,7 +467,7 @@ impl Desk {
     }
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Snapshot {
     size: Size,
     game: Game,
@@ -503,7 +503,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Delivery {
     // Remaining quarter-ticks behind the published endpoint (zero for cuts).
     lag_quarters: u8,

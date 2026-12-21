@@ -75,18 +75,37 @@ fn two_publications_produce_real_subframes_without_advancing_ticks() {
         b.frame.game.players[1].stride = 4;
         b.frame.game.players[1].yaw = 1.;
         b.frame.game.players[1].cash = 42;
+        b.frame.game.players[1].msg = "owned endpoint message".into();
+        b.frame.game.players[1].visited.push("station".into());
         b.frame.views[0].look.pitch = 0.5;
         b.frame
             .game
             .changes
             .insert(key.into(), i32::from_le_bytes([4, 252, 16, 128]));
+        let storage = |d: &Delivery| {
+            let g = &d.frame.game;
+            (
+                g.players.as_ptr(),
+                g.cars.as_ptr(),
+                d.frame.views.as_ptr(),
+                g.players[1].msg.as_ptr(),
+                g.players[1].visited[0].as_ptr(),
+                g.changes.get_key_value(key).unwrap().0.as_ptr(),
+            )
+        };
+        let original = storage(&b);
+        let endpoint = serde_json::to_vec(&b.frame.game).unwrap();
         assert_eq!(tx.publish(a), Some(false));
         let mut done = next(None);
         assert_eq!(tx.publish(b), Some(false));
         for slot in 1..=count {
             clock.set(t + STEP + (STEP / count) * (slot - 1));
             let d = next(done).unwrap();
+            assert_eq!(storage(&d), original);
             let g = &d.frame.game;
+            if slot == count {
+                assert_eq!(serde_json::to_vec(g).unwrap(), endpoint);
+            }
             let alpha = slot as f32 / count as f32;
             assert_eq!(d.lag_quarters as u32, (count - slot) * 4 / count);
             assert_eq!((d.tick, g.tick), (1, 101));
@@ -161,6 +180,41 @@ fn late_slots_skip_and_new_publications_supersede_scratch() {
 }
 
 #[test]
+fn warm_preview_reuses_pose_buffers_and_restores_exact_values() {
+    let t = Instant::now();
+    let mut a = frame(0, t);
+    a.frame.game.players[0].car = Some(0);
+    let mut b = frame(1, t + STEP);
+    let g = &mut b.frame.game;
+    g.players[0].car = Some(0);
+    g.players[0].yaw = -0.0;
+    g.cars[0].pitch = 0.1;
+    g.cars[0].suspension = [0.1, 0.2, 0.3, 0.4];
+    g.changes.insert("service/wheels/0".into(), 55);
+    b.frame.views[0].look.yaw = -0.0;
+    let original = serde_json::to_vec(&b.frame.game).unwrap();
+    let mut scratch = Preview::default();
+    let mut buffers = None;
+    for t in [0.25, 0.5, 0.75, 0.5] {
+        scratch.blend(&mut b.frame, &a.frame, t);
+        let ptrs = (
+            scratch.players.as_ptr(),
+            scratch.cars.as_ptr(),
+            scratch.looks.as_ptr(),
+            scratch.keys[0].as_ptr(),
+            scratch.wheels.as_ptr(),
+            scratch.cut.as_ptr(),
+        );
+        assert_eq!(*buffers.get_or_insert(ptrs), ptrs);
+        assert_eq!(b.frame.game.cars[0].pitch, 0.1 * t);
+        scratch.restore(&mut b.frame);
+        assert_eq!(serde_json::to_vec(&b.frame.game).unwrap(), original);
+        assert_eq!(b.frame.views[0].look.yaw.to_bits(), (-0.0f32).to_bits());
+        assert!(!b.frame.views[0].subframe);
+    }
+}
+
+#[test]
 fn stable_mixed_views_never_share_fractional_world_state() {
     let t = Instant::now();
     let modes: &[fn(&mut View)] = &[
@@ -191,12 +245,15 @@ fn wheel_offsets_use_zero_for_missing_keys_and_snap_on_car_cuts() {
         let active = if appearing { &mut b } else { &mut a };
         active.frame.game.changes.insert(key.into(), 16);
         let mut scratch = b.frame.clone();
-        blend(&mut scratch, &a.frame, &b.frame.game, 0.5);
+        let mut preview = Preview::default();
+        preview.blend(&mut scratch, &a.frame, 0.5);
         assert_eq!(scratch.game.changes[key], 8);
+        preview.restore(&mut scratch);
+        assert_eq!(scratch.game.changes, b.frame.game.changes);
         assert_eq!(b.frame.game.changes.contains_key(key), appearing);
         b.frame.game.cars[0].color = 1;
         let mut cut = b.frame.clone();
-        blend(&mut cut, &a.frame, &b.frame.game, 0.5);
+        preview.blend(&mut cut, &a.frame, 0.5);
         assert_eq!(cut.game.changes, b.frame.game.changes);
     }
 }
@@ -229,8 +286,7 @@ fn cuts_do_not_blend_time_skips_ownership_or_cameras() {
     out.game.players[0].pos.x = 50.;
     out.game.players[1].pos.y = 3.;
     out.game.cars[0].pos.z = 100.;
-    let endpoint = out.game.clone();
-    blend(&mut out, &a.frame, &endpoint, 0.5);
+    Preview::default().blend(&mut out, &a.frame, 0.5);
     assert_eq!(out.game.players[0].pos.x, 50.);
     assert_eq!(out.game.players[1].pos.y, 3.);
     assert_eq!(out.game.cars[0].pos.z, 100.);

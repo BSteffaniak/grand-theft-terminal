@@ -514,6 +514,7 @@ struct Pass {
     last_pose: Option<(u64, Pos)>,
     tiles: NearTiles,
     bands: Vec<u8>,
+    preview_bands: Vec<u8>,
     scanline: Vec<bmux_tui::paint::SizedCell<'static>>,
     image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
@@ -585,6 +586,7 @@ impl Default for Pass {
             last_pose: None,
             tiles: NearTiles(std::array::from_fn(|_| None)),
             bands: Vec::new(),
+            preview_bands: Vec::new(),
             scanline: Vec::new(),
             image_key: None,
             hold: ColorHold::new(4),
@@ -743,13 +745,20 @@ pub(crate) fn draw_subframe(
         if passes.len() <= seat {
             passes.resize_with(seat + 1, Pass::default);
         }
-        let pass = &passes[seat];
-        (pass.horizon.clone(), pass.bands.clone(), pass.hold.clone())
+        let pass = &mut passes[seat];
+        // Keep the endpoint's allocation intact. A glyph preview needs the
+        // previous bands, but a solid preview will immediately clear them.
+        if glyph {
+            pass.preview_bands.clone_from(&pass.bands);
+        }
+        std::mem::swap(&mut pass.bands, &mut pass.preview_bands);
+        (pass.horizon.clone(), pass.hold.clone())
     });
     draw_pass::<true>(cx, area, game, seat, glyph, mode, look);
     PASSES.with_borrow_mut(|passes| {
         let pass = &mut passes[seat];
-        (pass.horizon, pass.bands, pass.hold) = saved;
+        std::mem::swap(&mut pass.bands, &mut pass.preview_bands);
+        (pass.horizon, pass.hold) = saved;
     });
 }
 
@@ -1886,9 +1895,21 @@ mod tests {
         let before = state();
         let budget = NEAR_BUDGET.get();
         game.tick += 1;
+        let bands = || {
+            PASSES.with_borrow(|passes| {
+                let p = &passes[0];
+                (p.bands.as_ptr(), p.preview_bands.as_ptr())
+            })
+        };
+        let original = bands().0;
+        let mut storage = None;
         for offset in [0.1, 0.2] {
             game.players[0].pos.x = pos.x + offset;
             paint(&game, true);
+            let (endpoint, scratch) = bands();
+            assert_eq!(endpoint, original);
+            assert_ne!(endpoint, scratch);
+            assert_eq!(*storage.get_or_insert(scratch), scratch);
             assert_eq!(state(), before);
             assert_eq!(NEAR_BUDGET.get(), budget);
             assert_eq!(std::sync::Arc::strong_count(&request), 2);
