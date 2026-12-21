@@ -1,0 +1,101 @@
+"""Offline scenario and legacy run.json fixtures. No game process."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import perf_pty as pty, perf_segments as segments, perf_trace
+    from .test_perf_trace import frame
+else:
+    import perf_pty as pty, perf_segments as segments, perf_trace
+    from test_perf_trace import frame
+
+
+def legacy(stamps):
+    origin = 500*pty.MS
+    events = [dict(action=action, planned_ns=origin+ms*pty.MS, sent_ns=origin+(ms+10)*pty.MS)
+              for ms, action in pty.trace(2)]
+    times = [origin+t*pty.MS for t in [-10, *stamps, 2000]]
+    return dict(origin_ns=origin, events=events, exit_code=0,
+                frames=[[i*30, i*30+30, t] for i, t in enumerate(times)],
+                reads=[[i*30+30, t] for i, t in enumerate(times)],
+                metrics=dict(frames=len(stamps), frame_bytes=30*len(stamps)),
+                gaps_ns=[(b-a)*pty.MS for a, b in zip(stamps, stamps[1:])])
+
+
+class ScenarioTests(unittest.TestCase):
+    def test_mixed_unchanged_and_continuous_live(self):
+        for seconds in (2, 3, 8):
+            old = list(pty.trace(seconds))
+            live = list(pty.trace(seconds, live_drive=True))
+            self.assertEqual([t for t, _ in old], [t for t, _ in live])
+            self.assertEqual([k for _, k in old if 'v' in k], ['rv', 'rv'] if seconds % 2 == 0 else ['wdv', 'wdv'])
+            self.assertEqual([e for e in live if e[1] in ('resize', '\x03')],
+                             [(seconds*500, 'resize'), (seconds*1000, '\x03')])
+            self.assertEqual({k for _, k in live}, {'w', 'wa', 'wd', 'resize', '\x03'})
+        self.assertEqual([k for _, k in pty.trace(2)][:10], 'w w w wd wd rv r r sa sa'.split())
+
+    def test_legacy_measured_sends_and_matched_draws(self):
+        run = legacy([0, 100, 505, 510, 510, 1000, 1010, 1500, 1510, 1543, 1577])
+        run['gtt_trace'] = perf_trace.parse([frame(i, i*20000, i*20000+100+i)
+                                            for i in range(len(run['frames']))])
+        result = segments.analyze(run)
+        parts = result['segments']
+        self.assertEqual([s['after'] for s in parts], ['start', 'v1', 'resize', 'v2'])
+        self.assertEqual([s['frames'] for s in parts], [3, 3, 2, 3])
+        self.assertEqual(parts[0]['receipt']['over_100ms'], 1)
+        self.assertEqual(parts[1]['receipt']['coalesced'], 1)
+        self.assertEqual(parts[-1]['receipt']['over_30hz'], 1)
+        self.assertEqual(parts[-1]['done']['over_30hz'], 0)
+        self.assertEqual(parts[-1]['input_age_us']['p100'], 111)
+        self.assertEqual([c['receipt_gap_ns'] for c in result['crossings']], [5000000, 10000000, 10000000])
+        self.assertEqual(sum(s['receipt']['gaps'] for s in parts) + len(result['crossings']), len(run['gaps_ns']))
+        run['gtt_trace'][0]['bytes'] += 1
+        with self.assertRaises(ValueError):
+            segments.analyze(run)
+
+    def test_empty_segment_and_no_trace(self):
+        report = segments.analyze(legacy([100, 200, 400, 1200, 1300, 1400, 1600]))
+        self.assertEqual(report['crossings'][0]['events'], ['v1', 'resize'])
+        self.assertEqual(report['segments'][1]['frames'], 0)
+        self.assertIsNone(report['segments'][-1]['receipt']['p99_ms'])
+        self.assertNotIn('done', report['segments'][0])
+
+    def test_live_drive_and_idle_have_no_scripted_camera_boundaries(self):
+        for name in ('live-drive', 'idle'):
+            run = legacy([0, 200, 400, 1200, 1400, 1800])
+            run['scenario'] = name
+            run['events'] = [dict(action=k, planned_ns=run['origin_ns']+t*pty.MS,
+                                  sent_ns=run['origin_ns']+t*pty.MS+1)
+                             for t, k in pty.trace(2, name == 'idle', name == 'live-drive')]
+            labels = [s['after'] for s in segments.analyze(run)['segments']]
+            self.assertEqual(labels, ['start', 'resize'] if name == 'live-drive' else ['start'])
+
+    def test_reject_failed_corrupt_and_late_runs(self):
+        for key, value in [('exit_code', 1), ('error', 'failed'), ('gaps_ns', [0]), ('scenario', 'live-drive')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                segments.analyze(dict(legacy([0, 1]), **{key: value}))
+        run = legacy([0, 1])
+        run['events'][-1]['sent_ns'] = run['events'][-1]['planned_ns'] + 100*pty.MS
+        with self.assertRaises(ValueError):
+            segments.analyze(run)
+
+    def test_backup_restore_must_produce_world(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(pty.subprocess, 'run') as restore:
+            backup = Path(home) / 'car.gtt'
+            backup.write_bytes(b'fixture')
+            expected = pty.digest(backup)
+            with self.assertRaises(RuntimeError):
+                pty.restore_drive('fixture', home, backup, expected)
+            (Path(home) / 'world').mkdir()
+            (Path(home) / 'world/world.sqlite3').touch()
+            pty.restore_drive('fixture', home, backup, expected)
+            self.assertEqual(restore.call_args.args[0], ['fixture', 'restore', backup, '--world', 'world'])
+            backup.write_bytes(b'changed')
+            with self.assertRaises(RuntimeError):
+                pty.restore_drive('fixture', home, backup, expected)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2,6 +2,14 @@
 """Compare existing GTT binaries on a draining POSIX PTY (Python 3.11+).
 
     python3 scripts/perf_pty.py /path/to/base /path/to/candidate --out /tmp/ab
+    python3 scripts/perf_pty.py ./gtt --live-drive --drive-backup car.gtt --out /tmp/live
+
+Default mixed coverage sends V twice, potentially reaching Photo. --live-drive
+keeps forward input active through both sizes without any camera switches.
+These are scripted inputs, not evidence of camera, vehicle or movement. Fresh
+worlds start on foot: supply a `gtt backup` with seat one already driving for
+a vehicle workload. Restore runs outside the timed child, once per fresh home.
+Use perf_segments.py on existing run.json files to split by sent V and resize.
 
 BMUX wraps each draw in DEC 2026 synchronized output immediately before
 flushing. Timestamp receipt of the closing marker, NOT writes, simulation
@@ -42,6 +50,7 @@ import re
 import select
 import signal
 import statistics
+import subprocess
 import sys
 import tempfile
 import termios
@@ -64,7 +73,7 @@ EXIT_S = 10
 REAP_S = 2
 
 
-def trace(seconds, idle=False):
+def trace(seconds, idle=False, live_drive=False):
     if idle:
         yield seconds * 1000, '\x03'
         return
@@ -75,9 +84,12 @@ def trace(seconds, idle=False):
         if phase:
             yield half, 'resize'
         for ms in range(0, half, 100):
-            keys = ('w', 'wd', 'r', 'sa')[4 * ms // half]
-            if ms == (half // 200) * 100:
-                keys += 'v'
+            if live_drive:
+                keys = ('w', 'wd', 'w', 'wa')[4 * ms // half]
+            else:
+                keys = ('w', 'wd', 'r', 'sa')[4 * ms // half]
+                if ms == (half // 200) * 100:
+                    keys += 'v'
             yield phase * half + ms, keys
     yield seconds * 1000, '\x03'
 
@@ -453,6 +465,19 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def restore_drive(binary, home, backup, expected):
+    if digest(backup) != expected:
+        raise RuntimeError('driving backup changed')
+    try:
+        subprocess.run([binary, 'restore', backup, '--world', 'world'], cwd=home,
+                       env=dict(ENV, HOME=home, TMPDIR=home), stdin=subprocess.DEVNULL,
+                       timeout=STARTUP_S, check=True)
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError(f'driving backup restore failed: {exc}') from exc
+    if not (Path(home) / 'world/world.sqlite3').is_file() or digest(backup) != expected:
+        raise RuntimeError('missing restored world or changed driving backup')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('base', type=Path)
@@ -464,8 +489,12 @@ def main():
                         help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
     parser.add_argument('--independent-reader', action='store_true',
                         help='drain the PTY on a dedicated thread during input and resize')
-    parser.add_argument('--idle', action='store_true',
-                        help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument('--idle', action='store_true',
+                           help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
+    scenarios.add_argument('--live-drive', action='store_true',
+                           help='continuous W with steering and resize, no scripted V')
+    parser.add_argument('--drive-backup', type=Path, help='restore a vehicle start for --live-drive')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
                         help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
     parser.add_argument('--present-hz', type=int, choices=RATES,
@@ -478,6 +507,11 @@ def main():
         env = dict(env, GTT_TRACE='1')
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
         parser.error('need positive repeats, >=2 seconds and a new output path')
+    if args.drive_backup and (not args.live_drive or not args.drive_backup.is_file()):
+        parser.error('--drive-backup requires --live-drive and an existing backup file')
+    backup = args.drive_backup.resolve() if args.drive_backup else None
+    scenario = 'idle' if args.idle else 'live-drive' if args.live_drive else 'mixed'
+    workload = dict(scenario=scenario, drive_backup_sha256=digest(backup) if backup else None)
     binaries = {}
     for label, binary in [('A', args.base), ('B', args.candidate)]:
         if binary is not None:
@@ -485,10 +519,10 @@ def main():
                 parser.error(f'not executable: {binary}')
             binaries[label] = dict(path=str(binary.resolve()), sha256=digest(binary))
     args.out.mkdir(mode=0o700, parents=True)
-    schedule = list(trace(args.seconds, args.idle))
+    schedule = list(trace(args.seconds, args.idle, args.live_drive))
     save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=env,
          platform=platform.platform(), python=sys.version, harness_sha256=digest(Path(__file__)),
-         repeat=args.repeat, seconds=args.seconds, idle=args.idle,
+         repeat=args.repeat, seconds=args.seconds, idle=args.idle, **workload,
          sizes_rows_cols=[INITIAL] if args.idle else [INITIAL, RESIZED],
          independent_reader=args.independent_reader, schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
     runs = {label: [] for label in binaries}
@@ -496,12 +530,14 @@ def main():
         for label in (reversed(binaries) if i % 2 else binaries):
             folder = args.out / f'{i + 1:02d}-{label}'
             folder.mkdir()
-            result = dict(reads=[], events=[], seconds=args.seconds, present_hz=args.present_hz)
+            result = dict(reads=[], events=[], seconds=args.seconds, present_hz=args.present_hz, **workload)
             binary = Path(binaries[label]['path'])
             try:
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed')
                 with tempfile.TemporaryDirectory(prefix='gtt-pty-') as home:
+                    if backup:
+                        restore_drive(binary, home, backup, workload['drive_backup_sha256'])
                     run(binary, home, folder, result, schedule, env, args.independent_reader)
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed during run')

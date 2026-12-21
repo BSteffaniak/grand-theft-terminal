@@ -75,7 +75,7 @@ def measured(run, rows, frames):
     return matched
 
 
-def analyze(rows, run=None, events=False):
+def deliveries(rows, run=None):
     frames = [r for r in rows if r.get('success')]
     if any(r.get('success') is False for r in rows) or any('output_end_us' not in r for r in frames):
         raise ValueError('failed or incomplete presentation')
@@ -97,6 +97,11 @@ def analyze(rows, run=None, events=False):
             missing[pending] = 'replaced'
         pending = None if r.get('success') else r['tick']
 
+    return frames, window, missing
+
+
+def analyze(rows, run=None, events=False):
+    frames, window, missing = deliveries(rows, run)
     clocks = {'done': [], 'sample': [], 'publish': [], 'render': [], 'output_start': [], 'output_end': []}
     if run is not None:
         clocks['receipt'] = []
@@ -184,6 +189,10 @@ def load(path, events=False):
         if path.suffix != '.json':
             return analyze(perf_trace.parse(stream), events=events)
         run = json.load(stream)
+    return analyze(parse_rows(run), run, events)
+
+
+def parse_rows(run):
     # Reuse strict schema, monotonicity and contiguous tick validation for JSON too.
     for row in run['gtt_trace']:
         if not isinstance(row, dict) or any(k not in perf_trace.FIELDS[-1] or
@@ -191,7 +200,7 @@ def load(path, events=False):
             raise ValueError('invalid trace fields')
     lines = ('GTT_TRACE terminal ' + ' '.join(f'{k}={json.dumps(v)}' for k, v in row.items())
              for row in run['gtt_trace'])
-    return analyze(perf_trace.parse(lines), run, events)
+    return perf_trace.parse(lines)
 
 
 def main():
