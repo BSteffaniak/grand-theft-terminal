@@ -138,19 +138,38 @@ impl Director {
         self.select_with_peers(game, mode, std::iter::empty())
     }
 
+    // History contains at most one frame per tick. Usually the newest frame
+    // is the only candidate; a seat ahead of us may have it farther back.
+    fn matching_snapshot(&self, game: &Game) -> Option<&Rc<Game>> {
+        let frame = self
+            .frames
+            .back()
+            .and_then(|last| match last.tick.cmp(&game.tick) {
+                std::cmp::Ordering::Less => None,
+                std::cmp::Ordering::Equal => Some(last),
+                std::cmp::Ordering::Greater => self
+                    .frames
+                    .binary_search_by_key(&game.tick, |g| g.tick)
+                    .ok()
+                    .map(|i| &self.frames[i]),
+            });
+        frame
+            .filter(|g| same_game(g, game))
+            .or_else(|| self.still.as_ref().filter(|g| same_game(g, game)))
+    }
+
     pub(super) fn select_with_peers<'a>(
         &mut self,
         game: &Game,
         mode: CameraMode,
-        peers: impl Iterator<Item = &'a Director>,
+        mut peers: impl Iterator<Item = &'a Director>,
     ) -> (Option<Rc<Game>>, bool) {
-        // Only consult peers on a new capture. Never import their timeline,
-        // or replace this seat's first observation of a repeated tick.
-        let capture = || {
-            peers
-                .flat_map(|peer| peer.frames.back().into_iter().chain(peer.still.as_ref()))
-                .find(|snapshot| same_game(snapshot, game))
+        // Only search on a new capture, never on repeat paints. Share the
+        // immutable value, not another seat's timeline or shutter state.
+        let mut capture = |seat: &Director| {
+            seat.matching_snapshot(game)
                 .cloned()
+                .or_else(|| peers.find_map(|peer| peer.matching_snapshot(game).cloned()))
                 .unwrap_or_else(|| Rc::new(game.clone()))
         };
         let reset = self
@@ -172,31 +191,40 @@ impl Director {
         if changed {
             self.mode = mode;
             self.cut = game.tick;
-            self.still = None;
         }
         if mode == CameraMode::Photo {
-            let still = self.still.get_or_insert_with(capture);
-            return (Some(still.clone()), changed);
-        }
-        if mode == CameraMode::Replay {
-            if self.frames.is_empty() {
-                self.frames.push_back(capture());
+            if self.still.is_none() {
+                self.still = Some(capture(self));
             }
+            return (self.still.clone(), changed);
+        }
+        let replay = mode == CameraMode::Replay;
+        if !replay {
+            while self
+                .frames
+                .front()
+                .is_some_and(|g| game.tick - g.tick >= 90)
+            {
+                self.frames.pop_front();
+            }
+        }
+        // Keep the outgoing still available until a live frame or empty
+        // replay has had a chance to reuse it.
+        if self
+            .frames
+            .back()
+            .is_none_or(|g| !replay && g.tick != game.tick)
+        {
+            let frame = capture(self);
+            self.frames.push_back(frame);
+        }
+        self.still = None;
+        if replay {
             let time = self.frames[0]
                 .tick
                 .saturating_add((game.tick - self.cut) / 4);
             let i = self.frames.partition_point(|g| g.tick <= time);
             return (Some(self.frames[i - 1].clone()), changed);
-        }
-        while self
-            .frames
-            .front()
-            .is_some_and(|g| game.tick - g.tick >= 90)
-        {
-            self.frames.pop_front();
-        }
-        if self.frames.back().is_none_or(|g| g.tick != game.tick) {
-            self.frames.push_back(capture());
         }
         (None, changed)
     }
@@ -405,6 +433,54 @@ mod tests {
         left.select(&g, CameraMode::Chase);
         assert_eq!(left.frames.len(), 1);
         assert_eq!(right.select(&g, CameraMode::Replay).0.unwrap().tick, 0);
+    }
+
+    #[test]
+    fn same_tick_cuts_reuse_the_frame_or_outgoing_still() {
+        let g = Game::default();
+        for mode in [CameraMode::Chase, CameraMode::Replay] {
+            let mut seat = Director::default();
+            let still = seat.select(&g, CameraMode::Photo).0.unwrap();
+            seat.select(&g, mode);
+            assert!(seat.still.is_none());
+            assert!(Rc::ptr_eq(&still, &seat.frames[0]));
+            let again = seat.select(&g, CameraMode::Photo).0.unwrap();
+            assert!(Rc::ptr_eq(&still, &again));
+            assert_eq!(seat.frames.len(), 1);
+        }
+    }
+
+    #[test]
+    fn lagging_seat_reuses_only_exact_history_and_skips_peers_on_repaint() {
+        let mut g = Game {
+            players: vec![Player::default()],
+            ..Game::default()
+        };
+        g.players[0].yaw = f32::from_bits(0x7fc0_0001);
+        let mut ahead = Director::default();
+        for tick in [2, 5, 9] {
+            g.tick = tick;
+            ahead.select(&g, CameraMode::Chase);
+        }
+        g.tick = 5;
+        let mut seat = Director::default();
+        seat.select_with_peers(&g, CameraMode::Chase, [&ahead].into_iter());
+        assert_eq!(seat.frames.len(), 1);
+        assert!(Rc::ptr_eq(&seat.frames[0], &ahead.frames[1]));
+
+        g.players[0].yaw = f32::from_bits(0x7fc0_0002);
+        seat.select_with_peers(
+            &g,
+            CameraMode::Chase,
+            std::iter::once_with(|| panic!("repeat")),
+        );
+        assert!(Rc::ptr_eq(&seat.frames[0], &ahead.frames[1]));
+        let photo = seat
+            .select_with_peers(&g, CameraMode::Photo, [&ahead].into_iter())
+            .0
+            .unwrap();
+        assert_eq!(photo.players[0].yaw.to_bits(), 0x7fc0_0002);
+        assert!(!Rc::ptr_eq(&photo, &seat.frames[0]));
     }
 
     #[test]
