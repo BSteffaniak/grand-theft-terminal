@@ -173,6 +173,10 @@ See the [interior walks and lift controls](INTERIORS.md), [architecture](ARCHITE
 
 ## Saves and self-hosting
 
+Local play requests a background save every 300 ticks (10 seconds at 30 Hz), on cash changes and on **E**. One writer commits at a time; if storage falls behind, the newest pending snapshot replaces older pending work. Normal exit waits for the final state. A crash can lose changes since the last commit, including in-flight and pending work. The database retains the current checkpoint and up to two distinct predecessors. Keep separate backups against disk failure.
+
+To recover without overwriting the active world, stop play and run `gtt backup prior.gtt --previous 1` (or `2` for the older copy), then `gtt restore prior.gtt --world .gtt/recovered`. Explicit restore clears the destination's previous generations. Use `--world DIR` on backup for a nondefault world.
+
 **Checkpoint v7 · network protocol v9.** Back up with the old binary and upgrade client and host together. Restoring v1–v6 writes v7. In place, the first successful replacement archives the old bytes. The v6 upgrade checks the two regional cities and ten towns for stranded vehicles, walkers, homes and service targets. Once saved as v7, the survey migration does not run again. See [migration and rollback](NET.md#upgrading-a-world-to-checkpoint-v7).
 
 To reclaim hosted seats, run `join` again with the same identity, certificate pin, token and seat count. There's no automatic reconnect. A returning seat can retain its ride, but Duel requires fresh consent. Remote views show visible players' perched poses. Look for the cyan marker over your paired Crew partner. Other clients don't see your unsubmitted lift choice. The host saves **E** interactions and cash changes before sending the next update. Slow replies can still delay feedback; don't press twice just because a purchase hasn't appeared yet.

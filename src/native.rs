@@ -498,6 +498,7 @@ pub fn run(session: Session) -> io::Result<()> {
     };
     let result = el.run_app(&mut app);
     app.perf.report("native");
+    let saved = app.session.finish();
     result.map_err(io::Error::other)?;
-    app.error.take().map_or(Ok(()), Err)
+    app.error.take().map_or(saved, Err)
 }

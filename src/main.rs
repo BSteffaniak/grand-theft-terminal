@@ -1,3 +1,5 @@
+#[cfg(feature = "client")]
+mod autosave;
 mod buses;
 mod city;
 #[cfg(feature = "client")]
@@ -242,17 +244,26 @@ struct Session {
     game: Game,
     seats: Vec<usize>,
     remote: Option<net::Remote>,
-    saves: store::SaveSession,
-    dir: PathBuf,
+    saves: Option<autosave::Autosave>,
 }
 #[cfg(feature = "client")]
 impl Session {
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(writer) = self.saves.take() {
+            writer.finish(Some(&self.game))?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, mut inputs: Vec<Input>) -> io::Result<()> {
         if let Some(link) = &mut self.remote {
             if let Some(game) = link.step(inputs)? {
                 self.game = game;
             }
             return Ok(());
+        }
+        if self.saves.as_ref().is_some_and(autosave::Autosave::failed) {
+            return self.finish();
         }
         if self.seats.len() == 1 && inputs.first().is_some_and(|c| c.action == 'c') {
             inputs[0].action = '\0';
@@ -272,7 +283,10 @@ impl Session {
                 .any(|(p, before)| p.cash != before)
             || inputs.iter().any(|c| c.action == 'e')
         {
-            self.saves.save(&self.dir, &self.game)?;
+            self.saves
+                .as_ref()
+                .expect("local writer")
+                .submit(&self.game);
         }
         Ok(())
     }
@@ -280,9 +294,7 @@ impl Session {
 #[cfg(feature = "client")]
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.remote.is_none()
-            && let Err(e) = self.saves.save(&self.dir, &self.game)
-        {
+        if let Err(e) = self.finish() {
             eprintln!("Could not save on close: {e}");
         }
     }
@@ -407,8 +419,7 @@ fn main() -> io::Result<()> {
                         game,
                         seats,
                         remote: Some(remote),
-                        dir,
-                        saves: store::SaveSession::default(),
+                        saves: None,
                     }
                 } else {
                     let mut game = store::load(&dir)?.unwrap_or_else(|| fresh(n));
@@ -419,8 +430,7 @@ fn main() -> io::Result<()> {
                         game,
                         seats: (0..n).collect(),
                         remote: None,
-                        dir,
-                        saves: store::SaveSession::default(),
+                        saves: Some(autosave::Autosave::new(dir)?),
                     }
                 };
                 if args.iter().any(|a| a == "--native") {
@@ -473,6 +483,21 @@ fn main() -> io::Result<()> {
         "backup" | "restore" => {
             let path = Path::new(arg(1).ok_or_else(|| io::Error::other("specify backup file"))?);
             if cmd == "backup" {
+                if let Some(index) = args.iter().position(|s| s == "--previous") {
+                    #[cfg(feature = "client")]
+                    return store::backup_previous(
+                        &dir,
+                        path,
+                        arg(index + 1)
+                            .and_then(|n| n.parse().ok())
+                            .ok_or_else(|| io::Error::other("expected --previous 1 or 2"))?,
+                    );
+                    #[cfg(not(feature = "client"))]
+                    return Err(io::Error::other(format!(
+                        "{} requires client support",
+                        args[index]
+                    )));
+                }
                 store::backup(&dir, path)
             } else {
                 store::restore(&dir, path)

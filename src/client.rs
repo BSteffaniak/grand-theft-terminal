@@ -640,7 +640,7 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
 }
 
 fn drive(
-    mut session: crate::Session,
+    session: &mut crate::Session,
     mut frames: mailbox::Sender<Delivery>,
     presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     perf: &mut Perf,
@@ -765,7 +765,7 @@ fn drive(
         }
     }
 }
-pub fn run(session: crate::Session) -> io::Result<()> {
+pub fn run(mut session: crate::Session) -> io::Result<()> {
     bindings::validate()?;
     let seats = session.seats.clone();
     if !(1..=2).contains(&seats.len()) {
@@ -814,7 +814,15 @@ pub fn run(session: crate::Session) -> io::Result<()> {
                 // Give input and publication the same latency class as drawing.
                 // A dedicated Darwin thread keeps the caller's scheduling policy
                 // intact even on error. Other platforms need no extra thread.
-                let run = || drive(session, tx, &presenter, &mut simulation_perf, sim_trace);
+                let run = || {
+                    drive(
+                        &mut session,
+                        tx,
+                        &presenter,
+                        &mut simulation_perf,
+                        sim_trace,
+                    )
+                };
                 #[cfg(target_os = "macos")]
                 let simulation = thread::scope(|workers| {
                     workers
@@ -843,7 +851,8 @@ pub fn run(session: crate::Session) -> io::Result<()> {
     if let Some(trace) = trace {
         trace.report();
     }
-    result.and(shown).and(restored)
+    let saved = session.finish();
+    result.and(shown).and(restored).and(saved)
 }
 
 const INK: Color = Color::Rgb(12, 20, 34);
