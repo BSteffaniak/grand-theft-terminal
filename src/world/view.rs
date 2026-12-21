@@ -7,6 +7,7 @@ use cache::{Cache, Parcel};
 use std::cell::RefCell;
 #[cfg(feature = "client")]
 mod distant;
+mod frontage;
 mod promenade;
 mod public;
 mod terraces;
@@ -71,7 +72,7 @@ fn detail(eye: Pos, near: f32, out: &mut Vec<Block>) {
                             // face, floor or eye-dependent detail in this band.
                             profiles.append(h.into(), out, |parts| frontages::emit(h, eye, parts));
                         } else if edge >= 110. {
-                            frontages::emit(h, eye, out);
+                            frontage::append(h, eye, edge, out);
                         }
                     } else if d > near {
                         profiles.append(h.into(), out, |parts| architecture::silhouette(h, parts));
@@ -97,7 +98,7 @@ pub fn blocks(g: &Game, seat: usize, out: &mut Vec<Block>) {
                         if h.landmark().is_some() {
                             monuments::emit(h, eye, out);
                         } else {
-                            frontages::emit(h, eye, out);
+                            frontage::append(h, eye, near, out);
                         }
                         if near < 24. {
                             finishes::emit(h, eye, out);
