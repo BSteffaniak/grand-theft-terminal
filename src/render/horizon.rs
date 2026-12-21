@@ -118,33 +118,55 @@ pub(in crate::render) fn take_stream_counts() -> [u64; 4] {
 #[derive(Default, Clone)]
 pub(super) struct Horizon {
     current: Option<Rc<Survey>>,
-    next: Option<Rc<Survey>>,
+    previous: Option<Rc<Survey>>,
+    ahead: [Option<Rc<Survey>>; 2],
 }
 
 impl Horizon {
     fn lookup(&self, center: (i32, i32)) -> Option<Rc<Survey>> {
         self.current
             .iter()
-            .chain(&self.next)
+            .chain(&self.previous)
+            .chain(self.ahead.iter().flatten())
             .find(|s| s.center == center)
             .cloned()
+    }
+
+    fn survey<'a>(
+        &self,
+        center: (i32, i32),
+        mut others: impl Iterator<Item = &'a Self>,
+    ) -> Rc<Survey> {
+        self.lookup(center)
+            .or_else(|| others.find_map(|h| h.lookup(center)))
+            .unwrap_or_else(|| Rc::new(Survey::new(center)))
     }
 
     pub(super) fn select<'a>(
         &mut self,
         center: (i32, i32),
         others: impl Iterator<Item = &'a Self>,
-        ahead: bool,
     ) {
-        let mut others = others;
-        let survey = self
-            .lookup(center)
-            .or_else(|| others.find_map(|h| h.lookup(center)))
-            .unwrap_or_else(|| Rc::new(Survey::new(center)));
-        if ahead {
-            self.next = Some(survey);
-        } else if self.current.as_ref().is_none_or(|s| s.center != center) {
-            self.next = self.current.replace(survey);
+        if self.current.as_ref().is_none_or(|s| s.center != center) {
+            // Forward speculation must not evict the last exact survey on a U-turn.
+            let survey = self.survey(center, others);
+            self.previous = self.current.replace(survey);
+        }
+    }
+
+    pub(super) fn predict<'a>(
+        &mut self,
+        centers: [Option<(i32, i32)>; 2],
+        others: impl Iterator<Item = &'a Self> + Clone,
+    ) {
+        // Look up both before replacing either: the corner can become the first
+        // crossing, even if the presenter skipped the intervening tile.
+        self.ahead = centers.map(|key| key.map(|c| self.survey(c, others.clone())));
+        // At most one survey's worth of submissions per approach frame.
+        for survey in self.ahead.iter().flatten() {
+            if survey.schedule() {
+                break;
+            }
         }
     }
 
@@ -156,12 +178,6 @@ impl Horizon {
     pub(super) fn alongside_ground(&self, ground: impl FnOnce()) {
         self.start_current();
         ground();
-    }
-
-    // Reserve the approach frame only when we actually submitted work.
-    // Subsequent frames can warm street tiles while the survey runs.
-    pub(super) fn prepare(&self) -> bool {
-        self.next.as_ref().is_some_and(|s| s.schedule())
     }
 
     pub(super) fn draw(
@@ -344,7 +360,7 @@ mod tests {
         use bmux_tui_components::world::Camera;
 
         let mut horizon = Horizon::default();
-        horizon.select((0, 0), std::iter::empty(), false);
+        horizon.select((0, 0), std::iter::empty());
         let survey = horizon.current.as_ref().unwrap();
         let draw = |direction| {
             let eye = point(Pos::new(20., 12., 20.));
@@ -367,19 +383,37 @@ mod tests {
     }
 
     #[test]
+    fn corner_promotion_preserves_previous_survey_and_releases_wrong_turn() {
+        let mut h = Horizon::default();
+        h.select((-1, 0), std::iter::empty());
+        let start = h.current.clone().unwrap();
+        let mesh = start.side(0);
+        h.predict([Some((0, 0)), Some((0, -1))], std::iter::empty());
+        let skipped = Rc::downgrade(h.ahead[0].as_ref().unwrap());
+        let corner = h.ahead[1].clone().unwrap();
+        h.select((0, -1), std::iter::empty());
+        assert!(Rc::ptr_eq(&corner, h.current.as_ref().unwrap()));
+        h.predict([Some((1, -1)), None], std::iter::empty());
+        assert!(skipped.upgrade().is_none());
+        h.select((-1, 0), std::iter::empty());
+        assert!(std::ptr::eq(mesh, h.current.as_ref().unwrap().side(0)));
+        h.predict([None; 2], std::iter::empty());
+        assert!(h.lookup((1, -1)).is_none());
+    }
+
+    #[test]
     fn shared_prediction_and_unpredicted_crossing_match_serial() {
         let mut a = Horizon::default();
         let mut b = Horizon::default();
-        a.select((128, -4), std::iter::empty(), false);
-        a.select((129, -4), std::iter::empty(), true);
-        a.prepare();
-        b.select((129, -4), std::iter::once(&a), false);
+        a.select((128, -4), std::iter::empty());
+        a.predict([Some((129, -4)), None], std::iter::empty());
+        b.select((129, -4), std::iter::once(&a));
         assert!(Rc::ptr_eq(
-            a.next.as_ref().unwrap(),
+            a.ahead[0].as_ref().unwrap(),
             b.current.as_ref().unwrap()
         ));
         for center in [(129, -4), (-5, 7), (129, -4)] {
-            a.select(center, std::iter::empty(), false);
+            a.select(center, std::iter::empty());
             a.alongside_ground(|| {});
             let survey = a.current.as_ref().unwrap();
             for side in 0..4 {
@@ -597,7 +631,7 @@ mod tests {
             for j in 0..8 {
                 raster.begin(&mut frame, &view, &env);
                 let start = Instant::now();
-                horizon.select((i, 2), std::iter::empty(), false);
+                horizon.select((i, 2), std::iter::empty());
                 horizon.alongside_ground(|| {});
                 horizon.draw(&mut raster, &mut frame, &view, &env);
                 let elapsed = start.elapsed().as_micros();

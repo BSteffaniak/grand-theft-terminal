@@ -300,11 +300,11 @@ impl NearTiles {
         })
     }
 
-    fn retain_predictions(&mut self, current: (i32, i32), next: Option<(i32, i32)>) {
+    fn retain_predictions(&mut self, current: (i32, i32), ahead: [Option<(i32, i32)>; 2]) {
         for tile in self.0.iter_mut().flatten().filter(|t| t.pending.is_some()) {
             let within =
                 |(x, z): (i32, i32)| tile.key.0.abs_diff(x) <= 4 && tile.key.1.abs_diff(z) <= 4;
-            if !within(current) && !next.is_some_and(within) {
+            if !within(current) && !ahead.into_iter().flatten().any(within) {
                 tile.pending = None;
             }
         }
@@ -378,17 +378,29 @@ impl NearTiles {
         submit: impl Fn((i32, i32), &NearOutput) -> bool,
         remaining: &mut u8,
     ) {
-        for (i, &row) in visible.iter().enumerate() {
-            if *remaining == 0 {
-                return;
+        // Grow one ring at a time so both edges of the lens get first refusal.
+        // With spare ticks, continue behind the camera for sharp turns. Eight
+        // expansions cover the 9x9 window even from a single visible corner.
+        let mut covered = visible;
+        for _ in 0..8 {
+            let mut expanded = covered;
+            for (i, &row) in covered.iter().enumerate() {
+                if *remaining == 0 {
+                    return;
+                }
+                let adjacent = row | covered[i.saturating_sub(1)] | covered[(i + 1).min(8)];
+                expanded[i] = (adjacent | adjacent << 1 | adjacent >> 1) & 0x1ff;
+                let mut candidates = expanded[i] & !row;
+                while candidates != 0 && *remaining != 0 {
+                    let j = candidates.trailing_zeros() as i32;
+                    candidates &= candidates - 1;
+                    self.warm((tx + i as i32 - 4, tz + j - 4), &peer, &submit, remaining);
+                }
             }
-            let adjacent = row | visible[i.saturating_sub(1)] | visible[(i + 1).min(8)];
-            let mut candidates = (adjacent | adjacent << 1 | adjacent >> 1) & !row & 0x1ff;
-            while candidates != 0 && *remaining != 0 {
-                let j = candidates.trailing_zeros() as i32;
-                candidates &= candidates - 1;
-                self.warm((tx + i as i32 - 4, tz + j - 4), &peer, &submit, remaining);
+            if expanded == covered {
+                break;
             }
+            covered = expanded;
         }
     }
 }
@@ -618,19 +630,21 @@ fn district_light(p: Pos) -> u32 {
     }
 }
 
-// Predict only the first edge crossed, never the distant end of a fast
+// Predict the first edge and a possible corner, never the distant end of a fast
 // train's two-second displacement. No camera or simulation state depends
 // on the prediction. On foot and in vehicles use recent observed motion.
-fn next_tile(tick: u64, p: &Player, last: Option<(u64, Pos)>) -> Option<(i32, i32)> {
+fn next_tiles(tick: u64, p: &Player, last: Option<(u64, Pos)>) -> [Option<(i32, i32)>; 2] {
     let (dx, dz) = if let Some(id) = p.train.filter(|&id| id < crate::transit::TRAIN_COUNT) {
         let now = crate::transit::train_pos(tick, id);
         let ahead = crate::transit::train_pos(tick.saturating_add(60), id);
         (ahead.x - now.x, ahead.z - now.z)
     } else {
-        let (t, pos) = last?;
-        let elapsed = tick.checked_sub(t)?;
+        let Some((t, pos)) = last else {
+            return [None; 2];
+        };
+        let elapsed = tick.saturating_sub(t);
         if !(1..=10).contains(&elapsed) || p.pos.dist(pos) > 20. {
-            return None;
+            return [None; 2];
         }
         let scale = 30. / elapsed as f32;
         ((p.pos.x - pos.x) * scale, (p.pos.z - pos.z) * scale)
@@ -647,12 +661,22 @@ fn next_tile(tick: u64, p: &Player, last: Option<(u64, Pos)>) -> Option<(i32, i3
     let (x, fx) = edge(p.pos.x, dx);
     let (z, fz) = edge(p.pos.z, dz);
     let first = fx.min(fz);
-    (first <= 1.).then(|| {
-        (
-            x + if first == fx { dx.signum() as i32 } else { 0 },
-            z + if first == fz { dz.signum() as i32 } else { 0 },
-        )
-    })
+    if first > 1. {
+        return [None; 2];
+    }
+    let nx = x + dx.signum() as i32;
+    let nz = z + dz.signum() as i32;
+    let next = (
+        if first == fx { nx } else { x },
+        if first == fz { nz } else { z },
+    );
+    // The other axis may cross before another presented frame. Only speculate
+    // inside the one-tile halo, and don't duplicate an exact diagonal crossing.
+    let second = fx.max(fz);
+    let lead_speed = if fx < fz { dx.abs() } else { dz.abs() };
+    let corner =
+        (fx != fz && second <= 1. && (second - first) * lead_speed < 40.).then_some((nx, nz));
+    [Some(next), corner]
 }
 
 #[allow(dead_code)]
@@ -786,20 +810,20 @@ fn draw_pass<const SUBFRAME: bool>(
             let (before, rest) = passes.split_at_mut(seat);
             let (pass, after) = rest.split_first_mut().unwrap();
             let peers = || before.iter().chain(after.iter()).map(|p| &p.horizon);
-            pass.horizon.select((tx, tz), peers(), false);
+            pass.horizon.select((tx, tz), peers());
             pass.horizon.start_current();
             // Preview draws can demand the current tile, but only endpoints
             // may change the prediction window or spend the shared budget.
             if SUBFRAME || pass.last_pose == Some((game.tick, p.pos)) {
                 return;
             }
-            let next = next_tile(game.tick, p, pass.last_pose);
-            pass.tiles.retain_predictions((tx, tz), next);
-            if let Some(next) = next {
-                pass.horizon.select(next, peers(), true);
-                pass.horizon.prepare();
+            let ahead = next_tiles(game.tick, p, pass.last_pose);
+            pass.tiles.retain_predictions((tx, tz), ahead);
+            pass.horizon.predict(ahead, peers());
+            let mut from = (tx, tz);
+            for next in ahead.into_iter().flatten() {
                 pass.tiles.predict(
-                    (tx, tz),
+                    from,
                     next,
                     |x, z| {
                         before
@@ -810,8 +834,9 @@ fn draw_pass<const SUBFRAME: bool>(
                     horizon::Horizon::queue_near,
                     &mut remaining,
                 );
-                NEAR_BUDGET.set((live_tick, remaining));
+                from = next;
             }
+            NEAR_BUDGET.set((live_tick, remaining));
         });
     }
     let (mut blocks, avatar_start) = scene::with_avatar_reusing(game, seat, scratch);
@@ -932,7 +957,7 @@ fn draw_pass<const SUBFRAME: bool>(
             let mut visible = [0u16; 9];
             if !workers {
                 let peers = before.iter().chain(after.iter()).map(|p| &p.horizon);
-                pass.horizon.select((tx, tz), peers, false);
+                pass.horizon.select((tx, tz), peers);
             }
             let mut draw_ground = || {
                 #[cfg(test)]
@@ -1563,11 +1588,25 @@ mod tests {
         let p = &mut g.players[0];
         p.pos = Pos::new(39., 0., -2.);
         let last = Some((10, Pos::new(36., 0., -1.)));
-        assert_eq!(next_tile(11, p, last), Some((1, -1)));
-        assert_eq!(next_tile(10, p, last), None);
-        assert_eq!(next_tile(100, p, last), None);
+        assert_eq!(next_tiles(11, p, last), [Some((1, -1)), None]);
+        assert_eq!(next_tiles(10, p, last), [None; 2]);
+        assert_eq!(next_tiles(100, p, last), [None; 2]);
         p.pos = Pos::new(36., 0., -1.);
-        assert_eq!(next_tile(11, p, last), None);
+        assert_eq!(next_tiles(11, p, last), [None; 2]);
+    }
+
+    #[test]
+    fn corner_lookahead_is_ordered_and_stays_in_the_halo() {
+        let mut game = crate::fresh(1);
+        let p = &mut game.players[0];
+        p.pos = Pos::new(-1., 0., -38.);
+        let predict = |x, z| next_tiles(11, p, Some((10, Pos::new(x, 0., z))));
+        assert_eq!(predict(-2., -37.), [Some((0, -1)), Some((0, -2))]);
+        assert_eq!(predict(-2., -35.), [Some((-1, -2)), Some((0, -2))]);
+        assert_eq!(predict(-2., -36.), [Some((0, -2)), None]);
+        // A second X crossing would precede the Z crossing.
+        assert_eq!(predict(-5., -37.875), [Some((0, -1)), None]);
+        assert_eq!(predict(-25., -37.), [None; 2]);
     }
 
     #[test]
@@ -1659,7 +1698,45 @@ mod tests {
         tiles.fringe(current, visible, |_, _| None, submit, &mut 2);
         assert_eq!(&jobs.borrow()[2..], &[(-15, -4), (-15, -3)]);
         tiles.fringe(current, visible, |_, _| None, submit, &mut 2);
-        assert_eq!(jobs.borrow().len(), 4);
+        assert_eq!(&jobs.borrow()[4..], &[(-16, -5), (-15, -5)]);
+    }
+
+    #[test]
+    fn spare_ticks_cover_a_reverse_turn_without_duplicate_or_outside_work() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let mut visible = [0; 9];
+        visible[0] = 1;
+        let jobs = RefCell::new(std::collections::HashSet::new());
+        for tick in 1..=41 {
+            tiles.fringe(
+                (-6, 3),
+                visible,
+                |_, _| None,
+                |key, _: &NearOutput| {
+                    assert!(jobs.borrow_mut().insert(key));
+                    true
+                },
+                &mut 2,
+            );
+            assert_eq!(jobs.borrow().len(), (tick * 2).min(80));
+        }
+        for x in -10..=-2 {
+            for z in -1..=7 {
+                assert_eq!(jobs.borrow().contains(&(x, z)), (x, z) != (-10, -1));
+            }
+        }
+        let rear = tiles.entry(-2, 7);
+        assert!(rear.center.get().is_none());
+        assert!(rear.pending.as_ref().unwrap().set(ground(-2, 7)).is_ok());
+        take_near_counts();
+        assert_eq!(rear.resolve(|| None).as_ref(), &ground(-2, 7));
+        assert_eq!(
+            take_near_counts(),
+            NearCounts {
+                ready: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -1703,14 +1780,14 @@ mod tests {
             assert!(entry.center.get().is_none() && entry.mesh.is_none());
             assert!(slot.upgrade().is_some());
         }
-        tiles.retain_predictions(current, Some((-2, 2)));
+        tiles.retain_predictions(current, [Some((-2, 2)), None]);
         assert_eq!(
             jobs.iter()
                 .filter(|(_, slot)| slot.upgrade().is_some())
                 .count(),
             8
         );
-        tiles.retain_predictions(current, None);
+        tiles.retain_predictions(current, [None; 2]);
         assert!(jobs.iter().all(|(_, slot)| slot.upgrade().is_none()));
     }
 

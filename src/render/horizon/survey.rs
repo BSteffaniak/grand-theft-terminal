@@ -383,7 +383,7 @@ mod tests {
         rx.try_recv().unwrap().run();
         predict(&mut tiles);
         let late = rx.try_recv().unwrap();
-        tiles.retain_predictions((-9, 9), None);
+        tiles.retain_predictions((-9, 9), [None; 2]);
         let ready = tiles.entry(-5, 9);
         let vertices = ready
             .pending
