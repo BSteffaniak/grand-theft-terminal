@@ -4,6 +4,7 @@ mod atlas;
 mod bindings;
 mod confirm;
 mod guide;
+mod interpolate;
 mod mailbox;
 mod mouse;
 pub(crate) mod perf;
@@ -464,6 +465,7 @@ impl Desk {
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     size: Size,
     game: Game,
@@ -499,6 +501,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 struct Delivery {
     tick: u64,
     frame: Snapshot,
@@ -518,6 +521,9 @@ fn present(
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
+    // The trace schema joins one display to one local tick. Keep the first
+    // paint just like the director; aggregate perf still counts every draw.
+    let mut traced_tick = None;
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
         let start = perf.start();
@@ -559,13 +565,16 @@ fn present(
             }
         });
         if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
-            tail.push(perf::Display {
-                tick: delivery.tick,
-                render,
-                done: Instant::now(),
-                output: output.take(),
-                success: result.is_ok(),
-            });
+            let output = output.take();
+            if traced_tick.replace(delivery.tick) != Some(delivery.tick) {
+                tail.push(perf::Display {
+                    tick: delivery.tick,
+                    render,
+                    done: Instant::now(),
+                    output,
+                    success: result.is_ok(),
+                });
+            }
         }
         result?;
         perf.delivered(start, delivery.sampled);
@@ -641,6 +650,7 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
 
 fn drive(
     session: &mut crate::Session,
+    paced: bool,
     mut frames: mailbox::Sender<Delivery>,
     presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     perf: &mut Perf,
@@ -745,7 +755,7 @@ fn drive(
         let start = perf.start();
         let frame = Snapshot::capture(frames.spare().map(|d| d.frame), &session.game, &desk);
         perf.snapshot.finish(start);
-        let ready = perf.start();
+        let ready = (perf.enabled || paced).then(Instant::now);
         if let Some(row) = &mut row {
             row.publish = Some(ready.unwrap_or_else(Instant::now));
         }
@@ -782,8 +792,9 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
         .and_then(|()| writer.flush())
         .and_then(|()| {
             thread::scope(|scope| {
-                let (tx, mut rx) = mailbox::latest();
-                let next = move |finished| rx.next(finished);
+                let (tx, rx) = mailbox::latest();
+                let rate = interpolate::rate(std::env::var("GTT_PRESENT_HZ").ok().as_deref());
+                let next = interpolate::source(rx, rate);
                 let (sim_trace, display_trace) = match &mut trace {
                     Some(t) => (Some(&mut t.simulation), Some(&mut t.display)),
                     None => (None, None),
@@ -817,6 +828,7 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 let run = || {
                     drive(
                         &mut session,
+                        rate.is_some(),
                         tx,
                         &presenter,
                         &mut simulation_perf,

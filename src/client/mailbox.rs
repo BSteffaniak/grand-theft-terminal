@@ -1,6 +1,7 @@
 //! Single producer, single presenter. Only ownership transfers happen under
 //! the lock; a slow clone, draw, flush or destructor never holds it.
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 struct Slots<T> {
     pending: Option<T>,
@@ -53,6 +54,30 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
+    pub fn recycle(&mut self, finished: Option<T>) {
+        let mut slots = self.0.slots.lock().unwrap();
+        if slots.spare.is_none() {
+            slots.spare = finished;
+        }
+    }
+
+    // Wait for one display slot, keeping pending replaceable until then.
+    // Shutdown interrupts the wait even if a frame is already pending.
+    pub fn slot(&mut self, deadline: Instant, require_new: bool) -> Option<Option<T>> {
+        let mut slots = self.0.slots.lock().unwrap();
+        while !slots.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                slots = self.0.ready.wait_timeout(slots, remaining).unwrap().0;
+            } else if require_new && slots.pending.is_none() {
+                slots = self.0.ready.wait(slots).unwrap();
+            } else {
+                return Some(slots.pending.take());
+            }
+        }
+        None
+    }
+
     pub fn next(&mut self, finished: Option<T>) -> Option<T> {
         let mut slots = self.0.slots.lock().unwrap();
         if slots.spare.is_none() {

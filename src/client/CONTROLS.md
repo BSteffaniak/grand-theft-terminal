@@ -2,6 +2,10 @@
 
 Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to scroll it. **M** / **.** opens the map. Panels consume only their seat's movement; the world keeps running. **Esc** backs out for seat 1, **Delete** for seat 2. They cancel pending confirmation, close that seat's panel or release its pointer. Esc on an idle solo street quits. Use **Ctrl+C** to quit either layout. **X** / **N** cancels a job, not a panel.
 
+## Terminal presentation
+
+Set `GTT_PRESENT_HZ=60` or `GTT_PRESENT_HZ=120` before launching to interpolate live street views between completed snapshots. Unset, `30`, and other values keep the original 30 Hz path. Input and simulation still run at 30 Hz. This trades up to about one tick of pose latency for smoother motion. Slow output skips display slots; cuts, missing ticks and time jumps snap to the newest snapshot. The rate is a target, not a guarantee. `GTT_PERF=1` counts all successful draws; `GTT_TRACE=1` records only the first draw per local tick.
+
 ## Movement and traversal
 
 Defaults assume a shared keyboard. In solo, ← / → turn your character on foot but only pan the camera in a car. ↑ / ↓ tilt the camera outside calm mode. In split, arrows control seat 2 instead. **V** / **,** switches between first-person and follow views.
