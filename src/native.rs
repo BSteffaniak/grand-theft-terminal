@@ -10,14 +10,16 @@ use bmux_tui::{
     damage::Damage,
     event::{Event, FocusEvent},
     geometry::Rect,
-    presentation::PresentationState,
+    native_picture::PictureCapabilities,
+    paint::PaintCx,
+    presentation::{PreparedPresentation, PresentationState},
 };
 use bterm_native_renderer::{NativeRenderer, PhysicalSize, RenderError, RendererOptions};
 use keys::Keyboards;
 use std::{
     future::Future,
     io,
-    sync::Arc,
+    sync::{Arc, mpsc},
     task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant},
@@ -25,7 +27,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode as Code, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -74,12 +76,94 @@ fn key_code(key: &Key) -> Option<KeyCode> {
     })
 }
 
+type Frame = Arc<PreparedPresentation>;
+type Draw = Box<dyn FnOnce(&mut PaintCx<'_, '_>) + Send>;
+struct Job {
+    area: Rect,
+    capabilities: PictureCapabilities,
+    draw: Draw,
+}
+
+// Only CPU paint lives here. Keep a single thread for camera/replay history.
+// Full snapshots need no interaction metadata or incremental BMUX baseline:
+// present_shared advances the renderer's baseline only on successful output.
+fn paint(rx: mpsc::Receiver<Job>, proxy: &EventLoopProxy<Option<Frame>>) {
+    let mut state = PresentationState::new(Rect::new(0, 0, 1, 1));
+    while let Ok(job) = rx.recv() {
+        state.resize(job.area);
+        state.set_picture_capabilities(job.capabilities);
+        let frame = state.prepare(Damage::Full, job.draw).map(Arc::new);
+        if proxy.send_event(frame).is_err() {
+            break;
+        }
+    }
+}
+
+struct Frames<T> {
+    busy: bool,
+    obsolete: bool,
+    dirty: bool,
+    ready: Option<T>,
+    shown: Option<T>,
+}
+impl<T> Default for Frames<T> {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            obsolete: false,
+            dirty: false,
+            ready: None,
+            shown: None,
+        }
+    }
+}
+impl<T> Frames<T> {
+    // While painting, retain only intent: take the latest snapshot when free.
+    fn request(&mut self) -> bool {
+        let first = !self.dirty;
+        self.dirty = true;
+        first && !self.busy && self.ready.is_none()
+    }
+    fn invalidate(&mut self) {
+        self.obsolete = self.busy;
+        self.ready = None;
+        self.shown = None;
+        self.dirty = true;
+    }
+    fn begin(&mut self) -> bool {
+        if self.busy || self.ready.is_some() || !self.dirty {
+            return false;
+        }
+        self.busy = true;
+        self.dirty = false;
+        true
+    }
+    fn for_redraw(&mut self) -> Option<T>
+    where
+        T: Clone,
+    {
+        match self.ready.take() {
+            None if !self.dirty && !self.busy => self.shown.clone(),
+            ready => ready,
+        }
+    }
+    fn complete(&mut self, frame: T) {
+        self.busy = false;
+        if !std::mem::take(&mut self.obsolete) {
+            self.ready = Some(frame);
+        }
+    }
+}
+
 struct App {
     session: Session,
     ui: NativeUi,
     renderer: Option<NativeRenderer>,
     window: Option<Arc<Window>>,
-    presentation: PresentationState,
+    jobs: mpsc::SyncSender<Job>,
+    frames: Frames<Frame>,
+    extent: PhysicalSize,
+    painting: Option<(Instant, Option<Instant>)>,
     occluded: bool,
     focused: bool,
     locked: bool,
@@ -129,7 +213,20 @@ impl App {
         }
     }
 
+    fn invalidate(&mut self) {
+        self.frames.invalidate();
+        self.painting = None;
+        if !self.occluded
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
+        }
+    }
+
     fn focus(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.invalidate();
+        }
         self.focused = focused;
         if !focused {
             self.keyboards.blur();
@@ -154,11 +251,20 @@ impl App {
             height: size.height,
         };
         if size.is_empty() {
+            self.extent = size;
+            self.frames.invalidate();
+            self.painting = None;
             return Ok(());
         }
-        let start = self.perf.start();
-        if let Some((_, requested)) = self.pending {
-            self.perf.queue.finish(Some(requested));
+        if self.extent != size {
+            self.frames.invalidate();
+            self.extent = size;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.resize(size);
+            }
+        }
+        if self.frames.busy {
+            return Ok(());
         }
         if self.renderer.is_none() {
             self.renderer = Some(
@@ -174,6 +280,38 @@ impl App {
             );
         }
         let renderer = self.renderer.as_mut().unwrap();
+        // A real OS expose still needs a present, but not a second world paint.
+        if let Some(frame) = self.frames.for_redraw() {
+            let timing = self.painting.take();
+            let start = timing.map(|(start, _)| start).or_else(|| self.perf.start());
+            window.pre_present_notify();
+            match renderer.present_shared(frame.clone()) {
+                Ok(_) => {
+                    self.frames.shown = Some(frame);
+                    self.retries = 0;
+                    self.perf
+                        .delivered(start, timing.and_then(|(_, sampled)| sampled));
+                }
+                Err(RenderError::Surface(_)) if self.retries < 40 => {
+                    self.retries += 1;
+                    self.perf.skipped += 1;
+                    if !self.frames.dirty {
+                        self.frames.ready = Some(frame);
+                        self.painting = timing;
+                    }
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+        if !self.frames.begin() {
+            return Ok(());
+        }
+        let start = self.perf.start();
+        let pending = self.pending.take();
+        self.perf
+            .queue
+            .finish(pending.map(|(_, requested)| requested));
+        self.painting = start.map(|start| (start, pending.map(|(sampled, _)| sampled)));
         let [cw, ch] = renderer.cell_size();
         let area = Rect::new(
             0,
@@ -181,28 +319,18 @@ impl App {
             (size.width as f32 / cw).clamp(1., 400.) as u16,
             (size.height as f32 / ch).clamp(1., 200.) as u16,
         );
-        self.presentation.resize(area);
-        self.presentation
-            .set_picture_capabilities(renderer.picture_capabilities());
-        let frame = self.presentation.prepare(Damage::Full, |cx| {
-            self.ui
-                .draw(cx, area, &self.session.game, &self.session.seats)
-        });
-        match self
-            .presentation
-            .present_prepared(frame, |prepared, _| renderer.present(prepared))
-        {
-            Ok(_) => {
-                self.retries = 0;
-                self.perf
-                    .delivered(start, self.pending.take().map(|(sampled, _)| sampled));
-            }
-            Err(RenderError::Surface(_)) if self.retries < 40 => {
-                self.retries += 1;
-                self.perf.skipped += 1;
-            }
-            Err(e) => return Err(io::Error::other(e)),
-        }
+        let snapshot = self.perf.start();
+        let draw = self
+            .ui
+            .paint_job(area, &self.session.game, &self.session.seats);
+        self.perf.snapshot.finish(snapshot);
+        self.jobs
+            .try_send(Job {
+                area,
+                capabilities: renderer.picture_capabilities(),
+                draw: Box::new(draw),
+            })
+            .map_err(|_| io::Error::other("native painter unavailable"))?;
         Ok(())
     }
 
@@ -217,6 +345,7 @@ impl App {
             WindowEvent::Focused(focused) => self.focus(focused && !self.occluded),
             WindowEvent::Occluded(hidden) => {
                 self.occluded = hidden;
+                self.invalidate();
                 self.focus(!hidden && window.has_focus());
             }
             WindowEvent::Resized(size) => {
@@ -226,11 +355,16 @@ impl App {
                 };
                 if size.is_empty() {
                     self.unlock();
-                } else if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size);
+                }
+                if self.extent != size {
+                    if size.is_empty() {
+                        self.extent = size;
+                    }
+                    self.invalidate();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.invalidate();
                 if let Some(renderer) = &mut self.renderer {
                     renderer
                         .set_scale_factor(scale_factor as f32)
@@ -326,7 +460,21 @@ impl Drop for App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Option<Frame>> for App {
+    fn user_event(&mut self, el: &ActiveEventLoop, result: Option<Frame>) {
+        let Some(frame) = result else {
+            self.error = Some(io::Error::other("native paint failed"));
+            el.exit();
+            return;
+        };
+        self.frames.complete(frame);
+        if !self.occluded
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none() {
             let attrs = Window::default_attributes()
@@ -342,11 +490,15 @@ impl ApplicationHandler for App {
             }
         }
         self.occluded = false;
+        self.invalidate();
         self.focus(self.window.as_ref().unwrap().has_focus());
         self.next = Instant::now();
     }
 
     fn suspended(&mut self, el: &ActiveEventLoop) {
+        self.occluded = true;
+        self.invalidate();
+        self.pending = None;
         self.focus(false);
         self.renderer = None;
         if self.error.is_some() {
@@ -455,13 +607,15 @@ impl ApplicationHandler for App {
                 self.next = now + STEP;
             }
             if !self.occluded {
-                // Winit coalesces requests. Draw from current state, never a copy.
+                // No snapshot allocation while the painter is busy.
                 if let Some(sampled) = sampled
                     && self.pending.replace((sampled, Instant::now())).is_some()
                 {
                     self.perf.dropped += 1;
                 }
-                window.request_redraw();
+                if self.frames.request() || (self.retries > 0 && !self.frames.busy) {
+                    window.request_redraw();
+                }
             } else {
                 self.perf.skipped += 1;
                 self.pending = None;
@@ -477,13 +631,28 @@ impl ApplicationHandler for App {
 
 pub fn run(session: Session) -> io::Result<()> {
     NativeUi::validate(session.seats.len())?;
-    let el = EventLoop::new().map_err(io::Error::other)?;
+    let el = EventLoop::<Option<Frame>>::with_user_event()
+        .build()
+        .map_err(io::Error::other)?;
+    let proxy = el.create_proxy();
+    let (jobs, rx) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("native-paint".into())
+        .spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(rx, &proxy))).is_err()
+            {
+                let _ = proxy.send_event(None);
+            }
+        })?;
     let mut app = App {
         ui: NativeUi::new(&session.seats, session.remote.is_some()),
         session,
         window: None,
         renderer: None,
-        presentation: PresentationState::new(Rect::new(0, 0, 1, 1)),
+        jobs,
+        frames: Frames::default(),
+        extent: PhysicalSize::default(),
+        painting: None,
         occluded: false,
         focused: false,
         locked: false,
@@ -499,6 +668,60 @@ pub fn run(session: Session) -> io::Result<()> {
     let result = el.run_app(&mut app);
     app.perf.report("native");
     let saved = app.session.finish();
+    let error = app.error.take();
+    drop(app);
+    worker
+        .join()
+        .map_err(|_| io::Error::other("native painter panicked"))?;
     result.map_err(io::Error::other)?;
-    app.error.take().map_or(saved, Err)
+    error.map_or(saved, Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_paint_coalesces_ticks_without_starving_the_completed_frame() {
+        let mut frames = Frames::default();
+        assert!(frames.request());
+        assert!(frames.begin());
+        for _ in 0..120 {
+            assert!(!frames.request());
+            assert!(!frames.begin());
+        }
+        frames.complete(1);
+        assert!(!frames.begin());
+        assert_eq!(frames.for_redraw(), Some(1));
+        assert!(frames.begin());
+        frames.complete(121);
+        frames.shown = frames.for_redraw();
+        assert_eq!(frames.for_redraw(), Some(121));
+        assert!(!frames.begin());
+        assert!(frames.request());
+        assert_eq!(frames.for_redraw(), None);
+    }
+
+    #[test]
+    fn surface_change_discards_in_flight_ready_and_cached_frames() {
+        let mut frames = Frames {
+            shown: Some(1),
+            ..Default::default()
+        };
+        frames.request();
+        assert!(frames.begin());
+        frames.invalidate();
+        frames.invalidate();
+        assert!(!frames.begin());
+        frames.complete(2);
+        assert_eq!(frames.for_redraw(), None);
+        assert!(frames.shown.is_none());
+        assert!(frames.begin());
+        frames.complete(3);
+        frames.invalidate();
+        assert_eq!(frames.for_redraw(), None);
+        assert!(frames.begin());
+        frames.complete(4);
+        assert_eq!(frames.for_redraw(), Some(4));
+    }
 }

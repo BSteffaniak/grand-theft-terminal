@@ -118,34 +118,85 @@ impl NativeUi {
     pub(crate) fn sample(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
         self.desk.camera_inputs(tick, game, seats)
     }
-    pub(crate) fn draw(&self, cx: &mut PaintCx<'_, '_>, area: Rect, game: &Game, seats: &[usize]) {
-        if resize_hint(cx, area, seats.len()) {
-            return;
-        }
-        for (local, &id) in seats.iter().enumerate() {
-            let r = viewport(area, seats.len(), local);
-            cx.with_child(
-                r.x.into(),
-                r.y.into(),
-                LocalRect::new(0, 0, r.width, r.height),
-                |cx| {
-                    draw(
-                        cx,
-                        Rect::new(0, 0, r.width, r.height),
-                        game,
-                        id,
-                        local,
-                        self.desk.seats[local].view,
-                        self.desk.focused,
-                    )
-                },
-            );
+    // No mutable controls or session state escape to the paint thread.
+    pub(crate) fn paint_job(
+        &self,
+        area: Rect,
+        game: &Game,
+        seats: &[usize],
+    ) -> impl FnOnce(&mut PaintCx<'_, '_>) + Send + 'static + use<> {
+        let frame = Snapshot::capture(None, game, &self.desk);
+        let seats = seats.to_vec();
+        move |cx| {
+            if resize_hint(cx, area, seats.len()) {
+                return;
+            }
+            for (local, &id) in seats.iter().enumerate() {
+                let r = viewport(area, seats.len(), local);
+                cx.with_child(
+                    r.x.into(),
+                    r.y.into(),
+                    LocalRect::new(0, 0, r.width, r.height),
+                    |cx| {
+                        draw(
+                            cx,
+                            Rect::new(0, 0, r.width, r.height),
+                            &frame.game,
+                            id,
+                            local,
+                            frame.views[local],
+                            frame.focused,
+                        )
+                    },
+                );
+            }
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outstanding_paint_does_not_consume_or_delay_exact_inputs() {
+        let seats = [1, 0];
+        let mut ui = NativeUi::new(&seats, false);
+        let mut reference = NativeUi::new(&seats, false);
+        let mut game = crate::fresh(2);
+        let area = Rect::new(0, 0, 48, 8);
+        let paint = ui.paint_job(area, &game, &seats);
+        for tick in 0..4 {
+            for controls in [&mut ui, &mut reference] {
+                if tick == 0 {
+                    controls.capture(true);
+                    for key in [Key::Char('w'), Key::Up, Key::Char('e')] {
+                        for phase in [Phase::Press, Phase::Release] {
+                            controls.event(Event::Key(KeyStroke::simple(key)), phase, tick);
+                        }
+                    }
+                    controls.motion(42., -3.);
+                }
+            }
+            assert_eq!(
+                serde_json::to_vec(&ui.sample(tick, &game, &seats)).unwrap(),
+                serde_json::to_vec(&reference.sample(tick, &game, &seats)).unwrap()
+            );
+            game.tick += 1;
+        }
+        // The job owns its game and views even after the host changes both.
+        drop(ui);
+        drop(game);
+        thread::spawn(move || {
+            let state = bmux_tui::presentation::PresentationState::new(area);
+            assert!(
+                state
+                    .prepare(bmux_tui::damage::Damage::Full, paint)
+                    .is_some()
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn paired_camera_key_and_cancel_are_local() {
         let mut ui = NativeUi::new(&[1, 0], false);
