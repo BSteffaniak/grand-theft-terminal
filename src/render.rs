@@ -859,14 +859,9 @@ pub fn draw_mode(
         if indoor {
             blocks.retain(|b| visible_block(&view, b));
         }
-        let plan = pass.checkpoint.plan(
-            indoor,
-            view,
-            environment,
-            (tx, tz),
-            &blocks,
-            &mut pass.frame,
-        );
+        let plan = pass
+            .checkpoint
+            .plan(indoor, view, environment, (tx, tz), &blocks);
         if !matches!(plan, checkpoint::Plan::Resume(_)) {
             pass.raster.begin(&mut pass.frame, &view, &environment);
             let mut visible = [0u16; 9];
@@ -924,18 +919,33 @@ pub fn draw_mode(
             }
         }
         pass.surfaces.prepare(&blocks, &pass.frame, indoor);
-        BOX_ROTATIONS.with_borrow_mut(|rotations| {
-            let start = match plan {
-                checkpoint::Plan::Draw => 0,
-                checkpoint::Plan::Capture(n) => {
-                    pass.draw_blocks(&blocks[..n], indoor, &view, &environment, rotations);
-                    pass.checkpoint.capture(&pass.frame);
-                    n
-                }
-                checkpoint::Plan::Resume(n) => n,
-            };
-            pass.draw_blocks(&blocks[start..], indoor, &view, &environment, rotations);
-        });
+        // Keep the prefix in the live frame when nothing follows it. Paint
+        // reads that frame but must still advance color holds and glyph bands.
+        let draw = |pass: &mut Pass, batch: &[Block]| {
+            if !batch.is_empty() {
+                BOX_ROTATIONS.with_borrow_mut(|rotations| {
+                    pass.draw_blocks(batch, indoor, &view, &environment, rotations);
+                });
+            }
+        };
+        let start = match plan {
+            checkpoint::Plan::Draw => 0,
+            checkpoint::Plan::Capture(n) => {
+                draw(pass, &blocks[..n]);
+                n
+            }
+            checkpoint::Plan::Resume(n) => n,
+        };
+        let suffix = &blocks[start..];
+        let has_effects = !pass.lights.is_empty() || environment.fog != Fog::None;
+        if !matches!(plan, checkpoint::Plan::Draw) {
+            pass.checkpoint
+                .prepare_suffix(&mut pass.frame, !suffix.is_empty() || has_effects);
+        }
+        draw(pass, suffix);
+        if indoor && matches!(plan, checkpoint::Plan::Draw) && !has_effects {
+            pass.checkpoint.retain_complete(blocks.len());
+        }
         blocks.clear();
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.objects += ns);

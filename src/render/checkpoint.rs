@@ -29,7 +29,17 @@ pub(super) struct Checkpoint {
     pub(super) hits: usize,
     key: Option<Key>,
     prefix: Vec<Block>,
-    pixels: Option<FrameBuffer>,
+    pixels: Pixels,
+}
+
+// A complete, unlit draw leaves the pre-lighting checkpoint in Pass::frame.
+// Keep a separate snapshot only while later draws or effects need that buffer.
+#[derive(Default)]
+enum Pixels {
+    #[default]
+    Learning,
+    InFrame,
+    Saved(FrameBuffer),
 }
 
 pub(super) enum Plan {
@@ -46,11 +56,12 @@ impl Checkpoint {
         environment: Environment,
         tile: (i32, i32),
         blocks: &[Block],
-        frame: &mut FrameBuffer,
     ) -> Plan {
         let size = view.pixels();
         if !indoor || usize::from(size.width) * usize::from(size.height) > 320_000 {
-            *self = Self::default();
+            if self.key.is_some() {
+                *self = Self::default();
+            }
             return Plan::Draw;
         }
         let key = Key {
@@ -60,7 +71,7 @@ impl Checkpoint {
         };
         if self.key != Some(key) {
             self.key = Some(key);
-            self.pixels = None;
+            self.pixels = Pixels::Learning;
             self.prefix.clear();
             self.prefix
                 .extend_from_slice(&blocks[..blocks.len().min(16_384)]);
@@ -72,23 +83,91 @@ impl Checkpoint {
             .zip(blocks)
             .take_while(|(a, b)| same(a, b))
             .count();
-        if common == self.prefix.len()
-            && let Some(saved) = &self.pixels
-        {
+        if common == self.prefix.len() && !matches!(self.pixels, Pixels::Learning) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            frame.clone_from(saved);
             return Plan::Resume(common);
         }
         // A shorter prefix has different depth. Start again at the sky.
         self.prefix.truncate(common);
-        self.pixels = None;
+        self.pixels = Pixels::Learning;
         Plan::Capture(common)
     }
 
-    pub(super) fn capture(&mut self, frame: &FrameBuffer) {
-        self.pixels = Some(frame.clone());
+    // A complete first draw can seed the checkpoint without a speculative
+    // snapshot. Never treat a capped or partially matched prefix as complete.
+    pub(super) fn retain_complete(&mut self, count: usize) {
+        if self.key.is_some() && self.prefix.len() == count {
+            self.pixels = Pixels::InFrame;
+        }
+    }
+
+    // Called at the prefix boundary, before any suffix or lighting writes.
+    pub(super) fn prepare_suffix(&mut self, frame: &mut FrameBuffer, will_write: bool) {
+        if !will_write {
+            // No suffix, point lights or fog: presentation only reads the frame.
+            if let Pixels::Saved(saved) = std::mem::replace(&mut self.pixels, Pixels::InFrame) {
+                *frame = saved;
+            }
+        } else if let Pixels::Saved(saved) = &self.pixels {
+            frame.clone_from(saved);
+        } else {
+            self.pixels = Pixels::Saved(frame.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bmux_tui::geometry::Rect;
+    use bmux_tui_components::world::{Camera, Vec3};
+
+    #[test]
+    fn checkpoint_only_copies_before_writes_and_restores_the_clean_prefix() {
+        let view = View::new(
+            &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
+            Rect::new(0, 0, 16, 8).size(),
+            2.,
+        )
+        .unwrap();
+        let env = Environment::default();
+        let mut cache = Checkpoint::default();
+        let mut frame = FrameBuffer::new();
+        frame.resize_pixels(view.pixels());
+        frame.clear(env.sky);
+        let clean = frame.digest();
+        let mark = super::super::rgb(0xab1234).rgb().unwrap();
+        let blocks = [Block::new(Pos::default(), 1., 1., 1., 0); 2];
+        let plan =
+            |cache: &mut Checkpoint, n: usize| cache.plan(true, view, env, (0, 0), &blocks[..n]);
+        assert!(matches!(plan(&mut cache, 1), Plan::Draw));
+        cache.retain_complete(1);
+        assert!(matches!(plan(&mut cache, 1), Plan::Resume(1)));
+        cache.prepare_suffix(&mut frame, false);
+        assert!(matches!(cache.pixels, Pixels::InFrame));
+        // Unchanged, suffix appended, lights only, then neither.
+        for (n, writes) in [(1, false), (2, true), (1, true), (1, false)] {
+            assert!(matches!(plan(&mut cache, n), Plan::Resume(1)));
+            cache.prepare_suffix(&mut frame, writes);
+            assert_eq!(frame.digest(), clean);
+            assert_eq!(matches!(cache.pixels, Pixels::Saved(_)), writes);
+            if writes {
+                frame.clear(mark);
+                assert_ne!(frame.digest(), clean);
+            }
+        }
+        assert!(matches!(plan(&mut cache, 0), Plan::Capture(0)));
+        cache.prepare_suffix(&mut frame, true);
+        assert!(matches!(cache.pixels, Pixels::Saved(_)));
+        assert!(matches!(
+            cache.plan(false, view, env, (0, 0), &blocks),
+            Plan::Draw
+        ));
+        assert!(matches!(plan(&mut cache, 1), Plan::Draw));
+        cache.retain_complete(2); // More drawn than the stored prefix covers.
+        assert!(matches!(plan(&mut cache, 1), Plan::Capture(1)));
     }
 }
