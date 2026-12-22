@@ -514,7 +514,11 @@ mod tests {
         trace.dump(&mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text.lines().count(), 3);
-        assert_eq!(text.matches("car=2 x_mm=-1250 z_mm=132000 chase=true").count(), 3);
+        assert_eq!(
+            text.matches("car=2 x_mm=-1250 z_mm=132000 chase=true")
+                .count(),
+            3
+        );
         assert!(text.contains("bytes=10 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=0 interpolation_delay_us=25000 done_ns=700"));
         assert!(text.contains("bytes=11 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=1 interpolation_delay_us=8333 done_ns=1700"));
         assert!(text.contains("bytes=12 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=2 interpolation_delay_us=0 done_ns=2700"));
