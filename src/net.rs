@@ -229,6 +229,7 @@ mod interest;
 #[cfg(any(feature = "client", test))]
 mod interpolate;
 mod policy;
+mod shared;
 
 fn frame_packet(packet: &mut Vec<u8>, frame: &Observation, base: Option<&[u8]>) -> io::Result<()> {
     if frame.public.len() > SNAPSHOT || frame.private.len() > SNAPSHOT - frame.public.len() {
@@ -439,11 +440,23 @@ struct Publication<'a> {
     hidden_pose: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Audience {
     All,
     Site(usize),
     Car(usize),
     Rider(usize),
+}
+
+impl Audience {
+    fn visible(self, mask: &interest::Mask) -> bool {
+        match self {
+            Self::All => true,
+            Self::Site(i) => mask.sites[i],
+            Self::Car(i) => mask.car(i),
+            Self::Rider(i) => mask.player(i),
+        }
+    }
 }
 
 struct VisibleWorld<'a> {
@@ -459,12 +472,7 @@ impl Serialize for VisibleWorld<'_> {
                 .iter()
                 .filter_map(|&(key, value, ref audience)| {
                     self.mask
-                        .is_none_or(|mask| match audience {
-                            Audience::All => true,
-                            Audience::Site(i) => mask.sites[*i],
-                            Audience::Car(i) => mask.car(*i),
-                            Audience::Rider(i) => mask.player(*i),
-                        })
+                        .is_none_or(|mask| audience.visible(mask))
                         .then_some((key, value))
                 }),
         )
@@ -589,7 +597,17 @@ impl<'a> Publication<'a> {
         interest::Interest::new(self.game, seats).mask(&self.sites)
     }
 
+    #[cfg(test)]
     fn encode(&self, visible: Option<&interest::Mask>) -> io::Result<Arc<Vec<u8>>> {
+        self.assemble(visible, None)
+    }
+
+    fn assemble(
+        &self,
+        visible: Option<&interest::Mask>,
+        shared: Option<&shared::Shared>,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        let cached = shared.zip(visible);
         let game = self.game;
         // Reserve room for typical pose JSON as well as the binary prefix so
         // the first JSON token doesn't force a reallocation of the whole fleet.
@@ -602,11 +620,15 @@ impl<'a> Publication<'a> {
             + 512;
         let mut body = Vec::with_capacity(capacity.min(SNAPSHOT));
         body.extend((game.cars.len() as u32).to_be_bytes());
-        for (i, car) in game.cars.iter().enumerate() {
-            if visible.is_none_or(|m| m.car(i)) {
-                write_car(&mut body, car)?;
-            } else {
-                body.extend_from_slice(&self.hidden_car);
+        if let Some((parts, mask)) = cached {
+            parts.fleet(&mut body, game, mask)?;
+        } else {
+            for (i, car) in game.cars.iter().enumerate() {
+                if visible.is_none_or(|m| m.car(i)) {
+                    write_car(&mut body, car)?;
+                } else {
+                    body.extend_from_slice(&self.hidden_car);
+                }
             }
         }
         // Match Public's compact v9 field order and omitted empty perched list.
@@ -638,13 +660,17 @@ impl<'a> Publication<'a> {
             serde_json::to_writer(&mut frame, &perched)?;
         }
         frame.write_all(br#","world":"#)?;
-        serde_json::to_writer(
-            &mut frame,
-            &VisibleWorld {
-                entries: &self.world,
-                mask: visible,
-            },
-        )?;
+        if let Some((parts, mask)) = cached {
+            parts.world(&mut frame, mask)?;
+        } else {
+            serde_json::to_writer(
+                &mut frame,
+                &VisibleWorld {
+                    entries: &self.world,
+                    mask: visible,
+                },
+            )?;
+        }
         frame.write_all(b"}")?;
         Ok(Arc::new(body))
     }
@@ -755,6 +781,8 @@ pub fn serve(addr: &str, dir: &Path, game: Game, options: HostOptions) -> io::Re
 mod play;
 #[cfg(test)]
 mod population;
+#[cfg(test)]
+mod publication_cpu;
 #[cfg(test)]
 mod recovery;
 #[cfg(test)]
@@ -1002,17 +1030,10 @@ fn host_loop(
         if game.tick.is_multiple_of(stride) && peers.iter().any(|p| p.waiting) {
             // Share only identical visibility sets, and only within this tick.
             let publication = Publication::new(&game)?;
-            let mut frames = BTreeMap::new();
+            let mut frames = shared::Frames::new(&publication);
             for peer in peers.iter_mut().filter(|p| p.waiting) {
-                let mask = publication.mask(&peer.seats);
-                let public = match frames.entry(mask) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let public = publication.encode(Some(entry.key()))?;
-                        entry.insert(public)
-                    }
-                };
-                let frame = observation(&game, &peer.seats, public.clone())?;
+                let public = frames.get(&peer.seats)?;
+                let frame = observation(&game, &peer.seats, public)?;
                 peer.waiting = false;
                 let _ = peer.replies.try_send(frame);
             }
