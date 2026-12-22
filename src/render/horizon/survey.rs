@@ -277,14 +277,14 @@ mod tests {
     fn zero_near_budget_skips_prediction_and_fringe() {
         use crate::render::{NearTiles, ground};
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
-        let peer = |_, _| -> Option<std::rc::Rc<Mesh>> { panic!("unexpected speculative lookup") };
+        let peer = |_, _| panic!("unexpected speculative lookup");
         let submit = |_, _: &Arc<OnceLock<Mesh>>| -> bool { panic!("unexpected submission") };
         let mut remaining = 0;
         tiles.predict((-10, 9), (-9, 9), peer, submit, &mut remaining);
         tiles.fringe((-10, 9), [1; 9], peer, submit, &mut remaining);
         assert!(tiles.0.iter().all(Option::is_none));
         let mesh = tiles.entry(-5, 9).resolve(|| None);
-        assert_eq!(mesh.as_ref(), &ground(-5, 9));
+        assert_eq!(mesh.source(), &ground(-5, 9));
     }
 
     #[test]
@@ -394,10 +394,10 @@ mod tests {
             .vertices()
             .as_ptr();
         let mesh = ready.resolve(|| None);
-        assert_eq!(mesh.vertices().as_ptr(), vertices);
-        assert_eq!(mesh.as_ref(), &ground(-5, 9));
+        assert_eq!(mesh.source().vertices().as_ptr(), vertices);
+        assert_eq!(mesh.source(), &ground(-5, 9));
         let missed = tiles.entry(-5, 8).resolve(|| None);
-        assert_eq!(missed.as_ref(), &ground(-5, 8));
+        assert_eq!(missed.source(), &ground(-5, 8));
         take_mesh_time();
         late.run();
         assert!(take_mesh_time().is_zero());

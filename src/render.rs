@@ -40,6 +40,8 @@ mod checkpoint;
 mod horizon;
 mod lighting;
 mod paving;
+pub(crate) mod prepared;
+use prepared::Ground;
 pub(crate) mod pose;
 mod reflections;
 #[cfg(target_os = "macos")]
@@ -227,7 +229,7 @@ type NearOutput = std::sync::Arc<std::sync::OnceLock<Mesh>>;
 struct NearTile {
     key: (i32, i32),
     center: std::cell::OnceCell<Vec3>,
-    mesh: Option<Rc<Mesh>>,
+    mesh: Option<Rc<Ground>>,
     pending: Option<NearOutput>,
 }
 
@@ -243,7 +245,7 @@ impl NearTile {
         })
     }
 
-    fn resolve(&mut self, peer: impl FnOnce() -> Option<Rc<Mesh>>) -> &Rc<Mesh> {
+    fn resolve(&mut self, peer: impl FnOnce() -> Option<Rc<Ground>>) -> &Rc<Ground> {
         let (x, z) = self.key;
         self.mesh.get_or_insert_with(|| {
             let pending = self.pending.take();
@@ -266,7 +268,7 @@ impl NearTile {
                     (false, true) => c.pending += 1,
                     (false, false) => c.not_requested += 1,
                 });
-                Rc::new(ready.unwrap_or_else(|| ground(x, z)))
+                Rc::new(Ground::new(ready.unwrap_or_else(|| ground(x, z))))
             })
         })
     }
@@ -279,7 +281,7 @@ impl NearTiles {
         (x.rem_euclid(SIDE) * SIDE + z.rem_euclid(SIDE)) as usize
     }
 
-    fn mesh(&self, x: i32, z: i32) -> Option<&Rc<Mesh>> {
+    fn mesh(&self, x: i32, z: i32) -> Option<&Rc<Ground>> {
         self.0[Self::index(x, z)]
             .as_ref()
             .filter(|t| t.key == (x, z))?
@@ -313,7 +315,7 @@ impl NearTiles {
     fn warm(
         &mut self,
         (x, z): (i32, i32),
-        peer: &impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        peer: &impl Fn(i32, i32) -> Option<Rc<Ground>>,
         submit: &impl Fn((i32, i32), &NearOutput) -> bool,
         remaining: &mut u8,
     ) {
@@ -346,7 +348,7 @@ impl NearTiles {
         &mut self,
         (tx, tz): (i32, i32),
         (nx, nz): (i32, i32),
-        peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        peer: impl Fn(i32, i32) -> Option<Rc<Ground>>,
         submit: impl Fn((i32, i32), &NearOutput) -> bool,
         remaining: &mut u8,
     ) {
@@ -374,7 +376,7 @@ impl NearTiles {
         &mut self,
         (tx, tz): (i32, i32),
         visible: [u16; 9],
-        peer: impl Fn(i32, i32) -> Option<Rc<Mesh>>,
+        peer: impl Fn(i32, i32) -> Option<Rc<Ground>>,
         submit: impl Fn((i32, i32), &NearOutput) -> bool,
         remaining: &mut u8,
     ) {
@@ -998,13 +1000,7 @@ fn draw_pass<const SUBFRAME: bool>(
                         {
                             continue;
                         }
-                        pass.raster.draw(
-                            &mut pass.frame,
-                            &view,
-                            &environment,
-                            mesh,
-                            &Instance::IDENTITY,
-                        );
+                        mesh.draw(&mut pass.raster, &mut pass.frame, &view, &environment);
                     }
                 }
             };
@@ -1634,7 +1630,7 @@ mod tests {
     #[test]
     fn near_slots_cover_the_halo_and_reject_wrapped_coordinates() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
-        let mesh = Rc::new(Mesh::new());
+        let mesh = Rc::new(Ground::new(Mesh::new()));
         for x in -7..=3 {
             for z in -5..=5 {
                 tiles.entry(x, z).mesh = Some(mesh.clone());
@@ -1660,7 +1656,7 @@ mod tests {
         tiles.predict(
             (0, 0),
             (1, 0),
-            |_, z| (z == 0).then(|| Rc::new(Mesh::new())),
+            |_, z| (z == 0).then(|| Rc::new(Ground::new(Mesh::new()))),
             |(_, z), slot| {
                 if z == -1 {
                     slot.set(Mesh::new()).unwrap();
@@ -1672,7 +1668,9 @@ mod tests {
         for z in [-1, 1, 2, 2] {
             tiles.entry(5, z).resolve(|| None);
         }
-        tiles.entry(5, 3).resolve(|| Some(Rc::new(Mesh::new())));
+        tiles
+            .entry(5, 3)
+            .resolve(|| Some(Rc::new(Ground::new(Mesh::new()))));
         assert_eq!(
             take_near_counts(),
             NearCounts {
@@ -1695,7 +1693,7 @@ mod tests {
         let mut visible = [0u16; 9];
         visible[0] = 1 << 8;
         // A wrapped mesh must not suppress the exact invisible neighbour.
-        tiles.entry(-5, -4).mesh = Some(Rc::new(Mesh::new()));
+        tiles.entry(-5, -4).mesh = Some(Rc::new(Ground::new(Mesh::new())));
         let jobs = RefCell::new(Vec::new());
         let submit = |key, _: &NearOutput| {
             jobs.borrow_mut().push(key);
@@ -1705,7 +1703,7 @@ mod tests {
         tiles.predict(
             current,
             (-11, -7),
-            |_, z| (z != -7).then(|| Rc::new(Mesh::new())),
+            |_, z| (z != -7).then(|| Rc::new(Ground::new(Mesh::new()))),
             submit,
             &mut remaining,
         );
@@ -1751,7 +1749,7 @@ mod tests {
         assert!(rear.center.get().is_none());
         assert!(rear.pending.as_ref().unwrap().set(ground(-2, 7)).is_ok());
         take_near_counts();
-        assert_eq!(rear.resolve(|| None).as_ref(), &ground(-2, 7));
+        assert_eq!(rear.resolve(|| None).source(), &ground(-2, 7));
         assert_eq!(
             take_near_counts(),
             NearCounts {
@@ -1764,7 +1762,7 @@ mod tests {
     #[test]
     fn near_prediction_skips_cached_tiles_without_spending_the_budget() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
-        tiles.entry(0, -5).mesh = Some(Rc::new(Mesh::new()));
+        tiles.entry(0, -5).mesh = Some(Rc::new(Ground::new(Mesh::new())));
         let jobs = RefCell::new(Vec::new());
         tiles.predict(
             (0, 0),

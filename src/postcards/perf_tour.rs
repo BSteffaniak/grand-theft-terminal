@@ -183,6 +183,18 @@ fn replay(
     profile: bool,
     classify: bool,
 ) -> Vec<Sample> {
+    replay_observed(case, area, mode, frames, profile, classify, |_| {})
+}
+
+fn replay_observed(
+    case: &str,
+    area: Rect,
+    mode: &str,
+    frames: usize,
+    profile: bool,
+    classify: bool,
+    mut observe: impl FnMut(&[u8]),
+) -> Vec<Sample> {
     let mut g = fixture(case);
     let mut terminal = Terminal::new(Vec::<u8>::new(), area);
     let mut pictures = (mode == "picture").then(|| Buffer::empty(area));
@@ -240,6 +252,7 @@ fn replay(
                 visual(terminal.retained_buffer().unwrap()),
             )
         };
+        observe(terminal.writer());
         samples.push(Sample {
             tick: g.tick,
             state: state(&g),
@@ -862,5 +875,67 @@ fn fixtures_reach_their_targets() {
             _ => true,
         };
         assert!(ok, "{case}: {p:?}");
+    }
+}
+
+/// Run alone in release mode. Alternate which arm goes first; each starts
+/// on a fresh replay thread, with identical inputs and empty seat caches.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "moving near terrain paired CPU and exact parity"]
+fn moving_prepared() {
+    let area = Rect::new(0, 0, 120, 40);
+    println!("arm,case,rep,frame,near_ns,terrain_ns,total_ns,retained_bytes");
+    for (index, case) in [
+        "downtown_drive",
+        "highway_speed",
+        "downtown_walk",
+        "mountains",
+        "split_near",
+        "split_far",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut reference = None;
+        for rep in 0..4 {
+            for arm in 0..2 {
+                let bypass = (rep + arm + index) % 2 == 0;
+                let (samples, wire, bytes) = std::thread::spawn(move || {
+                    render::prepared::BYPASS.set(bypass);
+                    let mut wire = Vec::new();
+                    let samples = replay_observed(case, area, "solid", 60, true, false, |bytes| {
+                        wire.push(bytes.to_vec())
+                    });
+                    (samples, wire, render::prepared::retained_bytes())
+                })
+                .join()
+                .unwrap();
+                assert_eq!(bytes == 0, bypass);
+                let output = samples
+                    .iter()
+                    .map(|s| s.parity())
+                    .zip(wire)
+                    .collect::<Vec<_>>();
+                if let Some(expected) = &reference {
+                    assert!(
+                        expected == &output,
+                        "state, visual or ANSI drift: {case} {rep}"
+                    );
+                } else {
+                    reference = Some(output);
+                }
+                let label = if bypass { "direct" } else { "prepared" };
+                for (frame, s) in samples.iter().enumerate() {
+                    let cpu = s.cpu.unwrap();
+                    println!(
+                        "{label},{case},{rep},{frame},{},{},{},{bytes}",
+                        cpu.near,
+                        cpu.terrain,
+                        cpu.total()
+                    );
+                }
+            }
+        }
     }
 }
