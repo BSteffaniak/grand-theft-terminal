@@ -274,7 +274,14 @@ pub(super) struct OutputTrace {
     bytes: u64,
 }
 
+pub(super) struct Motion {
+    pub car: usize,
+    pub pos: crate::model::Pos,
+    pub chase: bool,
+}
+
 pub(super) struct Display {
+    pub motion: Option<Motion>,
     pub presentation: u64,
     pub lag_quarters: u8,
     pub tick: u64,
@@ -348,6 +355,16 @@ impl Trace {
                         io.write.as_micros(),
                         io.flush.as_micros(),
                         io.bytes
+                    )?;
+                }
+                if let Some(m) = &d.motion {
+                    write!(
+                        out,
+                        " car={} x_mm={} z_mm={} chase={}",
+                        m.car,
+                        (m.pos.x * 1000.).round() as i32,
+                        (m.pos.z * 1000.).round() as i32,
+                        m.chase
                     )?;
                 }
                 // Pose time relative to the target, not queue or output latency.
@@ -432,6 +449,7 @@ mod tests {
             });
             if tick == 1 || tick == 3 {
                 trace.display.push(Display {
+                    motion: None,
                     presentation: tick / 2,
                     lag_quarters: 0,
                     tick,
@@ -473,6 +491,11 @@ mod tests {
         for (presentation, lag_quarters) in [(0, 3), (1, 1), (2, 0)] {
             let render = origin + Duration::from_micros(presentation);
             trace.display.push(Display {
+                motion: Some(Motion {
+                    car: 2,
+                    pos: crate::model::Pos::new(-1.25, 0., 132.),
+                    chase: true,
+                }),
                 presentation,
                 lag_quarters,
                 tick: 1,
@@ -491,9 +514,10 @@ mod tests {
         trace.dump(&mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text.lines().count(), 3);
-        assert!(text.contains("bytes=10 presentation=0 interpolation_delay_us=25000 done_ns=700"));
-        assert!(text.contains("bytes=11 presentation=1 interpolation_delay_us=8333 done_ns=1700"));
-        assert!(text.contains("bytes=12 presentation=2 interpolation_delay_us=0 done_ns=2700"));
+        assert_eq!(text.matches("car=2 x_mm=-1250 z_mm=132000 chase=true").count(), 3);
+        assert!(text.contains("bytes=10 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=0 interpolation_delay_us=25000 done_ns=700"));
+        assert!(text.contains("bytes=11 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=1 interpolation_delay_us=8333 done_ns=1700"));
+        assert!(text.contains("bytes=12 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=2 interpolation_delay_us=0 done_ns=2700"));
         assert!(text.ends_with("done_us=2 success=false\n"));
     }
 

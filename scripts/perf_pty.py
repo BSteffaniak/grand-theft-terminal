@@ -2,13 +2,17 @@
 """Compare existing GTT binaries on a draining POSIX PTY (Python 3.11+).
 
     python3 scripts/perf_pty.py /path/to/base /path/to/candidate --out /tmp/ab
+    GTT_DRIVE_OUT="$PWD/car.gtt" cargo test --release --locked --bin gtt \
+        store::tests::export_drive_start -- --ignored --exact
     python3 scripts/perf_pty.py ./gtt --live-drive --drive-backup car.gtt --out /tmp/live
 
 Default mixed coverage sends V twice, potentially reaching Photo. --live-drive
 keeps forward input active through both sizes without any camera switches.
-These are scripted inputs, not evidence of camera, vehicle or movement. Fresh
-worlds start on foot: supply a `gtt backup` with seat one already driving for
-a vehicle workload. Restore runs outside the timed child, once per fresh home.
+These are scripted inputs. --live-drive requires the test-exported stationary
+car fixture, restored outside the timed child once per fresh home. It enables
+trace and requires matching seat-one car and Chase observations throughout
+the measured window plus at least one metre of observed horizontal excursion.
+Positions are presented poses, not a reconstruction of every physics step.
 Use perf_segments.py on existing run.json files to split by sent V and resize.
 
 BMUX wraps each draw in DEC 2026 synchronized output immediately before
@@ -67,6 +71,9 @@ MARKER = re.compile(rb'\x1b\[\?2026([hl])')
 INITIAL = (40, 120)  # rows, columns
 RESIZED = (54, 180)
 ENV = dict(TERM='xterm-256color', COLORTERM='truecolor', LANG='en_US.UTF-8', TZ='UTC')
+# Pin the test-only export; never restore a personal save or silently change
+# the workload across revisions. Regenerate deliberately on fixture changes.
+DRIVE_SHA256 = '4cf840731cf4af3dffee78ef166c42d7bd18fa373eb22e8161daf50ec4b9f445'
 ARGS = ['play', '--world', 'world']
 STARTUP_S = 60
 EXIT_S = 10
@@ -465,6 +472,30 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def drive_proof(result):
+    if __package__:
+        from . import perf_jitter
+    else:
+        import perf_jitter
+
+    # Use the exact same full-capture validation, ordinal match and measured
+    # receipt window as jitter attribution, including warmup and tail checks.
+    try:
+        draws, _, _ = perf_jitter.deliveries(result['gtt_trace'], result)
+    except (KeyError, ValueError, StopIteration) as exc:
+        raise RuntimeError(f'cannot match drive trace: {exc}') from exc
+    if any(r.get('car') != 2 or not r.get('chase') for r in draws):
+        raise RuntimeError('missing fixture vehicle or Chase view on a measured draw')
+    points = [(r['x_mm'], r['z_mm']) for r in draws]
+    steps = [math.dist(a, b) for a, b in zip(points, points[1:])]
+    excursion = max(math.dist(points[0], p) for p in points)
+    if excursion < 1000:
+        raise RuntimeError('less than one metre of observed vehicle motion')
+    return dict(vehicle_chase_frames=len(draws), vehicle_moving_gaps=sum(d > 0 for d in steps),
+                vehicle_path_m=sum(steps)/1000, vehicle_excursion_m=excursion/1000,
+                vehicle_displacement_m=math.dist(points[0], points[-1])/1000)
+
+
 def restore_drive(binary, home, backup, expected):
     if digest(backup) != expected:
         raise RuntimeError('driving backup changed')
@@ -503,15 +534,19 @@ def main():
     env = dict(ENV, GTT_PERF='1') if args.perf else ENV
     if args.present_hz:
         env = dict(env, GTT_PRESENT_HZ=str(args.present_hz))
-    if args.trace:
+    if args.trace or args.live_drive:
         env = dict(env, GTT_TRACE='1')
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
         parser.error('need positive repeats, >=2 seconds and a new output path')
+    if args.live_drive and not args.drive_backup:
+        parser.error('--live-drive requires --drive-backup from store::tests::export_drive_start')
     if args.drive_backup and (not args.live_drive or not args.drive_backup.is_file()):
         parser.error('--drive-backup requires --live-drive and an existing backup file')
     backup = args.drive_backup.resolve() if args.drive_backup else None
     scenario = 'idle' if args.idle else 'live-drive' if args.live_drive else 'mixed'
-    workload = dict(scenario=scenario, drive_backup_sha256=digest(backup) if backup else None)
+    if backup and digest(backup) != DRIVE_SHA256:
+        parser.error('expected the exact test-exported drive fixture, not a user save')
+    workload = dict(scenario=scenario, drive_backup_sha256=DRIVE_SHA256 if backup else None)
     binaries = {}
     for label, binary in [('A', args.base), ('B', args.candidate)]:
         if binary is not None:
@@ -543,6 +578,8 @@ def main():
                     raise RuntimeError('binary changed during run')
                 metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds, args.idle)
                 result['metrics'] = metrics
+                if args.live_drive:
+                    metrics.update(drive_proof(result))
                 runs[label].append(metrics)
                 print(folder.name, json.dumps(metrics), flush=True)
             except (OSError, RuntimeError) as exc:

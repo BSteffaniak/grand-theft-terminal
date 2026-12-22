@@ -114,6 +114,32 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 perf_trace.parse([lines[0], bad])
 
+    def test_motion_is_observed_on_matched_draws_only(self):
+        stamps = [0, 100, 200, 300, 400]
+        run = capture(stamps, 60)
+        run.update(origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90))
+        lines = [frame(i, i*1000, i*1000+100) +
+                 f' presentation={i} interpolation_delay_us=0 done_ns={i*1000000+100000}'
+                 f' car=2 x_mm={x} z_mm=132000 chase=true'
+                 for i, x in enumerate([-50000, -500, 500, -500, 50000])]
+        run['gtt_trace'] = perf_trace.parse(lines)
+        proof = perf_pty.drive_proof(run)
+        self.assertEqual(proof['vehicle_chase_frames'], 3)
+        self.assertEqual(proof['vehicle_moving_gaps'], 2)
+        self.assertEqual(proof['vehicle_path_m'], 2)
+        self.assertEqual(proof['vehicle_displacement_m'], 0)
+        for change in [dict(car=3), dict(chase=False), dict(x_mm=-500), dict(bytes=31)]:
+            run['gtt_trace'] = perf_trace.parse(lines)
+            run['gtt_trace'][2].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                perf_pty.drive_proof(run)
+        run['gtt_trace'] = perf_trace.parse([line.split(' car=')[0] for line in lines])
+        with self.assertRaises(RuntimeError):
+            perf_pty.drive_proof(run)
+        for bad in ['x_mm=1.1', 'x_mm=2147483648', 'x_mm=--12', '']:
+            with self.assertRaises(ValueError):
+                perf_trace.parse([lines[0].replace('x_mm=-50000', bad)])
+
     def test_ambiguous_or_inconsistent_repeats(self):
         first = frame(8, 0, 100)
         again = frame(8, 0, 200, 120)

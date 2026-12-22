@@ -678,6 +678,56 @@ mod tests {
         }
     }
 
+    // Same downtown lane as perf_tour, but stationary until live input.
+    fn drive_start() -> Game {
+        let mut game = crate::fresh(1);
+        let pos = Pos::new(2., world::height(2., 132.), 132.);
+        game.cars[2] = Car {
+            pos,
+            color: game.cars[2].color,
+            ..Default::default()
+        };
+        let seat = &mut game.players[0];
+        seat.car = Some(2);
+        seat.pos = pos;
+        seat.yaw = 0.;
+        game
+    }
+
+    #[test]
+    fn drive_start_round_trip() -> io::Result<()> {
+        let tmp = Temp::new();
+        let file = tmp.0.join("drive.gtt");
+        let bytes = encode(&drive_start())?;
+        assert_eq!(bytes, encode(&drive_start())?);
+        fs::write(&file, bytes)?;
+        restore(&tmp.0, &file)?;
+        let mut game = load(&tmp.0)?.unwrap();
+        let start = game.cars[2].pos;
+        assert_eq!(game.cars[2].speed, 0.);
+        for tick in 0..90 {
+            let input = crate::model::Input {
+                forward: if tick < 30 { 0. } else { 1. },
+                ..Default::default()
+            };
+            crate::advance(&mut game, &[input]);
+            assert_eq!(game.players[0].car, Some(2));
+            if tick == 29 {
+                assert!(game.cars[2].pos.dist(start) < 0.01);
+            }
+        }
+        assert!(game.cars[2].pos.z > start.z + 1.);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set GTT_DRIVE_OUT to a new fixture file"]
+    fn export_drive_start() -> io::Result<()> {
+        let path = std::env::var_os("GTT_DRIVE_OUT").expect("missing GTT_DRIVE_OUT");
+        let bytes = encode(&drive_start())?;
+        File::create_new(path)?.write_all(&bytes)
+    }
+
     // Frozen output from the named revisions' own Game definitions and encode
     // functions, using controlled data, not anyone's real save. See NET.md.
     #[test]

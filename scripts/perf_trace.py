@@ -34,10 +34,13 @@ PUBLISH = ('publish_us', 'replaced_pending')
 DISPLAY = ('render_us', 'done_us', 'success')
 OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
 PRESENT = ('presentation', 'interpolation_delay_us', 'done_ns')
-BOOL = {'success', 'replaced_pending'}
+MOTION = ('car', 'x_mm', 'z_mm', 'chase')
+BOOL = {'success', 'replaced_pending', 'chase'}
 FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
           set(SAMPLE + PUBLISH + DISPLAY + OUTPUT), set(SAMPLE + PUBLISH + DISPLAY + PRESENT),
-          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT))
+          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT),
+          set(SAMPLE + PUBLISH + DISPLAY + PRESENT + MOTION),
+          set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT + MOTION))
 
 
 def parse(lines):
@@ -58,6 +61,10 @@ def parse(lines):
                 raise error
             if key in BOOL and value in ('true', 'false'):
                 row[key] = value == 'true'
+            elif key in ('x_mm', 'z_mm') and value.isascii() and value.removeprefix('-').isdecimal():
+                row[key] = int(value)
+                if not -(2**31) <= row[key] < 2**31:
+                    raise error
             elif key in FIELDS[-1] - BOOL and value.isascii() and value.isdecimal():
                 row[key] = int(value)
             else:

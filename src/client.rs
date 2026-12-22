@@ -573,6 +573,19 @@ fn present(
                 lag_quarters: delivery.lag_quarters,
                 render,
                 done: Instant::now(),
+                // Observe the first local seat in the actual presented snapshot,
+                // including fractional draws. Never infer driving from input.
+                motion: seats.first().and_then(|&id| {
+                    let car = frame.game.players.get(id)?.car?;
+                    let view = frame.views.first()?;
+                    Some(perf::Motion {
+                        car,
+                        pos: frame.game.cars.get(car)?.pos,
+                        chase: view.panel == Panel::Street
+                            && !view.calm
+                            && view.lens(true) == CameraMode::Chase,
+                    })
+                }),
                 output: output.take(),
                 success: result.is_ok(),
             });
