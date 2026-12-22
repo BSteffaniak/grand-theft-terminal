@@ -9,6 +9,15 @@ else:
 
 
 class JitterTests(unittest.TestCase):
+    def test_discarded_grid_was_taken_not_replaced(self):
+        rows = perf_trace.parse([frame(0, 0, 100),
+                                 sample(1, 200)+' publish_us=204 replaced_pending=false discarded=true',
+                                 frame(2, 300, 400)])
+        self.assertEqual(analyze(rows)['missing_by_reason'], {'discarded': 1})
+        rows[-1]['replaced_pending'] = True
+        with self.assertRaises(ValueError):
+            analyze(rows)
+
     def test_exact_boundaries_and_age(self):
         times = [200000, 233333, 266667, 366667, 466668]
         rows = perf_trace.parse([frame(i, t-100, t) for i, t in enumerate(times)])

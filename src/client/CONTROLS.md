@@ -4,6 +4,8 @@ Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to 
 
 ## Terminal presentation
 
+Experimental: `GTT_PREPARE=1` with solo `GTT_PRESENT_HZ=60` or `120` allows one disposable preview to paint while the previous frame is being written. The terminal still computes damage only after a successful flush. Endpoint paints wait for output ownership. Traces include `prepared_us` for paint completion and `discarded=true` for consumed publications with no displayed frame. Use `scripts/perf_pty.py --prepare` to measure this path.
+
 Set `GTT_PRESENT_HZ=60` or `GTT_PRESENT_HZ=120` before launching to interpolate live street views between completed snapshots. In solo Photo mode, moving the camera interpolates only its controls over the frozen shot. Split views require both seats in live street views. Panels, calm mode and replay disable interpolation. Only completed endpoints enter camera and replay history. Unset, `30`, and other values keep the original 30 Hz path. Input and simulation still run at 30 Hz. This trades up to about one tick of pose latency for smoother motion. Slow output skips display slots; cuts, missing ticks and time jumps snap to the newest snapshot. The rate is a target, not a guarantee. `GTT_PERF=1` counts all successful draws; `GTT_TRACE=1` records every draw for the last 2048 local ticks after terminal restoration. `presentation` is the zero-based draw ordinal from launch. `interpolation_delay_us` is nominal pose lag behind the target tick (zero on endpoints and cuts), separate from measured sample-to-completion time.
 
 ## Movement and traversal

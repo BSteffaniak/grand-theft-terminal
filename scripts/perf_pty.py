@@ -544,8 +544,11 @@ def main():
                         help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
     parser.add_argument('--present-hz', type=int, choices=RATES,
                         help='request GTT_PRESENT_HZ for both binaries (not proof of delivery rate)')
+    parser.add_argument('--prepare', action='store_true', help='set GTT_PREPARE=1 for both binaries')
     args = parser.parse_args()
     env = dict(ENV, GTT_PERF='1') if args.perf else ENV
+    if args.prepare:
+        env = dict(env, GTT_PREPARE='1')
     if args.present_hz:
         env = dict(env, GTT_PRESENT_HZ=str(args.present_hz))
     if args.trace or args.live_drive:

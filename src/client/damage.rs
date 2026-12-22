@@ -20,13 +20,21 @@ impl Runs {
         terminal: &mut Terminal<impl Write>,
         paint: impl FnOnce(&mut PaintCx<'_, '_>),
     ) -> io::Result<DrawStats> {
-        let Some(old) = terminal.retained_buffer() else {
+        if terminal.retained_buffer().is_none() {
             return terminal.draw(paint);
-        };
+        }
         let prepared = terminal.prepare_frame(Damage::Full, paint);
+        self.commit(terminal, prepared)
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        terminal: &mut Terminal<impl Write>,
+        prepared: Option<bmux_tui::presentation::PreparedPresentation>,
+    ) -> io::Result<DrawStats> {
         // GTT handles input outside the terminal's hit map. Only use the cell
         // path for plain frames, leaving richer output to the normal commit.
-        if let Some(frame) = &prepared
+        if let (Some(frame), Some(old)) = (&prepared, terminal.retained_buffer())
             && terminal.cursor().is_none()
             && frame.cursor().is_none()
             && frame.hits().regions().is_empty()

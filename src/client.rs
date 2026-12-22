@@ -9,6 +9,7 @@ mod interpolate;
 mod mailbox;
 mod mouse;
 pub(crate) mod perf;
+mod prepare;
 use perf::Perf;
 #[cfg(feature = "native")]
 #[path = "native_ui.rs"]
@@ -519,6 +520,43 @@ struct Delivery {
     ready: Option<Instant>,
 }
 
+fn paint_snapshot(cx: &mut PaintCx<'_, '_>, area: Rect, seats: &[usize], frame: &Snapshot) {
+    if resize_hint(cx, area, seats.len()) {
+        return;
+    }
+    for (local, (&id, view)) in seats.iter().zip(&frame.views).enumerate() {
+        let r = viewport(area, seats.len(), local);
+        cx.with_child(
+            r.x.into(),
+            r.y.into(),
+            LocalRect::new(0, 0, r.width, r.height),
+            |cx| {
+                draw(
+                    cx,
+                    Rect::new(0, 0, r.width, r.height),
+                    &frame.game,
+                    id,
+                    local,
+                    *view,
+                    frame.focused,
+                );
+            },
+        );
+    }
+}
+fn motion(frame: &Snapshot, seats: &[usize]) -> Option<perf::Motion> {
+    seats.first().and_then(|&id| {
+        let car = frame.game.players.get(id)?.car?;
+        let view = frame.views.first()?;
+        Some(perf::Motion {
+            car,
+            pos: frame.game.cars.get(car)?.pos,
+            chase: view.panel == Panel::Street
+                && !view.calm
+                && view.lens(true) == CameraMode::Chase,
+        })
+    })
+}
 fn present(
     writer: &mut impl Write,
     seats: &[usize],
@@ -556,30 +594,7 @@ fn present(
             area = Rect::new(0, 0, width, height);
             terminal.resize(area);
         }
-        let paint = |cx: &mut PaintCx<'_, '_>| {
-            if resize_hint(cx, area, seats.len()) {
-                return;
-            }
-            for (local, (&id, view)) in seats.iter().zip(&frame.views).enumerate() {
-                let r = viewport(area, seats.len(), local);
-                cx.with_child(
-                    r.x.into(),
-                    r.y.into(),
-                    LocalRect::new(0, 0, r.width, r.height),
-                    |cx| {
-                        draw(
-                            cx,
-                            Rect::new(0, 0, r.width, r.height),
-                            &frame.game,
-                            id,
-                            local,
-                            *view,
-                            frame.focused,
-                        );
-                    },
-                );
-            }
-        };
+        let paint = |cx: &mut PaintCx<'_, '_>| paint_snapshot(cx, area, seats, frame);
         let result = if matches!(&frame.views[..], [v] if v.driving && v.panel == Panel::Street && !v.calm)
         {
             damage.draw(&mut terminal, paint)
@@ -595,17 +610,8 @@ fn present(
                 done: Instant::now(),
                 // Observe the first local seat in the actual presented snapshot,
                 // including fractional draws. Never infer driving from input.
-                motion: seats.first().and_then(|&id| {
-                    let car = frame.game.players.get(id)?.car?;
-                    let view = frame.views.first()?;
-                    Some(perf::Motion {
-                        car,
-                        pos: frame.game.cars.get(car)?.pos,
-                        chase: view.panel == Panel::Street
-                            && !view.calm
-                            && view.lens(true) == CameraMode::Chase,
-                    })
-                }),
+                motion: motion(frame, seats),
+                prepared: None,
                 output: output.take(),
                 success: result.is_ok(),
             });
@@ -686,6 +692,7 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
 fn drive(
     session: &mut crate::Session,
     paced: bool,
+    gate: Option<&std::sync::Mutex<()>>,
     mut frames: mailbox::Sender<Delivery>,
     presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     perf: &mut Perf,
@@ -747,7 +754,17 @@ fn drive(
             }
         }
         // Apply mouse mode changes before another input poll or a slow step.
-        desk.mouse.flush()?;
+        if let Some(gate) = gate
+            && !desk.mouse.output.is_empty()
+        {
+            frames.invalidate(tick);
+            let _guard = gate
+                .lock()
+                .map_err(|_| io::Error::other("output panicked"))?;
+            desk.mouse.flush()?;
+        } else {
+            desk.mouse.flush()?;
+        }
         perf.input.finish(poll);
         let now = Instant::now();
         if now < next {
@@ -828,10 +845,13 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
         .and_then(|()| writer.write_all(b"\x1b[?1004h"))
         .and_then(|()| writer.flush())
         .and_then(|()| {
+            let rate = interpolate::rate(std::env::var("GTT_PRESENT_HZ").ok().as_deref());
+            let gate = (rate.is_some()
+                && seats.len() == 1
+                && std::env::var_os("GTT_PREPARE").is_some_and(|s| s == "1"))
+            .then(std::sync::Mutex::<()>::default);
             thread::scope(|scope| {
                 let (tx, rx) = mailbox::latest();
-                let rate = interpolate::rate(std::env::var("GTT_PRESENT_HZ").ok().as_deref());
-                let next = interpolate::source(rx, rate);
                 let (sim_trace, display_trace) = match &mut trace {
                     Some(t) => (Some(&mut t.simulation), Some(&mut t.display)),
                     None => (None, None),
@@ -839,6 +859,18 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 let presenter = scope.spawn(|| {
                     #[cfg(target_os = "macos")]
                     crate::render::scheduling::interactive();
+                    if let Some(lock) = &gate {
+                        return prepare::run(
+                            writer,
+                            &seats,
+                            rx,
+                            rate.unwrap(),
+                            lock,
+                            &mut display_perf,
+                            display_trace,
+                        );
+                    }
+                    let next = interpolate::source(rx, rate);
                     if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
                         let timing = std::cell::Cell::default();
@@ -866,6 +898,7 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                     drive(
                         &mut session,
                         rate.is_some(),
+                        gate.as_ref(),
                         tx,
                         &presenter,
                         &mut simulation_perf,

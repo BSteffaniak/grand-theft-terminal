@@ -19,6 +19,15 @@ def frame(tick, start, done, render=None):
 
 
 class TraceTests(unittest.TestCase):
+    def test_prepared_preview_can_overlap_paint_but_not_output(self):
+        a = frame(0, 0, 100) + ' prepared_us=70 presentation=0 done_ns=100000 interpolation_delay_us=0'
+        b = frame(1, 50, 140, 80) + ' prepared_us=110 presentation=1 done_ns=140000 interpolation_delay_us=25000'
+        self.assertEqual(len(parse([a, b])), 2)
+        for invalid in (b.replace('25000', '0'), b.replace('render_us=80', 'render_us=60'),
+                        b.replace('prepared_us=110', 'prepared_us=90').replace('output_start_us=130', 'output_start_us=95')):
+            with self.assertRaises(ValueError):
+                parse([a, invalid])
+
     def test_strict_thresholds_and_first_frame(self):
         times = [200000, 233333, 266667, 366667, 466668]
         report = analyze(parse(['GTT_PERF terminal-sim count/mean/max'] +

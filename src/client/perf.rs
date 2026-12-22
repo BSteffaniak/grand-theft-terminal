@@ -240,11 +240,23 @@ const TRACE_LIMIT: usize = 2048;
 
 // Independent preallocated tails: neither thread waits for the other to log.
 // The local input tick (not game time, which can jump) crosses the mailbox.
-pub(super) struct Tail<T>(VecDeque<T>);
+pub(super) struct Tail<T>(VecDeque<T>, VecDeque<u64>);
+
+impl Tail<Display> {
+    pub(super) fn discarded(&mut self, tick: u64) {
+        if self.1.back() == Some(&tick) {
+            return;
+        }
+        if self.1.len() == TRACE_LIMIT {
+            self.1.pop_front();
+        }
+        self.1.push_back(tick);
+    }
+}
 
 impl<T> Tail<T> {
     fn new(limit: usize) -> Self {
-        Self(VecDeque::with_capacity(limit))
+        Self(VecDeque::with_capacity(limit), VecDeque::new())
     }
 
     pub(super) fn push(&mut self, row: T) -> &mut T {
@@ -285,6 +297,7 @@ pub(super) struct Display {
     pub presentation: u64,
     pub lag_quarters: u8,
     pub tick: u64,
+    pub prepared: Option<Instant>,
     pub render: Instant,
     pub done: Instant,
     pub output: OutputTrace,
@@ -341,11 +354,17 @@ impl Trace {
                     )?;
                 }
                 let Some(d) = displays.next_if(|d| d.tick == sim.tick) else {
+                    if self.display.1.binary_search(&sim.tick).is_ok() {
+                        write!(out, " discarded=true")?;
+                    }
                     writeln!(out)?;
                     break;
                 };
                 let io = d.output;
                 write!(out, " render_us={}", us(d.render))?;
+                if let Some(prepared) = d.prepared {
+                    write!(out, " prepared_us={}", us(prepared))?;
+                }
                 if let (Some(first), Some(last)) = (io.first, io.last) {
                     write!(
                         out,
@@ -449,6 +468,7 @@ mod tests {
             });
             if tick == 1 || tick == 3 {
                 trace.display.push(Display {
+                    prepared: None,
                     motion: None,
                     presentation: tick / 2,
                     lag_quarters: 0,
@@ -491,6 +511,7 @@ mod tests {
         for (presentation, lag_quarters) in [(0, 3), (1, 1), (2, 0)] {
             let render = origin + Duration::from_micros(presentation);
             trace.display.push(Display {
+                prepared: None,
                 motion: Some(Motion {
                     car: 2,
                     pos: crate::model::Pos::new(-1.25, 0., 132.),

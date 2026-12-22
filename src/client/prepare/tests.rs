@@ -1,0 +1,129 @@
+use super::*;
+use crate::client::{Game, Size, Snapshot, View};
+use std::time::Duration;
+const LIMIT: Duration = Duration::from_secs(30);
+fn delivery(tick: u64) -> Delivery {
+    Delivery {
+        tick,
+        lag_quarters: 0,
+        ready: Some(Instant::now()),
+        sampled: None,
+        frame: Snapshot {
+            game: Game {
+                tick,
+                ..Default::default()
+            },
+            size: Size::new(20, 3),
+            views: vec![View::default()],
+            focused: true,
+            resize_epoch: u64::from(tick >= 2),
+        },
+    }
+}
+struct Block {
+    entered: mpsc::Sender<()>,
+    resume: Option<mpsc::Receiver<()>>,
+    flushed: mpsc::Sender<Vec<u8>>,
+    bytes: Vec<u8>,
+}
+impl Write for Block {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if let Some(r) = self.resume.take() {
+            self.entered.send(()).unwrap();
+            r.recv_timeout(LIMIT).unwrap();
+        }
+        self.bytes.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushed.send(std::mem::take(&mut self.bytes)).unwrap();
+        Ok(())
+    }
+}
+#[test]
+fn paints_during_block_and_drops_superseded_preview_before_epoch_repaint() {
+    let (tx, rx) = mailbox::latest();
+    let (send, frames) = mpsc::sync_channel(0);
+    let (permit, recv) = mpsc::sync_channel(0);
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (flushed, bytes) = mpsc::channel();
+    let (ready, prepared) = mpsc::channel();
+    let gate = Mutex::new(());
+    let output = Writer {
+        watch: rx.watch(),
+        gate: &gate,
+        frames,
+        permit,
+    };
+    thread::scope(|scope| {
+        let (mut tx, release) = (tx, release);
+        scope.spawn(move || {
+            produce(rx, 2, &[0], send, recv, |g| {
+                ready.send((g.tick, g.lag)).unwrap()
+            })
+        });
+        let writer = scope.spawn(move || {
+            let mut sink = Block {
+                entered,
+                resume: Some(resume),
+                flushed,
+                bytes: vec![],
+            };
+            let mut perf = Perf::default();
+            output.output(&mut sink, &mut perf, None).unwrap();
+            perf.skipped
+        });
+        let mut first_frame = delivery(0);
+        // Anchor the two test publications together independently of scheduling.
+        let mut second = delivery(1);
+        let ready = Instant::now() + STEP;
+        first_frame.ready = Some(ready - STEP);
+        second.ready = Some(ready);
+        tx.publish(first_frame).unwrap();
+        blocked.recv_timeout(LIMIT).unwrap();
+        assert_eq!(prepared.recv_timeout(LIMIT).unwrap(), (0, 0));
+        tx.publish(second).unwrap();
+        assert_eq!(prepared.recv_timeout(LIMIT).unwrap(), (1, 2));
+        for tick in 2..=8 {
+            tx.publish(delivery(tick)).unwrap();
+        }
+        release.send(()).unwrap();
+        assert_eq!(prepared.recv_timeout(LIMIT).unwrap(), (8, 0));
+        let first = bytes.recv_timeout(LIMIT).unwrap();
+        // Pointer-capable hosts can append a one-time OSC 22 lease on entry.
+        let second = bytes.recv_timeout(LIMIT).unwrap();
+        assert!(second.windows(6).any(|w| w == b"\x1b[3;1H"));
+        let end = |wire: &[u8]| wire.windows(4).rposition(|w| w == b"\x1b[0m").unwrap();
+        assert_eq!(&first[..end(&first)], &second[..end(&second)]);
+        drop(tx);
+        assert_eq!(writer.join().unwrap(), 1);
+        assert!(bytes.try_recv().is_err());
+    });
+}
+#[test]
+fn flush_failure_wakes_producer_waiting_for_input() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let (mut tx, rx) = mailbox::latest();
+    tx.publish(delivery(0)).unwrap();
+    let e = run(
+        &mut Broken,
+        &[0],
+        rx,
+        4,
+        &Mutex::new(()),
+        &mut Perf::default(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(tx.publish(delivery(1)), None);
+}

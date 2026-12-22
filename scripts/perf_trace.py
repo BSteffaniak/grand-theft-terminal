@@ -41,6 +41,7 @@ FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
           set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT),
           set(SAMPLE + PUBLISH + DISPLAY + PRESENT + MOTION),
           set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT + MOTION))
+FIELDS += tuple(fields | {'prepared_us'} for fields in FIELDS if 'presentation' in fields)
 
 
 def parse(lines):
@@ -59,7 +60,9 @@ def parse(lines):
             key, _, value = token.partition('=')
             if key in row:
                 raise error
-            if key in BOOL and value in ('true', 'false'):
+            if key == 'discarded' and value == 'true':
+                row[key] = True
+            elif key in BOOL and value in ('true', 'false'):
                 row[key] = value == 'true'
             elif key in ('x_mm', 'z_mm') and value.isascii() and value.removeprefix('-').isdecimal():
                 row[key] = int(value)
@@ -69,10 +72,10 @@ def parse(lines):
                 row[key] = int(value)
             else:
                 raise error
-        if row.keys() not in FIELDS:
+        if row.keys() not in FIELDS and row.keys() != set(SAMPLE + PUBLISH + ('discarded',)):
             raise error
         times = [row[k] for k in ('sample_us', 'tick_start_us', 'tick_end_us', 'publish_us',
-                                  'render_us', 'output_start_us', 'output_end_us', 'done_us') if k in row]
+                                  'render_us', 'prepared_us', 'output_start_us', 'output_end_us', 'done_us') if k in row]
         if times != sorted(times):
             raise error
         if rows:
@@ -85,7 +88,13 @@ def parse(lines):
                   or row['sample_us'] < prev.get('publish_us', prev['tick_end_us'])):
                 raise error
         if 'render_us' in row:
-            if row['render_us'] < last_done:
+            # A disposable full grid may be painted during the preceding
+            # write. Endpoint painting and terminal output remain serialized.
+            if 'prepared_us' in row and row['interpolation_delay_us']:
+                if (row.get('output_start_us', row['done_us']) < last_done or
+                        (last_display and row['render_us'] < last_display.get('prepared_us', last_done))):
+                    raise error
+            elif row['render_us'] < last_done:
                 raise error
             exact = 'presentation' in row
             if last_display is not None and (not last_display['success'] or
@@ -174,6 +183,9 @@ def analyze(rows, run=None):
                   'snapshot': (r['tick_end_us'], r['publish_us']),
                   'queue': (r['publish_us'], r['render_us']),
                   'render': (r['render_us'], r.get('output_start_us', end))}
+        if 'prepared_us' in r:
+            stages['render'] = (r['render_us'], r['prepared_us'])
+            stages['handoff'] = (r['prepared_us'], r.get('output_start_us', end))
         if 'output_start_us' in r:
             stages['output'] = (r['output_start_us'], r['output_end_us'])
             stages['finish'] = (r['output_end_us'], end)

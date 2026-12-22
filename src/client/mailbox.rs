@@ -6,6 +6,7 @@ use std::time::Instant;
 struct Slots<T> {
     pending: Option<T>,
     spare: Option<T>,
+    invalid_before: u64,
     closed: bool,
 }
 
@@ -22,6 +23,7 @@ pub(super) fn latest<T>() -> (Sender<T>, Receiver<T>) {
         slots: Mutex::new(Slots {
             pending: None,
             spare: None,
+            invalid_before: 0,
             closed: false,
         }),
         ready: Condvar::new(),
@@ -30,6 +32,10 @@ pub(super) fn latest<T>() -> (Sender<T>, Receiver<T>) {
 }
 
 impl<T> Sender<T> {
+    pub fn invalidate(&self, tick: u64) {
+        self.0.slots.lock().unwrap().invalid_before = tick;
+    }
+
     pub fn spare(&mut self) -> Option<T> {
         self.0.slots.lock().unwrap().spare.take()
     }
@@ -53,7 +59,25 @@ impl<T> Sender<T> {
     }
 }
 
+// Read-only admission check, plus cancellation on writer exit (including
+// unwind). Never hold the mailbox mutex over rendering or terminal I/O.
+pub(super) struct Watch<T>(Arc<Mailbox<T>>);
+impl<T> Watch<T> {
+    pub fn current(&self, tick: u64) -> bool {
+        let slots = self.0.slots.lock().unwrap();
+        !slots.closed && tick >= slots.invalid_before && slots.pending.is_none()
+    }
+}
+impl<T> Drop for Watch<T> {
+    fn drop(&mut self) {
+        self.0.slots.lock().unwrap().closed = true;
+        self.0.ready.notify_one();
+    }
+}
 impl<T> Receiver<T> {
+    pub fn watch(&self) -> Watch<T> {
+        Watch(self.0.clone())
+    }
     pub fn recycle(&mut self, finished: Option<T>) {
         let mut slots = self.0.slots.lock().unwrap();
         if slots.spare.is_none() {

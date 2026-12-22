@@ -95,7 +95,11 @@ def deliveries(rows, run=None):
             raise ValueError(f'inconsistent mailbox at tick {r["tick"]}')
         if pending is not None:
             missing[pending] = 'replaced'
-        pending = None if r.get('success') else r['tick']
+        if r.get('discarded'):
+            missing[r['tick']] = 'discarded'
+            pending = None
+        else:
+            pending = None if r.get('success') else r['tick']
 
     return frames, window, missing
 
