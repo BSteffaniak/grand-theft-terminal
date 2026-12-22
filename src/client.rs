@@ -3,6 +3,7 @@
 mod atlas;
 mod bindings;
 mod confirm;
+mod damage;
 mod guide;
 mod interpolate;
 mod mailbox;
@@ -525,6 +526,7 @@ fn present(
 ) -> io::Result<()> {
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
+    let mut damage = damage::Runs::default();
     let mut presentation = 0;
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
@@ -542,7 +544,7 @@ fn present(
             area = Rect::new(0, 0, width, height);
             terminal.resize(area);
         }
-        let result = terminal.draw(|cx| {
+        let paint = |cx: &mut PaintCx<'_, '_>| {
             if resize_hint(cx, area, seats.len()) {
                 return;
             }
@@ -565,7 +567,13 @@ fn present(
                     },
                 );
             }
-        });
+        };
+        let result = if matches!(&frame.views[..], [v] if v.driving && v.panel == Panel::Street && !v.calm)
+        {
+            damage.draw(&mut terminal, paint)
+        } else {
+            terminal.draw(paint)
+        };
         if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
             tail.push(perf::Display {
                 tick: delivery.tick,
