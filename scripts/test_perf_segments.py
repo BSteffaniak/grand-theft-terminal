@@ -33,7 +33,7 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual([k for _, k in old if 'v' in k], ['rv', 'rv'] if seconds % 2 == 0 else ['wdv', 'wdv'])
             self.assertEqual([e for e in live if e[1] in ('resize', '\x03')],
                              [(seconds*500, 'resize'), (seconds*1000, '\x03')])
-            self.assertEqual({k for _, k in live}, {'w', 'wa', 'wd', 'resize', '\x03'})
+            self.assertEqual({k for _, k in live}, {'w', 'ws', 'resize', '\x03'})
         self.assertEqual([k for _, k in pty.trace(2)][:10], 'w w w wd wd rv r r sa sa'.split())
 
     def test_legacy_measured_sends_and_matched_draws(self):
@@ -63,12 +63,15 @@ class ScenarioTests(unittest.TestCase):
         self.assertNotIn('done', report['segments'][0])
 
     def test_live_drive_and_idle_have_no_scripted_camera_boundaries(self):
-        for name in ('live-drive', 'idle'):
+        for name, legacy_route in [('live-drive', True), ('live-drive', False), ('idle', False)]:
             run = legacy([0, 200, 400, 1200, 1400, 1800])
             run['scenario'] = name
+            if name == 'live-drive' and not legacy_route:
+                run['drive_route'] = 'coast-v1'
             run['events'] = [dict(action=k, planned_ns=run['origin_ns']+t*pty.MS,
                                   sent_ns=run['origin_ns']+t*pty.MS+1)
-                             for t, k in pty.trace(2, name == 'idle', name == 'live-drive')]
+                             for t, k in pty.trace(2, name == 'idle', name == 'live-drive',
+                                                   legacy_steering=legacy_route)]
             labels = [s['after'] for s in segments.analyze(run)['segments']]
             self.assertEqual(labels, ['start', 'resize'] if name == 'live-drive' else ['start'])
 

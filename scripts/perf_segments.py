@@ -41,7 +41,11 @@ def boundaries(run):
     scenario = run.get('scenario', 'idle' if len(events) == 1 else 'mixed')
     if scenario not in ('idle', 'mixed', 'live-drive'):
         raise ValueError('unknown workload')
-    schedule = perf_pty.trace(seconds, scenario == 'idle', scenario == 'live-drive')
+    route = run.get('drive_route', 'steering')
+    if route not in ('steering', 'coast-v1'):
+        raise ValueError('unknown driving route')
+    schedule = perf_pty.trace(seconds, scenario == 'idle', scenario == 'live-drive',
+                              legacy_steering=route == 'steering')
     cuts = [('start', start)]
     previous = start
     presses = 0

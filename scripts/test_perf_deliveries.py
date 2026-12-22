@@ -115,9 +115,9 @@ class DeliveryTests(unittest.TestCase):
                 perf_trace.parse([lines[0], bad])
 
     def test_motion_is_observed_on_matched_draws_only(self):
-        stamps = [0, 100, 200, 300, 400]
+        stamps = [0, 100, 200, 300, 2000000100]
         run = capture(stamps, 60)
-        run.update(origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90))
+        run.update(seconds=2, origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90))
         lines = [frame(i, i*1000, i*1000+100) +
                  f' presentation={i} interpolation_delay_us=0 done_ns={i*1000000+100000}'
                  f' car=2 x_mm={x} z_mm=132000 chase=true'
@@ -128,6 +128,11 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(proof['vehicle_moving_gaps'], 2)
         self.assertEqual(proof['vehicle_path_m'], 2)
         self.assertEqual(proof['vehicle_displacement_m'], 0)
+        run['seconds'] = 4
+        run['frames'][-1][2] = run['reads'][-1][1] = 4000000100
+        with self.assertRaisesRegex(RuntimeError, 'sustained'):
+            perf_pty.drive_proof(run)
+        run['seconds'] = 2
         for change in [dict(car=3), dict(chase=False), dict(x_mm=-500), dict(bytes=31)]:
             run['gtt_trace'] = perf_trace.parse(lines)
             run['gtt_trace'][2].update(change)

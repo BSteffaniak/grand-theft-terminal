@@ -7,11 +7,11 @@
     python3 scripts/perf_pty.py ./gtt --live-drive --drive-backup car.gtt --out /tmp/live
 
 Default mixed coverage sends V twice, potentially reaching Photo. --live-drive
-keeps forward input active through both sizes without any camera switches.
+keeps rolling through both sizes with throttle/coast cycles and no camera switches.
 These are scripted inputs. --live-drive requires the test-exported stationary
 car fixture, restored outside the timed child once per fresh home. It enables
 trace and requires matching seat-one car and Chase observations throughout
-the measured window plus at least one metre of observed horizontal excursion.
+the measured window plus at least one metre of excursion and 0.5 m per two-second bin.
 Positions are presented poses, not a reconstruction of every physics step.
 Use perf_segments.py on existing run.json files to split by sent V and resize.
 
@@ -80,7 +80,7 @@ EXIT_S = 10
 REAP_S = 2
 
 
-def trace(seconds, idle=False, live_drive=False):
+def trace(seconds, idle=False, live_drive=False, *, legacy_steering=False):
     if idle:
         yield seconds * 1000, '\x03'
         return
@@ -91,7 +91,11 @@ def trace(seconds, idle=False, live_drive=False):
         if phase:
             yield half, 'resize'
         for ms in range(0, half, 100):
-            if live_drive:
+            if live_drive and not legacy_steering:
+                # W+S cancels the forward axis. Coast between pulses: full
+                # throttle or sustained turns strand the car against scenery.
+                keys = 'w' if ms % 1000 < 400 else 'ws'
+            elif live_drive:
                 keys = ('w', 'wd', 'w', 'wa')[4 * ms // half]
             else:
                 keys = ('w', 'wd', 'r', 'sa')[4 * ms // half]
@@ -491,7 +495,17 @@ def drive_proof(result):
     excursion = max(math.dist(points[0], p) for p in points)
     if excursion < 1000:
         raise RuntimeError('less than one metre of observed vehicle motion')
-    return dict(vehicle_chase_frames=len(draws), vehicle_moving_gaps=sum(d > 0 for d in steps),
+    # Use receipt time, never the game's clock. Divide odd lengths evenly
+    # so a short final fragment cannot masquerade as a stationary interval.
+    bins = max(1, result['seconds']//2)
+    paths = [0.] * bins
+    for draw, step in zip(draws[1:], steps, strict=True):
+        elapsed = result['frames'][draw['presentation']][2] - result['origin_ns']
+        paths[elapsed*bins//(result['seconds']*NS)] += step
+    if min(paths) < 500:
+        raise RuntimeError('insufficient sustained vehicle motion')
+    return dict(vehicle_min_bin_m=min(paths)/1000, vehicle_chase_frames=len(draws),
+                vehicle_moving_gaps=sum(d > 0 for d in steps),
                 vehicle_path_m=sum(steps)/1000, vehicle_excursion_m=excursion/1000,
                 vehicle_displacement_m=math.dist(points[0], points[-1])/1000)
 
@@ -524,7 +538,7 @@ def main():
     scenarios.add_argument('--idle', action='store_true',
                            help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
     scenarios.add_argument('--live-drive', action='store_true',
-                           help='continuous W with steering and resize, no scripted V')
+                           help='continuous driving with throttle/coast and resize, no scripted V')
     parser.add_argument('--drive-backup', type=Path, help='restore a vehicle start for --live-drive')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
                         help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
@@ -547,6 +561,8 @@ def main():
     if backup and digest(backup) != DRIVE_SHA256:
         parser.error('expected the exact test-exported drive fixture, not a user save')
     workload = dict(scenario=scenario, drive_backup_sha256=DRIVE_SHA256 if backup else None)
+    if args.live_drive:
+        workload['drive_route'] = 'coast-v1'
     binaries = {}
     for label, binary in [('A', args.base), ('B', args.candidate)]:
         if binary is not None:
