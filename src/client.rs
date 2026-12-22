@@ -1936,6 +1936,120 @@ mod tests {
     }
 
     #[test]
+    fn blocked_terminal_keeps_sampling_and_resumes_at_latest_authority() {
+        // Gate the first actual write, not the receive. Only the producer can
+        // release it; the timeout is a deadlock guard, not a timing assertion.
+        struct Gate {
+            entered: mpsc::Sender<()>,
+            release: Option<mpsc::Receiver<()>>,
+            flushes: usize,
+        }
+        impl Write for Gate {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(release) = self.release.take() {
+                    self.entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut d = desk();
+        d.seats.truncate(1);
+        d.size = Size::new(22, 4); // Real terminal commit, cheap resize hint.
+        let mut session = crate::Session {
+            game: crate::fresh(1),
+            seats: vec![0],
+            remote: None,
+            saves: None,
+        };
+        let mut reference = session.game.clone();
+        let mut decoder = wire::Decoder::default();
+        let (tx, rx) = mailbox::latest::<Delivery>();
+        let (entered, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut gate = Gate {
+            entered,
+            release: Some(resume),
+            flushes: 0,
+        };
+        let mut shown = Vec::new();
+        thread::scope(|scope| {
+            // Drop both senders on a producer panic before joining the worker.
+            let (mut tx, release) = (tx, release);
+            let presenter = scope.spawn(|| {
+                let mut source = interpolate::source(rx, Some(4));
+                super::present(
+                    &mut gate,
+                    &[0],
+                    |done| {
+                        // Stop after the second completed paint without racing
+                        // sender shutdown against the pending publication.
+                        if shown.len() == 2 {
+                            return None;
+                        }
+                        let frame = source(done)?;
+                        shown.push((
+                            frame.tick,
+                            frame.lag_quarters,
+                            crate::hash(&frame.frame.game),
+                        ));
+                        Some(frame)
+                    },
+                    &mut Perf::default(),
+                    None,
+                )
+            });
+            for tick in 0..=12 {
+                if tick == 1 {
+                    blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                if tick == 2 || tick == 5 {
+                    let mut input = if tick == 2 { &b"w"[..] } else { &b"s"[..] };
+                    assert!(!decoder.poll(&mut input, &mut d, tick).unwrap());
+                }
+                let inputs = d.camera_inputs(tick, &session.game, &session.seats);
+                session.step(inputs).unwrap();
+                // Each raw tap holds six ticks; opposite axes cancel on overlap.
+                let forward = match tick {
+                    2..=4 => 1.,
+                    8..=10 => -1.,
+                    _ => 0.,
+                };
+                crate::advance(
+                    &mut reference,
+                    &[Input {
+                        forward,
+                        ..Default::default()
+                    }],
+                );
+                assert_eq!(crate::hash(&session.game), crate::hash(&reference));
+                let frame =
+                    Snapshot::capture(tx.spare().map(|d: Delivery| d.frame), &session.game, &d);
+                assert_eq!(
+                    tx.publish(Delivery {
+                        tick,
+                        frame,
+                        lag_quarters: 0,
+                        sampled: None,
+                        ready: Some(Instant::now()),
+                    }),
+                    Some(tick > 1)
+                );
+            }
+            release.send(()).unwrap();
+            presenter.join().unwrap().unwrap();
+        });
+        assert_eq!(gate.flushes, 2);
+        assert_eq!(shown[0].0, 0);
+        assert_eq!(shown[1], (12, 0, crate::hash(&reference)));
+    }
+
+    #[test]
     fn failed_flush_disconnects_the_presenter() {
         struct Broken;
         impl Write for Broken {
