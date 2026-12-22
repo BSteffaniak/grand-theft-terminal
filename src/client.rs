@@ -364,6 +364,7 @@ impl Controls {
 struct Desk {
     mouse: mouse::Mouse,
     size: Size,
+    resize_epoch: u64,
     seats: Vec<Controls>,
     exact: bool,
     focused: bool,
@@ -388,6 +389,7 @@ impl Desk {
             Event::Mouse(event) if self.focused => self.pointer(event),
             Event::Resize(size) => {
                 if size != self.size {
+                    self.resize_epoch += 1;
                     self.uncapture();
                 }
                 self.size = size;
@@ -471,6 +473,7 @@ impl Desk {
 #[cfg_attr(test, derive(Clone))]
 struct Snapshot {
     size: Size,
+    resize_epoch: u64,
     game: Game,
     views: Vec<View>,
     focused: bool,
@@ -479,6 +482,7 @@ impl Snapshot {
     fn capture(spare: Option<Self>, game: &Game, desk: &Desk) -> Self {
         let mut frame = spare.unwrap_or_else(|| Self {
             size: desk.size,
+            resize_epoch: desk.resize_epoch,
             game: Game::default(),
             views: Vec::new(),
             focused: desk.focused,
@@ -497,6 +501,7 @@ impl Snapshot {
         frame.game.pvp = *pvp;
         frame.game.changes.clone_from(changes);
         frame.size = desk.size;
+        frame.resize_epoch = desk.resize_epoch;
         frame.focused = desk.focused;
         frame.views.clear();
         frame.views.extend(desk.seats.iter().map(|s| s.view));
@@ -527,6 +532,7 @@ fn present(
     let mut area = Rect::new(0, 0, 0, 0);
     let mut terminal = Terminal::new(writer, area);
     let mut damage = damage::Runs::default();
+    let mut resize_epoch = 0;
     let mut presentation = 0;
     let mut finished = None;
     while let Some(delivery) = next(finished.take()) {
@@ -540,6 +546,12 @@ fn present(
             finished = Some(delivery);
             continue;
         }
+        // A slow write can hide an entire shrink/restore cycle: the mailbox
+        // replaces the smaller frame, but the terminal may have lost cells.
+        if resize_epoch != frame.resize_epoch && area.size() == frame.size {
+            terminal.reset();
+        }
+        resize_epoch = frame.resize_epoch;
         if area.size() != frame.size {
             area = Rect::new(0, 0, width, height);
             terminal.resize(area);
@@ -680,6 +692,7 @@ fn drive(
     mut trace: Option<&mut perf::Tail<perf::Simulation>>,
 ) -> io::Result<()> {
     let mut desk = Desk {
+        resize_epoch: 0,
         mouse: Default::default(),
         size: terminal_size()?,
         seats: session.seats.iter().map(|_| Controls::default()).collect(),
@@ -1822,6 +1835,7 @@ mod tests {
     }
     fn desk() -> Desk {
         Desk {
+            resize_epoch: 0,
             mouse: Default::default(),
             size: Size::new(100, 30),
             seats: vec![Controls::default(), Controls::default()],
@@ -2065,6 +2079,7 @@ mod tests {
             lag_quarters: 0,
             tick: 0,
             frame: Snapshot {
+                resize_epoch: 0,
                 size: Size::new(22, 4),
                 game: Game::default(),
                 views: vec![],
@@ -2259,6 +2274,7 @@ mod tests {
         assert_eq!(d.seats[1].view.confirm, Some((0, 0)));
         let (tx, rx) = mpsc::channel();
         tx.send(Snapshot {
+            resize_epoch: d.resize_epoch,
             size: d.size,
             game: g.clone(),
             views: d.seats.iter().map(|s| s.view).collect(),
@@ -2455,6 +2471,7 @@ mod tests {
         assert_eq!(d.seats[1].sample(1).strafe, 1.);
         let (tx, rx) = mpsc::channel();
         tx.send(Snapshot {
+            resize_epoch: 0,
             size: Size::new(50, 10),
             game: crate::fresh(2),
             views: vec![View::default(), v],
@@ -2596,6 +2613,27 @@ mod tests {
     }
 
     #[test]
+    fn sparse_repaints_after_coalesced_resize_round_trip() {
+        let mut d = desk();
+        d.seats.truncate(1);
+        d.seats[0].view.driving = true;
+        d.size = Size::new(22, 4);
+        let game = Game::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Snapshot::capture(None, &game, &d)).unwrap();
+        let spare = Snapshot::capture(None, &game, &d);
+        for size in [Size::new(0, 0), d.size] {
+            d.event(Event::Resize(size), Phase::Press, 0);
+        }
+        tx.send(Snapshot::capture(Some(spare), &game, &d)).unwrap();
+        tx.send(Snapshot::capture(None, &game, &d)).unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        present(&mut bytes, &[0], rx).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).matches("Resize").count(), 2);
+    }
+
+    #[test]
     fn readable_split_or_resize_notice() {
         for (w, h, across) in [
             (48, 8, true),
@@ -2610,6 +2648,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         tx.send(Snapshot {
+            resize_epoch: 0,
             size: Size {
                 width: 22,
                 height: 4,
@@ -2638,6 +2677,7 @@ mod tests {
             assert!(a.intersection(b).is_empty());
             assert_eq!(a.width * a.height + b.width * b.height, w * h);
             tx.send(Snapshot {
+                resize_epoch: 0,
                 size: area.size(),
                 game: crate::fresh(2),
                 views: vec![

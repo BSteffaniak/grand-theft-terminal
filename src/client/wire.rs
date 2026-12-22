@@ -247,6 +247,7 @@ mod tests {
     use bmux_tui::geometry::Size;
     fn desk() -> Desk {
         let mut d = Desk {
+            resize_epoch: 0,
             size: Size::new(80, 24),
             seats: vec![Controls::default(), Controls::default()],
             focused: true,

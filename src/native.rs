@@ -27,7 +27,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, KeyCode as Code, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -87,16 +87,27 @@ struct Job {
 // Only CPU paint lives here. Keep a single thread for camera/replay history.
 // Full snapshots need no interaction metadata or incremental BMUX baseline:
 // present_shared advances the renderer's baseline only on successful output.
-fn paint(rx: mpsc::Receiver<Job>, proxy: &EventLoopProxy<Option<Frame>>) {
-    let mut state = PresentationState::new(Rect::new(0, 0, 1, 1));
-    while let Ok(job) = rx.recv() {
-        state.resize(job.area);
-        state.set_picture_capabilities(job.capabilities);
-        let frame = state.prepare(Damage::Full, job.draw).map(Arc::new);
-        if proxy.send_event(frame).is_err() {
-            break;
+fn paint(rx: mpsc::Receiver<Job>, send: impl Fn(Option<Frame>) -> bool) -> io::Result<()> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut state = PresentationState::new(Rect::new(0, 0, 1, 1));
+        while let Ok(job) = rx.recv() {
+            state.resize(job.area);
+            state.set_picture_capabilities(job.capabilities);
+            let frame = state
+                .prepare(Damage::Full, job.draw)
+                .ok_or("native paint failed")?;
+            if !send(Some(Arc::new(frame))) {
+                break;
+            }
         }
-    }
+        Ok(())
+    }))
+    .unwrap_or(Err("native painter panicked"));
+    result.map_err(|message| {
+        // Wake a running loop, but also report through join if it already exited.
+        send(None);
+        io::Error::other(message)
+    })
 }
 
 struct Frames<T> {
@@ -638,12 +649,7 @@ pub fn run(session: Session) -> io::Result<()> {
     let (jobs, rx) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("native-paint".into())
-        .spawn(move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(rx, &proxy))).is_err()
-            {
-                let _ = proxy.send_event(None);
-            }
-        })?;
+        .spawn(move || paint(rx, |event| proxy.send_event(event).is_ok()))?;
     let mut app = App {
         ui: NativeUi::new(&session.seats, session.remote.is_some()),
         session,
@@ -672,7 +678,7 @@ pub fn run(session: Session) -> io::Result<()> {
     drop(app);
     worker
         .join()
-        .map_err(|_| io::Error::other("native painter panicked"))?;
+        .map_err(|_| io::Error::other("native painter panicked"))??;
     result.map_err(io::Error::other)?;
     error.map_or(saved, Err)
 }
@@ -680,6 +686,26 @@ pub fn run(session: Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn painter_failure_survives_event_loop_shutdown() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Job {
+            area: Rect::new(0, 0, 4, 2),
+            capabilities: PictureCapabilities::default(),
+            draw: Box::new(|_| panic!("paint fault")),
+        })
+        .unwrap();
+        drop(tx);
+        let notified = std::cell::Cell::new(false);
+        let error = paint(rx, |event| {
+            notified.set(event.is_none());
+            false
+        })
+        .unwrap_err();
+        assert!(notified.get());
+        assert_eq!(error.to_string(), "native painter panicked");
+    }
 
     #[test]
     fn busy_paint_coalesces_ticks_without_starving_the_completed_frame() {

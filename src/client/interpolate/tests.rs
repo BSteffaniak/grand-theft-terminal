@@ -10,6 +10,7 @@ fn frame(tick: u64, ready: Instant) -> Delivery {
         ready: Some(ready),
         sampled: Some(ready),
         frame: Snapshot {
+            resize_epoch: 0,
             size: Size::new(120, 40),
             focused: true,
             views: vec![View::default(); 2],

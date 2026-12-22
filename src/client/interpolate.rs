@@ -148,6 +148,7 @@ fn continuous(a: &Delivery, b: &Delivery) -> bool {
             .zip(b.ready)
             .is_some_and(|(a, b)| b >= a && b - a <= STEP * 2)
         && x.size == y.size
+        && x.resize_epoch == y.resize_epoch
         && x.focused
         && y.focused
         && x.game.players.len() == y.game.players.len()

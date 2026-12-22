@@ -67,6 +67,7 @@ impl NativeUi {
         seats[0].view.wait = solo_wait(remote, ids);
         Self {
             desk: Desk {
+                resize_epoch: 0,
                 mouse: Default::default(),
                 size: Size {
                     width: 0,
@@ -79,6 +80,11 @@ impl NativeUi {
         }
     }
     pub(crate) fn event(&mut self, event: Event, phase: Phase, tick: u64) -> bool {
+        // Resume, unocclude and a window focus event can all announce the
+        // same gain. Don't reset held keys or silently drop a live OS grab.
+        if matches!(event, Event::Focus(FocusEvent::Gained)) && self.desk.focused {
+            return false;
+        }
         if let Event::Key(key) = &event
             && matches!(key.binding().key, Key::Char('5' | '0'))
         {
@@ -264,6 +270,25 @@ mod tests {
             assert_eq!(game.tick - before, ticks);
         }
     }
+    #[test]
+    fn duplicate_focus_gain_preserves_capture_and_input() {
+        let mut ui = NativeUi::new(&[0], false);
+        let game = crate::fresh(1);
+        ui.capture(true);
+        ui.event(
+            Event::Key(KeyStroke::simple(Key::Char('w'))),
+            Phase::Press,
+            0,
+        );
+        ui.event(Event::Focus(FocusEvent::Gained), Phase::Press, 0);
+        ui.motion(100., 0.);
+        let input = ui.sample(0, &game, &[0]);
+        assert!(input[0].look_yaw > 0.);
+        assert_eq!(input[0].forward, 1.);
+        ui.event(Event::Focus(FocusEvent::Lost), Phase::Press, 1);
+        assert_eq!(ui.sample(1, &game, &[0])[0].forward, 0.);
+    }
+
     #[test]
     fn relative_input_requires_grant_and_resets() {
         let mut ui = NativeUi::new(&[0, 1], false);
