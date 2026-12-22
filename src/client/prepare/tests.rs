@@ -20,6 +20,77 @@ fn delivery(tick: u64) -> Delivery {
         },
     }
 }
+#[test]
+fn resize_notices_are_not_chase_motion() {
+    let mut frame = delivery(0).frame;
+    frame.game.players.push(crate::model::Player {
+        car: Some(0),
+        ..Default::default()
+    });
+    frame.game.cars.push(Default::default());
+    frame.views.push(View::default());
+    for (size, seats, visible) in [
+        (Size::new(23, 8), &[0][..], false),
+        (Size::new(24, 7), &[0], false),
+        (Size::new(24, 8), &[0], true),
+        (Size::new(47, 15), &[0, 1], false),
+        (Size::new(48, 8), &[0, 1], true),
+        (Size::new(24, 16), &[0, 1], true),
+    ] {
+        frame.size = size;
+        assert_eq!(motion(&frame, seats).is_some_and(|m| m.chase), visible);
+    }
+}
+
+#[test]
+fn zero_size_is_discarded_by_both_presenters() {
+    for size in [Size::new(0, 8), Size::new(24, 0)] {
+        let mut d = delivery(7);
+        d.frame.size = size;
+        let mut sink = Vec::new();
+        let mut perf = Perf::default();
+        let timing = Cell::default();
+        let mut tail = perf::Tail::new(4);
+        let mut once = Some(d.clone());
+        crate::client::present(
+            &mut sink,
+            &[0],
+            |_| once.take(),
+            &mut perf,
+            Some((&mut tail, &timing)),
+        )
+        .unwrap();
+        assert!(tail.was_discarded(7));
+        let mut tail = perf::Tail::new(4);
+        let (mut tx, rx) = mailbox::latest();
+        tx.publish(d).unwrap();
+        let (send, frames) = mpsc::sync_channel(0);
+        let (permit, recv) = mpsc::sync_channel(0);
+        let gate = Mutex::new(());
+        let writer = Writer {
+            watch: rx.watch(),
+            gate: &gate,
+            frames,
+            permit,
+        };
+        thread::scope(|scope| {
+            scope.spawn(move || produce(rx, 2, &[0], send, recv, |_| panic!("zero-size paint")));
+            let request = writer.frames.recv_timeout(LIMIT).unwrap();
+            assert!(matches!(request, Request::Discard(7)));
+            drop(tx);
+            let (forward, frames) = mpsc::sync_channel(1);
+            forward.send(request).unwrap();
+            drop(forward);
+            Writer { frames, ..writer }
+                .output(&mut sink, &mut perf, Some((&mut tail, &timing)))
+                .unwrap();
+        });
+        assert!(tail.was_discarded(7));
+        assert_eq!(perf.skipped, 2);
+        assert!(sink.is_empty());
+    }
+}
+
 struct Block {
     entered: mpsc::Sender<()>,
     resume: Option<mpsc::Receiver<()>>,

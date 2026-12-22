@@ -31,6 +31,7 @@ struct Grid {
 }
 
 enum Request {
+    Discard(u64),
     Reserve(u64),
     Frame(Box<Grid>),
 }
@@ -50,6 +51,9 @@ fn produce(
     while let Some(mut d) = next(finished.take()) {
         let size = d.frame.size;
         if size.width == 0 || size.height == 0 {
+            if send.send(Request::Discard(d.tick)).is_err() {
+                break;
+            }
             finished = Some(d);
             continue;
         }
@@ -127,6 +131,13 @@ impl Writer<'_> {
                 .lock()
                 .map_err(|_| io::Error::other("mouse output panicked"))?;
             let g = match request {
+                Request::Discard(tick) => {
+                    if let Some((tail, _)) = &mut trace {
+                        tail.discarded(tick);
+                    }
+                    perf.skipped += 1;
+                    continue;
+                }
                 Request::Reserve(tick) => {
                     let accept = self.watch.current(tick);
                     if self.permit.send(accept).is_err() {

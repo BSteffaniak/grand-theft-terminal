@@ -243,6 +243,9 @@ const TRACE_LIMIT: usize = 2048;
 pub(super) struct Tail<T>(VecDeque<T>, VecDeque<u64>);
 
 impl Tail<Display> {
+    pub(super) fn was_discarded(&self, tick: u64) -> bool {
+        self.1.binary_search(&tick).is_ok()
+    }
     pub(super) fn discarded(&mut self, tick: u64) {
         if self.1.back() == Some(&tick) {
             return;
@@ -255,7 +258,7 @@ impl Tail<Display> {
 }
 
 impl<T> Tail<T> {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self(VecDeque::with_capacity(limit), VecDeque::new())
     }
 
@@ -354,7 +357,7 @@ impl Trace {
                     )?;
                 }
                 let Some(d) = displays.next_if(|d| d.tick == sim.tick) else {
-                    if self.display.1.binary_search(&sim.tick).is_ok() {
+                    if self.display.was_discarded(sim.tick) {
                         write!(out, " discarded=true")?;
                     }
                     writeln!(out)?;

@@ -545,6 +545,10 @@ fn paint_snapshot(cx: &mut PaintCx<'_, '_>, area: Rect, seats: &[usize], frame: 
     }
 }
 fn motion(frame: &Snapshot, seats: &[usize]) -> Option<perf::Motion> {
+    let area = Rect::new(0, 0, frame.size.width, frame.size.height);
+    if needs_resize(area, seats.len()) {
+        return None;
+    }
     seats.first().and_then(|&id| {
         let car = frame.game.players.get(id)?.car?;
         let view = frame.views.first()?;
@@ -580,6 +584,9 @@ fn present(
         let frame = &delivery.frame;
         let Size { width, height } = frame.size;
         if width == 0 || height == 0 {
+            if let Some((tail, _)) = &mut trace {
+                tail.discarded(delivery.tick);
+            }
             perf.skipped += 1;
             finished = Some(delivery);
             continue;
@@ -623,9 +630,12 @@ fn present(
     }
     Ok(())
 }
+fn needs_resize(area: Rect, count: usize) -> bool {
+    let pane = viewport(area, count, count.saturating_sub(1));
+    pane.width < 24 || pane.height < 8
+}
 fn resize_hint(cx: &mut PaintCx<'_, '_>, area: Rect, count: usize) -> bool {
-    let pane = viewport(area, count, count - 1);
-    if pane.width >= 24 && pane.height >= 8 {
+    if !needs_resize(area, count) {
         return false;
     }
     if cx.picture_capabilities().draws_pictures() {
