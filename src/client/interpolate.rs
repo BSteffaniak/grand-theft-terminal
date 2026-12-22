@@ -91,6 +91,7 @@ fn source_with_clock(
 // inventories, visited places and the world map stay in the owned delivery.
 #[derive(Default)]
 struct Preview {
+    photo: Option<(Look, f32)>,
     players: Vec<(Pos, f32, u16)>,
     cars: Vec<Car>,
     looks: Vec<Look>,
@@ -101,6 +102,13 @@ struct Preview {
 
 impl Preview {
     fn restore(&mut self, frame: &mut Snapshot) {
+        if let Some((look, orbit)) = self.photo.take() {
+            let v = &mut frame.views[0];
+            v.look = look;
+            v.orbit = orbit;
+            v.subframe = false;
+            return;
+        }
         for (player, &(pos, yaw, stride)) in frame.game.players.iter_mut().zip(&self.players) {
             (player.pos, player.yaw, player.stride) = (pos, yaw, stride);
         }
@@ -161,11 +169,13 @@ fn continuous(a: &Delivery, b: &Delivery) -> bool {
         // Both seats see one game. Never feed a panel, calm map, still or
         // replay even a single fractional pose from the other viewport.
         && !y.views.is_empty()
-        && y.views.iter().all(|v| {
+        && (y.views.iter().all(|v| {
             v.panel == Panel::Street
                 && !v.calm
                 && !matches!(v.camera, CameraMode::Replay | CameraMode::Photo)
-        })
+        }) || matches!((&x.views[..], &y.views[..]), ([a], [b])
+            if b.camera == CameraMode::Photo && b.cinematic()
+                && (a.look != b.look || a.orbit != b.orbit)))
 }
 
 // These supports are positioned by discrete service state at game.tick. Don't
@@ -184,6 +194,21 @@ fn supported(g: &Game, i: usize) -> bool {
 
 impl Preview {
     fn blend(&mut self, out: &mut Snapshot, previous: &Snapshot, t: f32) {
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let angle = |a: f32, b: f32| a + ((b - a + PI).rem_euclid(TAU) - PI) * t;
+        // Solo photo has a frozen scene and a live camera. Only sample the
+        // controls; never mix live world poses into the captured still.
+        if let ([a], [b]) = (&previous.views[..], &mut out.views[..])
+            && b.camera == CameraMode::Photo
+        {
+            self.photo = Some((b.look, b.orbit));
+            b.subframe = true;
+            b.orbit = angle(a.orbit, b.orbit);
+            b.look.yaw = angle(a.look.yaw, b.look.yaw);
+            b.look.pitch = lerp(a.look.pitch, b.look.pitch);
+            b.look.zoom = lerp(a.look.zoom, b.look.zoom);
+            return;
+        }
         self.players.clear();
         self.players
             .extend(out.game.players.iter().map(|p| (p.pos, p.yaw, p.stride)));
@@ -195,8 +220,6 @@ impl Preview {
             self.keys
                 .push(format!("service/wheels/{}", self.keys.len()));
         }
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        let angle = |a: f32, b: f32| a + ((b - a + PI).rem_euclid(TAU) - PI) * t;
         let position = |a: Pos, b: Pos| Pos::new(lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.z, b.z));
         let (old, game) = (&previous.game, &mut out.game);
         // Ownership changes already cut the whole pair. A driver and car must

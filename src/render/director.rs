@@ -134,6 +134,17 @@ fn same_game(a: &Game, b: &Game) -> bool {
 }
 
 impl Director {
+    // A fractional orbit may read an existing shutter but never open one,
+    // reset a cut, or advance the replay timeline.
+    pub(super) fn photo_preview(&self, game: &Game) -> Option<Rc<Game>> {
+        let still = self.still.as_ref()?;
+        let last = self.last?;
+        (self.mode == CameraMode::Photo
+            && game.players.len() == still.players.len()
+            && (last..=last.saturating_add(90)).contains(&game.tick))
+        .then(|| still.clone())
+    }
+
     pub(super) fn select(&mut self, game: &Game, mode: CameraMode) -> (Option<Rc<Game>>, bool) {
         self.select_with_peers(game, mode, std::iter::empty())
     }
@@ -481,6 +492,31 @@ mod tests {
             .unwrap();
         assert_eq!(photo.players[0].yaw.to_bits(), 0x7fc0_0002);
         assert!(!Rc::ptr_eq(&photo, &seat.frames[0]));
+    }
+
+    #[test]
+    fn photo_previews_read_only_the_existing_shutter() {
+        let mut d = Director::default();
+        let mut game = crate::fresh(1);
+        game.tick = 12;
+        assert!(d.photo_preview(&game).is_none());
+        let still = d.select(&game, CameraMode::Photo).0.unwrap();
+        game.tick += 1;
+        game.players[0].pos.x += 10.;
+        for _ in 0..3 {
+            assert!(Rc::ptr_eq(&still, &d.photo_preview(&game).unwrap()));
+            assert_eq!(d.last, Some(12));
+            assert!(d.frames.is_empty());
+        }
+        assert!(Rc::ptr_eq(
+            &still,
+            &d.select(&game, CameraMode::Photo).0.unwrap()
+        ));
+        game.tick = 11;
+        assert!(d.photo_preview(&game).is_none());
+        game.tick = 14;
+        game.players.clear();
+        assert!(d.photo_preview(&game).is_none());
     }
 
     #[test]

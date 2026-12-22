@@ -737,7 +737,20 @@ pub(crate) fn draw_subframe(
     mode: CameraMode,
     look: Look,
 ) {
-    debug_assert!(!matches!(mode, CameraMode::Replay | CameraMode::Photo));
+    debug_assert!(mode != CameraMode::Replay);
+    // Resolve the shutter before touching pass state. A skipped capture must
+    // never reveal the live world in a photo preview.
+    let photo = if mode == CameraMode::Photo {
+        let Some(still) =
+            PASSES.with_borrow(|passes| passes.get(seat)?.director.photo_preview(game))
+        else {
+            return;
+        };
+        Some(still)
+    } else {
+        None
+    };
+    let game = photo.as_deref().unwrap_or(game);
     if seat >= game.players.len() || area.width == 0 || area.height == 0 {
         return;
     }

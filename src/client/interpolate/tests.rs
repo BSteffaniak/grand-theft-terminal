@@ -215,6 +215,48 @@ fn warm_preview_reuses_pose_buffers_and_restores_exact_values() {
 }
 
 #[test]
+fn solo_photo_samples_only_moving_controls_and_restores_the_endpoint() {
+    let t = Instant::now() - Duration::from_secs(1);
+    let clock = Cell::new(t);
+    let (mut tx, rx) = mailbox::latest();
+    let mut next = source_with_clock(rx, Some(4), || clock.get());
+    let mut a = frame(0, t);
+    let mut b = frame(1, t + STEP);
+    for f in [&mut a, &mut b] {
+        f.frame.views.truncate(1);
+        f.frame.views[0].camera = CameraMode::Photo;
+    }
+    assert!(!continuous(&a, &b));
+    a.frame.views[0].orbit = TAU - 0.2;
+    b.frame.views[0].orbit = 0.2;
+    b.frame.views[0].look.pitch = 0.4;
+    b.frame.views[0].look.zoom = 2.;
+    b.frame.game.cars[0].pos.x = 2.;
+    b.frame.game.players[0].yaw = 1.;
+    let endpoint = serde_json::to_vec(&b.frame.game).unwrap();
+    assert!(continuous(&a, &b));
+    assert_eq!(tx.publish(a), Some(false));
+    let mut done = next(None);
+    assert_eq!(tx.publish(b), Some(false));
+    for slot in 1..=4 {
+        clock.set(t + STEP + (STEP / 4) * (slot - 1));
+        let d = next(done).unwrap();
+        let view = d.frame.views[0];
+        let alpha = slot as f32 / 4.;
+        assert_eq!(d.lag_quarters, (4 - slot) as u8);
+        assert_eq!(view.subframe, slot != 4);
+        assert_eq!(view.look.pitch, 0.4 * alpha);
+        assert_eq!(view.look.zoom, 1. + alpha);
+        assert!((view.orbit.sin() - (0.4 * alpha - 0.2).sin()).abs() < 1e-5);
+        if slot == 4 {
+            assert_eq!(view.orbit, 0.2);
+        }
+        assert_eq!(serde_json::to_vec(&d.frame.game).unwrap(), endpoint);
+        done = Some(d);
+    }
+}
+
+#[test]
 fn stable_mixed_views_never_share_fractional_world_state() {
     let t = Instant::now();
     let modes: &[fn(&mut View)] = &[
