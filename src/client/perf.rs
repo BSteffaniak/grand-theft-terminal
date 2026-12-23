@@ -179,6 +179,21 @@ impl Perf {
         }
     }
 
+    // Dispatch already charged the next paint's wait. Present the outgoing
+    // request without consuming the next paint's age origin.
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn native_delivered_at(
+        &mut self,
+        now: Instant,
+        start: Option<Instant>,
+        request: Option<(Instant, Instant)>,
+    ) {
+        let (sampled, ready) = request.unzip();
+        let next = std::mem::replace(&mut self.queue.ready, ready);
+        self.delivered_at(now, start, sampled);
+        self.queue.ready = next;
+    }
+
     fn delivered_at(&mut self, now: Instant, start: Option<Instant>, sampled: Option<Instant>) {
         if let Some(previous) = self.previous.replace(now) {
             self.pacing.add(now - previous);
@@ -631,6 +646,25 @@ mod tests {
         assert_eq!(hist.upper_us(&d.timing, 95), 95_000);
         assert_eq!(hist.upper_us(&d.timing, 99), 99_000);
         assert_eq!(hist.upper_us(&d.timing, 100), 601_000);
+    }
+
+    #[test]
+    fn overlapping_native_delivery_counts_both_ages_and_each_wait_once() {
+        let mut stats = Perf::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        stats.queue.begin(Some(t + ms(1)), Some(t + ms(3)));
+        stats.queue.begin(Some(t + ms(10)), Some(t + ms(14)));
+        stats.native_delivered_at(t + ms(21), Some(t + ms(3)), Some((t, t + ms(1))));
+        assert_eq!(stats.age.timing.total, ms(20));
+        assert_eq!(stats.queue.ready, Some(t + ms(10)));
+        stats.delivered_at(t + ms(40), Some(t + ms(14)), Some(t + ms(9)));
+        assert_eq!(stats.queue.ready, None);
+        assert_eq!(stats.age.timing.count, 2);
+        assert_eq!(stats.age.timing.total, ms(50));
+        assert_eq!(stats.queue.wait.count, 2);
+        assert_eq!(stats.queue.wait.total, ms(6));
+        assert_eq!(stats.delivery.total, ms(52));
     }
 
     #[test]

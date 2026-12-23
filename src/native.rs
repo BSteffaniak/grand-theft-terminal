@@ -254,14 +254,10 @@ impl<T> Frames<T> {
                     }
                     self.retries = 0;
                     let request = timing.and_then(|t| t.request);
-                    // Queue holds both cumulative wait stats and a single age origin.
-                    // Dispatch replaced that origin. Use a scratch queue for the
-                    // outgoing age without charging a second wait to the totals.
-                    if perf.enabled && (self.busy || dispatched.is_err()) {
-                        let next = std::mem::take(&mut perf.queue);
-                        perf.queue.finish(request.map(|(_, requested)| requested));
-                        perf.delivered(start, request.map(|(sampled, _)| sampled));
-                        perf.queue = next;
+                    if self.busy || dispatched.is_err() {
+                        if let Some(now) = perf.start() {
+                            perf.native_delivered_at(now, start, request);
+                        }
                     } else {
                         perf.delivered(start, request.map(|(sampled, _)| sampled));
                     }
