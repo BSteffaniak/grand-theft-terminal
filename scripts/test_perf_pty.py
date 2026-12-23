@@ -49,6 +49,19 @@ class PtyTests(unittest.TestCase):
         result = dict(reads=reads, origin_ns=0, events=[dict(action='\x03')],
                       cpu_pct=0, user_s=0, system_s=0, peak_rss_bytes=0)
         metrics = pty.analyze(data, result, 2, idle=True)
+        self.assertNotIn('reader_gaps', result)  # legacy capture without either timing array
+        result['read_timing'] = [(t, t) for _, t in reads]
+        self.assertEqual(pty.analyze(data, result, 2, idle=True), metrics)
+        self.assertNotIn('reader_gaps', result)
+        result['reader_timing'] = [(0, 0, 0), (0, 33 * pty.MS, 33 * pty.MS),
+                                   (33 * pty.MS, 333 * pty.MS, 100 * pty.MS),
+                                   (400 * pty.MS, 1200 * pty.MS, 700 * pty.MS)]
+        self.assertEqual(pty.analyze(data, result, 2, idle=True), metrics)
+        self.assertEqual(result['reader_gaps'], [dict(gap_index=2, post_read_ns=200 * pty.MS,
+                         select_wait_ns=700 * pty.MS, read_ns=0, other_ns=67 * pty.MS)])
+        result['reader_timing'].pop()
+        self.assertEqual(pty.analyze(data, result, 2, idle=True), metrics)
+        self.assertEqual(result['reader_gaps'], [])
         self.assertEqual(metrics['over_33ms'], 2)
         self.assertEqual(metrics['over_100ms'], 1)
         self.assertEqual(metrics['over_30hz'], 2)
@@ -86,6 +99,32 @@ class PtyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pty.parse_trace(io.BytesIO(tick + bad))
 
+    def test_reader_gap_spans_intermediate_read(self):
+        ms = pty.MS
+        result = dict(reads=[(20, 0), (30, 150 * ms), (40, 300 * ms)],
+                      read_timing=[(0, 0), (135 * ms, 140 * ms), (275 * ms, 280 * ms)],
+                      reader_timing=[(0, 120 * ms, 0), (125 * ms, 160 * ms, 10 * ms),
+                                     (165 * ms, 500 * ms, 110 * ms)],
+                      gaps_ns=[0, 300 * ms])
+        measured = [(0, 10, 0), (10, 20, 0), (20, 40, 300 * ms)]
+        self.assertEqual(list(pty.reader_gaps(result, measured)), [dict(
+            gap_index=1, post_read_ns=130 * ms, select_wait_ns=120 * ms,
+            read_ns=30 * ms, other_ns=20 * ms)])
+
+    def test_reader_timing_retries_and_cap(self):
+        result = dict(reads=[], events=[], reader_timing=[])
+        ready = ([42], [], [])
+        polls = [ready, ([], [], []), ready, ready, ready, ready]
+        chunks = [b'a', BlockingIOError(), b'b', b'c', b'']
+        with patch.object(pty, 'MAX_READER_ROWS', 2), \
+                patch.object(pty.time, 'monotonic_ns', side_effect=range(100)), \
+                patch.object(pty.select, 'select', side_effect=polls), \
+                patch.object(pty.os, 'read', side_effect=chunks):
+            pty.drain(42, io.BytesIO(), result, 0, [])
+        self.assertEqual(result['reads'], [(1, 4), (2, 17), (3, 23)])
+        self.assertEqual(result['reader_timing'], [(1, 5, 1), (14, 18, 3)])
+        self.assertTrue(result['reader_timing_truncated'])
+
     def test_disposable_runs(self):
         for independent in (False, True):
             with self.subTest(independent=independent), tempfile.TemporaryDirectory() as root:
@@ -95,11 +134,21 @@ class PtyTests(unittest.TestCase):
                 out = Path(root) / 'results'
                 args = [sys.executable, pty.__file__, binary, '--out', out, '--seconds', '2', '--repeat', '1']
                 if independent:
-                    args.append('--independent-reader')
+                    args.extend(['--independent-reader', '--reader-timing'])
                 proc = subprocess.run(args, capture_output=True, timeout=20)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(json.loads((out / 'manifest.json').read_text())['independent_reader'], independent)
+                manifest = json.loads((out / 'manifest.json').read_text())
+                self.assertEqual(manifest['independent_reader'], independent)
+                self.assertEqual('reader_timing' in manifest, independent)
                 run = json.loads((out / '01-A/run.json').read_text())
+                self.assertEqual('reader_timing' in run, independent)
+                self.assertEqual('reader_gaps' in run, independent)
+                if independent:
+                    for (_, end), (ready, _), (entered, written, wait) in zip(
+                            run['reads'], run['read_timing'], run['reader_timing'], strict=True):
+                        self.assertLessEqual(entered, ready)
+                        self.assertGreaterEqual(wait, ready - entered)
+                        self.assertLessEqual(end, written)
                 self.assertEqual(run['exit_code'], 0)
                 self.assertEqual(run['reads'][-1][0], run['total_pty_bytes'])
                 for (_, end), (ready, start) in zip(run['reads'], run['read_timing'], strict=True):

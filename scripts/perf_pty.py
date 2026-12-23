@@ -43,6 +43,14 @@ The >=100 ms deadline still covers planned_ns through sent_ns. wake_late_ns
 and syscall_ns give wake minus planned and call duration respectively. read_timing
 pairs [select_ready_ns, read_start_ns] with each reads entry; its stamp is
 read completion. These are wall-clock call boundaries, not kernel CPU time.
+
+--reader-timing adds reader_timing rows [select_entry_ns, raw_write_end_ns,
+select_wait_ns] for the first 65536 reads. Entry is for the successful poll;
+wait includes all select calls since the previous receipt. reader_gaps splits
+measured gaps strictly over 100 ms by zero-based gaps_ns index, through the
+last covered receipt. post_read_ns runs from read completion through buffered
+write return (not disk durability); other_ns includes scheduling, event handling
+and retries outside select. No timing breakdown implies no attribution.
 """
 import argparse
 import bisect
@@ -82,6 +90,7 @@ ARGS = ['play', '--world', 'world']
 STARTUP_S = 60
 EXIT_S = 10
 REAP_S = 2
+MAX_READER_ROWS = 65536
 
 
 def trace(seconds, idle=False, live_drive=False, *, legacy_steering=False):
@@ -141,6 +150,8 @@ def send_event(master, result, start, action, planned, wake):
 def drain(master, raw, result, start, schedule, ready=None, cancel=None):
     reads, events = result['reads'], result['events']
     timing = result['read_timing'] = []
+    detail = result.get('reader_timing')
+    wait_ns = 0
     sources = [master] if cancel is None else [master, cancel]
     tail = b''
     origin = None
@@ -156,8 +167,12 @@ def drain(master, raw, result, start, schedule, ready=None, cancel=None):
             if now >= wake:
                 send_event(master, result, start, action, wake, now)
                 continue
+        if detail is not None:
+            entered = time.monotonic_ns() - start
         readable = select.select(sources, [], [], (wake - now) / NS)[0]
         selected = time.monotonic_ns() - start
+        if detail is not None:
+            wait_ns += selected - entered
         if cancel in readable:
             return
         if not readable:
@@ -175,6 +190,14 @@ def drain(master, raw, result, start, schedule, ready=None, cancel=None):
         if not chunk:
             break
         raw.write(chunk)
+        if detail is not None:
+            written = time.monotonic_ns() - start
+            if len(detail) < MAX_READER_ROWS:
+                detail.append((entered, written, wait_ns))
+                wait_ns = 0
+            else:
+                result['reader_timing_truncated'] = True
+                detail = None
         reads.append((raw.tell(), stamp))  # exclusive byte offsets
         timing.append((selected, read_start))
         if origin is None:
@@ -400,6 +423,26 @@ def frames(data, reads):
         raise RuntimeError('truncated synchronized update')
 
 
+def reader_gaps(result, measured):
+    reads = result['reads']
+    detail = result['reader_timing']
+    for index, gap in enumerate(result['gaps_ns']):
+        if gap <= 100 * MS:
+            continue
+        # Match by end offset, not timestamp: multiple frames can share a read.
+        first, last = (bisect.bisect_left(reads, frame[1], key=lambda r: r[0])
+                       for frame in measured[index:index + 2])
+        if last >= len(detail):
+            break
+        post = wait = reading = 0
+        for i in range(first, last):
+            post += detail[i][1] - reads[i][1]
+            wait += detail[i + 1][2]
+            reading += reads[i + 1][1] - result['read_timing'][i + 1][1]
+        yield dict(gap_index=index, post_read_ns=post, select_wait_ns=wait,
+                   read_ns=reading, other_ns=gap - post - wait - reading)
+
+
 def analyze(data, result, seconds, idle=False):
     parsed = result['frames'] = list(frames(data, result['reads']))
     if not parsed or b'\x1b[?1049h' not in data[:parsed[0][0]] or b'\x1b[?1049l' not in data[parsed[-1][1]:]:
@@ -426,6 +469,8 @@ def analyze(data, result, seconds, idle=False):
             raise RuntimeError(f'no repaint through row {rows}')
     times = [t for _, _, t in measured]
     gaps = result['gaps_ns'] = [b - a for a, b in zip(times, times[1:])]
+    if 'reader_timing' in result:
+        result['reader_gaps'] = list(reader_gaps(result, measured))
     ordered = sorted(gaps)
     metrics = {f'p{p}_ms': ordered[math.ceil(len(gaps) * p / 100) - 1] / MS
                for p in (50, 95, 99)}
@@ -601,6 +646,8 @@ def main():
                         help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
     parser.add_argument('--independent-reader', action='store_true',
                         help='drain the PTY on a dedicated thread during input and resize')
+    parser.add_argument('--reader-timing', action='store_true',
+                        help='record select and raw write boundaries and break down >100 ms gaps')
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument('--idle', action='store_true',
                            help='stay at 40x120, send only Ctrl-C at the end and omit resize metrics')
@@ -647,6 +694,7 @@ def main():
     schedule = list(trace(args.seconds, args.idle, args.live_drive))
     save(args.out / 'manifest.json', dict(binaries=binaries, argv=ARGS, env=env,
          platform=platform.platform(), python=sys.version, harness_sha256=digest(Path(__file__)),
+         **({'reader_timing': True} if args.reader_timing else {}),
          repeat=args.repeat, seconds=args.seconds, idle=args.idle, **workload,
          sizes_rows_cols=[INITIAL] if args.idle else [INITIAL, RESIZED],
          independent_reader=args.independent_reader, schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
@@ -656,6 +704,8 @@ def main():
             folder = args.out / f'{i + 1:02d}-{label}'
             folder.mkdir()
             result = dict(reads=[], events=[], seconds=args.seconds, present_hz=args.present_hz, **workload)
+            if args.reader_timing:
+                result['reader_timing'] = []
             binary = Path(binaries[label]['path'])
             try:
                 if digest(binary) != binaries[label]['sha256']:
