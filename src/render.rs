@@ -938,7 +938,9 @@ fn draw_pass<const SUBFRAME: bool>(
     let weather = Weather::from_front(game.tick, day, accent, front, drops);
     let sun = lighting::daylight(day);
     let environment = Environment {
-        sky: rgb(weather.horizon).rgb().unwrap(),
+        // Fog is off. Both presenters replace every uncovered sample with
+        // live weather, so a changing horizon is not an indoor raster input.
+        sky: rgb(if indoor { 0 } else { weather.horizon }).rgb().unwrap(),
         ambient: if indoor {
             0.60
         } else {
@@ -1008,7 +1010,7 @@ fn draw_pass<const SUBFRAME: bool>(
         let plan = pass
             .checkpoint
             .plan(indoor, view, environment, (tx, tz), &blocks);
-        if !matches!(plan, checkpoint::Plan::Resume(_)) {
+        let mut terrain = |pass: &mut Pass| {
             pass.raster.begin(&mut pass.frame, &view, &environment);
             let mut visible = [0u16; 9];
             if !workers {
@@ -1059,6 +1061,9 @@ fn draw_pass<const SUBFRAME: bool>(
             tour_cpu::lap(|t, ns| t.far += ns);
             #[cfg(test)]
             tour_cpu::lap(|t, ns| t.terrain += ns);
+        };
+        if !matches!(plan, checkpoint::Plan::Resume(_)) {
+            terrain(pass);
         }
         // Include the puddle tops in the ground depth snapshot. Foreground
         // silhouettes and raised glints drawn later occlude the reflection.
@@ -1077,23 +1082,18 @@ fn draw_pass<const SUBFRAME: bool>(
                 });
             }
         };
-        let start = match plan {
-            checkpoint::Plan::Draw => 0,
-            checkpoint::Plan::Capture(n) => {
-                draw(pass, &blocks[..n]);
-                n
+        if matches!(plan, checkpoint::Plan::Draw) {
+            draw(pass, &blocks);
+            if indoor && pass.lights.is_empty() && environment.fog == Fog::None {
+                pass.checkpoint.retain_complete(blocks.len());
             }
-            checkpoint::Plan::Resume(n) => n,
-        };
-        let suffix = &blocks[start..];
-        let has_effects = !pass.lights.is_empty() || environment.fog != Fog::None;
-        if !matches!(plan, checkpoint::Plan::Draw) {
-            pass.checkpoint
-                .prepare_suffix(&mut pass.frame, !suffix.is_empty() || has_effects);
-        }
-        draw(pass, suffix);
-        if indoor && matches!(plan, checkpoint::Plan::Draw) && !has_effects {
-            pass.checkpoint.retain_complete(blocks.len());
+        } else {
+            let mut cache = std::mem::take(&mut pass.checkpoint);
+            if !cache.replay(pass, plan, &blocks, draw) {
+                terrain(pass);
+                draw(pass, &blocks);
+            }
+            pass.checkpoint = cache;
         }
         blocks.clear();
         #[cfg(test)]
@@ -1848,6 +1848,48 @@ mod tests {
         );
         tiles.retain_predictions(current, [None; 2]);
         assert!(jobs.iter().all(|(_, slot)| slot.upgrade().is_none()));
+    }
+
+    #[test]
+    fn idle_spawn_reuses_draws_beyond_the_first_change() {
+        let run = |reuse: bool| {
+            PASSES.with_borrow_mut(Vec::clear);
+            let mut game = crate::fresh(1);
+            let area = Rect::new(0, 0, 120, 40);
+            let mut out = Vec::new();
+            let mut saved = 0;
+            for _ in 0..8 {
+                crate::advance(&mut game, &[]);
+                let mut buffer = Buffer::empty(area);
+                draw(
+                    &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                    area,
+                    &game,
+                    0,
+                    false,
+                    true,
+                );
+                PASSES.with_borrow_mut(|passes| {
+                    let pass = &mut passes[0];
+                    out.push((pass.frame.digest(), buffer));
+                    saved += pass.checkpoint.reused_after_gap;
+                    if !reuse {
+                        pass.checkpoint = Default::default();
+                    }
+                });
+            }
+            if reuse {
+                PASSES.with_borrow(|passes| {
+                    eprintln!(
+                        "idle_spawn first changed visible draw: {:?}; reused after gap: {saved}",
+                        passes[0].checkpoint.first_change
+                    )
+                });
+                assert!(saved >= 100, "only {saved} post-gap draws reused");
+            }
+            out
+        };
+        assert_eq!(run(false), run(true));
     }
 
     #[test]

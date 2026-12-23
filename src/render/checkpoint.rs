@@ -1,7 +1,9 @@
 //! One pre-lighting checkpoint per seat. The indoor key light is fixed, but
-//! doors, actors and props are not. Learn an ordered common prefix; never
-//! replay a pixel unless every input to that prefix still agrees.
+//! doors, actors and props are not. Learn an ordered subsequence, not just
+//! a prefix: even the entire skyline comes *after* the live actors.
 use super::{Block, Environment, FrameBuffer, Pos, View};
+
+const MAX_BLOCKS: usize = 16_384;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Key {
@@ -27,8 +29,14 @@ fn same(a: &Block, b: &Block) -> bool {
 pub(super) struct Checkpoint {
     #[cfg(test)]
     pub(super) hits: usize,
+    #[cfg(test)]
+    pub(super) reused_after_gap: usize,
+    #[cfg(test)]
+    pub(super) first_change: Option<(usize, Block, Block)>,
     key: Option<Key>,
-    prefix: Vec<Block>,
+    stable: Vec<Block>,
+    live: Vec<Block>,
+    prefix_only: bool,
     pixels: Pixels,
 }
 
@@ -57,6 +65,10 @@ impl Checkpoint {
         tile: (i32, i32),
         blocks: &[Block],
     ) -> Plan {
+        #[cfg(test)]
+        {
+            self.reused_after_gap = 0;
+        }
         let size = view.pixels();
         if !indoor || usize::from(size.width) * usize::from(size.height) > 320_000 {
             if self.key.is_some() {
@@ -71,41 +83,182 @@ impl Checkpoint {
         };
         if self.key != Some(key) {
             self.key = Some(key);
+            self.prefix_only = false;
             self.pixels = Pixels::Learning;
-            self.prefix.clear();
-            self.prefix
-                .extend_from_slice(&blocks[..blocks.len().min(16_384)]);
+            self.stable.clear();
+            self.stable
+                .extend_from_slice(&blocks[..blocks.len().min(MAX_BLOCKS)]);
             return Plan::Draw;
         }
+        self.live.clear();
+        let old = self.stable.len();
         let common = self
-            .prefix
+            .stable
             .iter()
             .zip(blocks)
             .take_while(|(a, b)| same(a, b))
             .count();
-        if common == self.prefix.len() && !matches!(self.pixels, Pixels::Learning) {
+        if common == old {
+            return if matches!(self.pixels, Pixels::Learning) {
+                Plan::Capture(old)
+            } else {
+                Plan::Resume(old)
+            };
+        }
+        #[cfg(test)]
+        if self.first_change.is_none()
+            && let Some(&new) = blocks.get(common)
+        {
+            self.first_change = Some((common, self.stable[common], new));
+        }
+        let mut cursor = common;
+        // Find each retained draw in order. Only skip over live draws when
+        // they can be depth-checked below. A bounded search can cost a miss,
+        // never a false hit. On edits retain the other exact matches, so a
+        // moving lift doesn't evict all the architecture following it.
+        let mut budget = if self.prefix_only { 0 } else { 8 * MAX_BLOCKS };
+        // Anchor the unchanged tail before searching through a crowd. The
+        // number of moving parts can exceed the lookahead or search budget.
+        let tail = if self.prefix_only || blocks.len() > MAX_BLOCKS {
+            0
+        } else {
+            self.stable[common..]
+                .iter()
+                .rev()
+                .zip(blocks[common..].iter().rev())
+                .take_while(|(a, b)| same(a, b))
+                .count()
+        };
+        let split = blocks.len() - tail;
+        let mut indices = 0..old;
+        let mut searching = true;
+        self.stable.retain(|part| {
+            let i = indices.next().unwrap();
+            if i < common || i >= old - tail {
+                return true;
+            }
+            if !searching {
+                return false;
+            }
+            let rest = &blocks[cursor..split];
+            let limit = rest.len().min(1 + budget.min(512));
+            if let Some(i) = rest[..limit].iter().position(|b| same(part, b)) {
+                self.live.extend_from_slice(&rest[..i]);
+                cursor += i + 1;
+                budget -= i;
+                true
+            } else {
+                budget = budget.saturating_sub(limit);
+                searching = budget != 0 && !rest.is_empty();
+                false
+            }
+        });
+        if tail != 0 {
+            self.live.extend_from_slice(&blocks[cursor..split]);
+            cursor = blocks.len();
+        }
+        if self.stable.len() == old && !matches!(self.pixels, Pixels::Learning) {
             #[cfg(test)]
             {
-                self.hits += 1;
+                self.reused_after_gap = old - common;
             }
-            return Plan::Resume(common);
+            return Plan::Resume(cursor);
         }
-        // A shorter prefix has different depth. Start again at the sky.
-        self.prefix.truncate(common);
         self.pixels = Pixels::Learning;
-        Plan::Capture(common)
+        Plan::Capture(cursor)
+    }
+
+    // Opaque meshes use strict inverse-depth tests: equal depth keeps the
+    // first draw. Compare the nearest live and stable samples before moving
+    // interleaved draws to the end. Conversion to z is monotone; rounding
+    // different depths to the same z just causes a conservative fallback.
+    fn overlap(&self, probe: &FrameBuffer) -> Option<bool> {
+        let Pixels::Saved(base) = &self.pixels else {
+            unreachable!()
+        };
+        let size = probe.pixels();
+        let mut visible = false;
+        for y in 0..size.height {
+            for x in 0..size.width {
+                if let Some(z) = probe.depth(x, y) {
+                    match base.depth(x, y) {
+                        Some(other) if z == other => return None,
+                        Some(other) if z > other => (),
+                        _ => visible = true,
+                    }
+                }
+            }
+        }
+        Some(visible)
+    }
+
+    // On a tie abandon the speculative ordering for this view, including
+    // on subsequent paints. The caller starts over at terrain this paint.
+    pub(super) fn replay(
+        &mut self,
+        pass: &mut super::Pass,
+        plan: Plan,
+        blocks: &[Block],
+        draw: impl Fn(&mut super::Pass, &[Block]),
+    ) -> bool {
+        let key = self.key.unwrap();
+        let end = match plan {
+            Plan::Capture(end) => {
+                draw(pass, &self.stable);
+                end
+            }
+            Plan::Resume(end) => end,
+            Plan::Draw => unreachable!(),
+        };
+        let suffix = &blocks[end..];
+        let writes = !suffix.is_empty()
+            || !pass.lights.is_empty()
+            || key.environment.fog != super::Fog::None;
+        if self.live.is_empty() {
+            self.prepare_suffix(&mut pass.frame, writes);
+        } else {
+            // Reuse the output allocation as the probe. No third depth buffer.
+            if !matches!(self.pixels, Pixels::Saved(_)) {
+                self.pixels = Pixels::Saved(pass.frame.clone());
+            }
+            pass.raster
+                .begin(&mut pass.frame, &key.view, &key.environment);
+            draw(pass, &self.live);
+            let Some(visible) = self.overlap(&pass.frame) else {
+                #[cfg(test)]
+                {
+                    self.reused_after_gap = 0;
+                }
+                self.prefix_only = true;
+                self.pixels = Pixels::Learning;
+                self.stable.clear();
+                self.stable
+                    .extend_from_slice(&blocks[..blocks.len().min(MAX_BLOCKS)]);
+                return false;
+            };
+            self.prepare_suffix(&mut pass.frame, true);
+            if visible {
+                draw(pass, &self.live);
+            }
+        }
+        draw(pass, suffix);
+        #[cfg(test)]
+        if matches!(plan, Plan::Resume(_)) {
+            self.hits += 1;
+        }
+        true
     }
 
     // A complete first draw can seed the checkpoint without a speculative
     // snapshot. Never treat a capped or partially matched prefix as complete.
     pub(super) fn retain_complete(&mut self, count: usize) {
-        if self.key.is_some() && self.prefix.len() == count {
+        if self.key.is_some() && self.stable.len() == count {
             self.pixels = Pixels::InFrame;
         }
     }
 
     // Called at the prefix boundary, before any suffix or lighting writes.
-    pub(super) fn prepare_suffix(&mut self, frame: &mut FrameBuffer, will_write: bool) {
+    fn prepare_suffix(&mut self, frame: &mut FrameBuffer, will_write: bool) {
         if !will_write {
             // No suffix, point lights or fog: presentation only reads the frame.
             if let Pixels::Saved(saved) = std::mem::replace(&mut self.pixels, Pixels::InFrame) {
@@ -124,6 +277,88 @@ mod tests {
     use super::*;
     use bmux_tui::geometry::Rect;
     use bmux_tui_components::world::{Camera, Vec3};
+
+    #[test]
+    fn exact_edits_invalidate_the_saved_layer() {
+        let view = View::new(
+            &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
+            Rect::new(0, 0, 32, 16).size(),
+            2.,
+        )
+        .unwrap();
+        let env = Environment::default();
+        let mut cache = Checkpoint::default();
+        let mut b = Block::new(Pos::new(0., 0., 5.), 1., 1., 1., 0);
+        assert!(matches!(
+            cache.plan(true, view, env, (0, 0), &[b]),
+            Plan::Draw
+        ));
+        cache.retain_complete(1);
+        b.pos.z = f32::from_bits(b.pos.z.to_bits() + 1);
+        assert!(matches!(
+            cache.plan(true, view, env, (0, 0), &[b]),
+            Plan::Capture(0)
+        ));
+        assert!(matches!(
+            cache.plan(true, view, env, (1, 0), &[b]),
+            Plan::Draw
+        ));
+        let mut changed = env;
+        changed.ambient += 0.1;
+        assert!(matches!(
+            cache.plan(true, view, changed, (1, 0), &[b]),
+            Plan::Draw
+        ));
+    }
+
+    #[test]
+    fn live_insertions_keep_the_backdrop_but_ties_require_original_order() {
+        use super::super::{Pass, Rotations};
+        let view = View::new(
+            &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
+            Rect::new(0, 0, 32, 16).size(),
+            2.,
+        )
+        .unwrap();
+        let env = Environment::default();
+        let mut pass = Pass::default();
+        let mut cache = Checkpoint::default();
+        let draw = |pass: &mut Pass, batch: &[Block]| {
+            pass.draw_blocks(batch, true, &view, &env, &mut Rotations::new())
+        };
+        let wall = Block::new(Pos::new(0., 0., 5.), 3., 3., 1., 0x884422);
+        let mut actor = wall;
+        actor.color = 0x3366aa;
+        let mut reference = Pass::default();
+        for (i, z) in [3., 7., 2., 8., 5.].into_iter().enumerate() {
+            actor.pos.z = z;
+            let blocks = [actor, wall];
+            reference.raster.begin(&mut reference.frame, &view, &env);
+            draw(&mut reference, &blocks);
+            let plan = cache.plan(true, view, env, (0, 0), &blocks);
+            if i == 0 {
+                assert!(matches!(plan, Plan::Draw));
+                continue;
+            }
+            if i == 1 {
+                assert!(matches!(plan, Plan::Capture(2)));
+                pass.raster.begin(&mut pass.frame, &view, &env);
+            } else {
+                assert!(matches!(plan, Plan::Resume(2)));
+            }
+            assert_eq!(cache.stable.len(), 1);
+            let ok = cache.replay(&mut pass, plan, &blocks, draw);
+            assert_eq!(ok, z != 5.);
+            if ok {
+                assert_eq!(pass.frame, reference.frame);
+            }
+        }
+        assert!(cache.prefix_only);
+        assert!(matches!(
+            cache.plan(true, view, env, (0, 0), &[wall]),
+            Plan::Capture(0)
+        ));
+    }
 
     #[test]
     fn checkpoint_only_copies_before_writes_and_restores_the_clean_prefix() {
