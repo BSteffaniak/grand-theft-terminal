@@ -552,6 +552,8 @@ fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result
     if changed != 1 {
         return Err(invalid("refusing to overwrite incompatible checkpoint"));
     }
+    #[cfg(all(test, feature = "client"))]
+    tests::autosave::before_commit(dir, &tx);
     tx.commit().map_err(io::Error::other)
 }
 
@@ -655,6 +657,9 @@ pub fn restore(dir: &Path, from: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "client")]
+    pub(super) mod autosave;
+
     use super::*;
     use crate::model::{Car, Player};
     use std::path::PathBuf;
