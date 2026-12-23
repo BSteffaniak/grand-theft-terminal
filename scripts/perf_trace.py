@@ -78,16 +78,55 @@ def validate_producer(work, rows):
                 or (part['terrain_miss_us'] and not (part['near_misses'] or part['far_misses']))
                 or (not part['grids'] and any(part.values()))):
             raise error
-    # The newest attempt, when retained, still has its launch-relative ordinal.
-    attempts = work['grids'] - work['discarded_grids']
-    last = next((r for r in reversed(rows) if 'render_us' in r), None)
-    if last is not None:
-        if 'prepared_us' not in last or attempts != last['presentation'] + 1:
+    attempted = {k: work[k] - work['discarded_' + k] for k in keys}
+    attempts = attempted['grids']
+    if not attempts and any(attempted.values()):
+        raise error
+    # Rust floors total and discarded durations separately. Their difference
+    # can exceed floor(attempted) by one, never fall below it.
+    carry = int(work['discarded_grids'] > 0)
+    miss_carry = int(work['discarded_near_misses'] + work['discarded_far_misses'] > 0)
+    if (attempted['paint_wall_us'] > attempted['prepare_wall_us'] + carry
+            or attempted['terrain_miss_us'] > min(attempted['paint_wall_us'],
+                                                  attempted['prepare_wall_us']) + miss_carry
+            or (attempted['terrain_miss_us'] and not (attempted['near_misses'] or attempted['far_misses']))):
+        raise error
+
+    # Failed output is an attempt too. A retained suffix keeps launch ordinals.
+    retained = [r for r in rows if 'render_us' in r]
+    if not retained:
+        if rows[0]['tick'] == 0 and attempts:
             raise error
-    elif rows[0]['tick'] == 0 and attempts:
+        return
+    if any('prepared_us' not in r for r in retained) or attempts != retained[-1]['presentation'] + 1:
         raise error
-    if not attempts and any(work[k] != work['discarded_' + k] for k in keys):
+
+    # Preparation is a difference of floored endpoints, so each interval
+    # can lose or gain a fraction of a microsecond. Paint is a lower bound.
+    spans = [r['prepared_us'] - r['render_us'] for r in retained]
+    minimum = sum(max(span - 1, r.get('paint_wall_us', 0)) for span, r in zip(spans, retained))
+    if (attempted['prepare_wall_us'] < minimum or
+            (len(retained) == attempts and attempted['prepare_wall_us'] > sum(spans) + attempts - 1 + carry)):
         raise error
+
+    # Optional counters may be missing. Only a complete set gives an upper
+    # bound: n separately floored durations can hide up to n-1 whole us.
+    for key in PAINT + CPU:
+        if key not in attempted:
+            continue
+        values = [r[key] for r in retained if key in r]
+        total = sum(values)
+        if total > attempted[key]:
+            raise error
+        if len(values) == attempts:
+            slack = 0
+            if key == 'terrain_miss_us':
+                builds = sum(bool(r['near_misses'] or r['far_misses']) for r in retained)
+                slack = max(0, builds - 1) + miss_carry
+            elif key.endswith('_us'):
+                slack = attempts - 1 + carry
+            if attempted[key] > total + slack:
+                raise error
 
 
 def parse(lines, *, metadata=None):

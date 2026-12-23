@@ -25,6 +25,51 @@ PRODUCER = ('GTT_TRACE producer grids=2 prepare_wall_us=80 paint_wall_us=70 near
 
 
 class TraceTests(unittest.TestCase):
+    def test_attempted_work_after_discard_subtraction(self):
+        # All attempts evicted: only the trailer constrains their durations.
+        tail = sample(50, 100)
+        parse([tail, PRODUCER.replace('wall_us=40', 'wall_us=46')])  # 34/35 after flooring
+        for discarded in (47, 79):
+            with self.subTest(discarded=discarded), self.assertRaisesRegex(ValueError, 'producer'):
+                parse([tail, PRODUCER.replace('wall_us=40', f'wall_us={discarded}')])
+        with self.assertRaisesRegex(ValueError, 'producer'):
+            parse([tail, PRODUCER.replace('far_misses=1', 'far_misses=0')])
+
+    def test_complete_attempt_sums_allow_fractional_carries(self):
+        rows = [frame(i, start, start + 100) + f' prepared_us={start+25} presentation={i}'
+                f' done_ns={(start+100)*1000} interpolation_delay_us=0 paint_wall_us=17 near_misses=0'
+                for i, start in enumerate((0, 100))]
+        rows[0] += ' far_misses=0 terrain_miss_us=0'
+        rows[1] += ' far_misses=1 terrain_miss_us=2'
+        summary = PRODUCER.replace('grids=2', 'grids=3')
+        # Two paints can hide one whole us, plus one from discarded work.
+        parse(rows + [summary.replace('wall_us=70', 'wall_us=71')])
+        for bad in (summary.replace('wall_us=70', 'wall_us=72'),
+                    summary.replace('wall_us=70', 'wall_us=68'),
+                    summary.replace('far_misses=1', 'far_misses=2')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'producer'):
+                parse(rows + [bad])
+
+    def test_retained_attempts_fit_producer(self):
+        row = (frame(0, 0, 100) + ' prepared_us=45 presentation=0 done_ns=100000 interpolation_delay_us=0'
+               ' paint_wall_us=35 near_misses=0 far_misses=1 terrain_miss_us=2 paint_cpu_us=30')
+        summary = PRODUCER + ' paint_cpu_us=60 discarded_paint_cpu_us=30'
+        parse([row, summary])
+        for old, new in [('near_misses=0', 'near_misses=1'), ('far_misses=1', 'far_misses=2'),
+                         ('prepared_us=45', 'prepared_us=47'), ('paint_wall_us=35', 'paint_wall_us=36'),
+                         ('terrain_miss_us=2', 'terrain_miss_us=3'), ('paint_cpu_us=30', 'paint_cpu_us=31')]:
+            with self.subTest(field=old), self.assertRaisesRegex(ValueError, 'producer'):
+                parse([row.replace(old, new), summary])
+        # Rounded endpoints can overstate preparation; discarded fractions
+        # can carry into the total even for a single retained paint.
+        parse([row.replace('prepared_us=45', 'prepared_us=46').replace('wall_us=35', 'wall_us=34'), summary])
+        late = row.replace('tick=0', 'tick=50').replace('presentation=0', 'presentation=1')
+        short = late.replace('wall_us=35', 'wall_us=20').replace('prepared_us=45', 'prepared_us=30')
+        partial = summary.replace('grids=2', 'grids=3')
+        parse([short, partial])
+        with self.assertRaisesRegex(ValueError, 'producer'):
+            parse([short.replace('near_misses=0', 'near_misses=1'), partial])
+
     def test_producer_is_optional_whole_run_metadata_not_a_receipt(self):
         a = frame(0, 0, 100) + ' prepared_us=45 presentation=0 done_ns=100000 interpolation_delay_us=0'
         for cpu in ('', ' paint_cpu_us=60 discarded_paint_cpu_us=30'):
