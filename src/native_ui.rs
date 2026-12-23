@@ -1,9 +1,14 @@
 //! Reuse the terminal's controls and paint path, but never write terminal modes
 //! from a native window. The window owns the actual OS grab.
 use super::*;
+use std::sync::mpsc;
+
+type Spare = (Snapshot, Vec<usize>);
 
 pub(crate) struct NativeUi {
     desk: Desk,
+    recycle: mpsc::SyncSender<Spare>,
+    spare: mpsc::Receiver<Spare>,
 }
 impl NativeUi {
     pub(crate) fn validate(count: usize) -> io::Result<()> {
@@ -65,7 +70,10 @@ impl NativeUi {
             seat.view.native = true;
         }
         seats[0].view.wait = solo_wait(remote, ids);
+        let (recycle, spare) = mpsc::sync_channel(1);
         Self {
+            recycle,
+            spare,
             desk: Desk {
                 resize_epoch: 0,
                 mouse: Default::default(),
@@ -131,12 +139,26 @@ impl NativeUi {
         game: &Game,
         seats: &[usize],
     ) -> impl FnOnce(&mut PaintCx<'_, '_>) + Send + 'static + use<> {
-        let frame = Snapshot::capture(None, game, &self.desk);
-        let seats = seats.to_vec();
+        let count = seats.len();
+        // A resize hint needs no world state. Leave any spare for recovery.
+        let job = (!needs_resize(area, count)).then(|| {
+            let (spare, mut ids) = match self.spare.try_recv() {
+                Ok((frame, ids)) => (Some(frame), ids),
+                Err(_) => (None, Vec::new()),
+            };
+            ids.clear();
+            ids.extend_from_slice(seats);
+            (
+                Snapshot::capture(spare, game, &self.desk),
+                ids,
+                self.recycle.clone(),
+            )
+        });
         move |cx| {
-            if resize_hint(cx, area, seats.len()) {
+            let Some((mut frame, seats, recycle)) = job else {
+                resize_hint(cx, area, count);
                 return;
-            }
+            };
             for (local, &id) in seats.iter().enumerate() {
                 let r = viewport(area, seats.len(), local);
                 cx.with_child(
@@ -156,12 +178,63 @@ impl NativeUi {
                     },
                 );
             }
+            // Release nested allocations here, not during the next event-loop
+            // capture. Retain the outer buffers only; never wait for a reader.
+            frame.game.players.clear();
+            frame.game.cars.clear();
+            frame.game.changes.clear();
+            let _ = recycle.try_send((frame, seats));
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resize_hint_preserves_spare_and_recovery_refreshes_focus() {
+        let seats = [0];
+        let mut ui = NativeUi::new(&seats, false);
+        let mut game = crate::fresh(1);
+        let area = Rect::new(0, 0, 24, 8);
+        let paint = |ui: &NativeUi, game: &Game, area| {
+            let state = bmux_tui::presentation::PresentationState::new(area);
+            assert!(
+                state
+                    .prepare(
+                        bmux_tui::damage::Damage::Full,
+                        ui.paint_job(area, game, &seats)
+                    )
+                    .is_some()
+            );
+        };
+        paint(&ui, &game, area);
+        let spare = ui.spare.try_recv().unwrap();
+        let players = spare.0.game.players.as_ptr();
+        assert!(spare.0.game.players.capacity() >= game.players.len());
+        assert!(ui.recycle.try_send(spare).is_ok());
+
+        ui.event(Event::Focus(FocusEvent::Lost), Phase::Press, 1);
+        game.tick += 1;
+        paint(&ui, &game, Rect::new(0, 0, 23, 8));
+        let spare = ui.spare.try_recv().unwrap();
+        assert!(spare.0.focused);
+        assert!(ui.recycle.try_send(spare).is_ok());
+        paint(&ui, &game, area);
+        let (frame, ids) = ui.spare.try_recv().unwrap();
+        assert_eq!(frame.game.players.as_ptr(), players);
+        assert!(frame.game.players.is_empty());
+        assert_eq!(frame.game.tick, game.tick);
+        assert!(!frame.focused);
+
+        // A cancelled job need not return a spare for the next draw to work.
+        ui.event(Event::Focus(FocusEvent::Gained), Phase::Press, 2);
+        assert!(ui.recycle.try_send((frame, ids)).is_ok());
+        drop(ui.paint_job(area, &game, &seats));
+        assert!(ui.spare.try_recv().is_err());
+        paint(&ui, &game, area);
+        assert!(ui.spare.try_recv().unwrap().0.focused);
+    }
+
     #[test]
     fn outstanding_paint_does_not_consume_or_delay_exact_inputs() {
         let seats = [1, 0];

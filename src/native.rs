@@ -256,6 +256,11 @@ impl App {
     }
 
     fn draw(&mut self, window: &Arc<Window>) -> io::Result<()> {
+        // Completion always requests a visible redraw. Coalesce resize bursts
+        // until then rather than reconfiguring a surface we cannot present to.
+        if self.frames.busy {
+            return Ok(());
+        }
         let size = window.inner_size();
         let size = PhysicalSize {
             width: size.width,
@@ -269,13 +274,11 @@ impl App {
         }
         if self.extent != size {
             self.frames.invalidate();
+            self.painting = None;
             self.extent = size;
             if let Some(renderer) = &mut self.renderer {
                 renderer.resize(size);
             }
-        }
-        if self.frames.busy {
-            return Ok(());
         }
         if self.renderer.is_none() {
             self.renderer = Some(
