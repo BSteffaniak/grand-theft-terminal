@@ -96,10 +96,11 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
             .as_nanos()
     ));
     fs::create_dir(&root)?;
-    server_config(&root)?;
+    let startup = Instant::now();
+    let listener = HostListener::bind("127.0.0.1:0", &root)?;
+    eprintln!("n={n} host setup through bind={:.3?}", startup.elapsed());
     let cert = fs::read(root.join("server.der"))?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?.to_string();
+    let addr = listener.socket.local_addr()?.to_string();
     let dir = root.clone();
     let host = thread::spawn(move || {
         let mut log = Vec::new();

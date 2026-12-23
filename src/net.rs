@@ -756,15 +756,30 @@ pub struct HostOptions {
     pub locked_roster: bool,
 }
 
+struct HostListener {
+    socket: TcpListener,
+    tls: Arc<ServerConfig>,
+}
+
+impl HostListener {
+    fn bind(addr: &str, dir: &Path) -> io::Result<Self> {
+        // TCP connects can complete as soon as we bind, before the first
+        // accept. Build the route survey needed by buses::advance and sync
+        // any new TLS credentials before clients start their socket clocks.
+        let _ = crate::buses::lantern();
+        let tls = Arc::new(server_config(dir)?);
+        policy::Policy::read(dir)?;
+        let socket = TcpListener::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket, tls })
+    }
+}
+
 pub fn serve(addr: &str, dir: &Path, game: Game, options: HostOptions) -> io::Result<()> {
     let password = token()?;
     let setting = env::var_os("GTT_MAX_PLAYERS");
     let cap = player_cap(setting.as_ref().map(|s| s.to_str().unwrap_or("")))?;
-    // A stop lookup builds the lazy route and world indexes used by the
-    // first tick. Do this before bind: even a paused host must be able to
-    // return the first snapshot within the socket timeout on a cold start.
-    let _ = crate::buses::lantern();
-    let listener = TcpListener::bind(addr)?;
+    let listener = HostListener::bind(addr, dir)?;
     host_loop(
         listener,
         dir,
@@ -790,7 +805,7 @@ mod sustained;
 
 #[cfg(test)]
 fn run(
-    listener: TcpListener,
+    listener: HostListener,
     dir: &Path,
     game: Game,
     password: String,
@@ -909,7 +924,7 @@ fn advance_host(game: &mut Game, inputs: &[Input]) -> bool {
 }
 
 fn host_loop(
-    listener: TcpListener,
+    host: HostListener,
     dir: &Path,
     mut game: Game,
     password: String,
@@ -920,14 +935,15 @@ fn host_loop(
     if game.players.len() > cap {
         return Err(io::Error::other("saved players exceed GTT_MAX_PLAYERS"));
     }
+    let HostListener {
+        socket: listener,
+        tls,
+    } = host;
     let stop = dir.join("STOP");
-    let tls = Arc::new(server_config(dir)?);
-    policy::Policy::read(dir)?;
     // A checkpoint carries jobs, never permission to resume a duel.
     for player in &mut game.players {
         policy::withdraw(player, game.tick);
     }
-    listener.set_nonblocking(true)?;
     eprintln!(
         "GTT listening on {} · {cap} seats · client pin: {}",
         listener.local_addr()?,
@@ -2539,10 +2555,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        server_config(&root)?;
+        let listener = HostListener::bind("127.0.0.1:0", &root)?;
         let cert = fs::read(root.join("server.der"))?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let addr = listener.socket.local_addr()?.to_string();
         let dir = root.clone();
         let host = thread::spawn(move || run(listener, &dir, crate::fresh(0), "test".into(), n));
         let result = (|| -> io::Result<()> {
@@ -2669,10 +2684,9 @@ mod tests {
         fs::create_dir(&root)?;
         crate::store::save(&root, game)?;
         let game = crate::store::load(&root)?.unwrap();
-        server_config(&root)?;
+        let listener = HostListener::bind("127.0.0.1:0", &root)?;
         let cert = fs::read(root.join("server.der"))?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let addr = listener.socket.local_addr()?.to_string();
         let dir = root.clone();
         let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 3));
         let result = (|| -> io::Result<_> {
@@ -2868,8 +2882,8 @@ mod tests {
         assert!(crate::encounters::prompt(&game, 2).is_none());
         assert!(crate::buses::prompt(&game, 2).is_some_and(|s| s.contains("E queue")));
         let started = game.tick;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let listener = HostListener::bind("127.0.0.1:0", &root)?;
+        let addr = listener.socket.local_addr()?.to_string();
         let dir = root.clone();
         let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 4 + extra));
         let result = (|| -> io::Result<_> {
@@ -3054,8 +3068,8 @@ mod tests {
                     ..Default::default()
                 }];
             }
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let addr = listener.local_addr()?.to_string();
+            let listener = HostListener::bind("127.0.0.1:0", &root)?;
+            let addr = listener.socket.local_addr()?.to_string();
             let dir = root.clone();
             let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 3));
             let result = (|| -> io::Result<()> {

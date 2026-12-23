@@ -131,10 +131,9 @@ fn until(
 
 fn play(dir: &Path, restored: bool) -> io::Result<()> {
     let game = store::load(dir)?.unwrap();
-    server_config(dir)?;
+    let listener = HostListener::bind("127.0.0.1:0", dir)?;
     let pin = fs::read(dir.join("server.der"))?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?.to_string();
+    let addr = listener.socket.local_addr()?.to_string();
     let path = dir.to_owned();
     let host = thread::spawn(move || run(listener, &path, game, "test".into(), 5));
     let result = std::panic::catch_unwind(|| -> io::Result<()> {

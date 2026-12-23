@@ -90,8 +90,8 @@ fn impaired_ridge_late_join_reconnect_and_restart() -> io::Result<()> {
 
     for restart in [false, true] {
         let start = game.tick;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let listener = HostListener::bind("127.0.0.1:0", &root)?;
+        let addr = listener.socket.local_addr()?.to_string();
         let dir = root.clone();
         let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 2));
         let result = std::panic::catch_unwind(|| -> io::Result<u64> {
@@ -216,10 +216,9 @@ fn split_and_remote_reunite_on_moving_ridge_after_restore() -> io::Result<()> {
     let restored = root.join("restored");
     for dir in [&root, &restored] {
         let start = game.tick;
-        server_config(dir)?;
+        let listener = HostListener::bind("127.0.0.1:0", dir)?;
         let pin = fs::read(dir.join("server.der"))?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let addr = listener.socket.local_addr()?.to_string();
         let path = dir.clone();
         let host = thread::spawn(move || run(listener, &path, game, "test".into(), 3));
         let target = [yaw[0] + 0.25, yaw[1] - 0.5, yaw[2] + 0.125];
@@ -295,10 +294,9 @@ fn empty_host_live_reconnect() -> io::Result<()> {
     for pause in [true, false] {
         let root = env::temp_dir().join(format!("gtt-empty-{}-{pause}", std::process::id()));
         fs::create_dir(&root)?;
-        server_config(&root)?;
+        let listener = HostListener::bind("127.0.0.1:0", &root)?;
         let cert = fs::read(root.join("server.der"))?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
+        let addr = listener.socket.local_addr()?.to_string();
         let dir = root.clone();
         let game = crate::fresh(0);
         let host = thread::spawn(move || {
@@ -383,8 +381,8 @@ fn live_roster_ban_and_session_consent() -> io::Result<()> {
     assign(&mut game, &digest(&id), 2, 4).unwrap();
     game.players[0].job = "Duel".into();
     game.players[1].job = "Park sprint".into();
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?.to_string();
+    let listener = HostListener::bind("127.0.0.1:0", &root)?;
+    let addr = listener.socket.local_addr()?.to_string();
     let dir = root.clone();
     let host = thread::spawn(move || {
         host_loop(
@@ -480,8 +478,8 @@ fn v9_separated_split_interest_over_tls() -> io::Result<()> {
     for key in lights {
         game.changes.insert(key.into(), 1);
     }
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?.to_string();
+    let listener = HostListener::bind("127.0.0.1:0", &root)?;
+    let addr = listener.socket.local_addr()?.to_string();
     let dir = root.clone();
     let host = thread::spawn(move || run(listener, &dir, game, "test".into(), 5));
     let result = std::panic::catch_unwind(|| -> io::Result<()> {
@@ -594,10 +592,9 @@ fn restored_split_delivers_ice_and_sells_iced_trays_over_tls() -> io::Result<()>
     let dir = root.join("restored");
     store::restore(&dir, &slot)?;
     let restored = store::load(&dir)?.unwrap();
-    server_config(&dir)?;
+    let listener = HostListener::bind("127.0.0.1:0", &dir)?;
     let pin = fs::read(dir.join("server.der"))?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?.to_string();
+    let addr = listener.socket.local_addr()?.to_string();
     let path = dir.clone();
     let host = thread::spawn(move || run(listener, &path, restored, "test".into(), 4));
     let result = std::panic::catch_unwind(|| -> io::Result<()> {
