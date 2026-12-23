@@ -83,6 +83,9 @@ fn report(label: &str, timings: impl Iterator<Item = Timing> + Clone) -> [Durati
 }
 
 fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Result<bool> {
+    let stage_error = |stage: &str, error: &io::Error| {
+        eprintln!("n={n} dispersed={dispersed} impaired={impaired} stage={stage}: {error:?}");
+    };
     let game = population::population(n, dispersed);
     let root = env::temp_dir().join(format!(
         "gtt-sustain-{}-{}",
@@ -119,7 +122,17 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
             client::Remote::join
         };
         for i in 0..n {
-            let (remote, view, seats) = join(&addr, 1, "test".into(), cert.clone(), [i as u8; 32])?;
+            let joining = Instant::now();
+            let (remote, view, seats) = join(&addr, 1, "test".into(), cert.clone(), [i as u8; 32])
+                .inspect_err(|e| {
+                    stage_error(
+                        &format!(
+                            "join seat={i} elapsed={:.3?} socket_timeout={TIMEOUT:?}",
+                            joining.elapsed()
+                        ),
+                        e,
+                    );
+                })?;
             assert_eq!(seats, [i]);
             clients.push((remote, view.tick, 0));
         }
@@ -133,8 +146,15 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
                     forward: if dispersed && i == 1 { 1. } else { 0. },
                     ..Default::default()
                 };
-                if let Some(view) = remote.step(vec![cmd])?
-                    && view.tick != *last
+                if let Some(view) = remote.step(vec![cmd]).inspect_err(|e| {
+                    stage_error(
+                        &format!(
+                            "step seat={i} elapsed={:.3?} last_tick={last} frames={count}",
+                            start.elapsed()
+                        ),
+                        e,
+                    );
+                })? && view.tick != *last
                 {
                     assert!(view.tick > *last);
                     assert_eq!(view.players.len(), n);
@@ -168,8 +188,11 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
         assert!(min_frames >= seconds as usize);
         Ok((start, end, min_frames, up / n as u64, down / n as u64))
     });
-    fs::write(root.join("STOP"), [])?;
-    let mut samples = host.join().unwrap()?;
+    fs::write(root.join("STOP"), []).inspect_err(|e| stage_error("stop", e))?;
+    let mut samples = host
+        .join()
+        .unwrap()
+        .inspect_err(|e| stage_error("host_loop", e))?;
     let saved = crate::store::load(&root)?.unwrap();
     fs::remove_dir_all(root)?;
     let (start, end, frames, up, down) = result.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
