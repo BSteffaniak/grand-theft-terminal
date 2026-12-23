@@ -3,7 +3,10 @@
 mod keys;
 use crate::{
     Session,
-    client::{NativeUi, perf::Perf},
+    client::{
+        NativeUi,
+        perf::{Perf, Timing},
+    },
 };
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers, csi_u::KeyEventKind as Phase};
 use bmux_tui::{
@@ -122,35 +125,20 @@ struct PaintTiming {
     request: Option<(Instant, Instant)>, // sampled, requested
 }
 
+fn measure<T>(timing: &mut Timing, start: Option<Instant>, call: impl FnOnce() -> T) -> T {
+    let result = call();
+    timing.finish(start);
+    result
+}
+
 // Renderer calls on the event loop, not worker time or end-to-end latency.
-// client::perf::Timing's report is private; keep the same count/mean/max format.
-#[derive(Default)]
-struct WallTime {
-    count: u64,
-    total: Duration,
-    max: Duration,
-}
-
-impl WallTime {
-    fn measure<T>(&mut self, start: Option<Instant>, call: impl FnOnce() -> T) -> T {
-        let result = call();
-        if let Some(start) = start {
-            let elapsed = start.elapsed();
-            self.count += 1;
-            self.total += elapsed;
-            self.max = self.max.max(elapsed);
-        }
-        result
-    }
-}
-
 #[derive(Default)]
 struct UiWall {
-    init: WallTime,
-    resize: WallTime,
-    scale: WallTime,
-    fresh: WallTime,
-    exposure: WallTime,
+    init: Timing,
+    resize: Timing,
+    scale: Timing,
+    fresh: Timing,
+    exposure: Timing,
 }
 
 impl UiWall {
@@ -163,15 +151,7 @@ impl UiWall {
             ("present_fresh", &self.fresh),
             ("present_exposure", &self.exposure),
         ] {
-            if time.count != 0 {
-                write!(
-                    out,
-                    " {name}_us={}/{}/{}",
-                    time.count,
-                    time.total.as_micros() / u128::from(time.count),
-                    time.max.as_micros()
-                )?;
-            }
+            time.report(out, name)?;
         }
         writeln!(out)
     }
@@ -311,7 +291,7 @@ impl<T> Frames<T> {
             };
             let attempt = perf.start();
             let start = timing.map(|t| t.start).or(attempt);
-            match wall.measure(attempt, || present(renderer, &redraw)) {
+            match measure(wall, attempt, || present(renderer, &redraw)) {
                 Ok(()) => {
                     if let Redraw::Fresh(frame) = redraw {
                         self.shown = Some(frame);
@@ -452,36 +432,31 @@ impl App {
             self.frames.invalidate();
             self.extent = size;
             if let Some(renderer) = &mut self.renderer {
-                self.frames
-                    .wall
-                    .resize
-                    .measure(self.perf.start(), || renderer.resize(size));
+                measure(&mut self.frames.wall.resize, self.perf.start(), || {
+                    renderer.resize(size)
+                });
             }
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(scale) = scale {
-                self.frames
-                    .wall
-                    .scale
-                    .measure(self.perf.start(), || renderer.set_scale_factor(scale))
-                    .map_err(io::Error::other)?;
+                measure(&mut self.frames.wall.scale, self.perf.start(), || {
+                    renderer.set_scale_factor(scale)
+                })
+                .map_err(io::Error::other)?;
             }
         } else {
             self.renderer = Some(
-                self.frames
-                    .wall
-                    .init
-                    .measure(self.perf.start(), || {
-                        wait(NativeRenderer::new(
-                            window.clone(),
-                            RendererOptions {
-                                size,
-                                scale_factor: window.scale_factor() as f32,
-                                ..Default::default()
-                            },
-                        ))
-                    })
-                    .map_err(io::Error::other)?,
+                measure(&mut self.frames.wall.init, self.perf.start(), || {
+                    wait(NativeRenderer::new(
+                        window.clone(),
+                        RendererOptions {
+                            size,
+                            scale_factor: window.scale_factor() as f32,
+                            ..Default::default()
+                        },
+                    ))
+                })
+                .map_err(io::Error::other)?,
             );
         }
         let renderer = self.renderer.as_mut().unwrap();
@@ -862,6 +837,12 @@ pub fn run(session: Session) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn wall_report(wall: &UiWall) -> String {
+        let mut out = Vec::new();
+        wall.report(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn ui_wall_counts_attempts_only_when_enabled() {
         for enabled in [false, true] {
@@ -891,25 +872,29 @@ mod tests {
                 );
                 assert_eq!(result.is_err(), attempt == 2);
             }
-            assert_eq!(frames.wall.fresh.count, u64::from(enabled));
-            assert_eq!(frames.wall.exposure.count, 2 * u64::from(enabled));
+            let report = wall_report(&frames.wall);
+            if enabled {
+                assert!(report.contains(" present_fresh_us=1/"));
+                assert!(report.contains(" present_exposure_us=2/"));
+            } else {
+                assert_eq!(report, "GTT_PERF native_ui_wall count/mean/max\n");
+            }
         }
     }
 
     #[test]
     fn ui_wall_reports_only_observed_operations_in_microseconds() {
         let mut wall = UiWall::default();
-        wall.resize = WallTime {
-            count: 2,
-            total: Duration::from_micros(15),
-            max: Duration::from_micros(10),
-        };
-        let mut out = Vec::new();
-        wall.report(&mut out).unwrap();
-        assert_eq!(
-            out,
-            b"GTT_PERF native_ui_wall count/mean/max resize_us=2/7/10\n"
-        );
+        for _ in 0..2 {
+            measure(&mut wall.resize, Some(Instant::now()), || ());
+        }
+        let report = wall_report(&wall);
+        let times = report
+            .trim_end()
+            .strip_prefix("GTT_PERF native_ui_wall count/mean/max resize_us=2/")
+            .unwrap();
+        let (mean, max) = times.split_once('/').unwrap();
+        assert!(mean.parse::<u128>().unwrap() <= max.parse::<u128>().unwrap());
     }
 
     #[test]
@@ -1062,8 +1047,9 @@ mod tests {
             }
         }
         assert_eq!(perf.skipped, 40);
-        assert_eq!(frames.wall.fresh.count, 41);
-        assert_eq!(frames.wall.exposure.count, 0);
+        let report = wall_report(&frames.wall);
+        assert!(report.contains(" present_fresh_us=41/"));
+        assert!(!report.contains("present_exposure_us="));
     }
 
     #[test]

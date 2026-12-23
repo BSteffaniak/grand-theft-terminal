@@ -30,7 +30,7 @@ impl Timing {
         }
     }
 
-    fn report(&self, out: &mut impl Write, name: &str) -> io::Result<()> {
+    pub(crate) fn report(&self, out: &mut impl Write, name: &str) -> io::Result<()> {
         if self.count != 0 {
             write!(
                 out,
