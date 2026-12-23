@@ -35,6 +35,7 @@ class TraceTests(unittest.TestCase):
         warm = ' paint_wall_us=50 near_misses=0 far_misses=0 terrain_miss_us=0'
         legacy, = analyze(parse([a, b]))['events']
         self.assertNotIn('paint_wall_us', legacy)
+        self.assertEqual(legacy['render_to_output_wall_us'], 39980)
         for cpu in ('', ' paint_cpu_us=25000'):
             rows = parse([a + warm + cpu.replace('25000', '40'), b + cold + cpu])
             event, = analyze(rows)['events']
@@ -61,7 +62,30 @@ class TraceTests(unittest.TestCase):
         report = analyze(parse(['GTT_PERF terminal-sim count/mean/max'] +
                                [frame(i, t-100, t) for i, t in enumerate(times)]))
         self.assertEqual((report['gaps'], report['over_30hz'], report['over_100ms']), (4, 3, 1))
+        self.assertEqual((report['window'], report['over_33ms']), ('retained', 4))
         self.assertEqual([e['gap_us'] for e in report['events']], [33334, 100000, 100001])
+
+    def test_measured_receipts_exclude_crossing_gaps_on_both_clocks(self):
+        stamps = [0, 200000000, 233000000, 266333333, 299666667, 1200000000]
+        rows = parse([frame(i, t//1000 - 100, t//1000) +
+                      f' presentation={i} done_ns={t} interpolation_delay_us=0'
+                      for i, t in enumerate(stamps[1:], 1)])
+        run = dict(exit_code=0, origin_ns=stamps[1], seconds=1,
+                   frames=[[30*i, 30*i+30, t] for i, t in enumerate(stamps)],
+                   reads=[[30*i+30, t] for i, t in enumerate(stamps)],
+                   metrics=dict(frames=4, frame_bytes=120), gaps_ns=[33000000, 33333333, 33333334])
+        report = analyze(rows, run)
+        self.assertEqual((report['window'], report['ticks'], report['gaps']), ('measured', 4, 3))
+        for prefix in ('', 'pty_'):
+            self.assertEqual(report[prefix+'over_33ms'], 2)
+            self.assertEqual(report[prefix+'over_30hz'], 1)
+            self.assertEqual(report[prefix+'over_100ms'], 0)
+        self.assertEqual([e['presentation'] for e in report['events']], [4])
+        run['metrics']['frame_bytes'] -= 1
+        with self.assertRaisesRegex(ValueError, 'bytes'):
+            analyze(rows, run)
+        with self.assertRaisesRegex(ValueError, 'cover'):
+            analyze(rows[1:], run)
 
     def test_parallel_work_clipped_and_failures_not_presented(self):
         rows = parse([frame(80, 0, 1000), sample(81, 100),

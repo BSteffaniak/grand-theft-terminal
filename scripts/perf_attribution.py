@@ -9,7 +9,10 @@ unless named otherwise. Wall stages clip overlap at prior completion; slot
 includes pacing. d_* are signed contributions above one presentation period;
 signed30 retains perf_jitter's separate 30 Hz reference. Receipt is gap drift
 between clocks, not latency. Leaders and local caps are diagnostics, not causal
-claims, replay predictions or acceptance criteria.
+claims, replay predictions or acceptance criteria. Legacy paint is render to
+output-start wall time clipped at prior completion (including handoff), not
+callback CPU. Optional paint_wall_us and paint_cpu_us are unclipped callback
+measurements on the ending frame; absent observations are not zeros.
 """
 import argparse
 from bisect import bisect_right
@@ -88,6 +91,8 @@ def load(path):
         path = path.parent
     run = json.loads((path / 'run.json').read_text())
     hz = run['present_hz']
+    if hz is None and run.get('scenario') == 'idle':
+        hz = 30
     if type(hz) is not int or hz <= 0 or run['seconds'] <= 0:
         raise ValueError('invalid presentation rate or duration')
     frames, window, reads, events = verify(path, run)
@@ -114,7 +119,8 @@ def load(path):
             age=end - b['sample_us'], prev_preview=a['interpolation_delay_us'] > 0,
             resize=resize is not None and prev < resize <= stamp,
             late_send=max((x['wake_late_ns'] / 1000 for x in pending), default=0),
-            signed30=event['dominant'].get('receipt', '-')))
+            signed30=event['dominant'].get('receipt', '-'),
+            **{key: b[key] for key in ('paint_wall_us', 'paint_cpu_us') if key in b}))
     return hz, result
 
 
@@ -143,13 +149,13 @@ def tail(rows, threshold, period):
                 slot_leaders_ready=sum(x['leader'] == 'slot' and x['ready'] <= 0 for x in gaps))
 
 
-def starvation(rows):
-    gaps = [x for x in rows if x['pty'] > 33000]
+def starvation(rows, threshold=33000):
+    gaps = [x for x in rows if x['pty'] > threshold]
     output = [x for x in gaps if x['wall'] == 'output']
     pre = [x for x in gaps if x['wall'] == 'pre']
     # Prior gap evidence is unavailable for the first gap of each run.
     pairs = [(a, b) for a, b in zip(rows, rows[1:]) if a['run'] == b['run']
-             and b['pty'] > 33000 and b['wall'] == 'pre']
+             and b['pty'] > threshold and b['wall'] == 'pre']
     intervals = [a['age'] + b['pre'] for a, b in pairs]
     duration = sum(x['output'] for x in output)
     return dict(
@@ -160,7 +166,7 @@ def starvation(rows):
                     all_median_bytes=median(x['bytes'] for x in rows),
                     large_16kib=sum(x['bytes'] >= 16384 for x in output),
                     all_large_16kib=sum(x['bytes'] >= 16384 for x in rows),
-                    local_write_p95=local_cap(gaps, 33000, 'write', percentile(rows, 'write', 95))),
+                    local_write_p95=local_cap(gaps, threshold, 'write', percentile(rows, 'write', 95))),
         pre=dict(count=len(pre), median_pre_us=median(x['pre'] for x in pre) if pre else None,
                  by_previous_pose={pose: Counter(x['step'] for x in pre if x['prev_preview'] == flag)
                                    for pose, flag in [('preview', True), ('endpoint', False)]},
@@ -177,9 +183,17 @@ def report(hz, rows):
     for key in 'paint output service input authority receipt d_slot late_send'.split():
         distributions[key] = {f'p{p}': percentile(rows, key, p) for p in (50, 95, 99, 100)}
         distributions[key]['over_period'] = sum(x[key] > period for x in rows)
-    return dict(present_hz=hz, runs=Counter(x['run'] for x in rows), gaps=len(rows),
-                distributions_us=distributions, over_33ms=tail(rows, 33000, period),
+    distributions['in_gap_render_to_output_wall'] = distributions['paint']
+    for key in ('paint_wall_us', 'paint_cpu_us'):
+        observed = [x for x in rows if key in x]
+        distributions[key.removesuffix('_us')] = (
+            dict(samples=len(observed), **{f'p{p}': percentile(observed, key, p) for p in (50, 95, 99, 100)})
+            if observed else None)
+    return dict(window='measured', present_hz=hz, runs=Counter(x['run'] for x in rows), gaps=len(rows),
+                distributions_us=distributions, over_30hz=tail(rows, 1e6 / 30, period),
+                over_33ms=tail(rows, 33000, period),
                 over_100ms=tail(rows, 100000, period), events_over_100ms=[x for x in rows if x['pty'] > 100000],
+                starvation_over_30hz=starvation(rows, 1e6 / 30),
                 starvation_over_33ms=starvation(rows))
 
 
@@ -202,7 +216,8 @@ def main():
         names.add(group[0]['run'])
         rows.extend(group)
     if args.tsv:
-        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), delimiter='\t')
+        fields = dict.fromkeys(key for row in rows for key in row)
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(fields), delimiter='\t')
         writer.writeheader()
         writer.writerows(rows)
     else:

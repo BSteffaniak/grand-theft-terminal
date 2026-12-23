@@ -59,6 +59,36 @@ class AttributionTests(unittest.TestCase):
         b['run'] = 'other'
         self.assertEqual(attribution.starvation(rows)['pre']['pairs'], 0)
 
+    def test_idle_default_and_fractional_period(self):
+        self.run.update(scenario='idle', present_hz=None)
+        self.run['frames'][2][2] = self.run['reads'][2][1] = 34333333
+        self.run['frames'][3][2] = self.run['reads'][3][1] = 67666667
+        self.run['gaps_ns'] = [33333333, 33333334]
+        hz, rows = self.load()
+        self.assertEqual(hz, 30)
+        result = attribution.report(hz, rows)
+        self.assertEqual((result['over_30hz']['pty'], result['over_33ms']['pty']), (1, 2))
+        self.assertEqual(result['starvation_over_30hz']['pre']['count'], 1)
+        self.assertEqual(result['starvation_over_33ms']['pre']['count'], 2)
+        self.assertAlmostEqual(result['over_30hz']['excess_us'], 2 / 3000)
+        self.assertIsNone(result['distributions_us']['paint_cpu'])
+        self.assertIsNone(result['distributions_us']['paint_wall'])
+        for bad in (0, False, -1, '30'):
+            self.run['present_hz'] = bad
+            with self.assertRaisesRegex(ValueError, 'presentation rate'):
+                self.load()
+
+    def test_callback_observations_are_not_wall_stages(self):
+        paint = ' paint_wall_us=50 near_misses=0 far_misses=0 terrain_miss_us=0'
+        self.lines[2] += paint
+        self.lines[3] += paint + ' paint_cpu_us=0'
+        hz, rows = self.load()
+        dist = attribution.report(hz, rows)['distributions_us']
+        self.assertEqual(dist['in_gap_render_to_output_wall'], dist['paint'])
+        self.assertEqual(dist['paint']['p50'], 85)
+        self.assertEqual((dist['paint_wall']['samples'], dist['paint_wall']['p50']), (2, 50))
+        self.assertEqual((dist['paint_cpu']['samples'], dist['paint_cpu']['p50']), (1, 0))
+
     def test_repeat_and_overlapping_preview(self):
         self.lines[2] = (frame(1, 1000, 1200, 1090) + ' prepared_us=1150 presentation=2'
                          ' done_ns=1200002 interpolation_delay_us=8333')

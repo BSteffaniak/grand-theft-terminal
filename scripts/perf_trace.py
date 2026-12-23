@@ -3,7 +3,8 @@
 
     python3 scripts/perf_trace.py stderr [--pty run.json] > gaps.json
 
-Includes warmup and only the retained tail. Thresholds are strict, applied to
+Uses the measured receipt window when provided, otherwise the retained trace
+including warmup. Thresholds are strict, applied to
 integer timestamps. Each event ends at a successful done_us. Stages describe
 that frame, not a sum: simulation and queue wait can overlap the preceding
 presentation. in_gap_us clips those stages at the previous completion. Tick
@@ -16,7 +17,8 @@ Optional perf_pty.py run.json: match synchronized frames by order and byte
 count, not absolute timestamps (different clock origins). PTY gaps use marker
 receipt, not display time. Reads can coalesce; only intervals between reads
 of the same frame enter max_read_gap_ns. No terminal payloads are needed.
-Events include gaps over 1/30 s on either clock, with separate >100 ms flags.
+Events include gaps over 1/30 s on either clock. Separate >33 ms counts
+also include gaps below that threshold; >100 ms is strict as well.
 Repeated ticks must carry identical simulation/publication data and distinct,
 ordered presentations. A legacy trace with one display per tick cannot restore
 unlogged deliveries: do not pair an unmatched marker stream by tick or time.
@@ -174,9 +176,10 @@ def pty_events(run, frames, truncated):
         if previous is not None:
             gap = ns - previous
             events[index] = dict(gap_ns=gap, over_30hz=gap * 30 > 1_000_000_000,
-                                         over_100ms=gap > 100_000_000, reads=last - first + 1,
-                                         max_read_gap_ns=max((reads[i][1] - reads[i-1][1]
-                                                              for i in range(first+1, last+1)), default=0))
+                                 over_33ms=gap > 33_000_000, over_100ms=gap > 100_000_000,
+                                 reads=last - first + 1,
+                                 max_read_gap_ns=max((reads[i][1] - reads[i-1][1]
+                                                      for i in range(first+1, last+1)), default=0))
         previous, last_end = ns, b
     return events
 
@@ -184,13 +187,33 @@ def pty_events(run, frames, truncated):
 def analyze(rows, run=None):
     frames = [r for r in rows if r.get('success')]
     pty = pty_events(run, frames, rows[0]['tick'] != 0) if run is not None else {}
+    window = 'retained'
+    first = 0
+    if run is not None and 'origin_ns' in run and 'gaps_ns' in run:
+        # Reuse jitter's full-stream checks before selecting by receipt ordinal.
+        # Import locally because jitter itself uses this module's parser.
+        if __package__:
+            from .perf_jitter import measured
+        else:
+            from perf_jitter import measured
+        try:
+            matched = measured(run, rows, frames)
+        except StopIteration as exc:
+            raise ValueError('no frames in measured window') from exc
+        first = frames.index(matched[0])
+        frames = matched
+        pty = {i: pty[i] for i in range(first + 1, first + len(frames))}
+        rows = [r for r in rows if frames[0]['tick'] <= r['tick'] <= frames[-1]['tick']]
+        window = 'measured'
     failed = sum(r.get('success') is False for r in rows)
     rows = simulations(rows)
     samples = [r['sample_us'] for r in rows]
     events = []
-    for index, (prev, r) in enumerate(zip(frames, frames[1:]), 1):
+    over_33ms = 0
+    for index, (prev, r) in enumerate(zip(frames, frames[1:]), first + 1):
         start, end = prev['done_us'], r['done_us']
         gap_ns = completion_ns(r) - completion_ns(prev)
+        over_33ms += gap_ns > 33_000_000
         receipt = pty.get(index)
         if gap_ns * 30 <= 1_000_000_000 and not (receipt and receipt['over_30hz']):
             continue
@@ -217,20 +240,24 @@ def analyze(rows, run=None):
                 ticks.append(dict(tick=t['tick'], overlap_us=overlap, published='publish_us' in t,
                                   replaced_pending=t.get('replaced_pending', False)))
         event = dict(previous_tick=prev['tick'], tick=r['tick'], gap_us=gap_ns / 1000,
-                     over_30hz=gap_ns * 30 > 1_000_000_000, over_100ms=gap_ns > 100_000_000,
+                     over_30hz=gap_ns * 30 > 1_000_000_000, over_33ms=gap_ns > 33_000_000,
+                     over_100ms=gap_ns > 100_000_000,
                      delivery_index=index, intervening_ticks=max(0, r['tick'] - prev['tick'] - 1),
                      frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
                      ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT + PAINT + CPU if k in r})
         if 'output' in stages:
             a, b = stages['output']
+            event['render_to_output_wall_us'] = a - r['render_us']
             event['samples_during_output'] = bisect.bisect_left(samples, b) - bisect.bisect_left(samples, a)
         if receipt:
             event['pty'] = receipt
         events.append(event)
-    result = dict(ticks=len(rows), successful=len(frames), failed=failed,
+    result = dict(window=window, ticks=len(rows), successful=len(frames), failed=failed,
+                  over_33ms=over_33ms,
                   gaps=max(0, len(frames)-1), over_30hz=sum(e['over_30hz'] for e in events),
                   over_100ms=sum(e['over_100ms'] for e in events), events=events)
     if run is not None:
+        result['pty_over_33ms'] = sum(e['over_33ms'] for e in pty.values())
         result['pty_over_30hz'] = sum(e['over_30hz'] for e in pty.values())
         result['pty_over_100ms'] = sum(e['over_100ms'] for e in pty.values())
     return result
