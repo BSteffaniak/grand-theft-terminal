@@ -8,7 +8,7 @@ use crate::{
 
 const RADIUS: f32 = 240.;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cabin {
     Train(usize),
     Bus(i32),
@@ -36,23 +36,23 @@ fn next_leg(tick: u64, leg: u64) -> u64 {
 
 pub(super) struct Interest {
     centers: Vec<Pos>,
-    cars: Vec<bool>,
-    players: Vec<bool>,
+    cars: Bits,
+    players: Bits,
 }
 
 impl Interest {
-    pub(super) fn new(game: &Game, seats: &[usize]) -> Self {
+    fn requested(game: &Game, seats: &[usize]) -> (Self, Vec<Cabin>) {
         let mut view = Self {
             centers: Vec::with_capacity(4 * seats.len()),
-            cars: vec![false; game.cars.len()],
-            players: vec![false; game.players.len()],
+            cars: Bits::new(game.cars.len()),
+            players: Bits::new(game.players.len()),
         };
         let mut cabins = Vec::new();
         for &seat in seats {
             let Some(p) = game.players.get(seat) else {
                 continue;
             };
-            view.players[seat] = true;
+            view.players.insert(seat);
             // Crew markers follow a mutually accepted link, not an invitation.
             // Expose only the partner pose (and occupied car), never use their
             // position as a new center for unrelated bystanders or rooms.
@@ -61,14 +61,14 @@ impl Interest {
                 && other < game.players.len()
                 && game.changes.get(&format!("jobs:{other}:partner")) == Some(&(seat as i32))
             {
-                view.players[other] = true;
+                view.players.insert(other);
             }
             view.centers.push(p.pos);
             view.centers.extend(p.goal);
             view.centers.extend(p.home);
             for &index in &p.owned {
-                if let Some(show) = view.cars.get_mut(index) {
-                    *show = true;
+                if index < game.cars.len() {
+                    view.cars.insert(index);
                 }
             }
             if let Some(ride) = cabin(game, seat) {
@@ -85,19 +85,24 @@ impl Interest {
                 cabins.push(ride);
             }
         }
+        (view, cabins)
+    }
+
+    pub(super) fn new(game: &Game, seats: &[usize]) -> Self {
+        let (mut view, cabins) = Self::requested(game, seats);
         for (i, car) in game.cars.iter().enumerate() {
             if view.near(car.pos) {
-                view.cars[i] = true;
+                view.cars.insert(i);
             }
         }
         for (i, p) in game.players.iter().enumerate() {
-            if view.players[i]
+            if view.players.contains(i)
                 || view.near(p.pos)
                 || (!cabins.is_empty() && cabin(game, i).is_some_and(|c| cabins.contains(&c)))
             {
-                view.players[i] = true;
-                if let Some(show) = p.car.and_then(|index| view.cars.get_mut(index)) {
-                    *show = true;
+                view.players.insert(i);
+                if let Some(index) = p.car.filter(|&i| i < game.cars.len()) {
+                    view.cars.insert(index);
                 }
             }
         }
@@ -105,11 +110,7 @@ impl Interest {
     }
 
     fn near(&self, pos: Pos) -> bool {
-        self.centers.iter().any(|p| {
-            let dx = p.x - pos.x;
-            let dz = p.z - pos.z;
-            dx * dx + dz * dz <= RADIUS * RADIUS
-        })
+        self.centers.iter().any(|&p| near(p, pos))
     }
 
     pub(super) fn mask(self, sites: &[Pos]) -> Mask {
@@ -117,6 +118,87 @@ impl Interest {
         Mask {
             cars: self.cars,
             players: self.players,
+            sites,
+        }
+    }
+}
+
+fn near(center: Pos, pos: Pos) -> bool {
+    let dx = center.x - pos.x;
+    let dz = center.z - pos.z;
+    dx * dx + dz * dz <= RADIUS * RADIUS
+}
+
+// One sorted strip index for the tick. Partition on the same rounded difference
+// as near(), not center +/- RADIUS (which can round away a boundary candidate).
+pub(super) struct Index {
+    points: Vec<(Pos, super::Audience)>,
+    riders: std::cell::OnceCell<std::collections::BTreeMap<Cabin, Vec<usize>>>,
+}
+
+impl Index {
+    pub(super) fn new(game: &Game, sites: &[Pos]) -> Self {
+        use super::Audience::*;
+        let mut points = Vec::with_capacity(game.cars.len() + game.players.len() + sites.len());
+        points.extend(game.cars.iter().enumerate().map(|(i, c)| (c.pos, Car(i))));
+        points.extend(
+            game.players
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.pos, Rider(i))),
+        );
+        points.extend(sites.iter().enumerate().map(|(i, &p)| (p, Site(i))));
+        points.retain(|(p, _)| p.x.is_finite());
+        points.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        Self {
+            points,
+            riders: Default::default(),
+        }
+    }
+
+    pub(super) fn mask(&self, game: &Game, seats: &[usize], site_count: usize) -> Mask {
+        let (mut view, cabins) = Interest::requested(game, seats);
+        let mut sites = vec![false; site_count];
+        for &center in &view.centers {
+            let first = self
+                .points
+                .partition_point(|(p, _)| center.x - p.x > RADIUS);
+            for &(pos, audience) in &self.points[first..] {
+                if center.x - pos.x < -RADIUS {
+                    break;
+                }
+                if near(center, pos) {
+                    match audience {
+                        super::Audience::Car(i) => view.cars.insert(i),
+                        super::Audience::Rider(i) => view.players.insert(i),
+                        super::Audience::Site(i) => sites[i] = true,
+                        super::Audience::All => unreachable!(),
+                    }
+                }
+            }
+        }
+        for ride in cabins {
+            let riders = self.riders.get_or_init(|| {
+                let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for i in 0..game.players.len() {
+                    if let Some(c) = cabin(game, i) {
+                        groups.entry(c).or_default().push(i);
+                    }
+                }
+                groups
+            });
+            for &i in &riders[&ride] {
+                view.players.insert(i);
+            }
+        }
+        for i in view.players.indices() {
+            if let Some(id) = game.players[i].car.filter(|&id| id < game.cars.len()) {
+                view.cars.insert(id);
+            }
+        }
+        Mask {
+            cars: view.cars,
+            players: view.players,
             sites,
         }
     }
@@ -144,19 +226,54 @@ pub(super) fn site(key: &str) -> Option<Pos> {
     (fields.next().is_none() && x.is_finite() && z.is_finite()).then_some(Pos::new(x, 0., z))
 }
 
+// Canonical cache keys; iterate only set bits within each word, in wire order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+    fn insert(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & (1 << (i % 64)) != 0
+    }
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &mut_bits)| {
+            let mut bits = mut_bits;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word * 64 + i)
+            })
+        })
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Mask {
-    cars: Vec<bool>,
-    players: Vec<bool>,
+    cars: Bits,
+    players: Bits,
     pub(super) sites: Vec<bool>,
 }
 
 impl Mask {
+    pub(super) fn cars(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cars.indices()
+    }
+    pub(super) fn players(&self) -> impl Iterator<Item = usize> + '_ {
+        self.players.indices()
+    }
     pub(super) fn car(&self, i: usize) -> bool {
-        self.cars[i]
+        self.cars.contains(i)
     }
     pub(super) fn player(&self, i: usize) -> bool {
-        self.players[i]
+        self.players.contains(i)
     }
 }
 

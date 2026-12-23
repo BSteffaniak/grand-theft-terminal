@@ -41,6 +41,96 @@ fn shared_views_match_single_mask_bytes() -> io::Result<()> {
 }
 
 #[test]
+fn indexed_dispersed_views_match_scan_across_ticks() -> io::Result<()> {
+    let mut game = Game {
+        players: vec![Default::default(); 100],
+        cars: vec![Car::default(); 257],
+        ..Game::default()
+    };
+    for (i, car) in game.cars.iter_mut().enumerate() {
+        car.pos = Pos::new((i as f32 - 128.) * 500., 0., 0.);
+        game.changes.insert(format!("service/wheels/{i}"), i as i32);
+    }
+    for (i, player) in game.players.iter_mut().enumerate() {
+        let x = (i as i32 - 64) * 500;
+        player.pos = Pos::new(x as f32, 0., 0.);
+        player.perched = i % 3 == 0;
+        player.car = Some(256 - i);
+        player.owned.extend([i, usize::MAX]);
+        game.changes.insert(format!("flight:{i}:speed"), i as i32);
+        game.changes.insert(format!("jobs:{i}:private"), -1);
+        for offset in [-241, -240, 240, 241] {
+            game.changes
+                .insert(format!("light/{}/0/1/0", x + offset), offset);
+        }
+    }
+    game.players[64].goal = Some(game.players[63].pos);
+    game.players[64].home = Some(game.players[99].pos);
+    game.changes.insert("jobs:63:partner".into(), 95);
+    game.changes.insert("jobs:95:partner".into(), 63);
+    for i in [10, 90] {
+        game.changes.insert(format!("places:{i}:jade"), 1);
+        game.changes.insert(format!("service/ferry/{}", i + 1), 7);
+        game.players[i + 2].train = Some(0);
+    }
+    game.cars[127].pos.x = -240.0;
+    game.cars[129].pos.x = 240.0_f32.next_up();
+    for tick in [0, 1] {
+        game.tick = tick;
+        game.players[64].pos.z = tick as f32 * 1000.;
+        let p = Publication::new(&game)?;
+        let index = interest::Index::new(&game, &p.sites);
+        let mut frames = shared::Frames::new(&p);
+        for seats in (0..100).map(|i| vec![i]).chain([
+            vec![64, 63],
+            vec![90, 10],
+            vec![99, 0],
+            vec![64, 64],
+            vec![],
+            vec![usize::MAX],
+            (0..100).collect(),
+        ]) {
+            let scan = p.mask(&seats);
+            assert!(
+                index.mask(&game, &seats, p.sites.len()) == scan,
+                "{seats:?}"
+            );
+            let expected = p.encode(Some(&scan))?;
+            let actual = frames.get(&seats)?;
+            assert!(actual == expected, "tick={tick} seats={seats:?}");
+            assert!(Arc::ptr_eq(&actual, &frames.get(&seats)?));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_frames_validate_only_visible_cars() -> io::Result<()> {
+    let mut game = Game {
+        players: vec![Default::default(); 12],
+        cars: vec![Car::default(); 65],
+        ..Game::default()
+    };
+    for (i, player) in game.players.iter_mut().enumerate() {
+        player.pos.x = i as f32 * 500.;
+    }
+    game.cars[64].pos.x = f32::NAN;
+    game.players[10].owned.push(64);
+    let p = Publication::new(&game)?;
+    let mut frames = shared::Frames::new(&p);
+    for i in 0..12 {
+        let actual = frames.get(&[i]);
+        let expected = p.encode(Some(&p.mask(&[i])));
+        if i == 10 {
+            assert!(actual.is_err() && expected.is_err());
+        } else {
+            assert_eq!(actual?, expected?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn oversized_union_does_not_reject_a_small_view() -> io::Result<()> {
     let mut game = Game::default();
     // Distinct accepted site keys with very long leading zeros.
