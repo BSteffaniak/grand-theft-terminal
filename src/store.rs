@@ -632,6 +632,7 @@ impl SaveSession {
     }
 }
 
+#[cfg(test)]
 pub fn save(dir: &Path, game: &Game) -> io::Result<()> {
     SaveSession::default().save(dir, game)
 }

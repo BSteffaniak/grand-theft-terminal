@@ -38,7 +38,6 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use store::save;
 
 fn new_player(index: usize) -> Player {
     let mut pos = world::spawn();
