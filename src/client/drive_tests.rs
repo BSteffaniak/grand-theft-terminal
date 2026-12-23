@@ -42,7 +42,7 @@ fn final_sleep_uses_only_remaining_time_even_on_a_late_wake() {
 }
 
 #[test]
-fn catch_up_publishes_at_step_intervals_and_always_on_recovery() {
+fn catch_up_publishes_at_step_intervals() {
     let start = Instant::now();
     let mut last = None;
     // A sustained one-step deficit used to suppress every publication.
@@ -52,7 +52,17 @@ fn catch_up_publishes_at_step_intervals_and_always_on_recovery() {
         assert!(!skip_snapshot(next, now, last));
         last = Some(now);
     }
-    let now = last.unwrap() + STEP - Duration::from_nanos(1);
+}
+
+#[test]
+fn catch_up_publishes_just_below_step_and_at_half_step() {
+    let start = Instant::now();
+    let last = Some(start);
+    let now = start + STEP - Duration::from_nanos(1);
+    assert!(!skip_snapshot(now - STEP / 2, now, last));
+    let boundary = start + STEP / 2;
+    assert!(!skip_snapshot(boundary, boundary, last));
+    let now = boundary - Duration::from_nanos(1);
     assert!(skip_snapshot(now, now, last));
     assert!(skip_snapshot(now - STEP, now, last));
     assert!(!skip_snapshot(now + Duration::from_nanos(1), now, last));

@@ -727,10 +727,10 @@ fn wait_for_poll(
     }
 }
 
-// Skip redundant snapshots in a fast catch-up burst, but don't require the
-// simulation to get ahead of the clock before the presenter can make progress.
+// Only suppress fast catch-up bursts. A full-step cutoff drops every other
+// snapshot when late ticks finish just under one step apart.
 fn skip_snapshot(next: Instant, now: Instant, last_publish: Option<Instant>) -> bool {
-    next <= now && last_publish.is_some_and(|last| now.duration_since(last) < STEP)
+    next <= now && last_publish.is_some_and(|last| now.duration_since(last) < STEP / 2)
 }
 
 fn drive(
