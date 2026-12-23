@@ -18,7 +18,7 @@ use bterm_native_renderer::{NativeRenderer, PhysicalSize, RenderError, RendererO
 use keys::Keyboards;
 use std::{
     future::Future,
-    io,
+    io::{self, Write},
     sync::{Arc, mpsc},
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -122,7 +122,63 @@ struct PaintTiming {
     request: Option<(Instant, Instant)>, // sampled, requested
 }
 
+// Renderer calls on the event loop, not worker time or end-to-end latency.
+// client::perf::Timing's report is private; keep the same count/mean/max format.
+#[derive(Default)]
+struct WallTime {
+    count: u64,
+    total: Duration,
+    max: Duration,
+}
+
+impl WallTime {
+    fn measure<T>(&mut self, start: Option<Instant>, call: impl FnOnce() -> T) -> T {
+        let result = call();
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            self.count += 1;
+            self.total += elapsed;
+            self.max = self.max.max(elapsed);
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct UiWall {
+    init: WallTime,
+    resize: WallTime,
+    scale: WallTime,
+    fresh: WallTime,
+    exposure: WallTime,
+}
+
+impl UiWall {
+    fn report(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "GTT_PERF native_ui_wall count/mean/max")?;
+        for (name, time) in [
+            ("renderer_init", &self.init),
+            ("resize", &self.resize),
+            ("scale", &self.scale),
+            ("present_fresh", &self.fresh),
+            ("present_exposure", &self.exposure),
+        ] {
+            if time.count != 0 {
+                write!(
+                    out,
+                    " {name}_us={}/{}/{}",
+                    time.count,
+                    time.total.as_micros() / u128::from(time.count),
+                    time.max.as_micros()
+                )?;
+            }
+        }
+        writeln!(out)
+    }
+}
+
 struct Frames<T> {
+    wall: UiWall,
     pending: Option<(Instant, Instant)>,
     painting: Option<PaintTiming>,
     retries: u8,
@@ -137,6 +193,7 @@ struct Frames<T> {
 impl<T> Default for Frames<T> {
     fn default() -> Self {
         Self {
+            wall: UiWall::default(),
             pending: None,
             painting: None,
             retries: 0,
@@ -246,8 +303,15 @@ impl<T> Frames<T> {
         }
         // Even a disconnected worker must not suppress the last completed frame.
         if let Some(redraw) = redraw {
-            let start = timing.map(|t| t.start).or_else(|| perf.start());
-            match present(renderer, &redraw) {
+            // Time every attempt, including retries and fatal errors. Only a
+            // successful present contributes to the existing delivery metrics.
+            let wall = match &redraw {
+                Redraw::Fresh(_) => &mut self.wall.fresh,
+                Redraw::Exposure(_) => &mut self.wall.exposure,
+            };
+            let attempt = perf.start();
+            let start = timing.map(|t| t.start).or(attempt);
+            match wall.measure(attempt, || present(renderer, &redraw)) {
                 Ok(()) => {
                     if let Redraw::Fresh(frame) = redraw {
                         self.shown = Some(frame);
@@ -388,24 +452,36 @@ impl App {
             self.frames.invalidate();
             self.extent = size;
             if let Some(renderer) = &mut self.renderer {
-                renderer.resize(size);
+                self.frames
+                    .wall
+                    .resize
+                    .measure(self.perf.start(), || renderer.resize(size));
             }
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(scale) = scale {
-                renderer.set_scale_factor(scale).map_err(io::Error::other)?;
+                self.frames
+                    .wall
+                    .scale
+                    .measure(self.perf.start(), || renderer.set_scale_factor(scale))
+                    .map_err(io::Error::other)?;
             }
         } else {
             self.renderer = Some(
-                wait(NativeRenderer::new(
-                    window.clone(),
-                    RendererOptions {
-                        size,
-                        scale_factor: window.scale_factor() as f32,
-                        ..Default::default()
-                    },
-                ))
-                .map_err(io::Error::other)?,
+                self.frames
+                    .wall
+                    .init
+                    .measure(self.perf.start(), || {
+                        wait(NativeRenderer::new(
+                            window.clone(),
+                            RendererOptions {
+                                size,
+                                scale_factor: window.scale_factor() as f32,
+                                ..Default::default()
+                            },
+                        ))
+                    })
+                    .map_err(io::Error::other)?,
             );
         }
         let renderer = self.renderer.as_mut().unwrap();
@@ -769,6 +845,9 @@ pub fn run(session: Session) -> io::Result<()> {
     };
     let result = el.run_app(&mut app);
     app.perf.report("native");
+    if app.perf.enabled {
+        let _ = app.frames.wall.report(&mut io::stderr().lock());
+    }
     let saved = app.session.finish();
     let error = app.error.take();
     drop(app);
@@ -782,6 +861,56 @@ pub fn run(session: Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_wall_counts_attempts_only_when_enabled() {
+        for enabled in [false, true] {
+            let mut perf = Perf::default();
+            perf.enabled = enabled;
+            let mut frames = Frames {
+                ready: Some(1),
+                ..Default::default()
+            };
+            for attempt in 0..3 {
+                let result = frames.redraw(
+                    &mut perf,
+                    &mut (),
+                    |_, _| panic!("unexpected dispatch"),
+                    |_, redraw| {
+                        if attempt == 0 {
+                            assert_eq!(*redraw, Redraw::Fresh(1));
+                        } else {
+                            assert_eq!(*redraw, Redraw::Exposure(1));
+                        }
+                        if attempt == 2 {
+                            Err(RenderError::Device("lost".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(result.is_err(), attempt == 2);
+            }
+            assert_eq!(frames.wall.fresh.count, u64::from(enabled));
+            assert_eq!(frames.wall.exposure.count, 2 * u64::from(enabled));
+        }
+    }
+
+    #[test]
+    fn ui_wall_reports_only_observed_operations_in_microseconds() {
+        let mut wall = UiWall::default();
+        wall.resize = WallTime {
+            count: 2,
+            total: Duration::from_micros(15),
+            max: Duration::from_micros(10),
+        };
+        let mut out = Vec::new();
+        wall.report(&mut out).unwrap();
+        assert_eq!(
+            out,
+            b"GTT_PERF native_ui_wall count/mean/max resize_us=2/7/10\n"
+        );
+    }
 
     #[test]
     fn painter_runs_during_present_and_keeps_its_own_timing() {
@@ -933,6 +1062,8 @@ mod tests {
             }
         }
         assert_eq!(perf.skipped, 40);
+        assert_eq!(frames.wall.fresh.count, 41);
+        assert_eq!(frames.wall.exposure.count, 0);
     }
 
     #[test]
