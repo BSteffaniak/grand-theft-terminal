@@ -1,3 +1,4 @@
 /target
 /.gtt/
 .bcode/worktrees/
+__pycache__/
