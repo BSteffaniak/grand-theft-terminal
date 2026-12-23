@@ -953,6 +953,11 @@ fn host_loop(
     let mut workers: Vec<(Arc<TcpStream>, thread::JoinHandle<()>)> = vec![];
     let mut peers: Vec<Peer> = vec![];
     let mut next = Instant::now();
+    let mut saves = crate::store::SaveSession::default();
+    #[cfg(test)]
+    if samples.is_some() {
+        saves.phases = Some(Default::default());
+    }
     let mut saved = next;
     let mut policy_error = None;
     while !stop.try_exists()? {
@@ -1014,7 +1019,7 @@ fn host_loop(
             // Checkpoint the last live tick once, including any seat assigned
             // to a worker that disconnected before its first sample.
             if was_occupied || dirty {
-                crate::save(dir, &game)?;
+                saves.save(dir, &game)?;
                 saved = Instant::now();
             }
             // Keep polling admission and STOP without accumulating tick debt.
@@ -1033,11 +1038,11 @@ fn host_loop(
         if dirty || saved.elapsed() >= Duration::from_secs(5) {
             #[cfg(test)]
             let saving = Instant::now();
-            crate::save(dir, &game)?;
+            saves.save(dir, &game)?;
             saved = Instant::now();
             #[cfg(test)]
             {
-                checkpoint = Some(saved - saving);
+                checkpoint = saves.phases.map(|phases| (saved - saving, phases));
             }
         }
         // Coalesce pending replies at high fanout; a stalled socket never
@@ -1083,7 +1088,7 @@ fn host_loop(
     for (_, worker) in workers {
         let _ = worker.join();
     }
-    crate::save(dir, &game)?;
+    saves.save(dir, &game)?;
     if let Some(e) = policy_error {
         return Err(e);
     }

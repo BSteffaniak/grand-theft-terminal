@@ -43,7 +43,7 @@ pub(super) struct Sample {
     pub started: Instant,
     pub work: Timing,
     pub simulation: Timing,
-    pub checkpoint: Option<Duration>,
+    pub checkpoint: Option<(Duration, crate::store::SavePhases)>,
     pub late: Duration,
 }
 
@@ -208,12 +208,12 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
         .filter(|s| s.late + s.work.wall > TICK)
         .count();
     let saves: Vec<_> = samples.iter().filter_map(|s| s.checkpoint).collect();
-    assert!(!saves.is_empty());
+    // Rank whole saves, not independent phase maxima. Total also includes close.
+    let (slowest, phases) = saves.iter().max_by_key(|(wall, _)| *wall).unwrap();
     eprintln!(
-        "n={n} dispersed={dispersed} impaired={impaired} ticks={} hz={hz:.3} work95/99/max={p95:.3?}/{p99:.3?}/{max:.3?} sim99={sim99:.3?} late_max={late:.3?} misses={missed} saves={} save_max={:.3?} min_frames={frames} bytes/player={up}/{down}",
+        "n={n} dispersed={dispersed} impaired={impaired} ticks={} hz={hz:.3} work95/99/max={p95:.3?}/{p99:.3?}/{max:.3?} sim99={sim99:.3?} late_max={late:.3?} misses={missed} saves={} save_max={slowest:.3?} {phases:.3?} min_frames={frames} bytes/player={up}/{down}",
         samples.len(),
         saves.len(),
-        saves.iter().max().unwrap()
     );
     Ok(hz >= 29.9 && p95 < Duration::from_millis(22) && p99 < Duration::from_millis(33))
 }

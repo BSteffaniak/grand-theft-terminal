@@ -12,6 +12,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+use std::time::{Duration, Instant};
+
 mod expanded;
 mod riders;
 
@@ -487,11 +490,29 @@ fn rotate(tx: &rusqlite::Transaction<'_>, bytes: &[u8]) -> rusqlite::Result<()> 
     )
 }
 
+#[cfg(test)]
 fn commit(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     commit_with_history(dir, bytes, History::Keep)
 }
 
 fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result<()> {
+    write_checkpoint(
+        dir,
+        bytes,
+        history,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn write_checkpoint(
+    dir: &Path,
+    bytes: &[u8],
+    history: History,
+    #[cfg(test)] phases: Option<&mut SavePhases>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    let opening = phases.as_ref().map(|_| Instant::now());
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -502,6 +523,9 @@ fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result
     let mut db = Connection::open(dir.join(DB)).map_err(io::Error::other)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
         .map_err(io::Error::other)?;
+    // Include BEGIN IMMEDIATE (and any lock wait) in the transaction body.
+    #[cfg(test)]
+    let body = opening.map(|_| Instant::now());
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
@@ -554,7 +578,25 @@ fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result
     }
     #[cfg(all(test, feature = "client"))]
     tests::autosave::before_commit(dir, &tx);
-    tx.commit().map_err(io::Error::other)
+    #[cfg(test)]
+    let committing = body.map(|_| Instant::now());
+    tx.commit().map_err(io::Error::other)?;
+    #[cfg(test)]
+    if let (Some(p), Some(start), Some(begin), Some(end)) = (phases, opening, body, committing) {
+        p.open = begin - start;
+        p.transaction_body = end - begin;
+        p.commit = end.elapsed();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SavePhases {
+    encode: Duration,
+    open: Duration,
+    transaction_body: Duration,
+    commit: Duration,
 }
 
 /// Optional per-session scratch space. No open file, pending save or Drop work:
@@ -562,6 +604,8 @@ fn commit_with_history(dir: &Path, bytes: &[u8], history: History) -> io::Result
 #[derive(Default)]
 pub(crate) struct SaveSession {
     bytes: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) phases: Option<SavePhases>,
 }
 
 impl SaveSession {
@@ -571,8 +615,20 @@ impl SaveSession {
         commit_with_history(dir, &self.bytes, History::Rotate)
     }
     pub(crate) fn save(&mut self, dir: &Path, game: &Game) -> io::Result<()> {
+        #[cfg(test)]
+        let encoding = self.phases.as_ref().map(|_| Instant::now());
         encode_into(game, &mut self.bytes)?;
-        commit(dir, &self.bytes)
+        #[cfg(test)]
+        if let (Some(p), Some(start)) = (&mut self.phases, encoding) {
+            p.encode = start.elapsed();
+        }
+        write_checkpoint(
+            dir,
+            &self.bytes,
+            History::Keep,
+            #[cfg(test)]
+            self.phases.as_mut(),
+        )
     }
 }
 
@@ -833,6 +889,39 @@ mod tests {
         assert_eq!(session.bytes.capacity(), capacity);
         assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&sold())?);
         assert_eq!(read_checkpoint(&archived)?.unwrap(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn timed_host_saves_reuse_scratch_after_rollback() -> io::Result<()> {
+        let Temp(ref dir) = Temp::new();
+        let mut session = SaveSession {
+            phases: Some(SavePhases::default()),
+            ..Default::default()
+        };
+        let mut game = sold();
+        session.save(dir, &game)?;
+        let capacity = session.bytes.capacity();
+        let db = Connection::open(dir.join(DB)).map_err(io::Error::other)?;
+        db.execute_batch(
+            "CREATE TRIGGER reject BEFORE UPDATE ON gtt_checkpoint
+             BEGIN SELECT RAISE(ABORT,'rejected'); END;",
+        )
+        .map_err(io::Error::other)?;
+        game.tick += 1;
+        assert!(session.save(dir, &game).is_err());
+        assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&sold())?);
+        db.execute_batch("DROP TRIGGER reject")
+            .map_err(io::Error::other)?;
+        for _ in 0..2 {
+            game.tick += 1;
+            let start = Instant::now();
+            session.save(dir, &game)?;
+            let p = session.phases.unwrap();
+            assert!(p.encode + p.open + p.transaction_body + p.commit <= start.elapsed());
+            assert_eq!(session.bytes.capacity(), capacity);
+            assert_eq!(read_checkpoint(dir)?.unwrap(), encode(&game)?);
+        }
         Ok(())
     }
 
