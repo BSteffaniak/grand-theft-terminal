@@ -225,7 +225,12 @@ impl Survey {
                 cell.set(counts);
             });
             drop(pending);
-            ready.unwrap_or_else(|| Arc::new(Built::new(self.center, side)))
+            ready.unwrap_or_else(|| {
+                super::super::terrain_miss(
+                    |m| &mut m.far,
+                    || Arc::new(Built::new(self.center, side)),
+                )
+            })
         });
         // Charge cumulative build time once on consumption, not as draw latency.
         #[cfg(test)]

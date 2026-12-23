@@ -295,7 +295,43 @@ pub(super) struct Motion {
     pub chase: bool,
 }
 
+#[cfg(target_os = "macos")]
+fn thread_cpu_ns() -> u64 {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: std::ffi::c_uint) -> u64;
+    }
+    // SAFETY: Darwin's scalar-only CLOCK_THREAD_CPUTIME_ID, as in tour_cpu.
+    unsafe { clock_gettime_nsec_np(16) }
+}
+
+pub(super) struct Paint {
+    wall: Duration,
+    #[cfg(target_os = "macos")]
+    cpu_ns: u64,
+    terrain: crate::render::TerrainMisses,
+}
+
+// Measure inside the callback: exclude terminal preparation, diff and I/O.
+// In prepared mode both samples must come from the producer, not the writer.
+pub(super) fn paint(enabled: bool, draw: impl FnOnce()) -> Option<Paint> {
+    if !enabled {
+        draw();
+        return None;
+    }
+    let start = Instant::now();
+    #[cfg(target_os = "macos")]
+    let cpu = thread_cpu_ns();
+    let terrain = crate::render::trace_terrain(draw);
+    Some(Paint {
+        #[cfg(target_os = "macos")]
+        cpu_ns: thread_cpu_ns().saturating_sub(cpu),
+        wall: start.elapsed(),
+        terrain,
+    })
+}
+
 pub(super) struct Display {
+    pub paint: Option<Paint>,
     pub motion: Option<Motion>,
     pub presentation: u64,
     pub lag_quarters: u8,
@@ -378,6 +414,18 @@ impl Trace {
                         io.flush.as_micros(),
                         io.bytes
                     )?;
+                }
+                if let Some(p) = &d.paint {
+                    write!(
+                        out,
+                        " paint_wall_us={} near_misses={} far_misses={} terrain_miss_us={}",
+                        p.wall.as_micros(),
+                        p.terrain.near,
+                        p.terrain.far,
+                        p.terrain.wall.as_micros()
+                    )?;
+                    #[cfg(target_os = "macos")]
+                    write!(out, " paint_cpu_us={}", p.cpu_ns / 1000)?;
                 }
                 if let Some(m) = &d.motion {
                     write!(
@@ -471,6 +519,7 @@ mod tests {
             });
             if tick == 1 || tick == 3 {
                 trace.display.push(Display {
+                    paint: paint(true, || {}),
                     prepared: None,
                     motion: None,
                     presentation: tick / 2,
@@ -495,6 +544,9 @@ mod tests {
         assert!(text.lines().next().unwrap().contains("tick=2 sample_us=20"));
         let row = text.lines().nth(1).unwrap();
         assert!(row.contains("tick=3 sample_us=30 tick_start_us=31 tick_end_us=32 publish_us=33 replaced_pending=true render_us=34 output_start_us=35 output_end_us=36"));
+        assert!(row.contains(" paint_wall_us="));
+        assert!(row.contains(" near_misses=0 far_misses=0 terrain_miss_us=0"));
+        assert_eq!(row.contains(" paint_cpu_us="), cfg!(target_os = "macos"));
         assert!(row.ends_with("done_us=37 success=true"));
         assert!(text.lines().last().unwrap().contains("tick=2049 "));
     }
@@ -514,6 +566,7 @@ mod tests {
         for (presentation, lag_quarters) in [(0, 3), (1, 1), (2, 0)] {
             let render = origin + Duration::from_micros(presentation);
             trace.display.push(Display {
+                paint: None,
                 prepared: None,
                 motion: Some(Motion {
                     car: 2,

@@ -56,6 +56,37 @@ const MARKS: usize = 21;
 fn marks(tile: i32) -> [f32; MARKS] {
     std::array::from_fn(|i| (tile * 40 + i as i32 * 2) as f32)
 }
+// Only synchronous fallbacks on the painting thread, never prediction work.
+// Cache hits do not touch the trace, and misses read no clocks outside it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TerrainMisses {
+    pub near: u32,
+    pub far: u32,
+    pub wall: std::time::Duration,
+}
+
+thread_local! {
+    static MISSES: std::cell::Cell<Option<TerrainMisses>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn trace_terrain(paint: impl FnOnce()) -> TerrainMisses {
+    MISSES.set(Some(TerrainMisses::default()));
+    paint();
+    MISSES.take().unwrap()
+}
+
+fn terrain_miss<T>(counter: fn(&mut TerrainMisses) -> &mut u32, build: impl FnOnce() -> T) -> T {
+    let Some(mut misses) = MISSES.get() else {
+        return build();
+    };
+    let start = std::time::Instant::now();
+    let result = build();
+    misses.wall += start.elapsed();
+    *counter(&mut misses) += 1;
+    MISSES.set(Some(misses));
+    result
+}
+
 // Only time cache misses; a warm draw may construct no tiles at all.
 #[cfg(test)]
 thread_local! {static MESH_TIME: std::cell::Cell<std::time::Duration> = const {std::cell::Cell::new(std::time::Duration::ZERO)};}
@@ -268,7 +299,8 @@ impl NearTile {
                     (false, true) => c.pending += 1,
                     (false, false) => c.not_requested += 1,
                 });
-                Rc::new(Ground::new(ready.unwrap_or_else(|| ground(x, z))))
+                let mesh = ready.unwrap_or_else(|| terrain_miss(|m| &mut m.near, || ground(x, z)));
+                Rc::new(Ground::new(mesh))
             })
         })
     }
@@ -1665,12 +1697,19 @@ mod tests {
             },
             &mut 2,
         );
-        for z in [-1, 1, 2, 2] {
-            tiles.entry(5, z).resolve(|| None);
-        }
-        tiles
-            .entry(5, 3)
-            .resolve(|| Some(Rc::new(Ground::new(Mesh::new()))));
+        let misses = trace_terrain(|| {
+            for z in [-1, 1, 2, 2] {
+                tiles.entry(5, z).resolve(|| None);
+            }
+            tiles
+                .entry(5, 3)
+                .resolve(|| Some(Rc::new(Ground::new(Mesh::new()))));
+        });
+        assert_eq!((misses.near, misses.far), (2, 0));
+        let warm = trace_terrain(|| {
+            tiles.entry(5, 2).resolve(|| None);
+        });
+        assert_eq!((warm.near, warm.far, warm.wall.as_nanos()), (0, 0, 0));
         assert_eq!(
             take_near_counts(),
             NearCounts {

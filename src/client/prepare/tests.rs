@@ -74,7 +74,9 @@ fn zero_size_is_discarded_by_both_presenters() {
             permit,
         };
         thread::scope(|scope| {
-            scope.spawn(move || produce(rx, 2, &[0], send, recv, |_| panic!("zero-size paint")));
+            scope.spawn(move || {
+                produce(rx, 2, &[0], send, recv, true, |_| panic!("zero-size paint"))
+            });
             let request = writer.frames.recv_timeout(LIMIT).unwrap();
             assert!(matches!(request, Request::Discard(7)));
             drop(tx);
@@ -130,7 +132,8 @@ fn paints_during_block_and_drops_superseded_preview_before_epoch_repaint() {
     thread::scope(|scope| {
         let (mut tx, release) = (tx, release);
         scope.spawn(move || {
-            produce(rx, 2, &[0], send, recv, |g| {
+            produce(rx, 2, &[0], send, recv, true, |g| {
+                assert!(g.paint.is_some());
                 ready.send((g.tick, g.lag)).unwrap()
             })
         });

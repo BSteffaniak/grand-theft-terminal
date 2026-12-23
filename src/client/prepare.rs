@@ -27,6 +27,7 @@ struct Grid {
     ready: Instant,
     render: Instant,
     prepared: Instant,
+    paint: Option<perf::Paint>,
     motion: Option<perf::Motion>,
 }
 
@@ -42,6 +43,7 @@ fn produce(
     seats: &[usize],
     send: mpsc::SyncSender<Request>,
     permit: mpsc::Receiver<bool>,
+    tracing: bool,
     mut prepared: impl FnMut(&Grid),
 ) {
     #[cfg(target_os = "macos")]
@@ -76,11 +78,15 @@ fn produce(
         }
         let area = Rect::new(0, 0, size.width, size.height);
         let render = Instant::now();
+        let mut paint = None;
         let cells = PresentationState::new(area)
-            .prepare(Damage::Full, |cx| paint_snapshot(cx, area, seats, &d.frame))
+            .prepare(Damage::Full, |cx| {
+                paint = perf::paint(tracing, || paint_snapshot(cx, area, seats, &d.frame));
+            })
             .expect("nonempty full frame");
         let grid = Grid {
             cells,
+            paint,
             prepared: Instant::now(),
             render,
             ready: d.ready.expect("paced publication"),
@@ -197,6 +203,7 @@ impl Writer<'_> {
             };
             if let Some((tail, timing)) = &mut trace {
                 tail.push(perf::Display {
+                    paint: g.paint,
                     motion: g.motion,
                     presentation,
                     lag_quarters: g.lag,
@@ -234,7 +241,8 @@ pub(super) fn run(
             frames,
             permit,
         };
-        let producer = scope.spawn(move || produce(rx, slots, seats, send, recv, |_| {}));
+        let tracing = trace.is_some();
+        let producer = scope.spawn(move || produce(rx, slots, seats, send, recv, tracing, |_| {}));
         let result = if perf.enabled || trace.is_some() {
             let timing = Cell::default();
             let mut stats = perf::Output::default();

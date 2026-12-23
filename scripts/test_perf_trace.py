@@ -28,6 +28,34 @@ class TraceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse([a, invalid])
 
+    def test_display_paint_is_not_an_additional_gap_stage(self):
+        a = frame(0, 0, 100) + ' presentation=0 done_ns=100000 interpolation_delay_us=16666'
+        b = frame(0, 0, 40100, 110) + ' presentation=1 done_ns=40100000 interpolation_delay_us=0'
+        cold = ' paint_wall_us=39000 near_misses=3 far_misses=1 terrain_miss_us=7000'
+        warm = ' paint_wall_us=50 near_misses=0 far_misses=0 terrain_miss_us=0'
+        legacy, = analyze(parse([a, b]))['events']
+        self.assertNotIn('paint_wall_us', legacy)
+        for cpu in ('', ' paint_cpu_us=25000'):
+            rows = parse([a + warm + cpu.replace('25000', '40'), b + cold + cpu])
+            event, = analyze(rows)['events']
+            self.assertEqual(event['in_gap_us'], legacy['in_gap_us'])
+            self.assertEqual(event['frame_us'], legacy['frame_us'])
+            self.assertEqual(event.get('paint_cpu_us'), 25000 if cpu else None)
+            self.assertEqual((event['paint_wall_us'], event['near_misses'], event['far_misses'],
+                              event['terrain_miss_us']), (39000, 3, 1, 7000))
+
+    def test_paint_schema_and_bounds(self):
+        row = frame(0, 0, 100) + ' prepared_us=60 presentation=0 done_ns=100000 interpolation_delay_us=0'
+        paint = ' paint_wall_us=55 near_misses=1 far_misses=0 terrain_miss_us=25'
+        self.assertEqual(parse([row + paint])[0]['paint_wall_us'], 55)
+        for bad in (' paint_cpu_us=10', paint.replace('55', '56'), paint.replace('25', '56'),
+                    paint.replace('=1', '=0'), paint.replace('=1', '=-1'), paint + ' near_misses=0',
+                    paint.replace(' far_misses=0', ''), paint + ' paint_cpu_us=nan'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse([row + bad])
+        with self.assertRaises(ValueError):
+            parse([sample(0, 0) + paint])
+
     def test_strict_thresholds_and_first_frame(self):
         times = [200000, 233333, 266667, 366667, 466668]
         report = analyze(parse(['GTT_PERF terminal-sim count/mean/max'] +

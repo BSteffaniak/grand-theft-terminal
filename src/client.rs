@@ -601,7 +601,10 @@ fn present(
             area = Rect::new(0, 0, width, height);
             terminal.resize(area);
         }
-        let paint = |cx: &mut PaintCx<'_, '_>| paint_snapshot(cx, area, seats, frame);
+        let mut measured = None;
+        let paint = |cx: &mut PaintCx<'_, '_>| {
+            measured = perf::paint(render.is_some(), || paint_snapshot(cx, area, seats, frame));
+        };
         let result = if matches!(&frame.views[..], [v] if v.driving && v.panel == Panel::Street && !v.calm)
         {
             damage.draw(&mut terminal, paint)
@@ -610,6 +613,7 @@ fn present(
         };
         if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
             tail.push(perf::Display {
+                paint: measured,
                 tick: delivery.tick,
                 presentation,
                 lag_quarters: delivery.lag_quarters,

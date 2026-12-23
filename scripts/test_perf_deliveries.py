@@ -21,6 +21,15 @@ def capture(stamps, hz):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_paint_round_trips_through_pty_and_json(self):
+        line = (frame(0, 0, 100) + ' prepared_us=80 presentation=0 interpolation_delay_us=0'
+                ' done_ns=100000 car=2 x_mm=-3 z_mm=4 chase=true paint_wall_us=70'
+                ' near_misses=1 far_misses=2 terrain_miss_us=20 paint_cpu_us=50\n')
+        rows = perf_pty.parse_trace([line.encode('ascii')])
+        run = json.loads(json.dumps(dict(gtt_trace=rows)))
+        self.assertEqual(perf_jitter.parse_rows(run), rows)
+        self.assertEqual(rows[0]['paint_cpu_us'], 50)
+
     def test_fractional_budgets(self):
         for hz in (30, 60, 120):
             floor = 1_000_000_000 // hz

@@ -21,6 +21,11 @@ Repeated ticks must carry identical simulation/publication data and distinct,
 ordered presentations. A legacy trace with one display per tick cannot restore
 unlogged deliveries: do not pair an unmatched marker stream by tick or time.
 Tick intervals may overlap rendering; they are not additional gap components.
+Optional paint_wall_us and macOS paint_cpu_us measure just the snapshot paint
+callback on its own thread, not encoding, output or worker CPU. near_misses
+and far_misses count synchronous tile and horizon-side builds; terrain_miss_us
+is their combined wall time within paint. These are whole-display observations,
+not additional stages or proof that a thread was descheduled.
 """
 import argparse
 import bisect
@@ -34,6 +39,8 @@ PUBLISH = ('publish_us', 'replaced_pending')
 DISPLAY = ('render_us', 'done_us', 'success')
 OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
 PRESENT = ('presentation', 'interpolation_delay_us', 'done_ns')
+PAINT = ('paint_wall_us', 'near_misses', 'far_misses', 'terrain_miss_us')
+CPU = ('paint_cpu_us',)
 MOTION = ('car', 'x_mm', 'z_mm', 'chase')
 BOOL = {'success', 'replaced_pending', 'chase'}
 FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
@@ -41,7 +48,10 @@ FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
           set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT),
           set(SAMPLE + PUBLISH + DISPLAY + PRESENT + MOTION),
           set(SAMPLE + PUBLISH + DISPLAY + OUTPUT + PRESENT + MOTION))
+# Keep the most inclusive schema last: perf_jitter also uses it for JSON keys.
 FIELDS += tuple(fields | {'prepared_us'} for fields in FIELDS if 'presentation' in fields)
+FIELDS += tuple(fields.union(extra) for fields in FIELDS if 'presentation' in fields
+                for extra in (PAINT, PAINT + CPU))
 
 
 def parse(lines):
@@ -78,6 +88,12 @@ def parse(lines):
                                   'render_us', 'prepared_us', 'output_start_us', 'output_end_us', 'done_us') if k in row]
         if times != sorted(times):
             raise error
+        if 'paint_wall_us' in row:
+            end = row.get('prepared_us', row.get('output_start_us', row['done_us']))
+            if (row['paint_wall_us'] > end - row['render_us']
+                    or row['terrain_miss_us'] > row['paint_wall_us']
+                    or (row['terrain_miss_us'] and not (row['near_misses'] or row['far_misses']))):
+                raise error
         if rows:
             prev = rows[-1]
             if row['tick'] == prev['tick']:
@@ -204,7 +220,7 @@ def analyze(rows, run=None):
                      over_30hz=gap_ns * 30 > 1_000_000_000, over_100ms=gap_ns > 100_000_000,
                      delivery_index=index, intervening_ticks=max(0, r['tick'] - prev['tick'] - 1),
                      frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
-                     ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT if k in r})
+                     ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT + PAINT + CPU if k in r})
         if 'output' in stages:
             a, b = stages['output']
             event['samples_during_output'] = bisect.bisect_left(samples, b) - bisect.bisect_left(samples, a)
