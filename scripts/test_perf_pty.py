@@ -14,8 +14,12 @@ from unittest.mock import patch
 
 if __package__:
     from . import perf_pty as pty
+    from .perf_jitter import parse_rows
+    from .test_perf_trace import PRODUCER
 else:
     import perf_pty as pty
+    from perf_jitter import parse_rows
+    from test_perf_trace import PRODUCER
 
 
 # Output stays small. A periodic repaint lets the strict coverage checks run
@@ -66,6 +70,21 @@ class PtyTests(unittest.TestCase):
                 pty.parse_trace(io.BytesIO(bad))
         with self.assertRaises(RuntimeError):
             pty.parse_perf(io.BytesIO(reports + line))
+
+    def test_producer_metadata_round_trip(self):
+        tick = (b'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2 '
+                b'publish_us=3 replaced_pending=false discarded=true\n')
+        summary = PRODUCER.encode() + b'\n'
+        run = {}
+        run['gtt_trace'] = pty.parse_trace(io.BytesIO(tick + summary), metadata=run)
+        self.assertEqual(run['gtt_producer']['grids'], 2)
+        self.assertEqual(parse_rows(run), pty.parse_trace(io.BytesIO(tick)))
+        run['gtt_producer']['discarded_grids'] = True
+        with self.assertRaises(ValueError):
+            parse_rows(run)
+        for bad in (summary[:-1], summary * 2, summary.replace(b'producer', b'other'), b'warning\n'):
+            with self.assertRaises(RuntimeError):
+                pty.parse_trace(io.BytesIO(tick + bad))
 
     def test_disposable_runs(self):
         for independent in (False, True):

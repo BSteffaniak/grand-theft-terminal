@@ -145,7 +145,13 @@ fn paints_during_block_and_drops_superseded_preview_before_epoch_repaint() {
                 bytes: vec![],
             };
             let mut perf = Perf::default();
-            output.output(&mut sink, &mut perf, None).unwrap();
+            let mut tail = perf::Tail::new(1);
+            let timing = Cell::default();
+            output
+                .output(&mut sink, &mut perf, Some((&mut tail, &timing)))
+                .unwrap();
+            assert!(tail.was_discarded(1));
+            assert_eq!(tail.attempted.grids, 2);
             perf.skipped
         });
         let mut first_frame = delivery(0);
@@ -188,6 +194,7 @@ fn flush_failure_wakes_producer_waiting_for_input() {
     }
     let (mut tx, rx) = mailbox::latest();
     tx.publish(delivery(0)).unwrap();
+    let mut tail = perf::Tail::new(1);
     let e = run(
         &mut Broken,
         &[0],
@@ -195,9 +202,11 @@ fn flush_failure_wakes_producer_waiting_for_input() {
         4,
         &Mutex::new(()),
         &mut Perf::default(),
-        None,
+        Some(&mut tail),
     )
     .unwrap_err();
+    assert_eq!(tail.produced.unwrap().grids, 1);
+    assert_eq!(tail.attempted.grids, 1);
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(tx.publish(delivery(1)), None);
 }

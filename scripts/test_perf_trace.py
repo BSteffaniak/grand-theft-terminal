@@ -18,7 +18,34 @@ def frame(tick, start, done, render=None):
             f'done_us={done} success=true')
 
 
+PRODUCER = ('GTT_TRACE producer grids=2 prepare_wall_us=80 paint_wall_us=70 near_misses=2 '
+            'far_misses=1 terrain_miss_us=10 discarded_grids=1 discarded_prepare_wall_us=40 '
+            'discarded_paint_wall_us=35 discarded_near_misses=2 discarded_far_misses=0 '
+            'discarded_terrain_miss_us=8')
+
+
 class TraceTests(unittest.TestCase):
+    def test_producer_is_optional_whole_run_metadata_not_a_receipt(self):
+        a = frame(0, 0, 100) + ' prepared_us=45 presentation=0 done_ns=100000 interpolation_delay_us=0'
+        for cpu in ('', ' paint_cpu_us=60 discarded_paint_cpu_us=30'):
+            metadata = {}
+            rows = parse([a, PRODUCER + cpu], metadata=metadata)
+            self.assertEqual(rows, parse([a]))
+            self.assertEqual(metadata['gtt_producer']['discarded_grids'], 1)
+            self.assertEqual('paint_cpu_us' in metadata['gtt_producer'], bool(cpu))
+        # A dropped prefix doesn't reset the lifetime attempted count.
+        late = a.replace('tick=0', 'tick=50').replace('presentation=0', 'presentation=9')
+        self.assertEqual(parse([late, PRODUCER.replace('grids=2', 'grids=11')]), parse([late]))
+        for bad in (PRODUCER + ' presentation=1', PRODUCER + ' grids=2', PRODUCER + ' paint_cpu_us=1',
+                    PRODUCER.replace('producer', 'unknown'), PRODUCER.replace('grids=2', 'grids=3'),
+                    PRODUCER.replace('grids=2', 'grids=-2'), PRODUCER.replace('wall_us=35', 'wall_us=42'),
+                    PRODUCER.replace('near_misses=2', 'near_misses=1', 1), PRODUCER.rsplit(' ', 1)[0]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse([a, bad])
+        for lines in ([a, PRODUCER, PRODUCER], [PRODUCER, a], [PRODUCER]):
+            with self.assertRaises(ValueError):
+                parse(lines)
+
     def test_prepared_preview_can_overlap_paint_but_not_output(self):
         a = frame(0, 0, 100) + ' prepared_us=70 presentation=0 done_ns=100000 interpolation_delay_us=0'
         b = frame(1, 50, 140, 80) + ' prepared_us=110 presentation=1 done_ns=140000 interpolation_delay_us=25000'

@@ -288,7 +288,7 @@ def parse_perf(stderr, *, trace_enabled=False):
     return reports
 
 
-def parse_trace(stderr):
+def parse_trace(stderr, *, metadata=None):
     if __package__:
         from . import perf_trace
     else:
@@ -297,12 +297,12 @@ def parse_trace(stderr):
     def lines():
         for line in stderr:
             # perf_trace normally ignores unrelated diagnostics; PTY runs must not.
-            if not line.startswith(b'GTT_TRACE terminal ') or not line.endswith(b'\n'):
+            if not line.startswith((b'GTT_TRACE terminal ', b'GTT_TRACE producer ')) or not line.endswith(b'\n'):
                 raise RuntimeError('unexpected stderr in terminal trace')
             yield line.decode('ascii')
 
     try:
-        return perf_trace.parse(lines())
+        return perf_trace.parse(lines(), metadata=metadata)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -375,7 +375,7 @@ def run(binary, home, folder, result, schedule, env, independent_reader=False):
         if 'GTT_PERF' in env:
             result['gtt_perf'] = parse_perf(stderr, trace_enabled='GTT_TRACE' in env)
         if 'GTT_TRACE' in env:
-            result['gtt_trace'] = parse_trace(stderr)
+            result['gtt_trace'] = parse_trace(stderr, metadata=result)
         elif 'GTT_PERF' not in env and stderr.read(1):
             raise RuntimeError('stderr output; inspect run directory')
 
@@ -608,7 +608,7 @@ def main():
                            help='continuous driving with throttle/coast and resize, no scripted V')
     parser.add_argument('--drive-backup', type=Path, help='restore a vehicle start for --live-drive')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
-                        help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace)')
+                        help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace, optional whole-run gtt_producer)')
     parser.add_argument('--present-hz', type=int, choices=RATES,
                         help='request GTT_PRESENT_HZ for both binaries (not proof of delivery rate)')
     parser.add_argument('--prepare', action='store_true', help='set GTT_PREPARE=1 for both binaries')

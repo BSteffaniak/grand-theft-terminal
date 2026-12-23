@@ -198,13 +198,18 @@ def load(path, events=False):
 
 def parse_rows(run):
     # Reuse strict schema, monotonicity and contiguous tick validation for JSON too.
+    allowed = perf_trace.FIELDS[-1] | {'discarded'}
+    booleans = perf_trace.BOOL | {'discarded'}
     for row in run['gtt_trace']:
-        if not isinstance(row, dict) or any(k not in perf_trace.FIELDS[-1] or
-                type(v) is not (bool if k in perf_trace.BOOL else int) for k, v in row.items()):
+        if not isinstance(row, dict) or any(k not in allowed or
+                type(v) is not (bool if k in booleans else int) for k, v in row.items()):
             raise ValueError('invalid trace fields')
     lines = ('GTT_TRACE terminal ' + ' '.join(f'{k}={json.dumps(v)}' for k, v in row.items())
              for row in run['gtt_trace'])
-    return perf_trace.parse(lines)
+    rows = perf_trace.parse(lines)
+    if 'gtt_producer' in run:
+        perf_trace.validate_producer(run['gtt_producer'], rows)
+    return rows
 
 
 def main():

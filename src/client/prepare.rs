@@ -202,6 +202,10 @@ impl Writer<'_> {
                 )
             };
             if let Some((tail, timing)) = &mut trace {
+                let done = Instant::now();
+                if let Some(paint) = &g.paint {
+                    tail.attempted.add(g.prepared - g.render, paint);
+                }
                 tail.push(perf::Display {
                     paint: g.paint,
                     motion: g.motion,
@@ -210,7 +214,7 @@ impl Writer<'_> {
                     tick: g.tick,
                     render: g.render,
                     prepared: Some(g.prepared),
-                    done: Instant::now(),
+                    done,
                     output: timing.take(),
                     success: result.is_ok(),
                 });
@@ -230,7 +234,7 @@ pub(super) fn run(
     slots: u32,
     gate: &Mutex<()>,
     perf: &mut Perf,
-    trace: Option<&mut perf::Tail<perf::Display>>,
+    mut trace: Option<&mut perf::Tail<perf::Display>>,
 ) -> io::Result<()> {
     thread::scope(|scope| {
         let (send, frames) = mpsc::sync_channel(0);
@@ -242,14 +246,27 @@ pub(super) fn run(
             permit,
         };
         let tracing = trace.is_some();
-        let producer = scope.spawn(move || produce(rx, slots, seats, send, recv, tracing, |_| {}));
+        // Count before rendezvous, including a preview stranded by an I/O
+        // error. No shared counter, additional clock or change to admission.
+        let producer = scope.spawn(move || {
+            if tracing {
+                let mut work = perf::Work::default();
+                produce(rx, slots, seats, send, recv, true, |g| {
+                    work.add(g.prepared - g.render, g.paint.as_ref().unwrap());
+                });
+                Some(work)
+            } else {
+                produce(rx, slots, seats, send, recv, false, |_| {});
+                None
+            }
+        });
         let result = if perf.enabled || trace.is_some() {
             let timing = Cell::default();
             let mut stats = perf::Output::default();
             let r = output.output(
                 &mut perf::Meter(writer, &mut stats, trace.as_ref().map(|_| &timing)),
                 perf,
-                trace.map(|t| (t, &timing)),
+                trace.as_deref_mut().map(|t| (t, &timing)),
             );
             perf.output = stats;
             r
@@ -258,9 +275,12 @@ pub(super) fn run(
         };
         // Writer drops its watch and both channels before joining: either
         // mailbox sleep or a rendezvous must unblock on every error path.
-        producer
+        let produced = producer
             .join()
             .map_err(|_| io::Error::other("frame producer panicked"))?;
+        if let Some(tail) = trace {
+            tail.produced = produced;
+        }
         result
     })
 }

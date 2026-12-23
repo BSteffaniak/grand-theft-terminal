@@ -28,6 +28,11 @@ callback on its own thread, not encoding, output or worker CPU. near_misses
 and far_misses count synchronous tile and horizon-side builds; terrain_miss_us
 is their combined wall time within paint. These are whole-display observations,
 not additional stages or proof that a thread was descheduled.
+
+Optional gtt_producer totals cover the WHOLE prepared run, including startup
+and evicted ticks, not the receipt window. prepare_wall_us includes paint;
+discarded_* is the subset never submitted to terminal output (failed output
+is an attempt). Neither counts a rejected reservation or zero-size skip.
 """
 import argparse
 import bisect
@@ -56,8 +61,38 @@ FIELDS += tuple(fields.union(extra) for fields in FIELDS if 'presentation' in fi
                 for extra in (PAINT, PAINT + CPU))
 
 
-def parse(lines):
+WORK = ('grids', 'prepare_wall_us') + PAINT
+
+
+def validate_producer(work, rows):
+    error = ValueError('invalid GTT_TRACE producer totals')
+    if not isinstance(work, dict) or any(type(v) is not int or v < 0 for v in work.values()):
+        raise error
+    keys = WORK + CPU if 'paint_cpu_us' in work else WORK
+    if work.keys() != {prefix + k for prefix in ('', 'discarded_') for k in keys}:
+        raise error
+    for prefix in ('', 'discarded_'):
+        part = {k: work[prefix + k] for k in keys}
+        if (any(part[k] > work[k] for k in keys)
+                or not part['terrain_miss_us'] <= part['paint_wall_us'] <= part['prepare_wall_us']
+                or (part['terrain_miss_us'] and not (part['near_misses'] or part['far_misses']))
+                or (not part['grids'] and any(part.values()))):
+            raise error
+    # The newest attempt, when retained, still has its launch-relative ordinal.
+    attempts = work['grids'] - work['discarded_grids']
+    last = next((r for r in reversed(rows) if 'render_us' in r), None)
+    if last is not None:
+        if 'prepared_us' not in last or attempts != last['presentation'] + 1:
+            raise error
+    elif rows[0]['tick'] == 0 and attempts:
+        raise error
+    if not attempts and any(work[k] != work['discarded_' + k] for k in keys):
+        raise error
+
+
+def parse(lines, *, metadata=None):
     rows = []
+    producer = None
     last_done = 0
     last_display = None
     for number, line in enumerate(lines, 1):
@@ -65,6 +100,16 @@ def parse(lines):
         if tokens[:1] != ['GTT_TRACE']:
             continue
         error = ValueError(f'invalid or out-of-order terminal trace at line {number}')
+        if producer is not None:  # The optional summary is a single trailer.
+            raise error
+        if tokens[:2] == ['GTT_TRACE', 'producer']:
+            producer = {}
+            for token in tokens[2:]:
+                key, _, value = token.partition('=')
+                if key in producer or not value.isascii() or not value.isdecimal():
+                    raise error
+                producer[key] = int(value)
+            continue
         if tokens[:2] != ['GTT_TRACE', 'terminal']:
             raise error
         row = {}
@@ -134,6 +179,10 @@ def parse(lines):
         rows.append(row)
     if not rows:
         raise ValueError('no GTT_TRACE terminal records')
+    if producer is not None:
+        validate_producer(producer, rows)
+        if metadata is not None:
+            metadata['gtt_producer'] = producer
     return rows
 
 
@@ -269,10 +318,11 @@ def main():
     parser.add_argument('--pty', type=Path, help='matching perf_pty run.json')
     args = parser.parse_args()
     try:
+        metadata = {}
         with args.stderr.open(encoding='utf-8') as lines:
-            rows = parse(lines)
+            rows = parse(lines, metadata=metadata)
         run = json.loads(args.pty.read_text()) if args.pty else None
-        json.dump(analyze(rows, run), sys.stdout, indent=2)
+        json.dump(analyze(rows, run) | metadata, sys.stdout, indent=2)
         print()
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         parser.error(str(exc))

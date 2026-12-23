@@ -2,7 +2,7 @@
 //! Histograms report upper bounds. Pacing is between successful host presents;
 //! snapshot age is completion (native: redraw request) through successful present.
 //! No per-event allocations, event payloads, or diagnostic I/O in live play.
-//! GTT_TRACE=1: terminal only, last 2048 local ticks, joined after restore.
+//! GTT_TRACE=1: last 2048 terminal ticks plus whole-run prepared work after restore.
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -255,34 +255,44 @@ const TRACE_LIMIT: usize = 2048;
 
 // Independent preallocated tails: neither thread waits for the other to log.
 // The local input tick (not game time, which can jump) crosses the mailbox.
-pub(super) struct Tail<T>(VecDeque<T>, VecDeque<u64>);
+pub(super) struct Tail<T> {
+    rows: VecDeque<T>,
+    discarded: VecDeque<u64>,
+    pub(super) produced: Option<Work>,
+    pub(super) attempted: Work,
+}
 
 impl Tail<Display> {
     pub(super) fn was_discarded(&self, tick: u64) -> bool {
-        self.1.binary_search(&tick).is_ok()
+        self.discarded.binary_search(&tick).is_ok()
     }
     pub(super) fn discarded(&mut self, tick: u64) {
-        if self.1.back() == Some(&tick) {
+        if self.discarded.back() == Some(&tick) {
             return;
         }
-        if self.1.len() == TRACE_LIMIT {
-            self.1.pop_front();
+        if self.discarded.len() == TRACE_LIMIT {
+            self.discarded.pop_front();
         }
-        self.1.push_back(tick);
+        self.discarded.push_back(tick);
     }
 }
 
 impl<T> Tail<T> {
     pub(super) fn new(limit: usize) -> Self {
-        Self(VecDeque::with_capacity(limit), VecDeque::new())
+        Self {
+            rows: VecDeque::with_capacity(limit),
+            discarded: VecDeque::new(),
+            produced: None,
+            attempted: Work::default(),
+        }
     }
 
     pub(super) fn push(&mut self, row: T) -> &mut T {
-        if self.0.len() == self.0.capacity() {
-            self.0.pop_front();
+        if self.rows.len() == self.rows.capacity() {
+            self.rows.pop_front();
         }
-        self.0.push_back(row);
-        self.0.back_mut().unwrap()
+        self.rows.push_back(row);
+        self.rows.back_mut().unwrap()
     }
 }
 
@@ -345,6 +355,56 @@ pub(super) fn paint(enabled: bool, draw: impl FnOnce()) -> Option<Paint> {
     })
 }
 
+// Whole-run totals, independent of tick retention. Count attempts even on
+// output failure; only grids that never reached output are discarded work.
+#[derive(Default)]
+pub(super) struct Work {
+    pub(super) grids: u64,
+    prepare: Duration,
+    paint: Duration,
+    #[cfg(target_os = "macos")]
+    cpu_ns: u64,
+    near: u64,
+    far: u64,
+    misses: Duration,
+}
+
+impl Work {
+    pub(super) fn add(&mut self, prepare: Duration, paint: &Paint) {
+        self.grids += 1;
+        self.prepare += prepare;
+        self.paint += paint.wall;
+        #[cfg(target_os = "macos")]
+        {
+            self.cpu_ns += paint.cpu_ns;
+        }
+        self.near += u64::from(paint.terrain.near);
+        self.far += u64::from(paint.terrain.far);
+        self.misses += paint.terrain.wall;
+    }
+
+    // Subtract before rounding so sub-microsecond samples accumulate.
+    fn report(&self, out: &mut impl Write, prefix: &str, less: &Self) -> io::Result<()> {
+        write!(
+            out,
+            " {prefix}grids={} {prefix}prepare_wall_us={} {prefix}paint_wall_us={} {prefix}near_misses={} {prefix}far_misses={} {prefix}terrain_miss_us={}",
+            self.grids - less.grids,
+            (self.prepare - less.prepare).as_micros(),
+            (self.paint - less.paint).as_micros(),
+            self.near - less.near,
+            self.far - less.far,
+            (self.misses - less.misses).as_micros()
+        )?;
+        #[cfg(target_os = "macos")]
+        write!(
+            out,
+            " {prefix}paint_cpu_us={}",
+            (self.cpu_ns - less.cpu_ns) / 1000
+        )?;
+        Ok(())
+    }
+}
+
 pub(super) struct Display {
     pub paint: Option<Paint>,
     pub motion: Option<Motion>,
@@ -386,8 +446,8 @@ impl Trace {
 
     fn dump(&self, out: &mut impl Write) -> io::Result<()> {
         let us = |t: Instant| t.duration_since(self.origin).as_micros();
-        let mut displays = self.display.0.iter().peekable();
-        for sim in &self.simulation.0 {
+        let mut displays = self.display.rows.iter().peekable();
+        for sim in &self.simulation.rows {
             // A slow presenter may retain older rows than the simulation.
             while displays.next_if(|d| d.tick < sim.tick).is_some() {}
             loop {
@@ -468,6 +528,12 @@ impl Trace {
                 }
             }
         }
+        if let Some(work) = &self.display.produced {
+            write!(out, "GTT_TRACE producer")?;
+            work.report(out, "", &Work::default())?;
+            work.report(out, "discarded_", &self.display.attempted)?;
+            writeln!(out)?;
+        }
         Ok(())
     }
 }
@@ -517,6 +583,42 @@ impl<W: Write> Write for Meter<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn producer_totals_include_discarded_work_without_display_rows() {
+        let origin = Instant::now();
+        let mut trace = Trace::at(origin);
+        let paint = Paint {
+            wall: Duration::from_nanos(1750),
+            #[cfg(target_os = "macos")]
+            cpu_ns: 1250,
+            terrain: crate::render::TerrainMisses {
+                near: 2,
+                far: 1,
+                wall: Duration::from_nanos(750),
+            },
+        };
+        let mut produced = Work::default();
+        for _ in 0..3 {
+            produced.add(Duration::from_micros(3), &paint);
+        }
+        trace
+            .display
+            .attempted
+            .add(Duration::from_micros(3), &paint);
+        trace.display.produced = Some(produced);
+        let mut buf = Vec::new();
+        trace.dump(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.starts_with("GTT_TRACE producer grids=3 prepare_wall_us=9 paint_wall_us=5 near_misses=6 far_misses=3 terrain_miss_us=2"));
+        assert!(text.contains(" discarded_grids=2 discarded_prepare_wall_us=6 discarded_paint_wall_us=3 discarded_near_misses=4 discarded_far_misses=2 discarded_terrain_miss_us=1"));
+        assert_eq!(
+            text.contains(" discarded_paint_cpu_us=2"),
+            cfg!(target_os = "macos")
+        );
+        assert!(!text.contains("presentation="));
+    }
 
     #[test]
     fn trace_joins_only_matching_ticks_in_the_last_2048() {

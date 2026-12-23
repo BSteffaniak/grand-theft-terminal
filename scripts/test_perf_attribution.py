@@ -8,10 +8,10 @@ import unittest
 
 if __package__:
     from . import perf_attribution as attribution
-    from .test_perf_trace import frame
+    from .test_perf_trace import PRODUCER, frame
 else:
     import perf_attribution as attribution
-    from test_perf_trace import frame
+    from test_perf_trace import PRODUCER, frame
 
 
 class AttributionTests(unittest.TestCase):
@@ -38,6 +38,17 @@ class AttributionTests(unittest.TestCase):
         path = self.path / 'run.json'
         path.write_text(json.dumps(self.run))
         return attribution.load(path)
+
+    def test_whole_run_producer_verified_separately(self):
+        self.lines = [line + f' prepared_us={start+60}' for line, start in
+                      zip(self.lines, (0, 1000, 34000, 134000), strict=True)]
+        self.lines.append(PRODUCER.replace('grids=2', 'grids=5').replace('prepare_wall_us=80', 'prepare_wall_us=260'))
+        self.run['gtt_trace'] = attribution.perf_trace.parse(self.lines, metadata=self.run)
+        _, events = self.load()
+        self.assertEqual([r['ordinal'] for r in events], [2, 3])
+        self.run['gtt_producer']['paint_wall_us'] += 1
+        with self.assertRaisesRegex(ValueError, 'stderr disagrees'):
+            self.load()
 
     def test_window_clocks_and_strict_thresholds(self):
         hz, rows = self.load()
