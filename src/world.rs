@@ -387,7 +387,17 @@ fn support_live(h: House, p: Pos, t: u64, changes: &Changes) -> Option<f32> {
     (!blocked).then_some(y)
 }
 
-fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
+fn street(i: i32, j: i32, emit: impl FnMut(Rect, f32, u32)) {
+    street_filtered(i, j, |_| true, emit)
+}
+
+// Reject irrelevant footprints before surveying roads and nearby lots.
+fn street_filtered(
+    i: i32,
+    j: i32,
+    accept: impl Fn(Rect) -> bool,
+    mut emit: impl FnMut(Rect, f32, u32),
+) {
     let x = i as f32 * 80.;
     let z = j as f32 * 80.;
     if i != 0 || j != 0 {
@@ -400,7 +410,9 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
             let u = x + 18. + (bits % 44) as f32;
             let v = z + 18. + ((bits >> 8) % 44) as f32;
             for (a, b) in [(u, v), (u + 4., v - 3.), (u - 3., v - 5.)] {
-                if b.abs() > 22.
+                let rect = Rect(a, b, 0.65, 0.65);
+                if accept(rect)
+                    && b.abs() > 22.
                     && (b + 960.).abs() > 21.
                     && (a + 480.).abs() > 20.
                     && !terrain::reserved(a, b)
@@ -410,7 +422,7 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
                         .iter()
                         .all(|h| !h.contains(Pos::new(a, 0., b), 5.))
                 {
-                    emit(Rect(a, b, 0.65, 0.65), 3., 0x795840)
+                    emit(rect, 3., 0x795840)
                 }
             }
         }
@@ -424,8 +436,9 @@ fn street(i: i32, j: i32, mut emit: impl FnMut(Rect, f32, u32)) {
         (70., 32., 0.65, 0.65, 3., 0x835b3c),
         (70., 57., 1., 1., 1.3, 0x44756e),
     ] {
-        if road_distance(x + u, z + v) > 7. {
-            emit(Rect(x + u, z + v, w, d), y, c)
+        let rect = Rect(x + u, z + v, w, d);
+        if accept(rect) && road_distance(rect.0, rect.1) > 7. {
+            emit(rect, y, c)
         }
     }
 }

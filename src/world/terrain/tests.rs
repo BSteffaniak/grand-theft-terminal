@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn vehicle_street_probes_match_unfiltered_fixtures() {
+    use super::super::street;
+
+    // Compare just the street stage so other solids cannot mask a mismatch.
+    fn check(Pos { x, y, z }: Pos) {
+        let mut expected = false;
+        street(cell(x), cell(z), |Rect(u, v, w, d), dy, _| {
+            expected |=
+                (x - u).abs() <= w / 2. && (z - v).abs() <= d / 2. && y <= height(u, v) + dy;
+        });
+        assert_eq!(street_solid(Pos::new(x, y, z)), expected, "{x}, {y}, {z}");
+    }
+
+    for a in [-960., -480., -80., 0., 80., 480.] {
+        for b in [0_f32.next_down(), 0., 0_f32.next_up()] {
+            check(Pos::new(a, 0., b));
+            check(Pos::new(b, 4., a));
+        }
+    }
+
+    let mut origin = 0;
+    let mut groves = 0;
+    for (i, j) in [
+        (0, 0),
+        (-3, 3),
+        (-2, 4),
+        (-1, 5),
+        (-9, -2),
+        (9, 2),
+        (0, -3),
+        (4, 0),
+    ] {
+        street(i, j, |Rect(u, v, w, d), dy, _| {
+            if (i, j) == (0, 0) {
+                origin += 1;
+            } else {
+                groves += 1;
+            }
+            let top = height(u, v) + dy;
+            for y in [top - 5., top.next_down(), top, top.next_up(), top + 5.] {
+                check(Pos::new(u, y, v));
+            }
+            for x in [u - w / 2., u + w / 2.] {
+                for a in [x.next_down(), x, x.next_up()] {
+                    check(Pos::new(a, top, v));
+                }
+                for z in [v - d / 2., v + d / 2.] {
+                    check(Pos::new(x, top, z));
+                }
+            }
+            for z in [v - d / 2., v + d / 2.] {
+                for b in [z.next_down(), z, z.next_up()] {
+                    check(Pos::new(u, top, b));
+                }
+            }
+        });
+    }
+    assert!(origin > 0 && groves > 0);
+}
+
+#[test]
 fn only_surveyed_roads_have_pavement() {
     assert!(downtown(-260., 100.) && downtown(200., -130.));
     assert!(!downtown(720., 160.) && !downtown(-720., -160.));

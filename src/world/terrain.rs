@@ -1,5 +1,5 @@
 //! Terrain survey, roads and vehicle contact. X/Z are horizontal metres.
-use super::{Pos, cell, nearby, street};
+use super::{Pos, Rect, cell, nearby, street_filtered};
 mod divides;
 mod garage;
 mod hillside;
@@ -390,11 +390,16 @@ pub fn solid(p: Pos) -> bool {
     {
         return true;
     }
+    street_solid(p)
+}
+
+fn street_solid(Pos { x, y, z }: Pos) -> bool {
     let mut hit = false;
-    street(cell(x), cell(z), |super::Rect(u, v, w, d), dy, _| {
-        if (x - u).abs() <= w / 2. && (z - v).abs() <= d / 2. && y <= height(u, v) + dy {
-            hit = true
-        }
-    });
+    street_filtered(
+        cell(x),
+        cell(z),
+        |Rect(u, v, w, d)| (x - u).abs() <= w / 2. && (z - v).abs() <= d / 2.,
+        |Rect(u, v, _, _), dy, _| hit |= y <= height(u, v) + dy,
+    );
     hit
 }
