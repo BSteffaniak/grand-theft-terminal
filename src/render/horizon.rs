@@ -5,7 +5,7 @@ use super::{
     smooth, world,
 };
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 mod survey;
 use survey::Survey;
@@ -118,7 +118,9 @@ pub(in crate::render) fn take_stream_counts() -> [u64; 4] {
 #[derive(Default, Clone)]
 pub(super) struct Horizon {
     current: Option<Rc<Survey>>,
-    previous: Option<Rc<Survey>>,
+    // Preview rollback restores current and ahead, but keep the exact geometry
+    // it demanded. Three distinct centers cover a corner and its return trip.
+    recent: Rc<RefCell<[Option<Rc<Survey>>; 3]>>,
     ahead: [Option<Rc<Survey>>; 2],
 }
 
@@ -126,7 +128,7 @@ impl Horizon {
     fn lookup(&self, center: (i32, i32)) -> Option<Rc<Survey>> {
         self.current
             .iter()
-            .chain(&self.previous)
+            .chain(self.recent.borrow().iter().flatten())
             .chain(self.ahead.iter().flatten())
             .find(|s| s.center == center)
             .cloned()
@@ -148,9 +150,15 @@ impl Horizon {
         others: impl Iterator<Item = &'a Self>,
     ) {
         if self.current.as_ref().is_none_or(|s| s.center != center) {
-            // Forward speculation must not evict the last exact survey on a U-turn.
             let survey = self.survey(center, others);
-            self.previous = self.current.replace(survey);
+            let mut recent = self.recent.borrow_mut();
+            let index = recent
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|s| s.center == center))
+                .unwrap_or(recent.len() - 1);
+            recent[..=index].rotate_right(1);
+            recent[0] = Some(survey.clone());
+            self.current = Some(survey);
         }
     }
 
@@ -399,6 +407,53 @@ mod tests {
         assert!(std::ptr::eq(mesh, h.current.as_ref().unwrap().side(0)));
         h.predict([None; 2], std::iter::empty());
         assert!(h.lookup((1, -1)).is_none());
+    }
+
+    #[test]
+    fn reversing_through_a_corner_reuses_exact_sides_and_evicts_the_oldest() {
+        let mut h = Horizon::default();
+        let [a, b, c] = [(-2, 7), (-1, 7), (-1, 8)];
+        take_stream_counts();
+        for center in [a, b, c] {
+            h.select(center, std::iter::empty());
+            h.current.as_ref().unwrap().side(0);
+        }
+        assert_eq!(take_stream_counts(), [0, 0, 3, 0]);
+        let oldest = Rc::downgrade(h.current.as_ref().unwrap());
+        for center in [b, a] {
+            h.select(center, std::iter::empty());
+            let mesh = h.current.as_ref().unwrap().side(0);
+            assert!(*mesh == side_mesh(center.0, center.1, 0));
+        }
+        assert_eq!(take_stream_counts(), [0; 4]);
+        h.select((128, -4), std::iter::empty());
+        assert!(oldest.upgrade().is_none());
+        assert!(h.lookup(a).is_some() && h.lookup(b).is_some());
+    }
+
+    #[test]
+    fn preview_of_new_city_keeps_geometry_not_selection_or_predictions() {
+        let mut h = Horizon::default();
+        h.select((0, 0), std::iter::empty());
+        let city = (128, -4);
+        let mut preview = h.clone();
+        preview.select(city, std::iter::empty());
+        let survey = preview.current.as_ref().unwrap();
+        let exact = Rc::downgrade(survey);
+        survey.side(2);
+        drop(preview);
+
+        assert_eq!(h.current.as_ref().unwrap().center, (0, 0));
+        assert!(h.ahead.iter().all(Option::is_none));
+        take_stream_counts();
+        h.select(city, std::iter::empty());
+        let survey = h.current.as_ref().unwrap();
+        assert!(Rc::ptr_eq(survey, &exact.upgrade().unwrap()));
+        assert!(*survey.side(2) == side_mesh(city.0, city.1, 2));
+        assert_eq!(take_stream_counts(), [0; 4]);
+        // An unseen side must still build at the new center.
+        assert!(*survey.side(0) == side_mesh(city.0, city.1, 0));
+        assert_eq!(take_stream_counts(), [0, 0, 1, 0]);
     }
 
     #[test]
