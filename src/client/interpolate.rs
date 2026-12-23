@@ -33,6 +33,7 @@ fn source_with_clock(
     let mut prior: Option<Delivery> = None;
     let mut scratch = Preview::default();
     let mut phase = 0;
+    let mut rolled_over = false;
     move |mut finished: Option<Delivery>| {
         let Some(count) = slots else {
             return rx.next(finished);
@@ -63,10 +64,15 @@ fn source_with_clock(
             let Some(old) = finished else {
                 return Some(new);
             };
-            if interrupted || !continuous(&old, &new) {
+            // An early publication can beat the last display slot. Use the
+            // restored endpoint as the next baseline instead of snapping to
+            // the new one and going idle for a tick. On a second consecutive
+            // interruption, draw the latest endpoint for camera and replay.
+            if (interrupted && rolled_over) || !continuous(&old, &new) {
                 rx.recycle(Some(old));
                 return Some(new);
             }
+            rolled_over = interrupted;
             prior = Some(old);
             new
         } else {

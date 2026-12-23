@@ -161,23 +161,90 @@ fn late_slots_skip_and_new_publications_supersede_scratch() {
     assert_eq!(tx.publish(publish(2)), Some(false));
     clock.set(t + STEP * 2);
     let newer = next(Some(partial)).unwrap();
-    // A new publication preempted the unfinished pair. Show its endpoint
-    // so sustained overload cannot leave the director stuck on tick zero.
-    assert_eq!(newer.frame.game.cars[0].pos.z, 2.);
-    assert!(!newer.frame.views[0].subframe);
+    // Even a late preview rolls over from the restored pose (1, not .75).
+    assert_eq!(newer.frame.game.cars[0].pos.z, 1.25);
+    assert_eq!(newer.lag_quarters, 3);
     assert_eq!(tx.publish(publish(3)), Some(false));
     clock.set(t + STEP * 3);
-    let preview = next(Some(newer)).unwrap();
-    assert_eq!(preview.frame.game.cars[0].pos.z, 2.25);
+    let endpoint = next(Some(newer)).unwrap();
+    assert_eq!(endpoint.frame.game.cars[0].pos.z, 3.);
+    assert_eq!(endpoint.lag_quarters, 0);
+    assert!(endpoint.frame.views.iter().all(|v| !v.subframe));
+    assert_eq!(tx.publish(publish(4)), Some(false));
+    clock.set(t + STEP * 4);
+    let preview = next(Some(endpoint)).unwrap();
+    assert_eq!(preview.frame.game.cars[0].pos.z, 3.25);
     clock.set(t + Duration::from_secs(5));
     let final_frame = next(Some(preview)).unwrap();
-    assert_eq!(final_frame.frame.game.cars[0].pos.z, 3.);
-    assert_eq!(tx.publish(publish(4)), Some(false));
-    assert_eq!(tx.publish(publish(5)), Some(true));
+    assert_eq!(final_frame.frame.game.cars[0].pos.z, 4.);
+    assert_eq!(tx.publish(publish(5)), Some(false));
+    assert_eq!(tx.publish(publish(6)), Some(true));
     let latest = next(Some(final_frame)).unwrap();
-    assert_eq!(latest.frame.game.cars[0].pos.z, 5.);
+    assert_eq!(latest.frame.game.cars[0].pos.z, 6.);
     drop(tx);
     assert!(next(Some(latest)).is_none());
+}
+
+#[test]
+fn publication_at_last_slot_keeps_pacing_until_the_new_endpoint() {
+    for count in [2, 4] {
+        let t = Instant::now() - Duration::from_secs(10);
+        let clock = Cell::new(t);
+        let (mut tx, rx) = mailbox::latest();
+        let mut next = source_with_clock(rx, Some(count), || clock.get());
+        let period = STEP / count;
+        tx.publish(frame(0, t)).unwrap();
+        let mut done = next(None);
+        let mut b = frame(1, t + STEP);
+        b.frame.game.cars[0].pos.z = 1.;
+        tx.publish(b).unwrap();
+        // Start nearly a slot late. A small overrun at the endpoint lets
+        // the next publication win the mailbox just as in the 120 Hz trace.
+        for slot in 1..count {
+            clock.set(t + STEP + period * slot - Duration::from_millis(1));
+            let d = next(done).unwrap();
+            assert_eq!(d.frame.game.cars[0].pos.z, slot as f32 / count as f32);
+            done = Some(d);
+        }
+        let ready = t + STEP * 2;
+        let mut c = frame(2, ready);
+        c.frame.game.cars[0].pos.z = 2.;
+        tx.publish(c).unwrap();
+        // No further publication: every remaining slot is usable, without
+        // deferring the endpoint or accumulating delay from the previous pair.
+        for slot in 1..=count {
+            clock.set(ready + period * (slot - 1));
+            let d = next(done).unwrap();
+            assert_eq!((d.tick, d.ready), (2, Some(ready)));
+            assert_eq!(d.lag_quarters as u32, (count - slot) * 4 / count);
+            assert_eq!(d.frame.game.cars[0].pos.z, 1. + slot as f32 / count as f32);
+            assert!(d.frame.views.iter().all(|v| v.subframe == (slot < count)));
+            done = Some(d);
+        }
+    }
+}
+
+#[test]
+fn interrupted_preview_cuts_both_seats_on_replay_entry() {
+    let t = Instant::now() - Duration::from_secs(10);
+    let clock = Cell::new(t);
+    let (mut tx, rx) = mailbox::latest();
+    let mut next = source_with_clock(rx, Some(4), || clock.get());
+    tx.publish(frame(0, t)).unwrap();
+    let first = next(None);
+    clock.set(t + STEP);
+    tx.publish(frame(1, clock.get())).unwrap();
+    let preview = next(first).unwrap();
+    assert_eq!(preview.lag_quarters, 3);
+    clock.set(t + STEP * 2);
+    let mut replay = frame(2, clock.get());
+    replay.frame.views[1].camera = CameraMode::Replay;
+    replay.frame.game.cars[0].pos.z = 1.;
+    tx.publish(replay).unwrap();
+    let cut = next(Some(preview)).unwrap();
+    assert_eq!(cut.lag_quarters, 0);
+    assert_eq!(cut.frame.game.cars[0].pos.z, 1.);
+    assert!(cut.frame.views.iter().all(|v| !v.subframe));
 }
 
 #[test]
