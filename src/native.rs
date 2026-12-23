@@ -116,7 +116,16 @@ enum Redraw<T> {
     Exposure(T),
 }
 
+#[derive(Clone, Copy)]
+struct PaintTiming {
+    start: Instant,
+    request: Option<(Instant, Instant)>, // sampled, requested
+}
+
 struct Frames<T> {
+    pending: Option<(Instant, Instant)>,
+    painting: Option<PaintTiming>,
+    retries: u8,
     pending_scale: Option<f32>,
     retry: Option<T>,
     busy: bool,
@@ -128,6 +137,9 @@ struct Frames<T> {
 impl<T> Default for Frames<T> {
     fn default() -> Self {
         Self {
+            pending: None,
+            painting: None,
+            retries: 0,
             pending_scale: None,
             retry: None,
             busy: false,
@@ -147,6 +159,7 @@ impl<T> Frames<T> {
         first && !self.busy && self.ready.is_none()
     }
     fn invalidate(&mut self) {
+        self.painting = None;
         self.obsolete = self.busy;
         self.ready = None;
         self.retry = None;
@@ -197,11 +210,74 @@ impl<T> Frames<T> {
     }
     fn failed(&mut self, redraw: Redraw<T>) {
         // An exposure remains in shown; never promote it to a new frame.
-        if !self.dirty
+        if !self.busy
+            && !self.dirty
             && let Redraw::Fresh(frame) = redraw
         {
             self.retry = Some(frame);
         }
+    }
+    fn redraw<R>(
+        &mut self,
+        perf: &mut Perf,
+        renderer: &mut R,
+        dispatch: impl FnOnce(&R, &mut Perf) -> io::Result<()>,
+        present: impl FnOnce(&mut R, &Redraw<T>) -> Result<(), RenderError>,
+    ) -> io::Result<()>
+    where
+        T: Clone,
+    {
+        // Reserve the completed frame and its clocks before starting its successor.
+        let redraw = self.for_redraw();
+        let timing = redraw.as_ref().and_then(|_| self.painting.take());
+        let mut dispatched = Ok(());
+        if self.begin() {
+            let start = perf.start();
+            perf.queue
+                .finish(self.pending.map(|(_, requested)| requested));
+            dispatched = dispatch(renderer, perf);
+            if dispatched.is_ok() {
+                let request = self.pending.take();
+                self.painting = start.map(|start| PaintTiming { start, request });
+            } else {
+                self.busy = false;
+                self.dirty = true;
+            }
+        }
+        // Even a disconnected worker must not suppress the last completed frame.
+        if let Some(redraw) = redraw {
+            let start = timing.map(|t| t.start).or_else(|| perf.start());
+            match present(renderer, &redraw) {
+                Ok(()) => {
+                    if let Redraw::Fresh(frame) = redraw {
+                        self.shown = Some(frame);
+                    }
+                    self.retries = 0;
+                    let request = timing.and_then(|t| t.request);
+                    // Queue holds both cumulative wait stats and a single age origin.
+                    // Dispatch replaced that origin. Use a scratch queue for the
+                    // outgoing age without charging a second wait to the totals.
+                    if perf.enabled && (self.busy || dispatched.is_err()) {
+                        let next = std::mem::take(&mut perf.queue);
+                        perf.queue.finish(request.map(|(_, requested)| requested));
+                        perf.delivered(start, request.map(|(sampled, _)| sampled));
+                        perf.queue = next;
+                    } else {
+                        perf.delivered(start, request.map(|(sampled, _)| sampled));
+                    }
+                }
+                Err(RenderError::Surface(_)) if self.retries < 40 => {
+                    self.retries += 1;
+                    perf.skipped += 1;
+                    self.failed(redraw);
+                    if self.retry.is_some() {
+                        self.painting = timing;
+                    }
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+        dispatched
     }
     fn complete(&mut self, frame: T) {
         self.busy = false;
@@ -219,7 +295,6 @@ struct App {
     jobs: mpsc::SyncSender<Job>,
     frames: Frames<Frame>,
     extent: PhysicalSize,
-    painting: Option<(Instant, Option<Instant>)>,
     occluded: bool,
     focused: bool,
     locked: bool,
@@ -228,8 +303,6 @@ struct App {
     tick: u64,
     next: Instant,
     perf: Perf,
-    pending: Option<(Instant, Instant)>,
-    retries: u8,
     error: Option<io::Error>,
 }
 
@@ -271,7 +344,6 @@ impl App {
 
     fn invalidate(&mut self) {
         self.frames.invalidate();
-        self.painting = None;
         if !self.occluded
             && !self.frames.busy
             && let Some(window) = &self.window
@@ -314,12 +386,10 @@ impl App {
         if size.is_empty() {
             self.extent = size;
             self.frames.invalidate();
-            self.painting = None;
             return Ok(());
         }
         if self.extent != size {
             self.frames.invalidate();
-            self.painting = None;
             self.extent = size;
             if let Some(renderer) = &mut self.renderer {
                 renderer.resize(size);
@@ -343,64 +413,39 @@ impl App {
             );
         }
         let renderer = self.renderer.as_mut().unwrap();
-        // A real OS expose still needs a present, but not a second world paint.
-        if let Some(redraw) = self.frames.for_redraw() {
-            let timing = self.painting.take();
-            let start = timing.map(|(start, _)| start).or_else(|| self.perf.start());
-            window.pre_present_notify();
-            let result = match &redraw {
-                Redraw::Fresh(frame) => renderer.present_shared(frame.clone()),
-                Redraw::Exposure(frame) => renderer.present_exposure(frame.clone()),
-            };
-            match result {
-                Ok(_) => {
-                    if let Redraw::Fresh(frame) = redraw {
-                        self.frames.shown = Some(frame);
-                    }
-                    self.retries = 0;
-                    self.perf
-                        .delivered(start, timing.and_then(|(_, sampled)| sampled));
+        self.frames.redraw(
+            &mut self.perf,
+            renderer,
+            |renderer, perf| {
+                let [cw, ch] = renderer.cell_size();
+                let area = Rect::new(
+                    0,
+                    0,
+                    (size.width as f32 / cw).clamp(1., 400.) as u16,
+                    (size.height as f32 / ch).clamp(1., 200.) as u16,
+                );
+                let snapshot = perf.start();
+                let draw = self
+                    .ui
+                    .paint_job(area, &self.session.game, &self.session.seats);
+                perf.snapshot.finish(snapshot);
+                self.jobs
+                    .try_send(Job {
+                        area,
+                        capabilities: renderer.picture_capabilities(),
+                        draw: Box::new(draw),
+                    })
+                    .map_err(|_| io::Error::other("native painter unavailable"))
+            },
+            |renderer, redraw| {
+                window.pre_present_notify();
+                match redraw {
+                    Redraw::Fresh(frame) => renderer.present_shared(frame.clone()),
+                    Redraw::Exposure(frame) => renderer.present_exposure(frame.clone()),
                 }
-                Err(RenderError::Surface(_)) if self.retries < 40 => {
-                    self.retries += 1;
-                    self.perf.skipped += 1;
-                    self.frames.failed(redraw);
-                    if self.frames.retry.is_some() {
-                        self.painting = timing;
-                    }
-                }
-                Err(e) => return Err(io::Error::other(e)),
-            }
-        }
-        if !self.frames.begin() {
-            return Ok(());
-        }
-        let start = self.perf.start();
-        let pending = self.pending.take();
-        self.perf
-            .queue
-            .finish(pending.map(|(_, requested)| requested));
-        self.painting = start.map(|start| (start, pending.map(|(sampled, _)| sampled)));
-        let [cw, ch] = renderer.cell_size();
-        let area = Rect::new(
-            0,
-            0,
-            (size.width as f32 / cw).clamp(1., 400.) as u16,
-            (size.height as f32 / ch).clamp(1., 200.) as u16,
-        );
-        let snapshot = self.perf.start();
-        let draw = self
-            .ui
-            .paint_job(area, &self.session.game, &self.session.seats);
-        self.perf.snapshot.finish(snapshot);
-        self.jobs
-            .try_send(Job {
-                area,
-                capabilities: renderer.picture_capabilities(),
-                draw: Box::new(draw),
-            })
-            .map_err(|_| io::Error::other("native painter unavailable"))?;
-        Ok(())
+                .map(|_| ())
+            },
+        )
     }
 
     fn handle(
@@ -563,7 +608,7 @@ impl ApplicationHandler<Option<Frame>> for App {
     fn suspended(&mut self, el: &ActiveEventLoop) {
         self.occluded = true;
         self.invalidate();
-        self.pending = None;
+        self.frames.pending = None;
         self.focus(false);
         self.renderer = None;
         if self.error.is_some() {
@@ -674,7 +719,11 @@ impl ApplicationHandler<Option<Frame>> for App {
             if !self.occluded {
                 // No snapshot allocation while the painter is busy.
                 if let Some(sampled) = sampled
-                    && self.pending.replace((sampled, Instant::now())).is_some()
+                    && self
+                        .frames
+                        .pending
+                        .replace((sampled, Instant::now()))
+                        .is_some()
                 {
                     self.perf.dropped += 1;
                 }
@@ -683,7 +732,7 @@ impl ApplicationHandler<Option<Frame>> for App {
                 }
             } else {
                 self.perf.skipped += 1;
-                self.pending = None;
+                self.frames.pending = None;
             }
         }
         el.set_control_flow(ControlFlow::WaitUntil(self.next));
@@ -712,7 +761,6 @@ pub fn run(session: Session) -> io::Result<()> {
         jobs,
         frames: Frames::default(),
         extent: PhysicalSize::default(),
-        painting: None,
         occluded: false,
         focused: false,
         locked: false,
@@ -720,9 +768,7 @@ pub fn run(session: Session) -> io::Result<()> {
         modifiers: ModifiersState::empty(),
         tick: 0,
         perf: Perf::new(),
-        pending: None,
         next: Instant::now(),
-        retries: 0,
         error: None,
     };
     let result = el.run_app(&mut app);
@@ -740,6 +786,158 @@ pub fn run(session: Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn painter_runs_during_present_and_keeps_its_own_timing() {
+        for surface_error in [false, true] {
+            let mut perf = Perf::default();
+            perf.enabled = true;
+            let now = Instant::now();
+            let old = now - STEP;
+            let mut frames = Frames {
+                ready: Some(1),
+                dirty: true,
+                painting: Some(PaintTiming {
+                    start: old,
+                    request: Some((old, old)),
+                }),
+                pending: Some((now, now)),
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (done, result) = mpsc::channel();
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let worker_gate = gate.clone();
+            let worker = thread::spawn(move || {
+                paint(rx, |frame| {
+                    done.send(frame.is_some()).unwrap();
+                    false
+                })
+            });
+            let sent = std::cell::Cell::new(false);
+            frames
+                .redraw(
+                    &mut perf,
+                    &mut (),
+                    |_, _| {
+                        tx.try_send(Job {
+                            area: Rect::new(0, 0, 4, 2),
+                            capabilities: PictureCapabilities::default(),
+                            draw: Box::new(move |_| {
+                                worker_gate.wait();
+                            }),
+                        })
+                        .unwrap();
+                        sent.set(true);
+                        Ok(())
+                    },
+                    |_, redraw| {
+                        assert!(sent.get());
+                        assert_eq!(*redraw, Redraw::Fresh(1));
+                        gate.wait();
+                        assert!(result.recv_timeout(Duration::from_secs(5)).unwrap());
+                        if surface_error {
+                            Err(RenderError::Surface("lost".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(frames.busy && !frames.dirty && frames.retry.is_none());
+            assert_eq!(frames.shown, (!surface_error).then_some(1));
+            assert_eq!(perf.skipped, u64::from(surface_error));
+            assert!(frames.pending.is_none());
+            let next = frames.painting.unwrap();
+            assert!(next.start >= now);
+            assert_eq!(next.request, Some((now, now)));
+            frames.complete(2);
+            frames
+                .redraw(
+                    &mut perf,
+                    &mut (),
+                    |_, _| panic!("extra paint"),
+                    |_, redraw| {
+                        assert_eq!(*redraw, Redraw::Fresh(2));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(frames.shown, Some(2));
+            assert_eq!(frames.retries, 0);
+            assert!(frames.painting.is_none());
+        }
+    }
+
+    #[test]
+    fn dispatch_failure_still_attempts_ready_frame_and_propagates_errors() {
+        for fatal in [false, true] {
+            let mut frames = Frames {
+                ready: Some(1),
+                dirty: true,
+                ..Default::default()
+            };
+            let error = frames
+                .redraw(
+                    &mut Perf::default(),
+                    &mut (),
+                    |_, _| Err(io::Error::other("disconnected")),
+                    |_, redraw| {
+                        assert_eq!(*redraw, Redraw::Fresh(1));
+                        if fatal {
+                            Err(RenderError::Device("lost".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if fatal {
+                    "native device: lost"
+                } else {
+                    "disconnected"
+                }
+            );
+            assert_eq!(frames.shown, (!fatal).then_some(1));
+            assert!(!frames.busy && frames.dirty);
+        }
+    }
+
+    #[test]
+    fn surface_retry_keeps_original_timing_until_limit() {
+        let mut perf = Perf::default();
+        perf.enabled = true;
+        let now = Instant::now();
+        let mut frames = Frames {
+            ready: Some(1),
+            painting: Some(PaintTiming {
+                start: now,
+                request: Some((now, now)),
+            }),
+            ..Default::default()
+        };
+        for attempt in 1..=41 {
+            let result = frames.redraw(
+                &mut perf,
+                &mut (),
+                |_, _| panic!("retry repainted"),
+                |_, redraw| {
+                    assert_eq!(*redraw, Redraw::Fresh(1));
+                    Err(RenderError::Surface("lost".into()))
+                },
+            );
+            if attempt <= 40 {
+                result.unwrap();
+                assert_eq!(frames.painting.unwrap().start, now);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(perf.skipped, 40);
+    }
 
     #[test]
     fn painter_failure_survives_event_loop_shutdown() {
