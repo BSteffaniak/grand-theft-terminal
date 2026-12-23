@@ -110,7 +110,15 @@ fn paint(rx: mpsc::Receiver<Job>, send: impl Fn(Option<Frame>) -> bool) -> io::R
     })
 }
 
+#[derive(Debug, PartialEq)]
+enum Redraw<T> {
+    Fresh(T),
+    Exposure(T),
+}
+
 struct Frames<T> {
+    pending_scale: Option<f32>,
+    retry: Option<T>,
     busy: bool,
     obsolete: bool,
     dirty: bool,
@@ -120,6 +128,8 @@ struct Frames<T> {
 impl<T> Default for Frames<T> {
     fn default() -> Self {
         Self {
+            pending_scale: None,
+            retry: None,
             busy: false,
             obsolete: false,
             dirty: false,
@@ -132,14 +142,33 @@ impl<T> Frames<T> {
     // While painting, retain only intent: take the latest snapshot when free.
     fn request(&mut self) -> bool {
         let first = !self.dirty;
+        self.retry = None;
         self.dirty = true;
         first && !self.busy && self.ready.is_none()
     }
     fn invalidate(&mut self) {
         self.obsolete = self.busy;
         self.ready = None;
+        self.retry = None;
         self.shown = None;
         self.dirty = true;
+    }
+    // Completion wakes the host. Until then, don't query window geometry or
+    // consume the last scale event. A minimized surface also defers scale.
+    fn surface(
+        &mut self,
+        measure: impl FnOnce() -> PhysicalSize,
+    ) -> Option<(PhysicalSize, Option<f32>)> {
+        if self.busy {
+            return None;
+        }
+        let size = measure();
+        let scale = if size.is_empty() {
+            None
+        } else {
+            self.pending_scale.take()
+        };
+        Some((size, scale))
     }
     fn begin(&mut self) -> bool {
         if self.busy || self.ready.is_some() || !self.dirty {
@@ -149,13 +178,29 @@ impl<T> Frames<T> {
         self.dirty = false;
         true
     }
-    fn for_redraw(&mut self) -> Option<T>
+    fn for_redraw(&mut self) -> Option<Redraw<T>>
     where
         T: Clone,
     {
-        match self.ready.take() {
-            None if !self.dirty && !self.busy => self.shown.clone(),
-            ready => ready,
+        // Give each completion one attempt even under continuous ticks. A
+        // failed attempt or a cached exposure must not delay newer work.
+        if let Some(frame) = self.ready.take() {
+            return Some(Redraw::Fresh(frame));
+        }
+        if self.dirty || self.busy {
+            return None;
+        }
+        self.retry
+            .take()
+            .map(Redraw::Fresh)
+            .or_else(|| self.shown.clone().map(Redraw::Exposure))
+    }
+    fn failed(&mut self, redraw: Redraw<T>) {
+        // An exposure remains in shown; never promote it to a new frame.
+        if !self.dirty
+            && let Redraw::Fresh(frame) = redraw
+        {
+            self.retry = Some(frame);
         }
     }
     fn complete(&mut self, frame: T) {
@@ -228,6 +273,7 @@ impl App {
         self.frames.invalidate();
         self.painting = None;
         if !self.occluded
+            && !self.frames.busy
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -256,15 +302,14 @@ impl App {
     }
 
     fn draw(&mut self, window: &Arc<Window>) -> io::Result<()> {
-        // Completion always requests a visible redraw. Coalesce resize bursts
-        // until then rather than reconfiguring a surface we cannot present to.
-        if self.frames.busy {
+        let Some((size, scale)) = self.frames.surface(|| {
+            let size = window.inner_size();
+            PhysicalSize {
+                width: size.width,
+                height: size.height,
+            }
+        }) else {
             return Ok(());
-        }
-        let size = window.inner_size();
-        let size = PhysicalSize {
-            width: size.width,
-            height: size.height,
         };
         if size.is_empty() {
             self.extent = size;
@@ -280,7 +325,11 @@ impl App {
                 renderer.resize(size);
             }
         }
-        if self.renderer.is_none() {
+        if let Some(renderer) = &mut self.renderer {
+            if let Some(scale) = scale {
+                renderer.set_scale_factor(scale).map_err(io::Error::other)?;
+            }
+        } else {
             self.renderer = Some(
                 wait(NativeRenderer::new(
                     window.clone(),
@@ -295,13 +344,19 @@ impl App {
         }
         let renderer = self.renderer.as_mut().unwrap();
         // A real OS expose still needs a present, but not a second world paint.
-        if let Some(frame) = self.frames.for_redraw() {
+        if let Some(redraw) = self.frames.for_redraw() {
             let timing = self.painting.take();
             let start = timing.map(|(start, _)| start).or_else(|| self.perf.start());
             window.pre_present_notify();
-            match renderer.present_shared(frame.clone()) {
+            let result = match &redraw {
+                Redraw::Fresh(frame) => renderer.present_shared(frame.clone()),
+                Redraw::Exposure(frame) => renderer.present_exposure(frame.clone()),
+            };
+            match result {
                 Ok(_) => {
-                    self.frames.shown = Some(frame);
+                    if let Redraw::Fresh(frame) = redraw {
+                        self.frames.shown = Some(frame);
+                    }
                     self.retries = 0;
                     self.perf
                         .delivered(start, timing.and_then(|(_, sampled)| sampled));
@@ -309,8 +364,8 @@ impl App {
                 Err(RenderError::Surface(_)) if self.retries < 40 => {
                     self.retries += 1;
                     self.perf.skipped += 1;
-                    if !self.frames.dirty {
-                        self.frames.ready = Some(frame);
+                    self.frames.failed(redraw);
+                    if self.frames.retry.is_some() {
                         self.painting = timing;
                     }
                 }
@@ -378,12 +433,8 @@ impl App {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.frames.pending_scale = Some(scale_factor as f32);
                 self.invalidate();
-                if let Some(renderer) = &mut self.renderer {
-                    renderer
-                        .set_scale_factor(scale_factor as f32)
-                        .map_err(io::Error::other)?;
-                }
             }
             WindowEvent::RedrawRequested if !self.occluded => self.draw(window)?,
             WindowEvent::MouseInput {
@@ -627,7 +678,7 @@ impl ApplicationHandler<Option<Frame>> for App {
                 {
                     self.perf.dropped += 1;
                 }
-                if self.frames.request() || (self.retries > 0 && !self.frames.busy) {
+                if self.frames.request() {
                     window.request_redraw();
                 }
             } else {
@@ -721,14 +772,99 @@ mod tests {
         }
         frames.complete(1);
         assert!(!frames.begin());
-        assert_eq!(frames.for_redraw(), Some(1));
+        assert_eq!(frames.for_redraw(), Some(Redraw::Fresh(1)));
         assert!(frames.begin());
         frames.complete(121);
-        frames.shown = frames.for_redraw();
-        assert_eq!(frames.for_redraw(), Some(121));
+        assert_eq!(frames.for_redraw(), Some(Redraw::Fresh(121)));
+        frames.shown = Some(121);
+        assert_eq!(frames.for_redraw(), Some(Redraw::Exposure(121)));
         assert!(!frames.begin());
         assert!(frames.request());
         assert_eq!(frames.for_redraw(), None);
+    }
+
+    #[test]
+    fn retries_never_displace_dirty_work_or_change_exposure_provenance() {
+        let mut frames = Frames {
+            shown: Some(1),
+            ..Default::default()
+        };
+        let exposure = frames.for_redraw().unwrap();
+        assert_eq!(exposure, Redraw::Exposure(1));
+        frames.failed(exposure);
+        assert_eq!(frames.for_redraw(), Some(Redraw::Exposure(1)));
+        assert!(frames.request());
+        assert!(frames.begin());
+        assert_eq!(frames.for_redraw(), None);
+        frames.complete(2);
+        let fresh = frames.for_redraw().unwrap();
+        frames.failed(fresh);
+        let retry = frames.for_redraw().unwrap();
+        assert_eq!(retry, Redraw::Fresh(2));
+        frames.failed(retry);
+        assert!(frames.request());
+        assert_eq!(frames.for_redraw(), None);
+        assert!(frames.begin());
+        assert!(!frames.request());
+        frames.complete(3);
+        let fresh = frames.for_redraw().unwrap();
+        assert_eq!(fresh, Redraw::Fresh(3));
+        frames.failed(fresh);
+        assert!(frames.retry.is_none());
+        assert!(frames.begin());
+    }
+
+    #[test]
+    fn blocked_painter_discards_old_surface_and_coalesces_scale_changes() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut frames = Frames::default();
+        assert!(frames.request());
+        assert!(frames.begin());
+        tx.send(Job {
+            area: Rect::new(0, 0, 24, 8),
+            capabilities: PictureCapabilities::default(),
+            draw: Box::new(move |_| {
+                worker_gate.wait();
+                worker_gate.wait();
+            }),
+        })
+        .unwrap();
+        drop(tx);
+        let worker = thread::spawn(move || {
+            let result = std::cell::Cell::new(None);
+            paint(rx, |frame| {
+                result.set(frame);
+                true
+            })
+            .unwrap();
+            result.into_inner().unwrap()
+        });
+        gate.wait();
+        for scale in [1.25, 2., 1.5] {
+            frames.pending_scale = Some(scale);
+            frames.invalidate();
+            frames.invalidate(); // paired resize must not clear the scale
+            assert!(frames.surface(|| panic!("busy resize")).is_none());
+            assert!(!frames.request());
+            assert!(!frames.begin());
+        }
+        gate.wait();
+        frames.complete(worker.join().unwrap());
+        assert!(frames.for_redraw().is_none());
+        let size = PhysicalSize {
+            width: 1200,
+            height: 800,
+        };
+        assert_eq!(
+            frames.surface(PhysicalSize::default),
+            Some((PhysicalSize::default(), None))
+        );
+        assert_eq!(frames.surface(|| size), Some((size, Some(1.5))));
+        assert_eq!(frames.surface(|| size), Some((size, None)));
+        assert!(frames.begin());
+        assert!(!frames.begin());
     }
 
     #[test]
@@ -751,6 +887,6 @@ mod tests {
         assert_eq!(frames.for_redraw(), None);
         assert!(frames.begin());
         frames.complete(4);
-        assert_eq!(frames.for_redraw(), Some(4));
+        assert_eq!(frames.for_redraw(), Some(Redraw::Fresh(4)));
     }
 }

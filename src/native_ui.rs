@@ -243,6 +243,21 @@ mod tests {
         let mut game = crate::fresh(2);
         let area = Rect::new(0, 0, 48, 8);
         let paint = ui.paint_job(area, &game, &seats);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let worker = thread::spawn(move || {
+            let state = bmux_tui::presentation::PresentationState::new(area);
+            assert!(
+                state
+                    .prepare(bmux_tui::damage::Damage::Full, move |cx| {
+                        worker_gate.wait();
+                        worker_gate.wait();
+                        paint(cx);
+                    })
+                    .is_some()
+            );
+        });
+        gate.wait();
         for tick in 0..4 {
             for controls in [&mut ui, &mut reference] {
                 if tick == 0 {
@@ -264,16 +279,8 @@ mod tests {
         // The job owns its game and views even after the host changes both.
         drop(ui);
         drop(game);
-        thread::spawn(move || {
-            let state = bmux_tui::presentation::PresentationState::new(area);
-            assert!(
-                state
-                    .prepare(bmux_tui::damage::Damage::Full, paint)
-                    .is_some()
-            );
-        })
-        .join()
-        .unwrap();
+        gate.wait();
+        worker.join().unwrap();
     }
 
     #[test]
