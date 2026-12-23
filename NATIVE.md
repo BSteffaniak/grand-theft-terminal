@@ -12,6 +12,10 @@ The optional window uses winit for local events and BTerm's native renderer for 
 
 For a manual check, move continuously past what would be the screen edge, switch applications, return without clicking, then click again and test Esc. Confirm the system cursor is visible and free after closing while captured.
 
+## Measuring native presentation
+
+Run `GTT_PERF=1 cargo run --release --locked --features native -- play --native` and exit normally. The `native_ui_wall` line reports count, mean and maximum time in microseconds for renderer initialization, resizing, scale changes, fresh presentations and exposure redraws. Operations with no samples are omitted. Presentation times include failed attempts and retries, not just successful frames. They measure how long the event loop spent in the call, not when pixels reached the screen. The CPU painter can work on the next frame during presentation, so do not add these durations to paint time.
+
 ## Two local keyboards (backend dependent)
 
 Run `cargo run --release --locked --features native -- play --native --split`.
