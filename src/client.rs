@@ -699,6 +699,40 @@ fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::So
     }
 }
 
+#[cfg(test)]
+mod drive_tests;
+
+// Keep the input drain (including Escape timeout and mouse negotiation) on
+// its existing schedule. Near the tick, absorb coarse timer slack before a
+// short final blocking sleep. Neither wake adds an input sample or spins.
+fn wait_for_poll(
+    now: Instant,
+    next: Instant,
+    mut sleep: impl FnMut(Duration),
+    clock: impl FnOnce() -> Instant,
+) {
+    const POLL: Duration = Duration::from_millis(6);
+    const MARGIN: Duration = Duration::from_millis(1);
+    let remaining = next.saturating_duration_since(now);
+    let delay = remaining.min(POLL);
+    let coarse = remaining.saturating_sub(MARGIN);
+    if !coarse.is_zero() && coarse < delay {
+        sleep(coarse);
+        let tail = (now + delay).saturating_duration_since(clock());
+        if !tail.is_zero() {
+            sleep(tail);
+        }
+    } else if !delay.is_zero() {
+        sleep(delay);
+    }
+}
+
+// Skip redundant snapshots in a fast catch-up burst, but don't require the
+// simulation to get ahead of the clock before the presenter can make progress.
+fn skip_snapshot(next: Instant, now: Instant, last_publish: Option<Instant>) -> bool {
+    next <= now && last_publish.is_some_and(|last| now.duration_since(last) < STEP)
+}
+
 fn drive(
     session: &mut crate::Session,
     paced: bool,
@@ -725,6 +759,7 @@ fn drive(
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     let mut reader = bmux_tui::terminal_io::input::RawInput::open_stdout_tty()?;
     let mut next = Instant::now();
+    let mut last_publish = None;
     let mut tick = 0;
     loop {
         let poll = perf.start();
@@ -778,7 +813,7 @@ fn drive(
         perf.input.finish(poll);
         let now = Instant::now();
         if now < next {
-            thread::sleep((next - now).min(Duration::from_millis(6)));
+            wait_for_poll(now, next, thread::sleep, Instant::now);
             continue;
         }
         let sampled = perf.sampled(now, next);
@@ -807,20 +842,21 @@ fn drive(
         if now.saturating_duration_since(next) > STEP * 4 {
             next = now + STEP;
         }
-        if next <= now {
-            // A sustained catch-up run must still notice a failed writer.
-            if presenter.is_finished() {
-                return Ok(());
-            }
+        if next <= now && presenter.is_finished() {
+            return Ok(());
+        }
+        if skip_snapshot(next, now, last_publish) {
             perf.skipped += 1;
             continue;
         }
         let start = perf.start();
         let frame = Snapshot::capture(frames.spare().map(|d| d.frame), &session.game, &desk);
         perf.snapshot.finish(start);
-        let ready = (perf.enabled || paced).then(Instant::now);
+        let published_at = Instant::now();
+        last_publish = Some(published_at);
+        let ready = (perf.enabled || paced).then_some(published_at);
         if let Some(row) = &mut row {
-            row.publish = Some(ready.unwrap_or_else(Instant::now));
+            row.publish = last_publish;
         }
         let published = frames.publish(Delivery {
             lag_quarters: 0,
