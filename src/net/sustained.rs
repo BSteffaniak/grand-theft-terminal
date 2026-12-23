@@ -1,10 +1,48 @@
 //! Opt-in wall-clock test: no virtual ticks or simulated clients bypassing TLS.
 use super::*;
 
+pub(super) struct Timer {
+    pub started: Instant,
+    cpu: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Timing {
+    wall: Duration,
+    cpu: Option<Duration>,
+}
+
+fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return Some(publication_cpu::thread_cpu_ns());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+impl Timer {
+    pub fn start(record: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            cpu: if record { thread_cpu_ns() } else { None },
+        }
+    }
+
+    pub fn elapsed(&self) -> Timing {
+        let wall = self.started.elapsed();
+        let cpu = self
+            .cpu
+            .and_then(|start| thread_cpu_ns()?.checked_sub(start));
+        Timing {
+            wall,
+            cpu: cpu.map(Duration::from_nanos),
+        }
+    }
+}
+
 pub(super) struct Sample {
     pub started: Instant,
-    pub work: Duration,
-    pub simulation: Duration,
+    pub work: Timing,
+    pub simulation: Timing,
     pub checkpoint: Option<Duration>,
     pub late: Duration,
 }
@@ -18,9 +56,30 @@ fn load_fixtures() {
     }
 }
 
-fn percentile(mut values: Vec<Duration>, p: usize) -> Duration {
+fn percentiles(mut values: Vec<Duration>) -> [Duration; 3] {
     values.sort_unstable();
-    values[(p * values.len()).div_ceil(100) - 1]
+    [95usize, 99, 100].map(|p| values[(p * values.len()).div_ceil(100) - 1])
+}
+
+// Pair before ranking: a slow wall tick need not be a CPU outlier. The gap
+// includes blocking as well as descheduling, not just scheduler latency.
+fn report(label: &str, timings: impl Iterator<Item = Timing> + Clone) -> [Duration; 3] {
+    let wall = percentiles(timings.clone().map(|t| t.wall).collect());
+    let (cpu, gap): (Vec<_>, Vec<_>) = timings
+        .filter_map(|t| {
+            let cpu = t.cpu?;
+            Some((cpu, t.wall.saturating_sub(cpu)))
+        })
+        .unzip();
+    if !cpu.is_empty() {
+        let count = cpu.len();
+        eprintln!(
+            "{label} p95/99/max wall={wall:.3?} thread_cpu={:.3?} wall_minus_cpu={:.3?} cpu_samples={count}",
+            percentiles(cpu),
+            percentiles(gap)
+        );
+    }
+    wall
 }
 
 fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Result<bool> {
@@ -117,11 +176,13 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     assert_eq!(saved.players.len(), n);
     samples.retain(|s| (start..end).contains(&s.started));
     let hz = samples.len() as f64 / (end - start).as_secs_f64();
-    let work = |p| percentile(samples.iter().map(|s| s.work).collect(), p);
-    let (p95, p99, max) = (work(95), work(99), work(100));
-    let sim99 = percentile(samples.iter().map(|s| s.simulation).collect(), 99);
+    let [p95, p99, max] = report("work", samples.iter().map(|s| s.work));
+    let [_, sim99, _] = report("simulation", samples.iter().map(|s| s.simulation));
     let late = samples.iter().map(|s| s.late).max().unwrap();
-    let missed = samples.iter().filter(|s| s.late + s.work > TICK).count();
+    let missed = samples
+        .iter()
+        .filter(|s| s.late + s.work.wall > TICK)
+        .count();
     let saves: Vec<_> = samples.iter().filter_map(|s| s.checkpoint).collect();
     assert!(!saves.is_empty());
     eprintln!(
@@ -165,15 +226,16 @@ fn dispersed_simulation() {
     inputs[1].forward = 1.;
     let mut samples = Vec::new();
     for _ in 0..300 {
-        let start = Instant::now();
+        let start = Timer::start(true);
         crate::advance(&mut game, &inputs);
         samples.push(start.elapsed());
     }
+    let [p95, p99, _] = report("advance", samples.iter().copied());
     eprintln!(
         "100 dispersed: total {:?}, p95 {:?}, p99 {:?}, hash {:016x}",
-        samples.iter().sum::<Duration>(),
-        percentile(samples.clone(), 95),
-        percentile(samples, 99),
+        samples.iter().map(|t| t.wall).sum::<Duration>(),
+        p95,
+        p99,
         crate::hash(&game)
     );
 }

@@ -941,7 +941,7 @@ fn host_loop(
     let mut policy_error = None;
     while !stop.try_exists()? {
         #[cfg(test)]
-        let started = Instant::now();
+        let tick = sustained::Timer::start(samples.is_some());
         let mut policy = match policy::Policy::read(dir) {
             Ok(policy) => policy,
             Err(e) => {
@@ -1007,7 +1007,7 @@ fn host_loop(
             continue;
         }
         #[cfg(test)]
-        let sim = Instant::now();
+        let sim = sustained::Timer::start(samples.is_some());
         dirty |= advance_host(&mut game, &inputs);
         #[cfg(test)]
         let simulation = sim.elapsed();
@@ -1041,11 +1041,11 @@ fn host_loop(
         #[cfg(test)]
         if let Some(log) = samples.as_mut() {
             log.push(sustained::Sample {
-                started,
+                started: tick.started,
                 simulation,
                 checkpoint,
-                work: started.elapsed(),
-                late: started.saturating_duration_since(next),
+                work: tick.elapsed(),
+                late: tick.started.saturating_duration_since(next),
             });
         }
         // Keep phase through a slow checkpoint or a late wake-up instead of

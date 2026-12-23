@@ -147,7 +147,7 @@ fn oversized_union_does_not_reject_a_small_view() -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn cpu() -> u64 {
+pub(super) fn thread_cpu_ns() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(id: std::ffi::c_uint) -> u64;
     }
@@ -222,9 +222,9 @@ fn publication_cpu() -> io::Result<()> {
             let mut results = [Vec::new(), Vec::new()];
             for round in 0..110 {
                 for index in [round % 2, 1 - round % 2] {
-                    let start = cpu();
+                    let start = thread_cpu_ns();
                     run(index == 1)?;
-                    let elapsed = cpu() - start;
+                    let elapsed = thread_cpu_ns() - start;
                     if round >= 10 {
                         results[index].push(elapsed);
                     }
