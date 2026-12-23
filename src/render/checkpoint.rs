@@ -39,6 +39,8 @@ pub(super) struct Checkpoint {
     stable: Vec<Block>,
     live: Vec<Block>,
     prefix_only: bool,
+    // Only a fully covered, pre-fog layer is independent of the clear RGB.
+    covered: bool,
     pixels: Pixels,
 }
 
@@ -87,14 +89,29 @@ impl Checkpoint {
             environment,
             tile,
         };
-        if self.key != Some(key) {
+        if self
+            .key
+            .is_none_or(|old| old.view != view || old.tile != tile)
+        {
             self.key = Some(key);
+            self.covered = false;
             self.prefix_only = false;
             self.pixels = Pixels::Learning;
             self.stable.clear();
             self.stable
                 .extend_from_slice(&blocks[..blocks.len().min(MAX_BLOCKS)]);
             return Plan::Draw;
+        }
+        // Lighting never changes the sequence of mesh inputs. Recapture that
+        // sequence on this draw rather than drawing everything, forgetting it,
+        // then capturing again next paint. Sky is only the clear value before
+        // finish: it can change without recapture iff no clear pixel survives.
+        let mut previous = self.key.replace(key).unwrap().environment;
+        if self.covered && environment.fog == super::Fog::None {
+            previous.sky = environment.sky;
+        }
+        if previous != environment {
+            self.pixels = Pixels::Learning;
         }
         self.live.clear();
         let old = self.stable.len();
@@ -163,6 +180,14 @@ impl Checkpoint {
             self.live.extend_from_slice(&blocks[cursor..split]);
             cursor = blocks.len();
         }
+        // Don't probe a crowd to rescue a smaller tail. Keep just the exact
+        // prefix and draw the rest once, in source order. This is a work
+        // limit, never a relaxation of the equality or depth tests.
+        if self.live.len() > self.stable.len() - common {
+            self.stable.truncate(common);
+            self.live.clear();
+            cursor = common;
+        }
         if self.stable.len() == old && !matches!(self.pixels, Pixels::Learning) {
             #[cfg(test)]
             {
@@ -205,12 +230,17 @@ impl Checkpoint {
         pass: &mut super::Pass,
         plan: Plan,
         blocks: &[Block],
-        draw: impl Fn(&mut super::Pass, &[Block]),
+        mut draw: impl FnMut(&mut super::Pass, &[Block]),
     ) -> bool {
         let key = self.key.unwrap();
         let end = match plan {
             Plan::Capture(end) => {
                 draw(pass, &self.stable);
+                // Inspect the layer itself, before live objects or effects can
+                // fill any holes. Recheck only when that layer is rebuilt.
+                let size = pass.frame.pixels();
+                self.covered = (0..size.height)
+                    .all(|y| (0..size.width).all(|x| pass.frame.depth(x, y).is_some()));
                 end
             }
             Plan::Resume(end) => end,
@@ -229,13 +259,21 @@ impl Checkpoint {
             }
             pass.raster
                 .begin(&mut pass.frame, &key.view, &key.environment);
-            draw(pass, &self.live);
+            // The probe starts empty. Anything that loses every depth test
+            // against earlier live draws must also lose with stable geometry
+            // present. Compact in order; never redraw those instances.
+            self.live.retain(|part| {
+                let before = pass.raster.stats().pixels_written;
+                draw(pass, std::slice::from_ref(part));
+                pass.raster.stats().pixels_written != before
+            });
             let Some(visible) = self.overlap(&pass.frame) else {
                 #[cfg(test)]
                 {
                     self.reused_after_gap = 0;
                 }
                 self.prefix_only = true;
+                self.covered = false;
                 self.pixels = Pixels::Learning;
                 self.stable.clear();
                 self.stable
@@ -304,8 +342,10 @@ mod tests {
             };
             baseline.clear(env.sky);
             let plan = cache.plan(true, view, env, (0, 0), &[]);
-            if matches!(plan, Plan::Draw) {
+            if !matches!(plan, Plan::Resume(_)) {
                 pass.raster.begin(&mut pass.frame, &view, &env);
+            }
+            if matches!(plan, Plan::Draw) {
                 cache.retain_complete(0);
             } else {
                 assert!(cache.replay(&mut pass, plan, &[], |_, b| assert!(b.is_empty())));
@@ -313,6 +353,64 @@ mod tests {
             assert_eq!(pass.frame.digest(), baseline.digest());
         }
         assert_eq!(cache.hits, 2);
+    }
+
+    #[test]
+    fn covered_layer_survives_sky_but_relights_once_and_skips_zero_write_probes() {
+        use super::super::{Pass, Rotations, rgb};
+        let view = View::new(
+            &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
+            Rect::new(0, 0, 32, 16).size(),
+            2.,
+        )
+        .unwrap();
+        let wall = Block::new(Pos::new(0., 0., 5.), 40., 40., 1., 0x884422);
+        let mut actor = Block::new(Pos::new(0., 0., 3.), 1., 1., 1., 0x3366aa);
+        let mut pass = Pass::default();
+        let mut reference = Pass::default();
+        let mut cache = Checkpoint::default();
+        for i in 0..5 {
+            let env = Environment {
+                sky: rgb(0x123450 + i).rgb().unwrap(),
+                ambient: if i < 3 { 0.4 } else { 0.6 },
+                ..Environment::default()
+            };
+            actor.color += 1;
+            // The second actor loses every depth test to the first. The
+            // duplicate wall is intentional: the retained tail has two draws.
+            let blocks = [actor, actor, wall, wall];
+            let draw = |pass: &mut Pass, batch: &[Block]| {
+                pass.draw_blocks(batch, true, &view, &env, &mut Rotations::new());
+            };
+            reference.raster.begin(&mut reference.frame, &view, &env);
+            draw(&mut reference, &blocks);
+            let plan = cache.plan(true, view, env, (0, 0), &blocks);
+            match i {
+                0 => {
+                    assert!(matches!(plan, Plan::Draw));
+                    continue;
+                }
+                1 | 3 => {
+                    assert!(matches!(plan, Plan::Capture(4)));
+                    pass.raster.begin(&mut pass.frame, &view, &env);
+                }
+                _ => assert!(matches!(plan, Plan::Resume(4))),
+            }
+            assert_eq!(cache.live.len(), 2);
+            assert!(cache.replay(&mut pass, plan, &blocks, draw));
+            assert!(cache.covered);
+            assert_eq!(cache.live.len(), 1);
+            assert_eq!(pass.frame.digest(), reference.frame.digest());
+        }
+        // More interleaved draws than retained draws: restore source order
+        // without probing the oversized group.
+        let blocks = [actor, actor, actor, wall, wall];
+        let env = cache.key.unwrap().environment;
+        assert!(matches!(
+            cache.plan(true, view, env, (0, 0), &blocks),
+            Plan::Capture(0)
+        ));
+        assert!(cache.live.is_empty());
     }
 
     #[test]
@@ -344,7 +442,7 @@ mod tests {
         changed.ambient += 0.1;
         assert!(matches!(
             cache.plan(true, view, changed, (1, 0), &[b]),
-            Plan::Draw
+            Plan::Capture(1)
         ));
     }
 

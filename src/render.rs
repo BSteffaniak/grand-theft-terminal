@@ -1073,26 +1073,24 @@ fn draw_pass<const SUBFRAME: bool>(
         pass.surfaces.prepare(&blocks, &pass.frame, indoor);
         // Keep the prefix in the live frame when nothing follows it. Paint
         // reads that frame but must still advance color holds and glyph bands.
-        let draw = |pass: &mut Pass, batch: &[Block]| {
-            if !batch.is_empty() {
-                BOX_ROTATIONS.with_borrow_mut(|rotations| {
-                    pass.draw_blocks(batch, indoor, &view, &environment, rotations);
-                });
-            }
-        };
-        if matches!(plan, checkpoint::Plan::Draw) {
-            draw(pass, &blocks);
-            if indoor && pass.lights.is_empty() && environment.fog == Fog::None {
-                pass.checkpoint.retain_complete(blocks.len());
-            }
-        } else {
-            let mut cache = std::mem::take(&mut pass.checkpoint);
-            if !cache.replay(pass, plan, &blocks, draw) {
-                terrain(pass);
+        BOX_ROTATIONS.with_borrow_mut(|rotations| {
+            let mut draw = |pass: &mut Pass, batch: &[Block]| {
+                pass.draw_blocks(batch, indoor, &view, &environment, rotations);
+            };
+            if matches!(plan, checkpoint::Plan::Draw) {
                 draw(pass, &blocks);
+                if indoor && pass.lights.is_empty() && environment.fog == Fog::None {
+                    pass.checkpoint.retain_complete(blocks.len());
+                }
+            } else {
+                let mut cache = std::mem::take(&mut pass.checkpoint);
+                if !cache.replay(pass, plan, &blocks, &mut draw) {
+                    terrain(pass);
+                    draw(pass, &blocks);
+                }
+                pass.checkpoint = cache;
             }
-            pass.checkpoint = cache;
-        }
+        });
         blocks.clear();
         #[cfg(test)]
         tour_cpu::lap(|t, ns| t.objects += ns);
