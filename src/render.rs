@@ -938,9 +938,7 @@ fn draw_pass<const SUBFRAME: bool>(
     let weather = Weather::from_front(game.tick, day, accent, front, drops);
     let sun = lighting::daylight(day);
     let environment = Environment {
-        // Fog is off. Both presenters replace every uncovered sample with
-        // live weather, so a changing horizon is not an indoor raster input.
-        sky: rgb(if indoor { 0 } else { weather.horizon }).rgb().unwrap(),
+        sky: rgb(weather.horizon).rgb().unwrap(),
         ambient: if indoor {
             0.60
         } else {
@@ -1857,6 +1855,13 @@ mod tests {
             let mut game = crate::fresh(1);
             let area = Rect::new(0, 0, 120, 40);
             let mut out = Vec::new();
+            if !reuse {
+                PASSES.with_borrow_mut(|passes| {
+                    let mut pass = Pass::default();
+                    pass.checkpoint.bypass = true;
+                    passes.push(pass);
+                });
+            }
             let mut saved = 0;
             for _ in 0..8 {
                 crate::advance(&mut game, &[]);
@@ -1873,9 +1878,6 @@ mod tests {
                     let pass = &mut passes[0];
                     out.push((pass.frame.digest(), buffer));
                     saved += pass.checkpoint.reused_after_gap;
-                    if !reuse {
-                        pass.checkpoint = Default::default();
-                    }
                 });
             }
             if reuse {

@@ -28,6 +28,8 @@ fn same(a: &Block, b: &Block) -> bool {
 #[derive(Default)]
 pub(super) struct Checkpoint {
     #[cfg(test)]
+    pub(super) bypass: bool,
+    #[cfg(test)]
     pub(super) hits: usize,
     #[cfg(test)]
     pub(super) reused_after_gap: usize,
@@ -68,6 +70,10 @@ impl Checkpoint {
         #[cfg(test)]
         {
             self.reused_after_gap = 0;
+        }
+        #[cfg(test)]
+        if self.bypass {
+            return Plan::Draw;
         }
         let size = view.pixels();
         if !indoor || usize::from(size.width) * usize::from(size.height) > 320_000 {
@@ -277,6 +283,37 @@ mod tests {
     use super::*;
     use bmux_tui::geometry::Rect;
     use bmux_tui_components::world::{Camera, Vec3};
+
+    #[test]
+    fn changed_horizon_clears_uncovered_samples_like_a_fresh_draw() {
+        use super::super::{Pass, rgb};
+        let view = View::new(
+            &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
+            Rect::new(0, 0, 16, 8).size(),
+            2.,
+        )
+        .unwrap();
+        let mut cache = Checkpoint::default();
+        let mut pass = Pass::default();
+        let mut baseline = FrameBuffer::new();
+        baseline.resize_pixels(view.pixels());
+        for sky in [0x123456, 0x123456, 0x123457, 0x123457] {
+            let env = Environment {
+                sky: rgb(sky).rgb().unwrap(),
+                ..Environment::default()
+            };
+            baseline.clear(env.sky);
+            let plan = cache.plan(true, view, env, (0, 0), &[]);
+            if matches!(plan, Plan::Draw) {
+                pass.raster.begin(&mut pass.frame, &view, &env);
+                cache.retain_complete(0);
+            } else {
+                assert!(cache.replay(&mut pass, plan, &[], |_, b| assert!(b.is_empty())));
+            }
+            assert_eq!(pass.frame.digest(), baseline.digest());
+        }
+        assert_eq!(cache.hits, 2);
+    }
 
     #[test]
     fn exact_edits_invalidate_the_saved_layer() {
