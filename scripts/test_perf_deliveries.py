@@ -117,17 +117,16 @@ class DeliveryTests(unittest.TestCase):
     def test_motion_is_observed_on_matched_draws_only(self):
         stamps = [0, 100, 200, 300, 2000000100]
         run = capture(stamps, 60)
-        run.update(seconds=2, origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90))
+        run.update(seconds=2, origin_ns=100, gaps_ns=[100, 100], metrics=dict(frames=3, frame_bytes=90),
+                   drive_backup_sha256=perf_pty.DRIVE_SHA256)
         lines = [frame(i, i*1000, i*1000+100) +
                  f' presentation={i} interpolation_delay_us=0 done_ns={i*1000000+100000}'
                  f' car=2 x_mm={x} z_mm=132000 chase=true'
                  for i, x in enumerate([-50000, -500, 500, -500, 50000])]
         run['gtt_trace'] = perf_trace.parse(lines)
-        proof = perf_pty.drive_proof(run)
-        self.assertEqual(proof['vehicle_chase_frames'], 3)
-        self.assertEqual(proof['vehicle_moving_gaps'], 2)
-        self.assertEqual(proof['vehicle_path_m'], 2)
-        self.assertEqual(proof['vehicle_displacement_m'], 0)
+        # Two metres of path and a metre of excursion, but no forward progress.
+        with self.assertRaisesRegex(RuntimeError, 'sustained'):
+            perf_pty.drive_proof(run)
         run['seconds'] = 4
         run['frames'][-1][2] = run['reads'][-1][1] = 4000000100
         with self.assertRaisesRegex(RuntimeError, 'sustained'):

@@ -8,6 +8,7 @@ and resize use sent_ns, not planned time. These are not observed camera
 changes, game input times or physical display timestamps. A gap spanning
 one or more boundaries appears once in crossings, not in either segment.
 Trace ages and completion gaps, when available, use the same matched draws.
+Live-drive requires fresh motion proof from the recorded trace, not saved metrics.
 """
 import argparse
 import bisect
@@ -86,6 +87,14 @@ def analyze(run):
     draws = None
     if 'gtt_trace' in run:
         draws, _, _ = perf_jitter.deliveries(perf_jitter.parse_rows(run), run)
+    proof = {}
+    if scenario == 'live-drive':
+        if draws is None or 'seconds' not in run:
+            raise ValueError('live-drive requires a trace and duration')
+        try:
+            proof['drive_proof'] = perf_pty.motion_metrics(run, draws)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
     segments, crossings = [], []
     for (label, lo), (next_label, hi) in zip(cuts, cuts[1:]):
         i, j = bisect.bisect_left(times, lo), bisect.bisect_left(times, hi)
@@ -109,8 +118,9 @@ def analyze(run):
                                                - perf_trace.completion_ns(draws[i-1]))
                 crossings.append(crossing)
             crossings[-1]['events'].append(label)
-    return dict(scenario=scenario, basis='scripted sends, not observed camera',
-                segments=segments, crossings=crossings)
+    return dict(scenario=scenario, basis='scripted sends, Chase verified' if proof else
+                'scripted sends, not observed camera',
+                segments=segments, crossings=crossings, **proof)
 
 
 def main():

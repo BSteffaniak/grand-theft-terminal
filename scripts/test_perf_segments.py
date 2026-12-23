@@ -72,8 +72,87 @@ class ScenarioTests(unittest.TestCase):
                                   sent_ns=run['origin_ns']+t*pty.MS+1)
                              for t, k in pty.trace(2, name == 'idle', name == 'live-drive',
                                                    legacy_steering=legacy_route)]
-            labels = [s['after'] for s in segments.analyze(run)['segments']]
+            if name == 'live-drive':
+                with self.assertRaisesRegex(ValueError, 'requires a trace'):
+                    segments.analyze(run)
+            _, cuts = segments.boundaries(run)
+            labels = [label for label, _ in cuts[:-1]]
             self.assertEqual(labels, ['start', 'resize'] if name == 'live-drive' else ['start'])
+
+    def test_motion_recomputed_across_resize(self):
+        run = legacy(range(0, 2000, 50))
+        run.update(seconds=2, scenario='live-drive', drive_route='coast-v1',
+                   drive_backup_sha256=pty.DRIVE_SHA256)
+        run['events'] = [dict(action=k, planned_ns=run['origin_ns']+t*pty.MS,
+                              sent_ns=run['origin_ns']+t*pty.MS+1)
+                         for t, k in pty.trace(2, live_drive=True)]
+        run['gtt_trace'] = perf_trace.parse([
+            frame(i, i*50000, i*50000+100) +
+            f' presentation={i} interpolation_delay_us=0 done_ns={i*50000000+100000}'
+            f' car=2 x_mm=2000 z_mm={132000+(i-1)*100} chase=true'
+            for i in range(len(run['frames']))])
+        rows = run['gtt_trace']
+        rows[0]['chase'] = rows[-1]['chase'] = False  # warmup and stop excluded
+        proof = pty.drive_proof(run)
+        self.assertEqual(proof['vehicle_chase_frames'], 40)
+        self.assertEqual(proof['vehicle_moving_gaps'], 39)
+        self.assertEqual(proof['vehicle_path_m'], 3.9)
+        self.assertEqual(proof['vehicle_min_half_second_m'], .9)
+        run['metrics'].update(proof)
+        report = segments.analyze(run)
+        self.assertEqual(report['drive_proof'], proof)
+        self.assertEqual([s['after'] for s in report['segments']], ['start', 'resize'])
+        # A batch of moving poses with a single receipt cannot fill a stall.
+        stalled = legacy([0]*10 + list(range(500, 2000, 50)))
+        stalled.update({k: run[k] for k in ('seconds', 'scenario', 'drive_route', 'events',
+                                            'drive_backup_sha256', 'gtt_trace')})
+        with self.assertRaisesRegex(ValueError, 'sustained'):
+            segments.analyze(stalled)
+        for change in [dict(chase=False), dict(car=3), dict(bytes=31)]:
+            bad = [*rows]
+            bad[21] = dict(rows[21], **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                segments.analyze(dict(run, gtt_trace=bad))
+        with self.assertRaises(ValueError):
+            segments.analyze(dict(run, drive_backup_sha256='other'))
+        for position in [lambda i: 0, lambda i: min(i, 28)*100, lambda i: (i%2)*1200,
+                         lambda i: (i//5)*1000, lambda i: max(i-12, 0)*100,
+                         lambda i: min(i, 15)*100 + max(i-25, 0)*100]:
+            bad = dict(run, gtt_trace=[dict(row, z_mm=132000+position(i)) for i, row in enumerate(rows)])
+            with self.assertRaises(RuntimeError):
+                pty.drive_proof(bad)
+            with self.assertRaises(ValueError):
+                segments.analyze(bad)  # stored passing metrics must not qualify it
+
+    def test_fixture_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pty.subprocess, 'run') as cargo:
+            backup = Path(tmp) / 'absent' / 'drive.gtt'
+            def export(command, *, env, cwd, check):
+                self.assertEqual(command, ['cargo', 'test', '--release', '--locked', '--bin', 'gtt',
+                                           'store::tests::export_drive_start', '--', '--ignored', '--exact'])
+                self.assertTrue(check)
+                path = Path(env['GTT_DRIVE_OUT'])
+                self.assertTrue(path.is_absolute())
+                self.assertNotEqual(path, backup)
+                path.write_bytes(b'fixture')
+            cargo.side_effect = export
+            with self.assertRaises(RuntimeError):
+                pty.ensure_drive_backup(backup)
+            self.assertFalse(backup.exists())
+            expected = pty.hashlib.sha256(b'fixture').hexdigest()
+            with patch.object(pty, 'DRIVE_SHA256', expected):
+                with patch.object(pty.sys, 'argv', ['perf_pty.py', '--ensure-drive-backup', str(backup)]), \
+                        patch('builtins.print') as output:
+                    self.assertEqual(pty.main(), 0)
+                    output.assert_called_once_with(f'{expected}  {backup}')
+                self.assertEqual(backup.read_bytes(), b'fixture')
+                cargo.reset_mock()
+                pty.ensure_drive_backup(backup)
+                backup.write_bytes(b'user save')
+                with self.assertRaises(RuntimeError):
+                    pty.ensure_drive_backup(backup)
+                self.assertEqual(backup.read_bytes(), b'user save')
+                cargo.assert_not_called()
 
     def test_reject_failed_corrupt_and_late_runs(self):
         for key, value in [('exit_code', 1), ('error', 'failed'), ('gaps_ns', [0]), ('scenario', 'live-drive')]:

@@ -2,16 +2,20 @@
 """Compare existing GTT binaries on a draining POSIX PTY (Python 3.11+).
 
     python3 scripts/perf_pty.py /path/to/base /path/to/candidate --out /tmp/ab
-    GTT_DRIVE_OUT="$PWD/car.gtt" cargo test --release --locked --bin gtt \
-        store::tests::export_drive_start -- --ignored --exact
+    python3 scripts/perf_pty.py --ensure-drive-backup car.gtt
     python3 scripts/perf_pty.py ./gtt --live-drive --drive-backup car.gtt --out /tmp/live
 
+--ensure-drive-backup is a standalone preflight: verify the pinned SHA-256,
+using the locked release export test only if absent. Timing never builds.
 Default mixed coverage sends V twice, potentially reaching Photo. --live-drive
 keeps rolling through both sizes with throttle/coast cycles and no camera switches.
 These are scripted inputs. --live-drive requires the test-exported stationary
 car fixture, restored outside the timed child once per fresh home. It enables
 trace and requires matching seat-one car and Chase observations throughout
 the measured window plus at least one metre of excursion and 0.5 m per two-second bin.
+Require at least 125 mm forward (+Z) across multiple receipts in every
+500 ms receipt window, including the first and last windows. An intermediate
+pose must be at least 25 mm from both endpoints along that axis.
 Positions are presented poses, not a reconstruction of every physics step.
 Use perf_segments.py on existing run.json files to split by sent V and resize.
 
@@ -488,26 +492,80 @@ def drive_proof(result):
         draws, _, _ = perf_jitter.deliveries(result['gtt_trace'], result)
     except (KeyError, ValueError, StopIteration) as exc:
         raise RuntimeError(f'cannot match drive trace: {exc}') from exc
-    if any(r.get('car') != 2 or not r.get('chase') for r in draws):
+    return motion_metrics(result, draws)
+
+
+def motion_metrics(result, draws):
+    """Only call with measured, ordinal-matched deliveries (also used by replay)."""
+    if result.get('drive_backup_sha256') != DRIVE_SHA256:
+        raise RuntimeError('missing or incorrect drive fixture digest')
+    if any(r.get('car') != 2 or r.get('chase') is not True for r in draws):
         raise RuntimeError('missing fixture vehicle or Chase view on a measured draw')
     points = [(r['x_mm'], r['z_mm']) for r in draws]
     steps = [math.dist(a, b) for a, b in zip(points, points[1:])]
     excursion = max(math.dist(points[0], p) for p in points)
     if excursion < 1000:
         raise RuntimeError('less than one metre of observed vehicle motion')
-    # Use receipt time, never the game's clock. Divide odd lengths evenly
-    # so a short final fragment cannot masquerade as a stationary interval.
+    # Use receipt time, never the game's clock. Keep the original path gate.
+    if type(result.get('seconds')) is not int or result['seconds'] < 2:
+        raise RuntimeError('invalid drive duration')
+    duration = result['seconds'] * NS
+    elapsed = [result['frames'][r['presentation']][2] - result['origin_ns'] for r in draws]
     bins = max(1, result['seconds']//2)
     paths = [0.] * bins
-    for draw, step in zip(draws[1:], steps, strict=True):
-        elapsed = result['frames'][draw['presentation']][2] - result['origin_ns']
-        paths[elapsed*bins//(result['seconds']*NS)] += step
+    for stamp, step in zip(elapsed[1:], steps, strict=True):
+        paths[stamp*bins//duration] += step
     if min(paths) < 500:
         raise RuntimeError('insufficient sustained vehicle motion')
+
+    # The fixture faces +Z. Path length alone rewards bouncing off a wall,
+    # and a single step across a bin boundary can hide a stationary tail.
+    # Count only the last pose per receipt time; never borrow a crossing gap.
+    poses = dict(zip(elapsed, (z for _, z in points), strict=True))
+    times, forward = list(poses), list(poses.values())
+    progress = []
+    last_start = duration - 500*MS
+    # Membership of [start, start+500ms) changes only one ns after
+    # either edge meets a receipt. Include windows spanning receipt stalls.
+    starts = {0, last_start}
+    for stamp in times:
+        if stamp < last_start:
+            starts.add(stamp + 1)
+        if stamp >= 500*MS:
+            starts.add(stamp - 500*MS + 1)
+    for start in sorted(starts):
+        i = bisect.bisect_left(times, start)
+        j = bisect.bisect_left(times, start + 500*MS)
+        if (j-i < 3 or forward[j-1] - forward[i] < 125 or not any(
+                forward[i] + 25 <= z <= forward[j-1] - 25 for z in forward[i+1:j-1])):
+            raise RuntimeError(f'insufficient sustained forward motion at {start/MS:g} ms')
+        progress.append(forward[j-1] - forward[i])
     return dict(vehicle_min_bin_m=min(paths)/1000, vehicle_chase_frames=len(draws),
+                vehicle_min_half_second_m=min(progress)/1000,
                 vehicle_moving_gaps=sum(d > 0 for d in steps),
                 vehicle_path_m=sum(steps)/1000, vehicle_excursion_m=excursion/1000,
                 vehicle_displacement_m=math.dist(points[0], points[-1])/1000)
+
+
+def verify_drive(path):
+    if path.is_symlink() or not path.is_file() or digest(path) != DRIVE_SHA256:
+        raise RuntimeError(f'{path}: expected regular drive fixture with SHA-256 {DRIVE_SHA256}')
+
+
+def ensure_drive_backup(path):
+    if not os.path.lexists(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The exporter uses create_new. Publish verified bytes without replacing
+        # an existing save, even if another process creates it during export.
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            export = Path(tmp).resolve() / 'drive.gtt'
+            subprocess.run(['cargo', 'test', '--release', '--locked', '--bin', 'gtt',
+                            'store::tests::export_drive_start', '--', '--ignored', '--exact'],
+                           cwd=Path(__file__).resolve().parents[1], check=True,
+                           env=dict(os.environ, GTT_DRIVE_OUT=str(export)))
+            verify_drive(export)
+            os.link(export, path)
+    verify_drive(path)
 
 
 def restore_drive(binary, home, backup, expected):
@@ -525,6 +583,15 @@ def restore_drive(binary, home, backup, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if len(sys.argv) > 1 and sys.argv[1].split('=', 1)[0] == '--ensure-drive-backup':
+        parser.add_argument('--ensure-drive-backup', required=True, type=Path)
+        path = parser.parse_args().ensure_drive_backup
+        try:
+            ensure_drive_backup(path)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            parser.error(str(exc))
+        print(f'{DRIVE_SHA256}  {path}')
+        return 0
     parser.add_argument('base', type=Path)
     parser.add_argument('candidate', type=Path, nargs='?', help='omit for a single-binary baseline')
     parser.add_argument('--out', type=Path, required=True, help='new results directory')
@@ -557,12 +624,16 @@ def main():
         parser.error('need positive repeats, >=2 seconds and a new output path')
     if args.live_drive and not args.drive_backup:
         parser.error('--live-drive requires --drive-backup from store::tests::export_drive_start')
-    if args.drive_backup and (not args.live_drive or not args.drive_backup.is_file()):
-        parser.error('--drive-backup requires --live-drive and an existing backup file')
-    backup = args.drive_backup.resolve() if args.drive_backup else None
+    if args.drive_backup and not args.live_drive:
+        parser.error('--drive-backup requires --live-drive')
+    backup = None
+    if args.drive_backup:
+        try:
+            verify_drive(args.drive_backup)
+        except (OSError, RuntimeError) as exc:
+            parser.error(f'{exc}; run --ensure-drive-backup PATH separately if missing')
+        backup = args.drive_backup.resolve()
     scenario = 'idle' if args.idle else 'live-drive' if args.live_drive else 'mixed'
-    if backup and digest(backup) != DRIVE_SHA256:
-        parser.error('expected the exact test-exported drive fixture, not a user save')
     workload = dict(scenario=scenario, drive_backup_sha256=DRIVE_SHA256 if backup else None)
     if args.live_drive:
         workload['drive_route'] = 'coast-v1'
