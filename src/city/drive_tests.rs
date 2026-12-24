@@ -942,6 +942,74 @@ fn commuter_uses_shared_character_at_carriage_feet() {
 }
 
 #[test]
+fn parked_and_traffic_match_explicit_road_steps() {
+    // One isolated car: compare the resolver with the pre-shortcut step policy.
+    for distance in [114., 115., 500.] {
+        for (traffic, speed, rebound) in [
+            (false, 0., 0.),
+            (false, 0., 0.1),
+            (false, 7., 0.),
+            (true, 0., 0.),
+            (true, 7., 0.),
+        ] {
+            let mut car = Car {
+                pos: ground(300., 0.),
+                speed,
+                traffic,
+                ..Default::default()
+            };
+            let mut g = Game {
+                cars: vec![car.clone()],
+                players: vec![Player::default(); 100],
+                ..Default::default()
+            };
+            g.players[99].pos = ground(car.pos.x + distance, 0.);
+            if rebound != 0. {
+                let mut d = Dynamics::new(&car);
+                d.pitch_rate = rebound;
+                d.save(&mut g, 0, &car);
+            }
+            let mut expected = g.clone();
+            if traffic || speed != 0. || rebound != 0. {
+                let mut d = Dynamics::read(&g, 0);
+                let mut input = if traffic {
+                    let rounds = life::curb::dispatch::round_bodies(&g);
+                    life::govern_fleet(&g, 0, pilot(&car, g.tick), &rounds, 0..1)
+                } else {
+                    Input {
+                        handbrake: true,
+                        ..Default::default()
+                    }
+                };
+                let full = distance < 115. || !traffic;
+                let steps = if full { substeps(&car) } else { 1 };
+                let road = RoadStep {
+                    s: Spec {
+                        mode: Mode::Simulation,
+                        ..spec(0)
+                    },
+                    tick: g.tick,
+                    dt: DT / steps as f32,
+                    full,
+                    stopping: input.forward * speed < 0.,
+                    trains: &[],
+                };
+                for _ in 0..steps {
+                    road.substep(&mut car, &mut d, &mut input);
+                }
+                d.save(&mut expected, 0, &car);
+                expected.cars[0] = car;
+            }
+            resolve(&mut g, &[], &[], vec![]);
+            assert!(
+                serde_json::to_vec(&g).unwrap() == serde_json::to_vec(&expected).unwrap(),
+                "distance={distance} traffic={traffic} speed={speed} rebound={rebound}"
+            );
+        }
+    }
+}
+
+#[test]
 fn indexed_fleet_matches_linear_every_tick() {
     let mut game = crate::fresh(3);
     // Straddle zero and both mask word boundaries. A correction can move

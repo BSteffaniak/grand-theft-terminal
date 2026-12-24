@@ -1296,15 +1296,6 @@ fn resolve_fleet(
     for id in 0..g.cars.len() {
         let driver = g.players.iter().position(|p| p.car == Some(id));
         let c = &g.cars[id];
-        let s = if driver.is_some() {
-            tuned(g, id)
-        } else {
-            Spec {
-                mode: Mode::Simulation,
-                ..spec(id)
-            }
-        };
-        let near = driver.is_some() || g.players.iter().any(|p| p.pos.dist(c.pos) < 115.);
         let parked = driver.is_none() && !c.traffic;
         let mut d = Dynamics::read(g, id);
         // A parked car sleeps only after suspension rebound has settled.
@@ -1315,6 +1306,14 @@ fn resolve_fleet(
         {
             continue;
         }
+        let s = if driver.is_some() {
+            tuned(g, id)
+        } else {
+            Spec {
+                mode: Mode::Simulation,
+                ..spec(id)
+            }
+        };
         let input = if let Some(i) = driver {
             inputs.get(i).copied().unwrap_or_default()
         } else if parked {
@@ -1325,7 +1324,8 @@ fn resolve_fleet(
         } else {
             life::govern_fleet(g, id, pilot(c, g.tick), &district, fleet.nearby(c.pos, 0))
         };
-        let steps = if near || parked { substeps(c) } else { 1 };
+        let full = driver.is_some() || parked || g.players.iter().any(|p| p.pos.dist(c.pos) < 115.);
+        let steps = if full { substeps(c) } else { 1 };
         let dt = DT / steps as f32;
         let mut car = c.clone();
         // Keep a full authority sample at zero between braking and reverse.
@@ -1339,7 +1339,7 @@ fn resolve_fleet(
             s,
             tick: g.tick,
             dt,
-            full: near || parked,
+            full,
             stopping,
             trains,
         };
