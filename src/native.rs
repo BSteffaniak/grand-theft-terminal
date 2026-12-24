@@ -464,6 +464,46 @@ impl App {
         Ok(Poll::Ready(sampled))
     }
 
+    fn drive(&mut self, now: Instant, has_window: bool) -> io::Result<(ControlFlow, bool)> {
+        if !has_window {
+            return Ok((ControlFlow::Wait, false));
+        }
+        let committing_wait = self.phone_wait.is_some();
+        if !committing_wait && now < self.next {
+            return Ok((ControlFlow::WaitUntil(self.next), false));
+        }
+        let Poll::Ready(sampled) = self.advance_tick(now)? else {
+            return Ok((ControlFlow::Poll, false));
+        };
+        if committing_wait {
+            // Exposure paints between slices still show the pre-wait city.
+            self.frames.invalidate();
+        }
+        let flow = ControlFlow::WaitUntil(self.next);
+        if self.occluded {
+            self.perf.skipped += 1;
+            self.frames.pending = None;
+            return Ok((flow, false));
+        }
+        if let Some(sampled) = sampled
+            && self
+                .frames
+                .pending
+                .replace((sampled, Instant::now()))
+                .is_some()
+        {
+            self.perf.dropped += 1;
+        }
+        // invalidate already set dirty, so request would miss the wake.
+        // A busy painter wakes us on completion even when obsolete.
+        let redraw = if committing_wait {
+            !self.frames.busy
+        } else {
+            self.frames.request()
+        };
+        Ok((flow, redraw))
+    }
+
     fn finish_wait(&mut self) {
         // A close or paint error can now arrive inside an accepted wait. Finish
         // it outside the event loop before the normal final save, without sampling.
@@ -882,46 +922,19 @@ impl ApplicationHandler<Option<Frame>> for App {
         if el.exiting() {
             return;
         }
-        if self.window.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if self.phone_wait.is_some() || now >= self.next {
-            let sampled = match self.advance_tick(now) {
-                Ok(Poll::Pending) => {
-                    el.set_control_flow(ControlFlow::Poll);
-                    return;
-                }
-                Ok(Poll::Ready(sampled)) => sampled,
-                Err(e) => {
-                    self.error = Some(e);
-                    self.unlock();
-                    el.exit();
-                    return;
-                }
-            };
-            if !self.occluded {
-                // No snapshot allocation while the painter is busy.
-                if let Some(sampled) = sampled
-                    && self
-                        .frames
-                        .pending
-                        .replace((sampled, Instant::now()))
-                        .is_some()
-                {
-                    self.perf.dropped += 1;
-                }
-                if self.frames.request()
-                    && let Some(window) = &self.window
-                {
+        match self.drive(Instant::now(), self.window.is_some()) {
+            Ok((flow, redraw)) => {
+                el.set_control_flow(flow);
+                if redraw && let Some(window) = &self.window {
                     window.request_redraw();
                 }
-            } else {
-                self.perf.skipped += 1;
-                self.frames.pending = None;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.unlock();
+                el.exit();
             }
         }
-        el.set_control_flow(ControlFlow::WaitUntil(self.next));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
@@ -959,6 +972,88 @@ pub fn run(session: Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting_app() -> App {
+        let session = Session {
+            game: crate::fresh(1),
+            seats: vec![0],
+            remote: None,
+            saves: None,
+        };
+        let mut app = App::new(session, mpsc::sync_channel(1).0);
+        app.perf.enabled = true;
+        let now = Instant::now();
+        app.next = now + STEP;
+        app.frames.pending = Some((now - STEP, now));
+        app.phone_wait = Some(PhoneWait {
+            game: app.session.game.clone(),
+            remaining: 1,
+            inputs: vec![crate::Input::default()],
+            sampled: Some(now),
+            step: Some(now),
+        });
+        app
+    }
+
+    fn old_frame() -> Frame {
+        let state = PresentationState::new(Rect::new(0, 0, 1, 1));
+        Arc::new(state.prepare(Damage::Full, |_| {}).unwrap())
+    }
+
+    #[test]
+    fn phone_wait_replaces_ready_frame_even_when_already_dirty() {
+        for hidden in [false, true] {
+            let mut app = waiting_app();
+            app.occluded = hidden;
+            app.frames.ready = Some(old_frame());
+            app.frames.dirty = true;
+            let now = app.next - STEP;
+            assert_eq!(
+                app.drive(now, true).unwrap(),
+                (ControlFlow::WaitUntil(app.next), !hidden)
+            );
+            assert!(app.frames.ready.is_none() && app.frames.dirty);
+            assert_eq!(app.frames.pending.map(|p| p.0), (!hidden).then_some(now));
+            assert_eq!(app.perf.dropped, u64::from(!hidden));
+            assert_eq!(app.perf.skipped, u64::from(hidden));
+        }
+    }
+
+    #[test]
+    fn phone_wait_discards_busy_completion_before_replacement() {
+        let mut app = waiting_app();
+        app.frames.busy = true;
+        let now = app.next - STEP;
+        assert_eq!(
+            app.drive(now, true).unwrap(),
+            (ControlFlow::WaitUntil(app.next), false)
+        );
+        assert!(app.frames.obsolete && app.frames.dirty);
+        app.frames.complete(old_frame());
+        assert!(app.frames.for_redraw().is_none());
+        assert!(app.frames.begin());
+        assert_eq!(app.frames.pending.map(|p| p.0), Some(now));
+    }
+
+    #[test]
+    fn phone_wait_parks_without_window_and_resumes_before_deadline() {
+        let mut app = waiting_app();
+        let now = app.next - STEP;
+        app.phone_wait.as_mut().unwrap().remaining = PhoneWait::MAX_STEPS + 1;
+        assert_eq!(app.drive(now, true).unwrap(), (ControlFlow::Poll, false));
+        let left = app.phone_wait.as_ref().unwrap().remaining;
+        assert_eq!(app.drive(now, false).unwrap(), (ControlFlow::Wait, false));
+        assert_eq!(app.phone_wait.as_ref().unwrap().remaining, left);
+        for _ in 0..left {
+            let (flow, redraw) = app.drive(now, true).unwrap();
+            if app.phone_wait.is_none() {
+                assert_eq!((flow, redraw), (ControlFlow::WaitUntil(app.next), true));
+                break;
+            }
+            assert_eq!((flow, redraw), (ControlFlow::Poll, false));
+        }
+        assert_eq!(app.session.game.tick, PhoneWait::MAX_STEPS + 2);
+    }
 
     fn phone_replay(minutes: u64, quit: bool) {
         // No periodic checkpoint on the live step. Extra saved players must
