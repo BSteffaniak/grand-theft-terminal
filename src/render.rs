@@ -16,7 +16,11 @@ use bmux_tui_components::{
     },
     world::Vec3,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 // The racer convention: reflect world Z into BMUX so screen right is +X.
 fn point(p: Pos) -> Vec3 {
@@ -285,7 +289,8 @@ pub(crate) fn take_near_counts() -> NearCounts {
     NEAR_COUNTS.take()
 }
 
-type NearOutput = std::sync::Arc<std::sync::OnceLock<Mesh>>;
+type NearTicket = OnceLock<Arc<Mesh>>;
+type NearOutput = Arc<NearTicket>;
 struct NearTile {
     key: (i32, i32),
     center: std::cell::OnceCell<Vec3>,
@@ -316,13 +321,8 @@ impl NearTile {
             }
             peer_mesh.unwrap_or_else(|| {
                 let requested = pending.is_some();
-                // Never wait for a worker. Taking the only owner also cancels a
-                // queued request; a late result cannot overwrite the fallback.
-                let (ready, shared) = match pending.map(std::sync::Arc::try_unwrap) {
-                    Some(Ok(slot)) => (slot.into_inner(), None),
-                    Some(Err(slot)) => (None, Some(slot)),
-                    None => (None, None),
-                };
+                // Publication, not release of the worker's ticket, makes the mesh usable.
+                let ready = pending.as_ref().and_then(|slot| slot.get()).cloned();
                 #[cfg(test)]
                 count_near(|c| match (ready.is_some(), requested) {
                     (true, _) => c.ready += 1,
@@ -330,7 +330,7 @@ impl NearTile {
                     (false, false) => c.not_requested += 1,
                 });
                 let mesh = ready.unwrap_or_else(|| {
-                    terrain_miss(|m| &mut m.near, requested, shared, || ground(x, z))
+                    terrain_miss(|m| &mut m.near, requested, pending, || ground(x, z)).into()
                 });
                 Rc::new(Ground::new(mesh))
             })
@@ -367,10 +367,13 @@ impl NearTiles {
     }
 
     fn retain_predictions(&mut self, current: (i32, i32), ahead: [Option<(i32, i32)>; 2]) {
-        for tile in self.0.iter_mut().flatten().filter(|t| t.pending.is_some()) {
+        for tile in self.0.iter_mut().flatten() {
+            let Some(slot) = &tile.pending else { continue };
             let within =
                 |(x, z): (i32, i32)| tile.key.0.abs_diff(x) <= 4 && tile.key.1.abs_diff(z) <= 4;
-            if !within(current) && !ahead.into_iter().flatten().any(within) {
+            // Cancel obsolete work, but keep published meshes until slot replacement.
+            if !within(current) && !ahead.into_iter().flatten().any(within) && slot.get().is_none()
+            {
                 tile.pending = None;
             }
         }
@@ -1710,18 +1713,77 @@ mod tests {
     }
 
     #[test]
-    fn shared_ready_near_slot_still_falls_back() {
+    fn shared_ready_near_slot_reuses_published_geometry() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
-        let slot = NearOutput::default();
-        slot.set(Mesh::new()).unwrap();
+        let worker = NearOutput::default();
         let tile = tiles.entry(5, 2);
-        tile.pending = Some(slot.clone());
+        tile.pending = Some(worker.clone());
+        worker.set(Arc::new(ground(5, 2))).unwrap();
+        let published = worker.get().unwrap();
+        take_near_counts();
+        let misses = trace_terrain(|| {
+            assert!(std::ptr::eq(
+                tile.resolve(|| None).source(),
+                published.as_ref()
+            ));
+        });
+        assert_eq!(misses.near.total(), 0);
+        assert_eq!(take_near_counts().ready, 1);
+        assert!(tile.pending.is_none());
+    }
+
+    #[test]
+    fn deceleration_keeps_completed_edge_and_cancels_unfinished_work() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        tiles.predict((0, 0), (1, 0), |_, _| None, |_, _| true, &mut 2);
+        let source = Arc::new(ground(5, 0));
+        tiles
+            .entry(5, 0)
+            .pending
+            .as_ref()
+            .unwrap()
+            .set(source.clone())
+            .unwrap();
+        let queued = Arc::downgrade(tiles.entry(5, -1).pending.as_ref().unwrap());
+        tiles.retain_predictions((0, 0), [None; 2]);
+        assert!(queued.upgrade().is_none());
+        assert!(tiles.mesh(5, 0).is_none());
+        let tile = tiles.entry(5, 0);
+        assert!(tile.center.get().is_none());
+        assert!(std::ptr::eq(
+            tile.resolve(|| None).source(),
+            source.as_ref()
+        ));
+    }
+
+    #[test]
+    fn wrapped_slot_releases_retained_prediction() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let ticket = NearOutput::default();
+        ticket.set(Arc::new(Mesh::new())).unwrap();
+        let source = Arc::downgrade(ticket.get().unwrap());
+        tiles.entry(-5, 0).pending = Some(ticket);
+        tiles.retain_predictions((0, 0), [None; 2]);
+        assert!(source.upgrade().is_some());
+        let replacement = tiles.entry(-5 + SIDE, 0);
+        assert!(replacement.pending.is_none() && replacement.mesh.is_none());
+        assert!(source.upgrade().is_none());
+    }
+
+    #[test]
+    fn late_publication_cannot_replace_near_fallback() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let worker = NearOutput::default();
+        let tile = tiles.entry(5, 2);
+        tile.pending = Some(worker.clone());
         let misses = trace_terrain(|| {
             assert_eq!(tile.resolve(|| None).source(), &ground(5, 2));
         });
-        assert_eq!(misses.near.ready_unconsumed, 1);
-        assert_eq!(misses.near.total(), 1);
-        assert!(slot.get().is_some());
+        assert_eq!(misses.near.pending, 1);
+        assert!(tile.pending.is_none());
+        let fallback = tile.mesh.as_ref().unwrap().clone();
+        worker.set(Arc::new(Mesh::new())).unwrap();
+        assert!(Rc::ptr_eq(tile.resolve(|| None), &fallback));
     }
 
     #[test]
@@ -1734,7 +1796,7 @@ mod tests {
             |_, z| (z == 0).then(|| Rc::new(Ground::new(Mesh::new()))),
             |(_, z), slot| {
                 if z == -1 {
-                    slot.set(Mesh::new()).unwrap();
+                    slot.set(Arc::new(Mesh::new())).unwrap();
                 }
                 true
             },
@@ -1832,7 +1894,13 @@ mod tests {
         }
         let rear = tiles.entry(-2, 7);
         assert!(rear.center.get().is_none());
-        assert!(rear.pending.as_ref().unwrap().set(ground(-2, 7)).is_ok());
+        assert!(
+            rear.pending
+                .as_ref()
+                .unwrap()
+                .set(Arc::new(ground(-2, 7)))
+                .is_ok()
+        );
         take_near_counts();
         assert_eq!(rear.resolve(|| None).source(), &ground(-2, 7));
         assert_eq!(

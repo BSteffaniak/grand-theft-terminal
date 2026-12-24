@@ -22,9 +22,9 @@ pub(super) struct Ground {
 }
 
 impl Ground {
-    pub(super) fn new(mesh: Mesh) -> Self {
+    pub(super) fn new(mesh: impl Into<Arc<Mesh>>) -> Self {
         Self {
-            source: Arc::new(mesh),
+            source: mesh.into(),
             placement: OnceCell::new(),
         }
     }

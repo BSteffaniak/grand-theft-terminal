@@ -1,6 +1,7 @@
 //! One bounded queue for every view. A request owns neither the survey nor
 //! the output: replacing a prediction cancels its queued work by dropping it.
 use super::{Mesh, side_mesh};
+use crate::render::{NearOutput, NearTicket};
 #[cfg(test)]
 use std::cell::Cell;
 use std::{
@@ -53,7 +54,7 @@ enum Job {
     },
     Near {
         key: (i32, i32),
-        output: Weak<OnceLock<Mesh>>,
+        output: Weak<NearTicket>,
     },
 }
 
@@ -78,7 +79,7 @@ impl Job {
                 if output.strong_count() != 0 {
                     let mesh = super::super::ground(x, z);
                     if let Some(slot) = output.upgrade() {
-                        let _ = slot.set(mesh);
+                        let _ = slot.set(Arc::new(mesh));
                     }
                 }
             }
@@ -92,7 +93,7 @@ impl super::Horizon {
         QUEUE.is_some()
     }
 
-    pub(in crate::render) fn queue_near(key: (i32, i32), slot: &Arc<OnceLock<Mesh>>) -> bool {
+    pub(in crate::render) fn queue_near(key: (i32, i32), slot: &NearOutput) -> bool {
         QUEUE.as_ref().is_some_and(|queue| {
             queue
                 .try_send(Job::Near {
@@ -284,7 +285,7 @@ mod tests {
         use crate::render::{NearTiles, ground};
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
         let peer = |_, _| panic!("unexpected speculative lookup");
-        let submit = |_, _: &Arc<OnceLock<Mesh>>| -> bool { panic!("unexpected submission") };
+        let submit = |_, _: &NearOutput| -> bool { panic!("unexpected submission") };
         let mut remaining = 0;
         tiles.predict((-10, 9), (-9, 9), peer, submit, &mut remaining);
         tiles.fringe((-10, 9), [1; 9], peer, submit, &mut remaining);
