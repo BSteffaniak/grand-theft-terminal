@@ -339,7 +339,8 @@ def parse_trace(stderr, *, metadata=None):
     def lines():
         for line in stderr:
             # perf_trace normally ignores unrelated diagnostics; PTY runs must not.
-            if not line.startswith((b'GTT_TRACE terminal ', b'GTT_TRACE terrain ', b'GTT_TRACE producer ')) or not line.endswith(b'\n'):
+            if not line.startswith((b'GTT_TRACE terminal ', b'GTT_TRACE terrain ', b'GTT_TRACE producer ',
+                                    b'GTT_TRACE far ', b'GTT_TRACE far_summary ')) or not line.endswith(b'\n'):
                 raise RuntimeError('unexpected stderr in terminal trace')
             yield line.decode('ascii')
 
@@ -700,6 +701,8 @@ def main():
     parser.add_argument('--drive-backup', type=Path, help='restore a vehicle start for --live-drive')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
                         help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace, optional whole-run gtt_terrain and gtt_producer)')
+    parser.add_argument('--trace-far', action='store_true',
+                        help='enable terminal trace and bounded horizon ticket detail (run.json: gtt_far)')
     parser.add_argument('--present-hz', type=int, choices=RATES,
                         help='request GTT_PRESENT_HZ for both binaries (not proof of delivery rate)')
     parser.add_argument('--prepare', action='store_true', help='set GTT_PREPARE=1 for both binaries')
@@ -709,7 +712,9 @@ def main():
         env = dict(env, GTT_PREPARE='1')
     if args.present_hz:
         env = dict(env, GTT_PRESENT_HZ=str(args.present_hz))
-    if args.trace or args.live_drive:
+    if args.trace_far:
+        env = dict(env, GTT_TRACE_FAR='1')
+    if args.trace or args.live_drive or args.trace_far:
         env = dict(env, GTT_TRACE='1')
     if args.repeat < 1 or args.seconds < 2 or args.out.exists():
         parser.error('need positive repeats, >=2 seconds and a new output path')

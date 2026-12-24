@@ -96,6 +96,39 @@ class PtyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pty.parse_perf(io.BytesIO(reports + line))
 
+    def test_far_lifecycle_round_trip_and_incomplete_trailers(self):
+        tick = 'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2'
+        ticket = ('GTT_TRACE far ticket=1 x=-2 z=6 side=3 predicted=true admitted=true submit_us=0 '
+                  'canceled_us=7 fallback_us=4 fallback_wall_us=2 ready_unconsumed=false')
+        summary = 'GTT_TRACE far_summary omitted=0'
+
+        def read(*lines, metadata=None):
+            return pty.parse_trace(io.BytesIO(('\n'.join((tick, *lines)) + '\n').encode()), metadata=metadata)
+
+        run = {}
+        run['gtt_trace'] = read(ticket, summary, TERRAIN, PRODUCER, metadata=run)
+        self.assertEqual(parse_rows(run), read())
+        self.assertEqual(run['gtt_far']['tickets'][0]['x'], -2)
+        run['gtt_far']['tickets'][0]['side'] = True
+        with self.assertRaises(ValueError):
+            parse_rows(run)
+        for lines in ((ticket,), (ticket, TERRAIN), (ticket, summary), (summary, TERRAIN),
+                      (ticket, ticket, summary, TERRAIN), (ticket, summary, TERRAIN, ticket),
+                      (ticket, summary.replace('=0', '=1'), TERRAIN)):
+            with self.assertRaises(RuntimeError):
+                read(*lines)
+        for bad in ('side=4', 'ticket=2', 'admitted=false', 'submit_us=6', 'x=2147483648',
+                    'ready_unconsumed=true', 'side=true'):
+            key = bad.split('=')[0] + '='
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                read(' '.join(bad if s.startswith(key) else s for s in ticket.split()), summary, TERRAIN)
+        published = TERRAIN.replace('far_canceled=1', 'far_canceled=0').replace('far_started=0', 'far_started=1').replace(
+            'far_built=0', 'far_built=1').replace('far_published=0', 'far_published=1')
+        late = ticket.replace('canceled_us=7', 'start_us=2 published_us=8')
+        self.assertEqual(read(late, summary, published), read())
+        with self.assertRaises(RuntimeError):
+            read(late.replace('start_us=2', 'start_us=9'), summary, published)
+
     def test_terrain_metadata_round_trip(self):
         tick = b'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2\n'
         run = {}

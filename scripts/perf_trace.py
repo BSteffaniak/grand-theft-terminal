@@ -35,6 +35,8 @@ not additional stages or proof that a thread was descheduled.
 
 Optional gtt_terrain is also whole-run, not per receipt. Near/far service
 sums include warmup and evicted ticks; unfinished jobs are not drained.
+Optional gtt_far retains bounded ticket observations on the terminal clock,
+not extra presentations. Publication can be observed after consumption.
 
 Optional gtt_producer totals cover the WHOLE prepared run, including startup
 and evicted ticks, not the receipt window. prepare_wall_us includes paint;
@@ -165,9 +167,55 @@ def validate_terrain(work):
             raise error
 
 
+FAR_LIMIT = 1024
+FAR_BASE = {'ticket', 'x', 'z', 'side', 'predicted', 'admitted', 'submit_us'}
+FAR_STAMPS = {'start_us', 'published_us', 'canceled_us', 'consumed_us'}
+FAR_FALLBACK = {'fallback_us', 'fallback_wall_us', 'ready_unconsumed'}
+FAR_BOOL = {'predicted', 'admitted', 'ready_unconsumed'}
+
+
+def validate_far(log, terrain):
+    error = ValueError('invalid GTT_TRACE far lifecycle')
+    if (not isinstance(log, dict) or log.keys() != {'tickets', 'omitted'} or terrain is None
+            or not isinstance(log['tickets'], list) or type(log['omitted']) is not int):
+        raise error
+    tickets = log['tickets']
+    total = terrain['far_submitted'] + terrain['far_rejected']
+    if len(tickets) != min(total, FAR_LIMIT) or log['omitted'] != total - len(tickets):
+        raise error
+    for number, row in enumerate(tickets, 1):
+        if (not isinstance(row, dict) or not FAR_BASE <= row.keys() <= FAR_BASE | FAR_STAMPS | FAR_FALLBACK
+                or row.keys() & FAR_FALLBACK not in (set(), FAR_FALLBACK)):
+            raise error
+        for key, value in row.items():
+            if key in FAR_BOOL:
+                if type(value) is not bool:
+                    raise error
+            elif type(value) is not int or not (
+                    -(2**31) <= value < 2**31 if key in ('x', 'z') else 0 <= value < 2**64):
+                raise error
+        if (row['ticket'] != number or row['side'] > 3
+                or (not row['admitted'] and row.keys() != FAR_BASE)
+                or any(row[k] < row['submit_us'] for k in row.keys() & (FAR_STAMPS | {'fallback_us'}))
+                or ('canceled_us' in row and ('start_us' in row or row.get('ready_unconsumed')))
+                or ('consumed_us' in row and 'fallback_us' in row)):
+            raise error
+        for key in ('published_us', 'consumed_us'):
+            if key in row and ('start_us' not in row or row[key] < row['start_us']):
+                raise error
+    admitted = sum(row['admitted'] for row in tickets)
+    if admitted > terrain['far_submitted'] or len(tickets) - admitted > terrain['far_rejected']:
+        raise error
+    for stamp, counter in [('start_us', 'started'), ('published_us', 'published'), ('canceled_us', 'canceled')]:
+        if sum(stamp in row for row in tickets) > terrain['far_' + counter]:
+            raise error
+
+
 def parse(lines, *, metadata=None):
     rows = []
     terrain = None
+    tickets = []
+    far = None
     producer = None
     last_done = 0
     last_display = None
@@ -176,23 +224,34 @@ def parse(lines, *, metadata=None):
         if tokens[:1] != ['GTT_TRACE']:
             continue
         error = ValueError(f'invalid or out-of-order terminal trace at line {number}')
-        # Optional trailers: terrain first, then prepared work. Neither is a draw.
+        # Optional trailers: ticket prefix + summary, terrain, prepared work.
+        if tickets and far is None and tokens[1:2] not in (['far'], ['far_summary']):
+            raise error
+        if far is not None and terrain is None and tokens[1:2] != ['terrain']:
+            raise error
         if producer is not None or (terrain is not None and tokens[1:2] != ['producer']):
             raise error
-        if tokens[1:2] in (['terrain'], ['producer']):
+        if tokens[1:2] in (['terrain'], ['producer'], ['far_summary']):
             totals = {}
             for token in tokens[2:]:
                 key, _, value = token.partition('=')
                 if key in totals or not value.isascii() or not value.isdecimal():
                     raise error
                 totals[key] = int(value)
-            if tokens[1] == 'terrain':
+            if tokens[1] == 'far_summary':
+                if totals.keys() != {'omitted'}:
+                    raise error
+                far = dict(totals, tickets=tickets)
+            elif tokens[1] == 'terrain':
                 validate_terrain(totals)
                 terrain = totals
             else:
                 producer = totals
             continue
-        if tokens[:2] != ['GTT_TRACE', 'terminal']:
+        ticket = tokens[1:2] == ['far']
+        if ticket and len(tickets) >= FAR_LIMIT:
+            raise error
+        if not ticket and tokens[:2] != ['GTT_TRACE', 'terminal']:
             raise error
         row = {}
         for token in tokens[2:]:
@@ -201,16 +260,19 @@ def parse(lines, *, metadata=None):
                 raise error
             if key == 'discarded' and value == 'true':
                 row[key] = True
-            elif key in BOOL and value in ('true', 'false'):
+            elif key in (FAR_BOOL if ticket else BOOL) and value in ('true', 'false'):
                 row[key] = value == 'true'
-            elif key in ('x_mm', 'z_mm') and value.isascii() and value.removeprefix('-').isdecimal():
+            elif key in (('x', 'z') if ticket else ('x_mm', 'z_mm')) and value.isascii() and value.removeprefix('-').isdecimal():
                 row[key] = int(value)
                 if not -(2**31) <= row[key] < 2**31:
                     raise error
-            elif key in FIELDS[-1] - BOOL and value.isascii() and value.isdecimal():
+            elif (ticket or key in FIELDS[-1] - BOOL) and value.isascii() and value.isdecimal():
                 row[key] = int(value)
             else:
                 raise error
+        if ticket:
+            tickets.append(row)
+            continue
         if row.keys() not in FIELDS and row.keys() != set(SAMPLE + PUBLISH + ('discarded',)):
             raise error
         times = [row[k] for k in ('sample_us', 'tick_start_us', 'tick_end_us', 'publish_us',
@@ -261,6 +323,10 @@ def parse(lines, *, metadata=None):
         rows.append(row)
     if not rows:
         raise ValueError('no GTT_TRACE terminal records')
+    if tickets or far is not None:
+        validate_far(far, terrain)
+        if metadata is not None:
+            metadata['gtt_far'] = far
     if producer is not None:
         validate_producer(producer, rows)
         if metadata is not None:

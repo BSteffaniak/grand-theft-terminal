@@ -8,6 +8,7 @@ use super::{
 use std::{cell::RefCell, rc::Rc};
 
 mod survey;
+use super::service::far::Origin;
 use survey::Survey;
 
 pub(super) const FAR: f64 = 8500.;
@@ -172,14 +173,14 @@ impl Horizon {
         self.ahead = centers.map(|key| key.map(|c| self.survey(c, others.clone())));
         // At most one survey's worth of submissions per approach frame.
         for survey in self.ahead.iter().flatten() {
-            if survey.schedule() {
+            if survey.schedule(Origin::Predicted) {
                 break;
             }
         }
     }
 
     pub(super) fn start_current(&self) {
-        self.current.as_ref().unwrap().schedule();
+        self.current.as_ref().unwrap().schedule(Origin::Current);
     }
 
     // Retry any submissions that could not fit before scene assembly.

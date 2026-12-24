@@ -3,9 +3,11 @@
 use super::{Mesh, side_mesh};
 use crate::render::{
     NearOutput, NearTicket,
-    service::{Output, WORKERS},
+    service::{
+        Output, WORKERS,
+        far::{Life, Origin, Request},
+    },
 };
-#[cfg(test)]
 use std::cell::Cell;
 use std::{
     cell::{OnceCell, RefCell},
@@ -20,6 +22,7 @@ type Prediction = OnceLock<Arc<Built>>;
 #[derive(Default)]
 struct Side {
     pending: RefCell<Option<Arc<Prediction>>>,
+    life: Cell<Option<Arc<Life>>>,
     resolved: OnceCell<Arc<Built>>,
 }
 
@@ -63,11 +66,9 @@ enum Job {
 
 impl Job {
     fn submit_near(queue: &SyncSender<Job>, key: (i32, i32), slot: &NearOutput) -> bool {
-        Output::submit(
-            slot,
-            |s| &s.near,
-            |output| queue.try_send(Job::Near { key, output }).is_ok(),
-        )
+        Output::submit(slot, None, |output| {
+            queue.try_send(Job::Near { key, output }).is_ok()
+        })
     }
 
     fn run(self) {
@@ -187,11 +188,11 @@ impl Survey {
         }
     }
 
-    pub(super) fn schedule(&self) -> bool {
-        with_queue(|queue| self.submit(queue))
+    pub(super) fn schedule(&self, origin: Origin) -> bool {
+        with_queue(|queue| self.submit(queue, origin))
     }
 
-    fn submit(&self, queue: Option<&SyncSender<Job>>) -> bool {
+    fn submit(&self, queue: Option<&SyncSender<Job>>, origin: Origin) -> bool {
         let Some(queue) = queue else { return false };
         let mut sent = false;
         // Draw needs side zero first. Leave it to the caller if there's
@@ -202,10 +203,16 @@ impl Survey {
                 continue;
             }
             let pending = Arc::new(Prediction::new());
+            let mut life = None;
             if !Output::submit(
                 &pending,
-                |s| &s.far,
+                Some(Request {
+                    center: self.center,
+                    side,
+                    origin,
+                }),
                 |output| {
+                    life = output.life.clone();
                     queue
                         .try_send(Job::Side {
                             center: self.center,
@@ -217,6 +224,7 @@ impl Survey {
             ) {
                 break;
             }
+            slot.life.set(life);
             slot.pending.replace(Some(pending));
             #[cfg(test)]
             super::STREAM_COUNTS.with(|cell| {
@@ -261,11 +269,18 @@ impl Survey {
                 }
                 cell.set(counts);
             });
+            let life = slot.life.take();
+            if ready.is_some()
+                && let Some(row) = &life
+            {
+                let _ = row.consumed.set(std::time::Instant::now());
+            }
             ready.unwrap_or_else(|| {
                 super::super::terrain_miss(
                     |m| &mut m.far,
                     pending.is_some(),
                     pending,
+                    life.as_deref(),
                     || Arc::new(Built::new(self.center, side)),
                 )
             })
@@ -306,7 +321,7 @@ mod tests {
         take_stream_counts();
         let survey = Survey::new((-2, 1));
         for side in 0..4 {
-            assert!(!survey.submit(queue.as_ref()));
+            assert!(!survey.submit(queue.as_ref(), Origin::Current));
             assert!(survey.sides[side].pending.borrow().is_none());
             assert!(!survey.ready(side));
             let mesh = survey.side(side);
@@ -335,7 +350,8 @@ mod tests {
         take_stream_counts();
         let survey = Survey::new((-2, 1));
         let (tx, rx) = sync_channel(4);
-        assert!(survey.submit(Some(&tx)));
+        let service = crate::render::service::Service::with_far(std::time::Instant::now());
+        service.collect(|| assert!(survey.submit(Some(&tx), Origin::Predicted)));
         let Job::Side {
             side,
             output,
@@ -349,27 +365,89 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let slot = output.upgrade().unwrap();
             slot.get_or_init(|| {
-                started.send(()).unwrap();
-                // Watchdog only: the handshake, not a sleep, orders the race.
-                resume
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap();
-                Arc::new(Built::new(center, side))
+                output.build(|| {
+                    started.send(()).unwrap();
+                    // Watchdog only: the handshake, not a sleep, orders the race.
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    Arc::new(Built::new(center, side))
+                })
             });
+            output.published();
         });
         entered.recv().unwrap();
         assert!(!survey.ready(side));
-        assert!(!survey.submit(Some(&tx)));
+        assert!(!survey.submit(Some(&tx), Origin::Current));
+        let misses = crate::render::trace_terrain(|| {
+            survey.side(side);
+        });
+        assert_eq!(misses.far.pending, 1);
         let mesh = survey.side(side);
         assert!(survey.ready(side));
-        assert!(!survey.submit(Some(&tx)));
+        assert!(!survey.submit(Some(&tx), Origin::Current));
         assert!(std::ptr::eq(mesh, survey.side(side)));
         assert_eq!(take_stream_counts(), [4, 0, 1, 1]);
+        let snapshot = || {
+            let mut text = Vec::new();
+            service.report(&mut text).unwrap();
+            String::from_utf8(text)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let before = snapshot();
+        assert!(
+            before.contains("ticket=1 x=-2 z=1 side=3 predicted=true admitted=true submit_us=")
+        );
+        assert!(before.contains(" start_us=") && before.contains(" fallback_us="));
+        assert!(before.ends_with(" ready_unconsumed=false"));
+        assert!(!before.contains("published_us="));
         release.send(()).unwrap();
         worker.join().unwrap();
+        let after = snapshot();
+        assert!(after.contains(" published_us=") && after.contains(" fallback_us="));
+        assert!(!after.contains(" canceled_us=") && !after.contains(" consumed_us="));
         assert!(std::ptr::eq(mesh, survey.side(side)));
         assert!(*mesh == side_mesh(center.0, center.1, side));
         assert_eq!(take_stream_counts(), [0; 4]);
+    }
+
+    #[test]
+    fn promoted_tickets_keep_origin_through_rejection_retry_and_expiry() {
+        let service = crate::render::service::Service::with_far(std::time::Instant::now());
+        let (tx, rx) = sync_channel(1);
+        crossing::QUEUE.set(Some(tx));
+        let mut horizon = super::super::Horizon::default();
+        service.collect(|| {
+            horizon.predict([Some((0, 6)), None], std::iter::empty());
+            let queued = rx.try_recv().unwrap();
+            horizon.select((0, 6), std::iter::empty());
+            horizon.start_current();
+            rx.try_recv().unwrap().run();
+            let survey = horizon.current.as_ref().unwrap();
+            let misses = crate::render::trace_terrain(|| {
+                survey.side(2);
+                survey.side(3);
+            });
+            assert_eq!(misses.far.pending, 1);
+            queued.run();
+        });
+        crossing::QUEUE.take();
+        let mut text = Vec::new();
+        service.report(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let rows: Vec<_> = text.lines().collect();
+        assert!(rows[0].contains("ticket=1 x=0 z=6 side=3 predicted=true admitted=true"));
+        assert!(rows[0].contains(" canceled_us=") && rows[0].contains(" fallback_us="));
+        assert!(!rows[0].contains(" start_us="));
+        assert!(rows[1].contains("side=2 predicted=true admitted=false"));
+        assert!(rows[2].contains("side=2 predicted=false admitted=true"));
+        assert!(rows[2].contains(" published_us=") && rows[2].contains(" consumed_us="));
+        assert!(rows[3].contains("side=1 predicted=false admitted=false"));
+        assert_eq!(rows[4], "GTT_TRACE far_summary omitted=0");
     }
 
     #[test]
@@ -377,8 +455,8 @@ mod tests {
         take_stream_counts();
         let (tx, rx) = sync_channel(2);
         let survey = Survey::new((-2, 1));
-        assert!(survey.submit(Some(&tx)));
-        assert!(!survey.submit(Some(&tx)));
+        assert!(survey.submit(Some(&tx), Origin::Current));
+        assert!(!survey.submit(Some(&tx), Origin::Current));
         let last = rx.recv().unwrap();
         let prepared = rx.recv().unwrap();
         let Job::Side { output, .. } = &prepared else {
@@ -399,7 +477,7 @@ mod tests {
         let mesh = survey.side(3);
         last.run();
         assert!(std::ptr::eq(mesh, survey.side(3)));
-        assert!(!survey.submit(Some(&tx)));
+        assert!(!survey.submit(Some(&tx), Origin::Current));
         assert!(rx.try_recv().is_err());
         assert_eq!(take_stream_counts(), [2, 1, 3, 0]);
     }
@@ -460,7 +538,7 @@ mod tests {
             job.run();
         }
         assert!(near.get().is_some());
-        service.collect(|| assert!(survey.submit(Some(&tx))));
+        service.collect(|| assert!(survey.submit(Some(&tx), Origin::Current)));
         rx.try_recv().unwrap().run();
         assert!(survey.ready(3));
         drop(survey);
@@ -485,7 +563,7 @@ mod tests {
     #[test]
     fn abandoned_jobs_cannot_keep_a_survey_alive() {
         let (tx, rx) = sync_channel(4);
-        assert!(Survey::new((120, -8)).submit(Some(&tx)));
+        assert!(Survey::new((120, -8)).submit(Some(&tx), Origin::Current));
         drop(tx);
         for job in rx {
             let Job::Side { output, .. } = job else {

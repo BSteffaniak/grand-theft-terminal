@@ -463,7 +463,13 @@ impl Trace {
             .is_some_and(|v| v == "1")
             .then(|| {
                 let mut trace = Self::at(Instant::now());
-                trace.display.service = Some(Default::default());
+                trace.display.service = Some(
+                    if std::env::var_os("GTT_TRACE_FAR").is_some_and(|v| v == "1") {
+                        crate::render::service::Service::with_far(trace.origin)
+                    } else {
+                        Default::default()
+                    },
+                );
                 trace
             })
     }

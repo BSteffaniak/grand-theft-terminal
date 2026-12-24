@@ -33,7 +33,7 @@ def verify(path, run):
     metadata = {}
     rows = perf_trace.parse((path / 'stderr').read_text().splitlines(), metadata=metadata)
     if rows != perf_jitter.parse_rows(run) or any(
-            metadata.get(key) != run.get(key) for key in ('gtt_producer', 'gtt_terrain')):
+            metadata.get(key) != run.get(key) for key in ('gtt_producer', 'gtt_terrain', 'gtt_far')):
         raise ValueError('stderr disagrees with run.json trace')
     data = (path / 'pty.bin').read_bytes()
     if not run['reads'] or run['reads'][-1][0] != len(data) or run['total_pty_bytes'] != len(data):

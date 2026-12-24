@@ -13,6 +13,8 @@ use std::{
     time::Instant,
 };
 
+pub(super) mod far;
+
 // Set once during process-wide pool initialization. Reporting must not start it.
 pub(super) static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -20,6 +22,7 @@ pub(super) static WORKERS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Service {
     pub(super) near: Arc<Counts>,
     pub(super) far: Arc<Counts>,
+    lifecycle: Option<Arc<far::Log>>,
 }
 
 thread_local! {
@@ -29,6 +32,13 @@ thread_local! {
 }
 
 impl Service {
+    pub(crate) fn with_far(epoch: Instant) -> Self {
+        Self {
+            lifecycle: Some(Arc::new(far::Log::new(epoch))),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn collect<T>(&self, run: impl FnOnce() -> T) -> T {
         let previous = ACTIVE.replace(Some(self.clone()));
         ENABLED.set(true);
@@ -39,6 +49,9 @@ impl Service {
     }
 
     pub(crate) fn report(&self, out: &mut impl Write) -> io::Result<()> {
+        if let Some(log) = &self.lifecycle {
+            log.report(out)?;
+        }
         write!(out, "GTT_TRACE terrain workers={}", WORKERS.load(Relaxed))?;
         self.near.report(out, "near")?;
         self.far.report(out, "far")?;
@@ -81,26 +94,45 @@ impl Counts {
 pub(super) struct Output<T> {
     slot: Weak<T>,
     trace: Option<(Arc<Counts>, Instant)>,
+    pub life: Option<Arc<far::Life>>,
 }
 
 impl<T> Output<T> {
     pub fn submit(
         slot: &Arc<T>,
-        select: fn(&Service) -> &Arc<Counts>,
+        request: Option<far::Request>,
         send: impl FnOnce(Self) -> bool,
     ) -> bool {
         if !ENABLED.get() {
             return send(Self {
                 slot: Arc::downgrade(slot),
                 trace: None,
+                life: None,
             });
         }
-        let counts = ACTIVE.with_borrow(|s| select(s.as_ref().unwrap()).clone());
+        let queued = Instant::now();
+        let (counts, life) = ACTIVE.with_borrow(|s| {
+            let service = s.as_ref().unwrap();
+            match request {
+                Some(request) => (
+                    service.far.clone(),
+                    service
+                        .lifecycle
+                        .as_ref()
+                        .and_then(|log| log.record(request, queued)),
+                ),
+                None => (service.near.clone(), None),
+            }
+        });
         let sent = send(Self {
             slot: Arc::downgrade(slot),
-            trace: Some((counts.clone(), Instant::now())),
+            trace: Some((counts.clone(), queued)),
+            life: life.clone(),
         });
         let counter = if sent {
+            if let Some(row) = life {
+                row.admitted.store(true, Relaxed);
+            }
             &counts.submitted
         } else {
             &counts.rejected
@@ -111,6 +143,9 @@ impl<T> Output<T> {
 
     pub fn cancel(&self) {
         if let Some((c, _)) = &self.trace {
+            if let Some(row) = &self.life {
+                let _ = row.canceled.set(Instant::now());
+            }
             c.canceled.fetch_add(1, Relaxed);
         }
     }
@@ -120,6 +155,9 @@ impl<T> Output<T> {
             return build();
         };
         let start = Instant::now();
+        if let Some(row) = &self.life {
+            let _ = row.start.set(start);
+        }
         c.started.fetch_add(1, Release);
         c.delay_ns
             .fetch_add(start.duration_since(*queued).as_nanos() as u64, Release);
@@ -132,6 +170,9 @@ impl<T> Output<T> {
 
     pub fn published(&self) {
         if let Some((c, _)) = &self.trace {
+            if let Some(row) = &self.life {
+                let _ = row.published.set(Instant::now());
+            }
             c.published.fetch_add(1, Release);
         }
     }

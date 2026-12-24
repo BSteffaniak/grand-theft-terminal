@@ -97,6 +97,7 @@ fn terrain_miss<T, V>(
     counter: fn(&mut TerrainMisses) -> &mut PredictionMisses,
     requested: bool,
     ticket: Option<std::sync::Arc<std::sync::OnceLock<V>>>,
+    life: Option<&service::far::Life>,
     build: impl FnOnce() -> T,
 ) -> T {
     let Some(mut misses) = MISSES.get() else {
@@ -106,9 +107,10 @@ fn terrain_miss<T, V>(
     // The decision is final. Sample publication without waiting or retrying,
     // then release the ticket before building, just as on the untraced path.
     let counts = counter(&mut misses);
+    let ready = requested && ticket.as_ref().is_some_and(|slot| slot.get().is_some());
     if !requested {
         counts.not_requested += 1;
-    } else if ticket.as_ref().is_some_and(|slot| slot.get().is_some()) {
+    } else if ready {
         counts.ready_unconsumed += 1;
     } else {
         counts.pending += 1;
@@ -116,7 +118,11 @@ fn terrain_miss<T, V>(
     drop(ticket);
     let start = std::time::Instant::now();
     let result = build();
-    misses.wall += start.elapsed();
+    let elapsed = start.elapsed();
+    misses.wall += elapsed;
+    if let Some(row) = life {
+        let _ = row.fallback.set((start, elapsed, ready));
+    }
     MISSES.set(Some(misses));
     result
 }
@@ -331,7 +337,7 @@ impl NearTile {
                     (false, false) => c.not_requested += 1,
                 });
                 let mesh = ready.unwrap_or_else(|| {
-                    terrain_miss(|m| &mut m.near, requested, pending, || ground(x, z)).into()
+                    terrain_miss(|m| &mut m.near, requested, pending, None, || ground(x, z)).into()
                 });
                 Rc::new(Ground::new(mesh))
             })

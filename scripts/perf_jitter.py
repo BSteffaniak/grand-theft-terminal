@@ -209,6 +209,8 @@ def parse_rows(run):
     rows = perf_trace.parse(lines)
     if 'gtt_terrain' in run:
         perf_trace.validate_terrain(run['gtt_terrain'])
+    if 'gtt_far' in run:
+        perf_trace.validate_far(run['gtt_far'], run.get('gtt_terrain'))
     if 'gtt_producer' in run:
         perf_trace.validate_producer(run['gtt_producer'], rows)
     return rows
