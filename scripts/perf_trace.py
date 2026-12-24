@@ -33,6 +33,9 @@ and ready_unconsumed means published but not taken when sampled after the
 fallback decision. These are whole-display observations,
 not additional stages or proof that a thread was descheduled.
 
+Optional gtt_terrain is also whole-run, not per receipt. Near/far service
+sums include warmup and evicted ticks; unfinished jobs are not drained.
+
 Optional gtt_producer totals cover the WHOLE prepared run, including startup
 and evicted ticks, not the receipt window. prepare_wall_us includes paint;
 discarded_* is the subset never submitted to terminal output (failed output
@@ -144,8 +147,27 @@ def validate_producer(work, rows):
                 raise error
 
 
+SERVICE = ('submitted', 'rejected', 'canceled', 'started', 'start_delay_us', 'built', 'build_us', 'published')
+
+
+def validate_terrain(work):
+    error = ValueError('invalid GTT_TRACE terrain totals')
+    fields = {'workers'} | {f'{kind}_{name}' for kind in ('near', 'far') for name in SERVICE}
+    if (not isinstance(work, dict) or work.keys() != fields
+            or any(type(v) is not int or not 0 <= v < 2**64 for v in work.values())
+            or work['workers'] > 4 or (not work['workers'] and any(work.values()))):
+        raise error
+    for kind in ('near', 'far'):
+        submitted, _, canceled, started, delay, built, duration, published = (
+            work[f'{kind}_{name}'] for name in SERVICE)
+        if (not published <= built <= started <= submitted - canceled
+                or (delay and not started) or (duration and not built)):
+            raise error
+
+
 def parse(lines, *, metadata=None):
     rows = []
+    terrain = None
     producer = None
     last_done = 0
     last_display = None
@@ -154,15 +176,21 @@ def parse(lines, *, metadata=None):
         if tokens[:1] != ['GTT_TRACE']:
             continue
         error = ValueError(f'invalid or out-of-order terminal trace at line {number}')
-        if producer is not None:  # The optional summary is a single trailer.
+        # Optional trailers: terrain first, then prepared work. Neither is a draw.
+        if producer is not None or (terrain is not None and tokens[1:2] != ['producer']):
             raise error
-        if tokens[:2] == ['GTT_TRACE', 'producer']:
-            producer = {}
+        if tokens[1:2] in (['terrain'], ['producer']):
+            totals = {}
             for token in tokens[2:]:
                 key, _, value = token.partition('=')
-                if key in producer or not value.isascii() or not value.isdecimal():
+                if key in totals or not value.isascii() or not value.isdecimal():
                     raise error
-                producer[key] = int(value)
+                totals[key] = int(value)
+            if tokens[1] == 'terrain':
+                validate_terrain(totals)
+                terrain = totals
+            else:
+                producer = totals
             continue
         if tokens[:2] != ['GTT_TRACE', 'terminal']:
             raise error
@@ -237,6 +265,8 @@ def parse(lines, *, metadata=None):
         validate_producer(producer, rows)
         if metadata is not None:
             metadata['gtt_producer'] = producer
+    if terrain is not None and metadata is not None:
+        metadata['gtt_terrain'] = terrain
     return rows
 
 

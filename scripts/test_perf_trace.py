@@ -24,7 +24,30 @@ PRODUCER = ('GTT_TRACE producer grids=2 prepare_wall_us=80 paint_wall_us=70 near
             'discarded_terrain_miss_us=8')
 
 
+TERRAIN = ('GTT_TRACE terrain workers=2 near_submitted=8 near_rejected=4 near_canceled=1 '
+           'near_started=6 near_start_delay_us=99 near_built=5 near_build_us=333 near_published=3 '
+           'far_submitted=1 far_rejected=0 far_canceled=1 far_started=0 far_start_delay_us=0 '
+           'far_built=0 far_build_us=0 far_published=0')
+
+
 class TraceTests(unittest.TestCase):
+    def test_terrain_is_optional_whole_run_service_not_a_receipt(self):
+        tail = sample(3050, 0)
+        for trailers in ([TERRAIN], [TERRAIN, PRODUCER]):
+            metadata = {}
+            self.assertEqual(parse([tail, *trailers], metadata=metadata), parse([tail]))
+            self.assertEqual(metadata['gtt_terrain']['near_submitted'], 8)
+        for bad in (TERRAIN + ' workers=2', TERRAIN + ' tick=1', TERRAIN.replace(' workers=2', ''),
+                    TERRAIN.replace('workers=2', 'workers=0'), TERRAIN.replace('workers=2', 'workers=5'),
+                    TERRAIN.replace('near_started=6', 'near_started=8'), TERRAIN.replace('near_built=5', 'near_built=7'),
+                    TERRAIN.replace('near_published=3', 'near_published=6'), TERRAIN.replace('far_build_us=0', 'far_build_us=1'),
+                    TERRAIN.replace('far_start_delay_us=0', 'far_start_delay_us=1')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse([tail, bad])
+        for trailers in ([TERRAIN, TERRAIN], [PRODUCER, TERRAIN], [TERRAIN, sample(3051, 5)]):
+            with self.assertRaises(ValueError):
+                parse([tail, *trailers])
+
     def test_attempted_work_after_discard_subtraction(self):
         # All attempts evicted: only the trailer constrains their durations.
         tail = sample(50, 100)

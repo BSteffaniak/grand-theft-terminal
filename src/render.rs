@@ -50,6 +50,7 @@ pub(crate) mod pose;
 mod reflections;
 #[cfg(target_os = "macos")]
 pub(crate) mod scheduling;
+pub(crate) mod service;
 mod sky;
 #[cfg(test)]
 pub(crate) mod tour_cpu;

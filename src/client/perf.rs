@@ -2,7 +2,7 @@
 //! Histograms report upper bounds. Pacing is between successful host presents;
 //! snapshot age is completion (native: redraw request) through successful present.
 //! No per-event allocations, event payloads, or diagnostic I/O in live play.
-//! GTT_TRACE=1: last 2048 terminal ticks plus whole-run prepared work after restore.
+//! GTT_TRACE=1: last 2048 terminal ticks plus whole-run prepared and terrain work after restore.
 use crate::render::TerrainMisses;
 use std::{
     cell::Cell,
@@ -259,6 +259,7 @@ const TRACE_LIMIT: usize = 2048;
 pub(super) struct Tail<T> {
     rows: VecDeque<T>,
     discarded: VecDeque<u64>,
+    pub(super) service: Option<crate::render::service::Service>,
     pub(super) produced: Option<Work>,
     pub(super) attempted: Work,
 }
@@ -283,6 +284,7 @@ impl<T> Tail<T> {
         Self {
             rows: VecDeque::with_capacity(limit),
             discarded: VecDeque::new(),
+            service: None,
             produced: None,
             attempted: Work::default(),
         }
@@ -459,7 +461,11 @@ impl Trace {
     pub(super) fn new() -> Option<Self> {
         std::env::var_os("GTT_TRACE")
             .is_some_and(|v| v == "1")
-            .then(|| Self::at(Instant::now()))
+            .then(|| {
+                let mut trace = Self::at(Instant::now());
+                trace.display.service = Some(Default::default());
+                trace
+            })
     }
 
     fn at(origin: Instant) -> Self {
@@ -552,6 +558,9 @@ impl Trace {
                     break;
                 }
             }
+        }
+        if let Some(service) = &self.display.service {
+            service.report(out)?;
         }
         if let Some(work) = &self.display.produced {
             write!(out, "GTT_TRACE producer")?;
@@ -693,6 +702,14 @@ mod tests {
         trace.dump(&mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text.lines().count(), 2048);
+        trace.display.service = Some(Default::default());
+        let mut with_service = Vec::new();
+        trace.dump(&mut with_service).unwrap();
+        let with_service = String::from_utf8(with_service).unwrap();
+        let trailer = with_service.strip_prefix(&text).unwrap();
+        assert!(trailer.starts_with("GTT_TRACE terrain workers="));
+        assert_eq!(trailer.lines().count(), 1);
+        assert!(!trailer.contains("presentation="));
         assert_eq!(text.matches("render_us=").count(), 1);
         assert!(text.lines().next().unwrap().contains("tick=2 sample_us=20"));
         let row = text.lines().nth(1).unwrap();

@@ -924,17 +924,24 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                     if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
                         let timing = std::cell::Cell::default();
-                        let result = present(
-                            &mut perf::Meter(
-                                &mut *writer,
-                                &mut output,
-                                display_trace.as_ref().map(|_| &timing),
-                            ),
-                            &seats,
-                            next,
-                            &mut display_perf,
-                            display_trace.map(|tail| (tail, &timing)),
-                        );
+                        let service = display_trace.as_ref().and_then(|t| t.service.clone());
+                        let draw = || {
+                            present(
+                                &mut perf::Meter(
+                                    &mut *writer,
+                                    &mut output,
+                                    display_trace.as_ref().map(|_| &timing),
+                                ),
+                                &seats,
+                                next,
+                                &mut display_perf,
+                                display_trace.map(|tail| (tail, &timing)),
+                            )
+                        };
+                        let result = match service {
+                            Some(service) => service.collect(draw),
+                            None => draw(),
+                        };
                         display_perf.output = output;
                         result
                     } else {

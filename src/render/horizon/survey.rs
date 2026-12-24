@@ -1,13 +1,16 @@
 //! One bounded queue for every view. A request owns neither the survey nor
 //! the output: replacing a prediction cancels its queued work by dropping it.
 use super::{Mesh, side_mesh};
-use crate::render::{NearOutput, NearTicket};
+use crate::render::{
+    NearOutput, NearTicket,
+    service::{Output, WORKERS},
+};
 #[cfg(test)]
 use std::cell::Cell;
 use std::{
     cell::{OnceCell, RefCell},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, Weak,
+        Arc, LazyLock, Mutex, OnceLock,
         mpsc::{SyncSender, sync_channel},
     },
 };
@@ -50,15 +53,23 @@ enum Job {
     Side {
         center: (i32, i32),
         side: usize,
-        output: Weak<Prediction>,
+        output: Output<Prediction>,
     },
     Near {
         key: (i32, i32),
-        output: Weak<NearTicket>,
+        output: Output<NearTicket>,
     },
 }
 
 impl Job {
+    fn submit_near(queue: &SyncSender<Job>, key: (i32, i32), slot: &NearOutput) -> bool {
+        Output::submit(
+            slot,
+            |s| &s.near,
+            |output| queue.try_send(Job::Near { key, output }).is_ok(),
+        )
+    }
+
     fn run(self) {
         match self {
             Self::Side {
@@ -67,7 +78,16 @@ impl Job {
                 output,
             } => {
                 if let Some(slot) = output.upgrade() {
-                    slot.get_or_init(|| Arc::new(Built::new(center, side)));
+                    let mut built = false;
+                    slot.get_or_init(|| {
+                        built = true;
+                        Arc::new(output.build(|| Built::new(center, side)))
+                    });
+                    if built {
+                        output.published();
+                    }
+                } else {
+                    output.cancel();
                 }
             }
             Self::Near {
@@ -77,10 +97,14 @@ impl Job {
                 // Keep no owner during generation. A miss can take the slot
                 // immediately, even if this worker has just started.
                 if output.strong_count() != 0 {
-                    let mesh = super::super::ground(x, z);
-                    if let Some(slot) = output.upgrade() {
-                        let _ = slot.set(Arc::new(mesh));
+                    let mesh = output.build(|| super::super::ground(x, z));
+                    if let Some(slot) = output.upgrade()
+                        && slot.set(Arc::new(mesh)).is_ok()
+                    {
+                        output.published();
                     }
+                } else {
+                    output.cancel();
                 }
             }
         }
@@ -105,16 +129,7 @@ impl super::Horizon {
     }
 
     pub(in crate::render) fn queue_near(key: (i32, i32), slot: &NearOutput) -> bool {
-        with_queue(|queue| {
-            queue.is_some_and(|queue| {
-                queue
-                    .try_send(Job::Near {
-                        key,
-                        output: Arc::downgrade(slot),
-                    })
-                    .is_ok()
-            })
-        })
+        with_queue(|queue| queue.is_some_and(|queue| Job::submit_near(queue, key, slot)))
     }
 }
 
@@ -143,7 +158,7 @@ fn start_workers(workers: usize) -> Option<SyncSender<Job>> {
     }
     let (tx, rx) = sync_channel::<Job>(MAX_WORKERS);
     let rx = Arc::new(Mutex::new(rx));
-    let mut started = false;
+    let mut started = 0;
     for i in 0..workers {
         let rx = rx.clone();
         let result = std::thread::Builder::new()
@@ -158,9 +173,10 @@ fn start_workers(workers: usize) -> Option<SyncSender<Job>> {
                     job.run();
                 }
             });
-        started |= result.is_ok();
+        started += usize::from(result.is_ok());
     }
-    started.then_some(tx)
+    WORKERS.store(started, std::sync::atomic::Ordering::Relaxed);
+    (started != 0).then_some(tx)
 }
 
 impl Survey {
@@ -186,12 +202,19 @@ impl Survey {
                 continue;
             }
             let pending = Arc::new(Prediction::new());
-            let job = Job::Side {
-                center: self.center,
-                side,
-                output: Arc::downgrade(&pending),
-            };
-            if queue.try_send(job).is_err() {
+            if !Output::submit(
+                &pending,
+                |s| &s.far,
+                |output| {
+                    queue
+                        .try_send(Job::Side {
+                            center: self.center,
+                            side,
+                            output,
+                        })
+                        .is_ok()
+                },
+            ) {
                 break;
             }
             slot.pending.replace(Some(pending));
@@ -391,13 +414,7 @@ mod tests {
                 (-10, 9),
                 (-9, 9),
                 |_, _| None,
-                |key, slot| {
-                    tx.try_send(Job::Near {
-                        key,
-                        output: Arc::downgrade(slot),
-                    })
-                    .is_ok()
-                },
+                |key, slot| Job::submit_near(&tx, key, slot),
                 &mut 2,
             );
         };
@@ -426,6 +443,43 @@ mod tests {
         take_mesh_time();
         late.run();
         assert!(take_mesh_time().is_zero());
+    }
+
+    #[test]
+    fn service_tracks_admission_expiry_build_and_publication_without_consumption() {
+        let service = crate::render::service::Service::default();
+        let (tx, rx) = sync_channel(2);
+        let near = NearOutput::default();
+        let survey = Survey::new((-2, 1));
+        service.collect(|| {
+            assert!(Job::submit_near(&tx, (0, 0), &near));
+            assert!(Job::submit_near(&tx, (1, 0), &NearOutput::default()));
+            assert!(!Job::submit_near(&tx, (2, 0), &near));
+        });
+        for job in rx.try_iter() {
+            job.run();
+        }
+        assert!(near.get().is_some());
+        service.collect(|| assert!(survey.submit(Some(&tx))));
+        rx.try_recv().unwrap().run();
+        assert!(survey.ready(3));
+        drop(survey);
+        rx.try_recv().unwrap().run();
+        // A completed build that loses publication is not a pre-start cancellation.
+        service.collect(|| assert!(Job::submit_near(&tx, (0, 0), &near)));
+        rx.try_recv().unwrap().run();
+        assert!(Job::submit_near(&tx, (0, 0), &near)); // untraced
+        rx.try_recv().unwrap().run();
+        let mut report = Vec::new();
+        service.report(&mut report).unwrap();
+        let text = String::from_utf8(report).unwrap();
+        assert!(text.contains(
+            " near_submitted=3 near_rejected=1 near_canceled=1 near_started=2 near_start_delay_us="
+        ));
+        assert!(text.contains(" near_built=2 near_build_us="));
+        assert!(text.contains(" near_published=1 far_submitted=2 far_rejected=1 far_canceled=1 far_started=1 far_start_delay_us="));
+        assert!(text.contains(" far_built=1 far_build_us="));
+        assert!(text.ends_with(" far_published=1\n"));
     }
 
     #[test]

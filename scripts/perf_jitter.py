@@ -207,6 +207,8 @@ def parse_rows(run):
     lines = ('GTT_TRACE terminal ' + ' '.join(f'{k}={json.dumps(v)}' for k, v in row.items())
              for row in run['gtt_trace'])
     rows = perf_trace.parse(lines)
+    if 'gtt_terrain' in run:
+        perf_trace.validate_terrain(run['gtt_terrain'])
     if 'gtt_producer' in run:
         perf_trace.validate_producer(run['gtt_producer'], rows)
     return rows

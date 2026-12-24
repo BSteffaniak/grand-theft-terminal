@@ -246,14 +246,21 @@ pub(super) fn run(
             permit,
         };
         let tracing = trace.is_some();
+        let service = trace.as_ref().and_then(|t| t.service.clone());
         // Count before rendezvous, including a preview stranded by an I/O
         // error. No shared counter, additional clock or change to admission.
         let producer = scope.spawn(move || {
             if tracing {
                 let mut work = perf::Work::default();
-                produce(rx, slots, seats, send, recv, true, |g| {
-                    work.add(g.prepared - g.render, g.paint.as_ref().unwrap());
-                });
+                let draw = || {
+                    produce(rx, slots, seats, send, recv, true, |g| {
+                        work.add(g.prepared - g.render, g.paint.as_ref().unwrap());
+                    })
+                };
+                match service {
+                    Some(service) => service.collect(draw),
+                    None => draw(),
+                }
                 Some(work)
             } else {
                 produce(rx, slots, seats, send, recv, false, |_| {});

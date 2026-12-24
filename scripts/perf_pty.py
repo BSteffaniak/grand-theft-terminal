@@ -336,7 +336,7 @@ def parse_trace(stderr, *, metadata=None):
     def lines():
         for line in stderr:
             # perf_trace normally ignores unrelated diagnostics; PTY runs must not.
-            if not line.startswith((b'GTT_TRACE terminal ', b'GTT_TRACE producer ')) or not line.endswith(b'\n'):
+            if not line.startswith((b'GTT_TRACE terminal ', b'GTT_TRACE terrain ', b'GTT_TRACE producer ')) or not line.endswith(b'\n'):
                 raise RuntimeError('unexpected stderr in terminal trace')
             yield line.decode('ascii')
 
@@ -690,7 +690,7 @@ def main():
                            help='continuous driving with throttle/coast and resize, no scripted V')
     parser.add_argument('--drive-backup', type=Path, help='restore a vehicle start for --live-drive')
     parser.add_argument('--trace', '--gtt-trace', action='store_true',
-                        help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace, optional whole-run gtt_producer)')
+                        help='set GTT_TRACE=1 and require terminal trace records (run.json: gtt_trace, optional whole-run gtt_terrain and gtt_producer)')
     parser.add_argument('--present-hz', type=int, choices=RATES,
                         help='request GTT_PRESENT_HZ for both binaries (not proof of delivery rate)')
     parser.add_argument('--prepare', action='store_true', help='set GTT_PREPARE=1 for both binaries')

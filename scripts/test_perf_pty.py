@@ -15,11 +15,11 @@ from unittest.mock import patch
 if __package__:
     from . import perf_pty as pty
     from .perf_jitter import parse_rows
-    from .test_perf_trace import PRODUCER
+    from .test_perf_trace import PRODUCER, TERRAIN
 else:
     import perf_pty as pty
     from perf_jitter import parse_rows
-    from test_perf_trace import PRODUCER
+    from test_perf_trace import PRODUCER, TERRAIN
 
 
 # Output stays small. A periodic repaint lets the strict coverage checks run
@@ -83,6 +83,17 @@ class PtyTests(unittest.TestCase):
                 pty.parse_trace(io.BytesIO(bad))
         with self.assertRaises(RuntimeError):
             pty.parse_perf(io.BytesIO(reports + line))
+
+    def test_terrain_metadata_round_trip(self):
+        tick = b'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2\n'
+        run = {}
+        stderr = io.BytesIO(tick + (TERRAIN + '\n' + PRODUCER + '\n').encode())
+        run['gtt_trace'] = pty.parse_trace(stderr, metadata=run)
+        self.assertEqual(run['gtt_terrain']['near_published'], 3)
+        self.assertEqual(parse_rows(run), pty.parse_trace(io.BytesIO(tick)))
+        run['gtt_terrain']['workers'] = True
+        with self.assertRaises(ValueError):
+            parse_rows(run)
 
     def test_producer_metadata_round_trip(self):
         tick = (b'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2 '

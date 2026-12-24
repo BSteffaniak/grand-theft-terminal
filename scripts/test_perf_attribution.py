@@ -8,10 +8,10 @@ import unittest
 
 if __package__:
     from . import perf_attribution as attribution
-    from .test_perf_trace import PRODUCER, frame
+    from .test_perf_trace import PRODUCER, TERRAIN, frame
 else:
     import perf_attribution as attribution
-    from test_perf_trace import PRODUCER, frame
+    from test_perf_trace import PRODUCER, TERRAIN, frame
 
 
 class AttributionTests(unittest.TestCase):
@@ -38,6 +38,15 @@ class AttributionTests(unittest.TestCase):
         path = self.path / 'run.json'
         path.write_text(json.dumps(self.run))
         return attribution.load(path)
+
+    def test_worker_service_does_not_shift_receipts(self):
+        self.lines.append(TERRAIN)
+        self.run['gtt_trace'] = attribution.perf_trace.parse(self.lines, metadata=self.run)
+        _, events = self.load()
+        self.assertEqual([r['ordinal'] for r in events], [2, 3])
+        self.run['gtt_terrain']['near_build_us'] += 1
+        with self.assertRaisesRegex(ValueError, 'stderr disagrees'):
+            self.load()
 
     def test_whole_run_producer_verified_separately(self):
         self.lines = [line + f' prepared_us={start+60}' for line, start in
