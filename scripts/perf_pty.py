@@ -44,6 +44,12 @@ and syscall_ns give wake minus planned and call duration respectively. read_timi
 pairs [select_ready_ns, read_start_ns] with each reads entry; its stamp is
 read completion. These are wall-clock call boundaries, not kernel CPU time.
 
+--memory-capture buffers raw PTY bytes in the reader process and writes
+pty.bin after child timing, including on capture errors. Reaching 128 MiB
+fails the run; disk streaming is the default. Match manifest.memory_capture
+across binaries (absent means false). Changing the capture sink is a reader
+experiment, not a game speedup. Neither mode removes PTY backpressure.
+
 --reader-timing adds reader_timing rows [select_entry_ns, raw_write_end_ns,
 select_wait_ns] for the first 65536 reads. Entry is for the successful poll;
 wait includes all select calls since the previous receipt. reader_gaps splits
