@@ -33,19 +33,22 @@ fn intersection(a: Pos, b: Pos, c: Pos, d: Pos) -> Option<(Pos, f32, f32)> {
     let (x, z) = (b.x - a.x, b.z - a.z);
     let (u, v) = (d.x - c.x, d.z - c.z);
     let det = x * v - z * u;
-    if det.abs() <= 0.72 * a.dist(b) * c.dist(d) {
-        return None;
-    }
     let (dx, dz) = (c.x - a.x, c.z - a.z);
     let t = (dx * v - dz * u) / det;
     let q = (dx * z - dz * x) / det;
     if !(0.0..=1.).contains(&t) || !(0.0..=1.).contains(&q) {
         return None;
     }
+    // Most chord pairs miss. Defer both hypots until the parameters fit.
+    if det.abs() <= 0.72 * a.dist(b) * c.dist(d) {
+        return None;
+    }
     let p = mix(a, b, t);
     ((p.y - mix(c, d, q).y).abs() <= 0.65).then_some((p, t, q))
 }
 
+#[cfg(test)]
+mod build_tests;
 pub(super) use routing::plan;
 mod routing;
 
@@ -58,12 +61,18 @@ struct Arm {
     exits: Vec<Movement>,
 }
 impl Arm {
-    fn lane(&self, roads: &[Street<'_>], d: f32, offset: f32) -> Pos {
+    // The cubic and turn classification only use XZ. Drape stored samples,
+    // not the intermediate handles or direction probes.
+    fn offset(&self, roads: &[Street<'_>], d: f32, offset: f32) -> Pos {
         let r = &roads[self.road];
         let s = self.at + d * self.sign;
         let a = r.at(s - self.sign);
         let b = r.at(s + self.sign);
-        let p = drive::offset(r.at(s), a, b, offset, 0.);
+        drive::offset(r.at(s), a, b, offset, 0.)
+    }
+
+    fn lane(&self, roads: &[Street<'_>], d: f32, offset: f32) -> Pos {
+        let p = self.offset(roads, d, offset);
         ground(p.x, p.z)
     }
 }
@@ -80,10 +89,16 @@ struct Movement {
     path: Vec<Pos>,
 }
 impl Movement {
-    fn build(roads: &[Street<'_>], from: &Arm, exit: &Arm, to: usize) -> Self {
+    fn build(
+        roads: &[Street<'_>],
+        from: &Arm,
+        exit: &Arm,
+        to: usize,
+        receiving: &[Pos; 6],
+    ) -> Self {
         let turn = from.road != exit.road;
-        let start = from.lane(roads, 10., 0.);
-        let end = exit.lane(roads, 10., 0.);
+        let start = from.offset(roads, 10., 0.);
+        let end = exit.offset(roads, 10., 0.);
         let p = roads[from.road].at(from.at);
         let right = (p.z - start.z) * (end.x - p.x) > (p.x - start.x) * (end.z - p.z);
         // Fan out into the curb pocket for right turns, the median pocket
@@ -113,18 +128,16 @@ impl Movement {
             5.
         };
         let a = path[11];
-        let b = from.lane(roads, control, -pocket);
-        let c = exit.lane(roads, control, 2.2);
-        let d = exit.lane(roads, 10., 2.2);
+        let b = from.offset(roads, control, -pocket);
+        let c = exit.offset(roads, control, 2.2);
+        let d = exit.offset(roads, 10., 2.2);
         for k in 1..=12 {
             let t = k as f32 / 12.;
             let mid = mix(b, c, t);
             let q = mix(mix(mix(a, b, t), mid, t), mix(mid, mix(c, d, t), t), t);
             path.push(ground(q.x, q.z));
         }
-        for k in 6..=11 {
-            path.push(exit.lane(roads, 2. * k as f32, 2.2));
-        }
+        path.extend_from_slice(receiving);
         let class = if !turn {
             Turn::Through
         } else if right {
@@ -181,7 +194,12 @@ impl Graph {
         for (survey_id, road) in survey.enumerate() {
             let mut start = 0;
             for points in road.split(rail_buffer) {
-                let mut metres = vec![0.];
+                if points.len() < 2 {
+                    start += points.len() + 1;
+                    continue;
+                }
+                let mut metres = Vec::with_capacity(points.len());
+                metres.push(0.);
                 for w in points.windows(2) {
                     metres.push(metres.last().unwrap() + w[0].dist(w[1]));
                 }
@@ -242,7 +260,7 @@ impl Graph {
                             let signal = streets()
                                 .crossings
                                 .iter()
-                                .find(|j| j.center.dist(p) < 1.)
+                                .find(|j| (j.center.x - p.x).abs() < 1. && j.center.dist(p) < 1.)
                                 .copied();
                             let id = graph.nodes.len();
                             for (n, arm) in arms.iter().enumerate() {
@@ -276,6 +294,7 @@ impl Graph {
                 }
             }
         }
+        let mut samples = Vec::new();
         for (node, j) in graph.nodes.iter().enumerate() {
             for (exit, arm) in j.arms.iter().enumerate() {
                 let length = arm.next.map_or(40., |(next, inbound)| {
@@ -283,8 +302,10 @@ impl Graph {
                 });
                 // Match reports to directed lanes along the survey, not to
                 // chords between distant junction centres.
+                samples.clear();
                 for d in (4..length.ceil() as usize).step_by(3) {
                     let p = arm.lane(&roads, d as f32, 2.2);
+                    samples.push(p);
                     graph
                         .outbound
                         .entry(bin(p))
@@ -294,23 +315,30 @@ impl Graph {
                 if arm.next.is_none() {
                     continue;
                 }
-                let mut s = 16.;
-                while s < length - 26. {
-                    let p = arm.lane(&roads, s, 2.2);
-                    let aim = arm.lane(&roads, s + 6., 2.2);
-                    graph.links.entry(bin(p)).or_default().push((p, aim));
-                    s += 3.;
+                // Links start at outbound sample 4 (16 m) and aim two
+                // samples ahead. Keep the original strict fractional cutoff.
+                for (s, w) in (16..).step_by(3).zip(samples.windows(3).skip(4)) {
+                    if s as f32 >= length - 26. {
+                        break;
+                    }
+                    graph.links.entry(bin(w[0])).or_default().push((w[0], w[2]));
                 }
             }
         }
         for j in &mut graph.nodes {
+            // Every inbound movement to an exit shares its 12..22 m tail.
+            let receiving: Vec<[Pos; 6]> = j
+                .arms
+                .iter()
+                .map(|exit| std::array::from_fn(|k| exit.lane(&roads, 2. * (k + 6) as f32, 2.2)))
+                .collect();
             for i in 0..j.arms.len() {
                 j.arms[i].exits = j
                     .arms
                     .iter()
                     .enumerate()
                     .filter(|(n, _)| *n != i)
-                    .map(|(n, exit)| Movement::build(&roads, &j.arms[i], exit, n))
+                    .map(|(n, exit)| Movement::build(&roads, &j.arms[i], exit, n, &receiving[n]))
                     .collect();
             }
         }
