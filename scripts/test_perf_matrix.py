@@ -65,6 +65,11 @@ class MatrixTests(unittest.TestCase):
             matrix.report(self.out)
         for summary in result['summary'].values():
             self.assertEqual(summary['paired_medians']['B_minus_A']['cpu_pct'], 1)
+            totals = summary['totals']['A']
+            self.assertEqual(totals['intervals'], 24)
+            self.assertEqual(totals['over_30hz'], 20)
+            self.assertEqual(totals['over_100ms'], 4)
+            self.assertAlmostEqual(totals['over_30hz_pct'], 100 * 20 / 24)
             row = summary['medians']['A']
             self.assertEqual(row['over_30hz'], 5)
             self.assertEqual(row['over_30hz_pct'], 500/6)

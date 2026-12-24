@@ -7,7 +7,8 @@
 Each round runs one single-binary perf_pty per arm per scenario. Keep all
 attempts; any failure invalidates the matrix. Re-report from disk without
 needing the executables. Compare run medians and median within-round deltas
-(later label minus earlier; rates in percentage points), not pooled gaps.
+(later label minus earlier; rates in percentage points). Totals separately
+pool interval counts per scenario, never percentiles or cross-run gaps.
 CPU is whole-process; frames, bytes and gaps use the measured window.
 """
 import argparse
@@ -105,7 +106,7 @@ def sample(folder, manifest):
     for key in METRICS:
         if key in computed and metrics[key] != computed[key]:
             raise ValueError(f'{folder}: inconsistent {key}')
-    return {key: metrics[key] for key in METRICS}
+    return dict(intervals=len(gaps), **{key: metrics[key] for key in METRICS})
 
 
 def report(out):
@@ -133,7 +134,15 @@ def report(out):
         medians = {arm: {k: median(r[arm][k] for r in rounds) for k in METRICS} for arm in LABELS}
         paired = {f'{b}_minus_{a}': {k: median(r[b][k]-r[a][k] for r in rounds) for k in METRICS}
                   for a, b in itertools.combinations(LABELS, 2)}
-        summary[scenario] = dict(medians=medians, paired_medians=paired)
+        # Faster arms deliver more frames. Keep both the absolute stall count
+        # over equal durations and the fraction of actual intervals that missed.
+        totals = {}
+        for arm in LABELS:
+            counts = {k: sum(r[arm][k] for r in rounds)
+                      for k in ('intervals', 'over_30hz', 'over_100ms', 'excess_30hz_ms')}
+            counts['over_30hz_pct'] = 100 * counts['over_30hz'] / counts['intervals']
+            totals[arm] = counts
+        summary[scenario] = dict(medians=medians, paired_medians=paired, totals=totals)
     return dict(samples=samples, summary=summary)
 
 
