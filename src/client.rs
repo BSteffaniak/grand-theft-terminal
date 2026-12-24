@@ -395,6 +395,7 @@ impl Desk {
                 }
                 self.size = size;
             }
+            Event::Focus(FocusEvent::Gained) if self.focused => {}
             Event::Focus(focus) => {
                 self.uncapture();
                 self.focused = focus == FocusEvent::Gained;

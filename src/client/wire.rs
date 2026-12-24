@@ -86,10 +86,15 @@ impl Decoder {
     fn feed(&mut self, bytes: &[u8], desk: &mut Desk, tick: u64, now: Instant) -> io::Result<bool> {
         // Never treat pasted data, OSC/DCS replies or partial reports as controls.
         const END: &[u8] = b"\x1b[201~";
-        if self
-            .since
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(45))
-            && self.frame == b"\x1b"
+        // A slow tick can delay the next read long past the Escape timeout.
+        // Prefer a queued report continuation, but not an unrelated key.
+        if !matches!(
+            bytes.first(),
+            Some(b'[' | b'O' | b']' | b'P' | b'_' | b'^' | b'X')
+        ) && self.frame == b"\x1b"
+            && self
+                .since
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(45))
         {
             self.frame.clear();
             self.since = None;
@@ -354,6 +359,33 @@ mod tests {
         assert_eq!((inputs[0].action, inputs[1].action), ('l', 'l'));
         let inputs = d.inputs(1, &g, &[1, 0]);
         assert_eq!((inputs[0].action, inputs[1].action), ('\0', 'e'));
+    }
+
+    #[test]
+    fn redundant_focus_preserves_capture_and_movement() {
+        let mut d = desk();
+        feed(&mut d, b"5w\x1b[I");
+        assert_eq!(d.seats[0].view.mouse, Mode::Cell);
+        assert!(d.inputs(0, &crate::fresh(2), &[0, 1])[0].forward > 0.);
+    }
+
+    #[test]
+    fn delayed_report_is_not_a_standalone_escape() {
+        let mut d = desk();
+        d.seats.truncate(1);
+        let mut dec = Decoder::default();
+        let now = Instant::now();
+        let late = now + Duration::from_millis(100);
+        assert!(!dec.feed(b"\x1b", &mut d, 0, now).unwrap());
+        assert!(!dec.feed(b"[O", &mut d, 1, late).unwrap());
+        assert!(!d.focused);
+        for next in [b"".as_slice(), b"w"] {
+            let mut d = desk();
+            d.seats.truncate(1);
+            let mut dec = Decoder::default();
+            assert!(!dec.feed(b"\x1b", &mut d, 0, now).unwrap());
+            assert!(dec.feed(next, &mut d, 1, late).unwrap());
+        }
     }
 
     #[test]
