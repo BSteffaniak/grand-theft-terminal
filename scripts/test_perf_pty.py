@@ -57,7 +57,8 @@ class PtyTests(unittest.TestCase):
                                    (33 * pty.MS, 333 * pty.MS, 100 * pty.MS),
                                    (400 * pty.MS, 1200 * pty.MS, 700 * pty.MS)]
         self.assertEqual(pty.analyze(data, result, 2, idle=True), metrics)
-        self.assertEqual(result['reader_gaps'], [dict(gap_index=2, post_read_ns=200 * pty.MS,
+        self.assertEqual(result['reader_gaps'], [dict(gap_index=2, first_byte_ns=967 * pty.MS,
+                         drain_ns=0, post_read_ns=200 * pty.MS,
                          select_wait_ns=700 * pty.MS, read_ns=0, other_ns=67 * pty.MS)])
         result['reader_timing'].pop()
         self.assertEqual(pty.analyze(data, result, 2, idle=True), metrics)
@@ -119,8 +120,14 @@ class PtyTests(unittest.TestCase):
                       gaps_ns=[0, 300 * ms])
         measured = [(0, 10, 0), (10, 20, 0), (20, 40, 300 * ms)]
         self.assertEqual(list(pty.reader_gaps(result, measured)), [dict(
-            gap_index=1, post_read_ns=130 * ms, select_wait_ns=120 * ms,
+            gap_index=1, first_byte_ns=150 * ms, drain_ns=150 * ms,
+            post_read_ns=130 * ms, select_wait_ns=120 * ms,
             read_ns=30 * ms, other_ns=20 * ms)])
+
+        # Previous receipt already contains a prefix of the arriving frame.
+        result['reads'][0] = (21, 0)
+        row, = pty.reader_gaps(result, measured)
+        self.assertEqual((row['first_byte_ns'], row['drain_ns']), (0, 300 * ms))
 
     def test_reader_timing_retries_and_cap(self):
         result = dict(reads=[], events=[], reader_timing=[])

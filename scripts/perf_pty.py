@@ -54,7 +54,10 @@ experiment, not a game speedup. Neither mode removes PTY backpressure.
 select_wait_ns] for the first 65536 reads. Entry is for the successful poll;
 wait includes all select calls since the previous receipt. reader_gaps splits
 measured gaps strictly over 100 ms by zero-based gaps_ns index, through the
-last covered receipt. post_read_ns runs from read completion through buffered
+last covered receipt. first_byte_ns is the interval from the previous frame's
+receipt to the read containing this frame's first byte (zero if shared);
+drain_ns covers the remaining time until the closing marker. These divide the
+same gap as the reader phases, not additional time. post_read_ns runs from read completion through buffered
 write return (not disk durability); other_ns includes scheduling, event handling
 and retries outside select. No timing breakdown implies no attribution.
 """
@@ -471,7 +474,13 @@ def reader_gaps(result, measured):
             post += detail[i][1] - reads[i][1]
             wait += detail[i + 1][2]
             reading += reads[i + 1][1] - result['read_timing'][i + 1][1]
-        yield dict(gap_index=index, post_read_ns=post, select_wait_ns=wait,
+        # Read offsets are exclusive. A single read may close the previous
+        # frame and already contain the start of the next one.
+        begin = bisect.bisect_right(reads, measured[index + 1][0], lo=first,
+                                    hi=last + 1, key=lambda r: r[0])
+        first_byte = reads[begin][1] - reads[first][1]
+        yield dict(gap_index=index, first_byte_ns=first_byte, drain_ns=gap - first_byte,
+                   post_read_ns=post, select_wait_ns=wait,
                    read_ns=reading, other_ns=gap - post - wait - reading)
 
 
