@@ -38,6 +38,17 @@ os.write(1, b'\x1b[?1049l')
 
 
 class PtyTests(unittest.TestCase):
+    def test_p99_excess_ranks_all_gaps_without_rounding_the_period(self):
+        self.assertIsNone(pty.cadence([])['p99_excess_60hz_us'])
+        # One outlier out of 100 still counts toward total excess, not p99.
+        scores = pty.cadence([0] * 99 + [50 * pty.MS])
+        self.assertEqual(scores['p99_excess_60hz_us'], 0)
+        self.assertEqual(scores['over_60hz'], 1)
+        self.assertGreater(scores['excess_60hz_ms'], 0)
+        scores = pty.cadence([16_666_666] * 98 + [16_666_667, 50 * pty.MS])
+        self.assertAlmostEqual(scores['p99_excess_60hz_us'], 1 / 3000)
+        self.assertEqual(scores['p99_excess_30hz_us'], 0)
+        self.assertAlmostEqual(scores['p99_excess_120hz_us'], 16_666.667 - 1e6 / 120)
     def test_idle(self):
         self.assertEqual(list(pty.trace(2, idle=True)), [(2000, '\x03')])
         self.assertIn((1000, 'resize'), list(pty.trace(2)))
