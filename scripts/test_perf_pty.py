@@ -125,9 +125,54 @@ class PtyTests(unittest.TestCase):
         self.assertEqual(result['reader_timing'], [(1, 5, 1), (14, 18, 3)])
         self.assertTrue(result['reader_timing_truncated'])
 
+    def test_capture_storage_preserves_receipts(self):
+        chunks = [b'\x00\xff', b'abc', b'']
+        for memory in (False, True):
+            with self.subTest(memory=memory), tempfile.TemporaryDirectory() as home:
+                path = Path(home) / 'pty.bin'
+                result = dict(reads=[], events=[], reader_timing=[])
+                with pty.raw_capture(path, memory) as raw, \
+                        patch.object(pty.time, 'monotonic_ns', side_effect=range(100)), \
+                        patch.object(pty.select, 'select', return_value=([42], [], [])), \
+                        patch.object(pty.os, 'read', side_effect=chunks):
+                    pty.drain(42, raw, result, 0, [], remaining=pty.MAX_CAPTURE_BYTES if memory else None)
+                    self.assertEqual(path.exists(), not memory)
+                self.assertEqual(path.read_bytes(), b''.join(chunks))
+                self.assertEqual(result['reads'], [(2, 4), (5, 10)])
+                self.assertEqual(result['read_timing'], [(2, 3), (8, 9)])
+                self.assertEqual(result['reader_timing'], [(1, 5, 1), (7, 11, 1)])
+
+    def test_memory_capture_limit_retains_every_read(self):
+        fixture = 'import os,time; os.write(1, b"abcdefgh"); time.sleep(30)'
+        with tempfile.TemporaryDirectory() as home, patch.object(pty, 'MAX_CAPTURE_BYTES', 5), \
+                patch.object(pty, 'ARGS', ['-c', fixture]):
+            result = dict(reads=[], events=[])
+            with self.assertRaisesRegex(RuntimeError, 'memory-capture reached 5 byte limit'):
+                pty.run(sys.executable, home, Path(home), result, [(0, 'w')], pty.ENV, True, memory_capture=True)
+            self.assertEqual(result['exit_code'], -signal.SIGKILL)
+            self.assertEqual((Path(home) / 'pty.bin').read_bytes(), b'abcde')
+            self.assertEqual(result['total_pty_bytes'], 5)
+            self.assertEqual(result['reads'][-1][0], 5)
+            self.assertEqual(len(result['reads']), len(result['read_timing']))
+
+    def test_memory_capture_failed_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            binary = Path(root) / 'fixture'
+            binary.write_text(f'#!{sys.executable}\nimport os; os.write(1, b"early"); os._exit(7)\n')
+            binary.chmod(0o700)
+            out = Path(root) / 'results'
+            proc = subprocess.run([sys.executable, pty.__file__, binary, '--out', out, '--memory-capture'],
+                                  capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            run = json.loads((out / '01-A/run.json').read_text())
+            self.assertEqual(run['error'], 'early PTY hangup')
+            self.assertEqual((out / '01-A/pty.bin').read_bytes(), b'early')
+            self.assertEqual(run['reads'][-1][0], 5)
+            self.assertFalse((out / 'medians.json').exists())
+
     def test_disposable_runs(self):
-        for independent in (False, True):
-            with self.subTest(independent=independent), tempfile.TemporaryDirectory() as root:
+        for independent, memory in ((False, False), (True, False), (True, True)):
+            with self.subTest(independent=independent, memory=memory), tempfile.TemporaryDirectory() as root:
                 binary = Path(root) / 'fixture'
                 binary.write_text(f'#!{sys.executable}\n' + PLAYER)
                 binary.chmod(0o700)
@@ -135,10 +180,13 @@ class PtyTests(unittest.TestCase):
                 args = [sys.executable, pty.__file__, binary, '--out', out, '--seconds', '2', '--repeat', '1']
                 if independent:
                     args.extend(['--independent-reader', '--reader-timing'])
+                if memory:
+                    args.append('--memory-capture')
                 proc = subprocess.run(args, capture_output=True, timeout=20)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 manifest = json.loads((out / 'manifest.json').read_text())
                 self.assertEqual(manifest['independent_reader'], independent)
+                self.assertEqual(manifest['memory_capture'], memory)
                 self.assertEqual('reader_timing' in manifest, independent)
                 run = json.loads((out / '01-A/run.json').read_text())
                 self.assertEqual('reader_timing' in run, independent)
@@ -150,6 +198,7 @@ class PtyTests(unittest.TestCase):
                         self.assertGreaterEqual(wait, ready - entered)
                         self.assertLessEqual(end, written)
                 self.assertEqual(run['exit_code'], 0)
+                self.assertEqual((out / '01-A/pty.bin').stat().st_size, run['total_pty_bytes'])
                 self.assertEqual(run['reads'][-1][0], run['total_pty_bytes'])
                 for (_, end), (ready, start) in zip(run['reads'], run['read_timing'], strict=True):
                     self.assertLessEqual(ready, start)

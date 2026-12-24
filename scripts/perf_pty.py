@@ -54,9 +54,11 @@ and retries outside select. No timing breakdown implies no attribution.
 """
 import argparse
 import bisect
+from contextlib import contextmanager
 import errno
 import faulthandler
 import hashlib
+import io
 import json
 import math
 import os
@@ -91,6 +93,7 @@ STARTUP_S = 60
 EXIT_S = 10
 REAP_S = 2
 MAX_READER_ROWS = 65536
+MAX_CAPTURE_BYTES = 128 * 1024 * 1024
 
 
 def trace(seconds, idle=False, live_drive=False, *, legacy_steering=False):
@@ -147,12 +150,14 @@ def send_event(master, result, start, action, planned, wake):
         raise RuntimeError('input deadline missed by >=100 ms')
 
 
-def drain(master, raw, result, start, schedule, ready=None, cancel=None):
+def drain(master, raw, result, start, schedule, ready=None, cancel=None, *, remaining=None):
     reads, events = result['reads'], result['events']
     timing = result['read_timing'] = []
     detail = result.get('reader_timing')
     wait_ns = 0
     sources = [master] if cancel is None else [master, cancel]
+    # Never consume a byte we cannot retain, even on the final read.
+    read_size = 65536 if remaining is None else min(65536, remaining)
     tail = b''
     origin = None
     deadline = STARTUP_S * NS
@@ -179,7 +184,7 @@ def drain(master, raw, result, start, schedule, ready=None, cancel=None):
             continue
         try:
             read_start = time.monotonic_ns() - start
-            chunk = os.read(master, 65536)
+            chunk = os.read(master, read_size)
         except BlockingIOError:
             continue
         except OSError as exc:
@@ -200,6 +205,11 @@ def drain(master, raw, result, start, schedule, ready=None, cancel=None):
                 detail = None
         reads.append((raw.tell(), stamp))  # exclusive byte offsets
         timing.append((selected, read_start))
+        if remaining is not None:
+            remaining -= len(chunk)
+            if remaining <= 0:
+                raise RuntimeError(f'--memory-capture reached {raw.tell()} byte limit')
+            read_size = min(read_size, remaining)
         if origin is None:
             tail += chunk
             if END in tail:
@@ -210,10 +220,10 @@ def drain(master, raw, result, start, schedule, ready=None, cancel=None):
             tail = tail[1 - len(END):]
 
 
-def capture(master, raw, result, start, schedule, independent_reader=False):
+def capture(master, raw, result, start, schedule, independent_reader=False, *, limit=None):
     os.set_blocking(master, False)
     if not independent_reader:
-        drain(master, raw, result, start, schedule)
+        drain(master, raw, result, start, schedule, remaining=limit)
     else:
         # Only the reader owns raw and reads. Notify the scheduler on first
         # frame AND on exit, including EOF/errors before the first marker.
@@ -223,7 +233,7 @@ def capture(master, raw, result, start, schedule, independent_reader=False):
 
         def reader():
             try:
-                drain(master, raw, result, start, schedule, ready, cancel)
+                drain(master, raw, result, start, schedule, ready, cancel, remaining=limit)
             except BaseException as exc:
                 errors.append(exc)
             finally:
@@ -330,11 +340,26 @@ def parse_trace(stderr, *, metadata=None):
         raise RuntimeError(str(exc)) from exc
 
 
-def run(binary, home, folder, result, schedule, env, independent_reader=False):
+@contextmanager
+def raw_capture(path, memory_capture):
+    if not memory_capture:
+        with path.open('wb') as raw:
+            yield raw
+        return
+    with io.BytesIO() as raw:
+        try:
+            yield raw
+        finally:
+            # Outside child timing, even on capture errors. Avoid a second copy.
+            with raw.getbuffer() as data:
+                path.write_bytes(data)
+
+
+def run(binary, home, folder, result, schedule, env, independent_reader=False, *, memory_capture=False):
     env = dict(env, HOME=home, TMPDIR=home, XDG_CONFIG_HOME=home + '/config',
                XDG_DATA_HOME=home + '/data', XDG_STATE_HOME=home + '/state',
                XDG_CACHE_HOME=home + '/cache')
-    with (folder / 'pty.bin').open('wb') as raw, (folder / 'stderr').open('wb') as err:
+    with raw_capture(folder / 'pty.bin', memory_capture) as raw, (folder / 'stderr').open('wb') as err:
         master, slave = os.openpty()
         start = time.monotonic_ns()
         try:
@@ -363,7 +388,8 @@ def run(binary, home, folder, result, schedule, env, independent_reader=False):
             try:
                 guard.start()
                 try:
-                    capture(master, raw, result, start, schedule, independent_reader)
+                    capture(master, raw, result, start, schedule, independent_reader,
+                            limit=MAX_CAPTURE_BYTES if memory_capture else None)
                     failed = False
                 finally:
                     stopped.set()
@@ -646,6 +672,9 @@ def main():
                         help='set GTT_PERF=1 and require both terminal reports (run.json: gtt_perf)')
     parser.add_argument('--independent-reader', action='store_true',
                         help='drain the PTY on a dedicated thread during input and resize')
+    parser.add_argument('--memory-capture', action='store_true',
+                        help='buffer PTY bytes until child exit, then save pty.bin even on failure; '
+                             'fail at 128 MiB (default: stream to disk)')
     parser.add_argument('--reader-timing', action='store_true',
                         help='record select and raw write boundaries and break down >100 ms gaps')
     scenarios = parser.add_mutually_exclusive_group()
@@ -697,6 +726,7 @@ def main():
          **({'reader_timing': True} if args.reader_timing else {}),
          repeat=args.repeat, seconds=args.seconds, idle=args.idle, **workload,
          sizes_rows_cols=[INITIAL] if args.idle else [INITIAL, RESIZED],
+         memory_capture=args.memory_capture,
          independent_reader=args.independent_reader, schedule_ms=schedule, warmup_s=1, started_unix=time.time()))
     runs = {label: [] for label in binaries}
     for i in range(args.repeat):
@@ -713,7 +743,8 @@ def main():
                 with tempfile.TemporaryDirectory(prefix='gtt-pty-') as home:
                     if backup:
                         restore_drive(binary, home, backup, workload['drive_backup_sha256'])
-                    run(binary, home, folder, result, schedule, env, args.independent_reader)
+                    run(binary, home, folder, result, schedule, env, args.independent_reader,
+                        memory_capture=args.memory_capture)
                 if digest(binary) != binaries[label]['sha256']:
                     raise RuntimeError('binary changed during run')
                 metrics = analyze((folder / 'pty.bin').read_bytes(), result, args.seconds, args.idle)
