@@ -371,6 +371,17 @@ struct Desk {
     focused: bool,
 }
 impl Desk {
+    fn take_wait(&self, inputs: &mut [Input]) -> u64 {
+        if let (Some(wait), [input]) = (self.seats[0].view.wait, inputs)
+            && input.action == 'c'
+        {
+            // Consume C before Session::step's hour fallback.
+            input.action = '\0';
+            return wait.ticks();
+        }
+        0
+    }
+
     // Preserve the existing mouse, swap and binding path. In cinematic views
     // consume walking yaw locally just as driving already does, never steer.
     fn camera_inputs(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
@@ -691,16 +702,42 @@ fn solo_wait(remote: bool, seats: &[usize]) -> Option<crate::env::SoloWait> {
     (!remote && seats.len() == 1).then(crate::env::SoloWait::default)
 }
 
-fn apply_wait(game: &mut Game, inputs: &mut [Input], wait: Option<crate::env::SoloWait>) {
-    if let (Some(wait), [input]) = (wait, inputs)
-        && input.action == 'c'
-    {
-        // Consume C before Session::step's default hour. No held controls
-        // during the skip; apply them once on the ordinary live step.
-        input.action = '\0';
-        for _ in 0..wait.ticks() {
-            crate::advance(game, &[]);
+// The session stays at the last complete tick for exposure paints and saves.
+// Events during the wait belong to the next sample, never to this owned input.
+pub(crate) struct PhoneWait {
+    game: crate::Game,
+    pub(crate) remaining: u64,
+    inputs: Vec<crate::Input>,
+}
+
+impl PhoneWait {
+    pub(crate) const MAX_STEPS: u64 = 64;
+    const BUDGET: Duration = Duration::from_millis(3);
+
+    pub(crate) fn new(game: &Game, remaining: u64, inputs: Vec<Input>) -> Self {
+        Self {
+            game: game.clone(),
+            remaining,
+            inputs,
         }
+    }
+
+    pub(crate) fn advance_slice(&mut self) -> bool {
+        let start = Instant::now();
+        for _ in 0..self.remaining.min(Self::MAX_STEPS) {
+            crate::advance(&mut self.game, &[]);
+            self.remaining -= 1;
+            if start.elapsed() >= Self::BUDGET {
+                break;
+            }
+        }
+        self.remaining == 0
+    }
+
+    pub(crate) fn commit(self, session: &mut crate::Session) -> io::Result<()> {
+        debug_assert_eq!(self.remaining, 0);
+        session.game = self.game;
+        session.step(self.inputs)
     }
 }
 
@@ -738,45 +775,38 @@ fn skip_snapshot(next: Instant, now: Instant, last_publish: Option<Instant>) -> 
     next <= now && last_publish.is_some_and(|last| now.duration_since(last) < STEP / 2)
 }
 
-fn drive(
-    session: &mut crate::Session,
-    paced: bool,
-    gate: Option<&std::sync::Mutex<()>>,
-    mut frames: mailbox::Sender<Delivery>,
-    presenter: &thread::ScopedJoinHandle<'_, io::Result<()>>,
-    perf: &mut Perf,
-    mut trace: Option<&mut perf::Tail<perf::Simulation>>,
-) -> io::Result<()> {
-    let mut desk = Desk {
-        resize_epoch: 0,
-        mouse: Default::default(),
-        size: terminal_size()?,
-        seats: session.seats.iter().map(|_| Controls::default()).collect(),
-        exact: false,
-        focused: true,
-    };
-    desk.seats[0].view.wait = solo_wait(session.remote.is_some(), &session.seats);
+// Keep a single decoder (including partial reports and Escape timeouts) across
+// normal polls and wait slices. Mouse negotiation must finish before returning.
+struct InputDrain<'a> {
+    gate: Option<&'a std::sync::Mutex<()>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let (mut tty, mut decoder) = {
-        desk.mouse.raw = true;
-        (wire::open()?, wire::Decoder::default())
-    };
+    tty: std::fs::File,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    decoder: wire::Decoder,
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-    let mut reader = bmux_tui::terminal_io::input::RawInput::open_stdout_tty()?;
-    let mut next = Instant::now();
-    let mut last_publish = None;
-    let mut tick = 0;
-    loop {
+    reader: bmux_tui::terminal_io::input::RawInput,
+}
+
+impl InputDrain<'_> {
+    fn poll(
+        &mut self,
+        desk: &mut Desk,
+        tick: u64,
+        publication: u64,
+        _resize_due: bool,
+        frames: &mailbox::Sender<Delivery>,
+        perf: &mut Perf,
+    ) -> io::Result<bool> {
         let poll = perf.start();
         // Budget the drain even during a paste/mouse flood. read_ready also
         // checks tty size and resolves a pending standalone Escape on timeout.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            if Instant::now() >= next {
+            if _resize_due {
                 desk.event(Event::Resize(terminal_size()?), Phase::Press, tick);
             }
-            if decoder.poll(&mut tty, &mut desk, tick)? {
-                return Ok(());
+            if self.decoder.poll(&mut self.tty, desk, tick)? {
+                return Ok(true);
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -784,7 +814,7 @@ fn drive(
             #[cfg(unix)]
             let (event, phase) = {
                 use bmux_tui::terminal_io::input::RawInputPacket as Packet;
-                match reader.read_ready(Instant::now())? {
+                match self.reader.read_ready(Instant::now())? {
                     Some(Packet::Key { stroke, kind }) => (Event::Key(stroke), kind),
                     Some(Packet::Event(event)) => (event, Phase::Press),
                     Some(packet) => {
@@ -800,14 +830,14 @@ fn drive(
                 None => break,
             };
             if desk.event(event, phase, tick) {
-                return Ok(());
+                return Ok(true);
             }
         }
         // Apply mouse mode changes before another input poll or a slow step.
-        if let Some(gate) = gate
+        if let Some(gate) = self.gate
             && !desk.mouse.output.is_empty()
         {
-            frames.invalidate(tick);
+            frames.invalidate(publication);
             let _guard = gate
                 .lock()
                 .map_err(|_| io::Error::other("output panicked"))?;
@@ -816,6 +846,75 @@ fn drive(
             desk.mouse.flush()?;
         }
         perf.input.finish(poll);
+        Ok(false)
+    }
+}
+
+// Stop taking events at the first shutdown signal, but never abandon a sample.
+// Return the service result separately so a completed tick is traced even on EOF.
+fn complete_wait(
+    session: &mut crate::Session,
+    mut wait: PhoneWait,
+    publication: u64,
+    mut service: impl FnMut(u64, u64) -> io::Result<bool>,
+) -> (io::Result<bool>, io::Result<()>) {
+    let mut stop = Ok(false);
+    while !wait.advance_slice() {
+        if matches!(stop, Ok(false)) {
+            // Only older publications are stale. The frame for this sample
+            // still has to pass the prepared presenter's admission check.
+            stop = service(publication + 1, publication);
+        }
+    }
+    (stop, wait.commit(session))
+}
+
+type Presenter<'a> = thread::ScopedJoinHandle<'a, io::Result<()>>;
+
+fn join_presenter(presenter: Presenter<'_>) -> io::Result<()> {
+    presenter
+        .join()
+        .map_err(|_| io::Error::other("presenter panicked"))?
+}
+
+fn drive(
+    session: &mut crate::Session,
+    paced: bool,
+    gate: Option<&std::sync::Mutex<()>>,
+    mut frames: mailbox::Sender<Delivery>,
+    presenter: &mut Option<Presenter<'_>>,
+    perf: &mut Perf,
+    mut trace: Option<&mut perf::Tail<perf::Simulation>>,
+) -> io::Result<()> {
+    let mut desk = Desk {
+        resize_epoch: 0,
+        mouse: Default::default(),
+        size: terminal_size()?,
+        seats: session.seats.iter().map(|_| Controls::default()).collect(),
+        exact: false,
+        focused: true,
+    };
+    desk.seats[0].view.wait = solo_wait(session.remote.is_some(), &session.seats);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        desk.mouse.raw = true;
+    }
+    let mut drain = InputDrain {
+        gate,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        tty: wire::open()?,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        decoder: wire::Decoder::default(),
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+        reader: bmux_tui::terminal_io::input::RawInput::open_stdout_tty()?,
+    };
+    let mut next = Instant::now();
+    let mut last_publish = None;
+    let mut tick = 0;
+    loop {
+        if drain.poll(&mut desk, tick, tick, Instant::now() >= next, &frames, perf)? {
+            return Ok(());
+        }
         let now = Instant::now();
         if now < next {
             wait_for_poll(now, next, thread::sleep, Instant::now);
@@ -826,8 +925,24 @@ fn drive(
         perf.sample.finish(sampled);
         let step = perf.start();
         let trace_step = trace.as_ref().map(|_| step.unwrap_or_else(Instant::now));
-        apply_wait(&mut session.game, &mut inputs, desk.seats[0].view.wait);
-        session.step(inputs)?;
+        let remaining = desk.take_wait(&mut inputs);
+        let stop = if remaining == 0 {
+            session.step(inputs)?;
+            Ok(false)
+        } else {
+            let wait = PhoneWait::new(&session.game, remaining, inputs);
+            let (stop, committed) = complete_wait(session, wait, tick, |input, publication| {
+                if presenter.as_ref().is_some_and(Presenter::is_finished) {
+                    // Observe a writer error before a later commit error.
+                    return join_presenter(presenter.take().unwrap()).map(|()| true);
+                }
+                drain.poll(&mut desk, input, publication, true, &frames, perf)
+            });
+            if let Err(error) = committed {
+                return stop.and(Err(error));
+            }
+            stop
+        };
         perf.tick.finish(step);
         let mut row = trace.as_deref_mut().zip(trace_step).map(|(tail, step)| {
             tail.push(perf::Simulation {
@@ -839,6 +954,9 @@ fn drive(
                 replaced: false,
             })
         });
+        if stop? {
+            return Ok(());
+        }
         let frame_tick = tick;
         tick += 1;
         next += STEP;
@@ -847,7 +965,8 @@ fn drive(
         if now.saturating_duration_since(next) > STEP * 4 {
             next = now + STEP;
         }
-        if next <= now && presenter.is_finished() {
+        if (remaining != 0 || next <= now) && presenter.as_ref().is_some_and(Presenter::is_finished)
+        {
             return Ok(());
         }
         if skip_snapshot(next, now, last_publish) {
@@ -952,13 +1071,14 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 // Give input and publication the same latency class as drawing.
                 // A dedicated Darwin thread keeps the caller's scheduling policy
                 // intact even on error. Other platforms need no extra thread.
+                let mut presenter = Some(presenter);
                 let run = || {
                     drive(
                         &mut session,
                         rate.is_some(),
                         gate.as_ref(),
                         tx,
-                        &presenter,
+                        &mut presenter,
                         &mut simulation_perf,
                         sim_trace,
                     )
@@ -975,9 +1095,7 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 .map_err(|_| io::Error::other("simulation panicked"))?;
                 #[cfg(not(target_os = "macos"))]
                 let simulation = run();
-                let displayed = presenter
-                    .join()
-                    .map_err(|_| io::Error::other("presenter panicked"))?;
+                let displayed = presenter.map_or(Ok(()), join_presenter);
                 simulation.and(displayed)
             })
         });
@@ -2200,13 +2318,14 @@ mod tests {
     fn solo_wait_requires_private_authority_and_explicit_action() {
         assert!(solo_wait(true, &[0]).is_none());
         assert!(solo_wait(false, &[0, 1]).is_none());
-        let mut game = crate::fresh(1);
-        let wait = solo_wait(false, &[0]);
+        let mut d = desk();
+        d.seats[0].view.wait = solo_wait(false, &[0]);
         let mut inputs = [Input::default()];
-        apply_wait(&mut game, &mut inputs, wait);
+        assert_eq!(d.take_wait(&mut inputs), 0);
         inputs[0].action = 'c';
-        apply_wait(&mut game, &mut inputs, None);
-        assert_eq!(game.tick, 0);
+        d.seats[0].view.wait = None;
+        assert_eq!(d.take_wait(&mut inputs), 0);
+        assert_eq!(inputs[0].action, 'c');
     }
 
     #[test]
@@ -2224,20 +2343,32 @@ mod tests {
         g.tick = 648_000 + open - 450;
         let mut expected = g.clone();
         let mut inputs = d.inputs(0, &g, &[0]);
-        apply_wait(&mut g, &mut inputs, wait);
+        let ticks = d.take_wait(&mut inputs);
+        assert_eq!(ticks, 450);
         assert_eq!(inputs[0].action, '\0');
         assert_eq!(inputs[0].forward, 1.);
         for _ in 0..450 {
             crate::advance(&mut expected, &[]);
         }
-        assert_eq!(crate::hash(&g), crate::hash(&expected));
+        let mut wait = PhoneWait::new(&g, ticks, inputs);
+        while !wait.advance_slice() {
+            assert_eq!(g.tick, 648_000 + open - 450);
+        }
+        assert_eq!(crate::hash(&wait.game), crate::hash(&expected));
         let doors = |g: &Game| {
             crate::buses::atlas::live_board(g, stop, None)
                 .1
                 .contains("/12")
         };
-        assert!(doors(&g));
-        crate::advance(&mut g, &inputs);
+        assert!(doors(&wait.game));
+        let mut session = crate::Session {
+            game: g,
+            seats: vec![0],
+            remote: None,
+            saves: None,
+        };
+        wait.commit(&mut session).unwrap();
+        let g = &mut session.game;
         crate::advance(
             &mut expected,
             &[Input {
@@ -2245,12 +2376,119 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(crate::hash(&g), crate::hash(&expected));
+        assert_eq!(crate::hash(g), crate::hash(&expected));
         for _ in open + 1..close {
-            assert!(doors(&g));
-            crate::advance(&mut g, &[]);
+            assert!(doors(g));
+            crate::advance(g, &[]);
         }
-        assert!(!doors(&g));
+        assert!(!doors(g));
+    }
+
+    fn terminal_wait() -> (Desk, crate::Session, PhoneWait) {
+        let mut d = desk();
+        d.seats.truncate(1);
+        d.seats[0].view.wait = solo_wait(false, &[0]);
+        let session = crate::Session {
+            game: crate::fresh(2),
+            seats: vec![0],
+            remote: None,
+            saves: None,
+        };
+        for k in [Key::Tab, Key::Char('d'), Key::Char('c'), Key::Char('w')] {
+            d.event(key(k), Phase::Press, 7);
+        }
+        let mut inputs = d.camera_inputs(7, &session.game, &session.seats);
+        let ticks = d.take_wait(&mut inputs);
+        assert_eq!(ticks, 450);
+        let wait = PhoneWait::new(&session.game, ticks, inputs);
+        (d, session, wait)
+    }
+
+    #[test]
+    fn terminal_wait_parity_and_queued_taps_survive_until_next_sample() {
+        let (mut d, mut session, wait) = terminal_wait();
+        let mut expected = session.game.clone();
+        let mut polls = 0;
+        let (stop, committed) = complete_wait(&mut session, wait, 7, |tick, publication| {
+            assert_eq!((tick, publication), (8, 7));
+            polls += 1;
+            if polls == 1 {
+                d.event(key(Key::Char('w')), Phase::Release, tick);
+                for k in ['s', 'j', 'b'] {
+                    for phase in [Phase::Press, Phase::Release] {
+                        d.event(key(Key::Char(k)), phase, tick);
+                    }
+                }
+            }
+            Ok(false)
+        });
+        committed.unwrap();
+        assert!(!stop.unwrap());
+        assert!(polls >= 450 / PhoneWait::MAX_STEPS);
+        for _ in 0..450 {
+            crate::advance(&mut expected, &[]);
+        }
+        crate::advance(
+            &mut expected,
+            &[Input {
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        assert_eq!(crate::hash(&session.game), crate::hash(&expected));
+        for (tick, forward, action) in [(8, -1., 'j'), (9, 0., 'b'), (10, 0., '\0')] {
+            let input = d.camera_inputs(tick, &session.game, &session.seats)[0];
+            assert_eq!((input.forward, input.action), (forward, action));
+        }
+    }
+
+    #[test]
+    fn terminal_wait_focus_loss_clears_only_future_input() {
+        let (mut d, mut session, wait) = terminal_wait();
+        let mut polls = 0;
+        let (stop, committed) = complete_wait(&mut session, wait, 7, |tick, _| {
+            polls += 1;
+            if polls == 1 {
+                d.event(key(Key::Char('j')), Phase::Press, tick);
+                d.event(Event::Focus(FocusEvent::Lost), Phase::Press, tick);
+                d.event(key(Key::Char('s')), Phase::Press, tick);
+            }
+            Ok(false)
+        });
+        committed.unwrap();
+        assert!(!stop.unwrap());
+        let input = d.camera_inputs(8, &session.game, &session.seats)[0];
+        assert_eq!((input.forward, input.action), (0., '\0'));
+        assert_eq!(session.game.tick, 451);
+    }
+
+    #[test]
+    fn terminal_wait_shutdown_commits_once_and_stops_polling() {
+        use io::ErrorKind::{BrokenPipe, UnexpectedEof};
+        let mut expected = crate::fresh(2);
+        for _ in 0..450 {
+            crate::advance(&mut expected, &[]);
+        }
+        crate::advance(
+            &mut expected,
+            &[Input {
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        for failure in [None, Some(UnexpectedEof), Some(BrokenPipe)] {
+            let (_, mut session, wait) = terminal_wait();
+            let mut polls = 0;
+            let (stop, committed) = complete_wait(&mut session, wait, 7, |_, _| {
+                polls += 1;
+                failure.map_or(Ok(true), |kind| Err(io::Error::from(kind)))
+            });
+            committed.unwrap();
+            assert_eq!(stop.map_err(|e| e.kind()), failure.map_or(Ok(true), Err));
+            assert_eq!(polls, 1);
+            assert_eq!(crate::hash(&session.game), crate::hash(&expected));
+            session.finish().unwrap();
+        }
     }
 
     #[test]

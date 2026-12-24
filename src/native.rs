@@ -4,7 +4,7 @@ mod keys;
 use crate::{
     Session,
     client::{
-        NativeUi,
+        NativeUi, PhoneWait,
         perf::{Perf, Timing},
     },
 };
@@ -351,41 +351,14 @@ impl<T> Frames<T> {
     }
 }
 
-// The session stays at the last complete tick for exposure paints and saves.
-// Events during the wait belong to the next sample, never to this owned input.
-struct PhoneWait {
-    game: crate::Game,
-    remaining: u64,
-    inputs: Vec<crate::Input>,
+struct PendingWait {
+    wait: PhoneWait,
     sampled: Option<Instant>,
     step: Option<Instant>,
 }
 
-impl PhoneWait {
-    const MAX_STEPS: u64 = 64;
-    const BUDGET: Duration = Duration::from_millis(3);
-
-    fn advance_slice(&mut self) -> bool {
-        let start = Instant::now();
-        for _ in 0..self.remaining.min(Self::MAX_STEPS) {
-            crate::advance(&mut self.game, &[]);
-            self.remaining -= 1;
-            if start.elapsed() >= Self::BUDGET {
-                break;
-            }
-        }
-        self.remaining == 0
-    }
-
-    fn commit(self, session: &mut Session) -> io::Result<()> {
-        debug_assert_eq!(self.remaining, 0);
-        session.game = self.game;
-        session.step(self.inputs)
-    }
-}
-
 struct App {
-    phone_wait: Option<PhoneWait>,
+    phone_wait: Option<PendingWait>,
     session: Session,
     ui: NativeUi,
     renderer: Option<NativeRenderer>,
@@ -428,12 +401,16 @@ impl App {
     }
 
     fn advance_tick(&mut self, now: Instant) -> io::Result<Poll<Option<Instant>>> {
-        let (sampled, step, result) = if let Some(mut wait) = self.phone_wait.take() {
-            if !wait.advance_slice() {
-                self.phone_wait = Some(wait);
+        let (sampled, step, result) = if let Some(mut pending) = self.phone_wait.take() {
+            if !pending.wait.advance_slice() {
+                self.phone_wait = Some(pending);
                 return Ok(Poll::Pending);
             }
-            (wait.sampled, wait.step, wait.commit(&mut self.session))
+            (
+                pending.sampled,
+                pending.step,
+                pending.wait.commit(&mut self.session),
+            )
         } else {
             let sampled = self.perf.sampled(now, self.next);
             let mut inputs = self
@@ -448,10 +425,8 @@ impl App {
             let step = self.perf.start();
             let remaining = self.ui.take_wait(&mut inputs);
             if remaining != 0 {
-                self.phone_wait = Some(PhoneWait {
-                    game: self.session.game.clone(),
-                    remaining,
-                    inputs,
+                self.phone_wait = Some(PendingWait {
+                    wait: PhoneWait::new(&self.session.game, remaining, inputs),
                     sampled,
                     step,
                 });
@@ -507,10 +482,10 @@ impl App {
     fn finish_wait(&mut self) {
         // A close or paint error can now arrive inside an accepted wait. Finish
         // it outside the event loop before the normal final save, without sampling.
-        if let Some(mut wait) = self.phone_wait.take() {
-            while !wait.advance_slice() {}
-            let step = wait.step;
-            if let Err(e) = wait.commit(&mut self.session) {
+        if let Some(mut pending) = self.phone_wait.take() {
+            while !pending.wait.advance_slice() {}
+            let step = pending.step;
+            if let Err(e) = pending.wait.commit(&mut self.session) {
                 self.error.get_or_insert(e);
             }
             self.perf.tick.finish(step);
@@ -985,10 +960,8 @@ mod tests {
         let now = Instant::now();
         app.next = now + STEP;
         app.frames.pending = Some((now - STEP, now));
-        app.phone_wait = Some(PhoneWait {
-            game: app.session.game.clone(),
-            remaining: 1,
-            inputs: vec![crate::Input::default()],
+        app.phone_wait = Some(PendingWait {
+            wait: PhoneWait::new(&app.session.game, 1, vec![crate::Input::default()]),
             sampled: Some(now),
             step: Some(now),
         });
@@ -1039,11 +1012,11 @@ mod tests {
     fn phone_wait_parks_without_window_and_resumes_before_deadline() {
         let mut app = waiting_app();
         let now = app.next - STEP;
-        app.phone_wait.as_mut().unwrap().remaining = PhoneWait::MAX_STEPS + 1;
+        app.phone_wait.as_mut().unwrap().wait.remaining = PhoneWait::MAX_STEPS + 1;
         assert_eq!(app.drive(now, true).unwrap(), (ControlFlow::Poll, false));
-        let left = app.phone_wait.as_ref().unwrap().remaining;
+        let left = app.phone_wait.as_ref().unwrap().wait.remaining;
         assert_eq!(app.drive(now, false).unwrap(), (ControlFlow::Wait, false));
-        assert_eq!(app.phone_wait.as_ref().unwrap().remaining, left);
+        assert_eq!(app.phone_wait.as_ref().unwrap().wait.remaining, left);
         for _ in 0..left {
             let (flow, redraw) = app.drive(now, true).unwrap();
             if app.phone_wait.is_none() {
@@ -1077,7 +1050,7 @@ mod tests {
         let now = app.next;
         assert!(app.advance_tick(now).unwrap().is_pending());
         let mut left = minutes * 450;
-        assert_eq!(app.phone_wait.as_ref().unwrap().remaining, left);
+        assert_eq!(app.phone_wait.as_ref().unwrap().wait.remaining, left);
         let mut slices = 0;
         let mut longest = Duration::ZERO;
         loop {
@@ -1092,7 +1065,7 @@ mod tests {
                 break;
             }
             assert_eq!(app.session.game.tick, 0);
-            let remaining = app.phone_wait.as_ref().unwrap().remaining;
+            let remaining = app.phone_wait.as_ref().unwrap().wait.remaining;
             assert!((1..=PhoneWait::MAX_STEPS).contains(&(left - remaining)));
             left = remaining;
             if slices == 1 {

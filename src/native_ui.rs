@@ -127,14 +127,7 @@ impl NativeUi {
         self.desk.mouse.output.clear();
     }
     pub(crate) fn take_wait(&self, inputs: &mut [Input]) -> u64 {
-        if let (Some(wait), [input]) = (self.desk.seats[0].view.wait, inputs)
-            && input.action == 'c'
-        {
-            // Like client::apply_wait, consume C before Session::step's hour fallback.
-            input.action = '\0';
-            return wait.ticks();
-        }
-        0
+        self.desk.take_wait(inputs)
     }
     pub(crate) fn sample(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
         self.desk.camera_inputs(tick, game, seats)
