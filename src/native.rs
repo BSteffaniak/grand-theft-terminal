@@ -351,7 +351,41 @@ impl<T> Frames<T> {
     }
 }
 
+// The session stays at the last complete tick for exposure paints and saves.
+// Events during the wait belong to the next sample, never to this owned input.
+struct PhoneWait {
+    game: crate::Game,
+    remaining: u64,
+    inputs: Vec<crate::Input>,
+    sampled: Option<Instant>,
+    step: Option<Instant>,
+}
+
+impl PhoneWait {
+    const MAX_STEPS: u64 = 64;
+    const BUDGET: Duration = Duration::from_millis(3);
+
+    fn advance_slice(&mut self) -> bool {
+        let start = Instant::now();
+        for _ in 0..self.remaining.min(Self::MAX_STEPS) {
+            crate::advance(&mut self.game, &[]);
+            self.remaining -= 1;
+            if start.elapsed() >= Self::BUDGET {
+                break;
+            }
+        }
+        self.remaining == 0
+    }
+
+    fn commit(self, session: &mut Session) -> io::Result<()> {
+        debug_assert_eq!(self.remaining, 0);
+        session.game = self.game;
+        session.step(self.inputs)
+    }
+}
+
 struct App {
+    phone_wait: Option<PhoneWait>,
     session: Session,
     ui: NativeUi,
     renderer: Option<NativeRenderer>,
@@ -371,6 +405,78 @@ struct App {
 }
 
 impl App {
+    fn new(session: Session, jobs: mpsc::SyncSender<Job>) -> Self {
+        Self {
+            phone_wait: None,
+            ui: NativeUi::new(&session.seats, session.remote.is_some()),
+            session,
+            window: None,
+            renderer: None,
+            jobs,
+            frames: Frames::default(),
+            extent: PhysicalSize::default(),
+            occluded: false,
+            focused: false,
+            locked: false,
+            keyboards: Keyboards::new(),
+            modifiers: ModifiersState::empty(),
+            tick: 0,
+            perf: Perf::new(),
+            next: Instant::now(),
+            error: None,
+        }
+    }
+
+    fn advance_tick(&mut self, now: Instant) -> io::Result<Poll<Option<Instant>>> {
+        let (sampled, step, result) = if let Some(mut wait) = self.phone_wait.take() {
+            if !wait.advance_slice() {
+                self.phone_wait = Some(wait);
+                return Ok(Poll::Pending);
+            }
+            (wait.sampled, wait.step, wait.commit(&mut self.session))
+        } else {
+            let sampled = self.perf.sampled(now, self.next);
+            let mut inputs = self
+                .ui
+                .sample(self.tick, &self.session.game, &self.session.seats);
+            self.perf.sample.finish(sampled);
+            self.tick += 1;
+            self.next += STEP;
+            if now.saturating_duration_since(self.next) > STEP * 4 {
+                self.next = now + STEP;
+            }
+            let step = self.perf.start();
+            let remaining = self.ui.take_wait(&mut inputs);
+            if remaining != 0 {
+                self.phone_wait = Some(PhoneWait {
+                    game: self.session.game.clone(),
+                    remaining,
+                    inputs,
+                    sampled,
+                    step,
+                });
+                return Ok(Poll::Pending);
+            }
+            (sampled, step, self.session.step(inputs))
+        };
+        result?;
+        self.perf.tick.finish(step);
+        Ok(Poll::Ready(sampled))
+    }
+
+    fn finish_wait(&mut self) {
+        // A close or paint error can now arrive inside an accepted wait. Finish
+        // it outside the event loop before the normal final save, without sampling.
+        if let Some(mut wait) = self.phone_wait.take() {
+            while !wait.advance_slice() {}
+            let step = wait.step;
+            if let Err(e) = wait.commit(&mut self.session) {
+                self.error.get_or_insert(e);
+            }
+            self.perf.tick.finish(step);
+        }
+    }
+
     fn title(&self) -> &'static str {
         if self.session.seats.len() == 2 {
             self.keyboards.title()
@@ -776,30 +882,24 @@ impl ApplicationHandler<Option<Frame>> for App {
         if el.exiting() {
             return;
         }
-        let Some(window) = &self.window else {
+        if self.window.is_none() {
             return;
-        };
+        }
         let now = Instant::now();
-        if now >= self.next {
-            let sampled = self.perf.sampled(now, self.next);
-            let mut inputs = self
-                .ui
-                .sample(self.tick, &self.session.game, &self.session.seats);
-            self.perf.sample.finish(sampled);
-            let step = self.perf.start();
-            self.ui.apply_wait(&mut self.session.game, &mut inputs);
-            if let Err(e) = self.session.step(inputs) {
-                self.error = Some(e);
-                self.unlock();
-                el.exit();
-                return;
-            }
-            self.perf.tick.finish(step);
-            self.tick += 1;
-            self.next += STEP;
-            if now.saturating_duration_since(self.next) > STEP * 4 {
-                self.next = now + STEP;
-            }
+        if self.phone_wait.is_some() || now >= self.next {
+            let sampled = match self.advance_tick(now) {
+                Ok(Poll::Pending) => {
+                    el.set_control_flow(ControlFlow::Poll);
+                    return;
+                }
+                Ok(Poll::Ready(sampled)) => sampled,
+                Err(e) => {
+                    self.error = Some(e);
+                    self.unlock();
+                    el.exit();
+                    return;
+                }
+            };
             if !self.occluded {
                 // No snapshot allocation while the painter is busy.
                 if let Some(sampled) = sampled
@@ -811,7 +911,9 @@ impl ApplicationHandler<Option<Frame>> for App {
                 {
                     self.perf.dropped += 1;
                 }
-                if self.frames.request() {
+                if self.frames.request()
+                    && let Some(window) = &self.window
+                {
                     window.request_redraw();
                 }
             } else {
@@ -837,25 +939,9 @@ pub fn run(session: Session) -> io::Result<()> {
     let worker = thread::Builder::new()
         .name("native-paint".into())
         .spawn(move || paint(rx, |event| proxy.send_event(event).is_ok()))?;
-    let mut app = App {
-        ui: NativeUi::new(&session.seats, session.remote.is_some()),
-        session,
-        window: None,
-        renderer: None,
-        jobs,
-        frames: Frames::default(),
-        extent: PhysicalSize::default(),
-        occluded: false,
-        focused: false,
-        locked: false,
-        keyboards: Keyboards::new(),
-        modifiers: ModifiersState::empty(),
-        tick: 0,
-        perf: Perf::new(),
-        next: Instant::now(),
-        error: None,
-    };
+    let mut app = App::new(session, jobs);
     let result = el.run_app(&mut app);
+    app.finish_wait();
     app.perf.report("native");
     if app.perf.enabled {
         let _ = app.frames.wall.report(&mut io::stderr().lock());
@@ -873,6 +959,91 @@ pub fn run(session: Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn phone_replay(minutes: u64, quit: bool) {
+        // No periodic checkpoint on the live step. Extra saved players must
+        // receive neutral inputs even though only seat zero is active.
+        let session = Session {
+            game: crate::fresh(2),
+            seats: vec![0],
+            remote: None,
+            saves: None,
+        };
+        let mut app = App::new(session, mpsc::sync_channel(1).0);
+        let mut expected = app.session.game.clone();
+        let key = |key| Event::Key(KeyStroke::simple(key));
+        app.ui.event(key(KeyCode::Tab), Phase::Press, 0);
+        if minutes == 1 {
+            app.ui.event(key(KeyCode::Char('d')), Phase::Press, 0);
+        }
+        for c in ['c', 'w'] {
+            app.ui.event(key(KeyCode::Char(c)), Phase::Press, 0);
+        }
+        let now = app.next;
+        assert!(app.advance_tick(now).unwrap().is_pending());
+        let mut left = minutes * 450;
+        assert_eq!(app.phone_wait.as_ref().unwrap().remaining, left);
+        let mut slices = 0;
+        let mut longest = Duration::ZERO;
+        loop {
+            let start = Instant::now();
+            let done = app.advance_tick(start).unwrap().is_ready();
+            longest = longest.max(start.elapsed());
+            slices += 1;
+            assert_eq!(app.tick, 1);
+            assert_eq!(app.next, now + STEP);
+            if done {
+                assert!(left <= PhoneWait::MAX_STEPS);
+                break;
+            }
+            assert_eq!(app.session.game.tick, 0);
+            let remaining = app.phone_wait.as_ref().unwrap().remaining;
+            assert!((1..=PhoneWait::MAX_STEPS).contains(&(left - remaining)));
+            left = remaining;
+            if slices == 1 {
+                app.ui
+                    .event(key(KeyCode::Char('w')), Phase::Release, app.tick);
+                for phase in [Phase::Press, Phase::Release] {
+                    app.ui.event(key(KeyCode::Char('s')), phase, app.tick);
+                }
+                if quit {
+                    app.ui
+                        .event(Event::Focus(FocusEvent::Lost), Phase::Press, app.tick);
+                    app.finish_wait();
+                    break;
+                }
+            }
+        }
+        assert!(app.phone_wait.is_none() && app.error.is_none());
+        eprintln!("{minutes} min, quit={quit}: {slices} slices, longest {longest:?}");
+        for _ in 0..minutes * 450 {
+            crate::advance(&mut expected, &[]);
+        }
+        crate::advance(
+            &mut expected,
+            &[crate::Input {
+                forward: 1.,
+                ..Default::default()
+            }],
+        );
+        assert_eq!(crate::hash(&app.session.game), crate::hash(&expected));
+        if !quit {
+            let next = app.ui.sample(app.tick, &app.session.game, &[0]);
+            assert_eq!((next[0].forward, next[0].action), (-1., '\0'));
+        }
+    }
+
+    #[test]
+    fn phone_wait_yields_and_preserves_sample_and_next_tap() {
+        phone_replay(1, false);
+        phone_replay(1, true);
+    }
+
+    #[test]
+    #[ignore = "full hour plus reference replay"]
+    fn phone_wait_full_hour() {
+        phone_replay(60, false);
+    }
 
     fn wall_report(wall: &UiWall) -> String {
         let mut out = Vec::new();

@@ -126,8 +126,15 @@ impl NativeUi {
         }
         self.desk.mouse.output.clear();
     }
-    pub(crate) fn apply_wait(&self, game: &mut Game, inputs: &mut [Input]) {
-        apply_wait(game, inputs, self.desk.seats[0].view.wait);
+    pub(crate) fn take_wait(&self, inputs: &mut [Input]) -> u64 {
+        if let (Some(wait), [input]) = (self.desk.seats[0].view.wait, inputs)
+            && input.action == 'c'
+        {
+            // Like client::apply_wait, consume C before Session::step's hour fallback.
+            input.action = '\0';
+            return wait.ticks();
+        }
+        0
     }
     pub(crate) fn sample(&mut self, tick: u64, game: &Game, seats: &[usize]) -> Vec<Input> {
         self.desk.camera_inputs(tick, game, seats)
@@ -338,16 +345,14 @@ mod tests {
             (&[0][..], true, 0),
             (&[0, 1][..], false, 0),
         ] {
-            let mut game = crate::fresh(seats.len());
+            let game = crate::fresh(seats.len());
             let mut ui = NativeUi::new(seats, remote);
-            let before = game.tick;
             for key in [Key::Tab, Key::Char('d'), Key::Char('c')] {
                 ui.event(Event::Key(KeyStroke::simple(key)), Phase::Press, 0);
             }
             let mut inputs = ui.sample(0, &game, seats);
-            ui.apply_wait(&mut game, &mut inputs);
-            ui.apply_wait(&mut game, &mut inputs);
-            assert_eq!(game.tick - before, ticks);
+            assert_eq!(ui.take_wait(&mut inputs), ticks);
+            assert_eq!(ui.take_wait(&mut inputs), 0);
         }
     }
     #[test]
