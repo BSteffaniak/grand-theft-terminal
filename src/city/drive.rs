@@ -1208,18 +1208,27 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
     if jobs.len() < MIN_JOBS {
         return Vec::new();
     }
+    const MAX_WORKERS: usize = 6;
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(6);
+        .min(MAX_WORKERS);
     if workers == 1 {
         return Vec::new();
     }
     let chunk = jobs.len().div_ceil(workers);
+    #[cfg(test)]
+    let mut trace = crate::net::workers::Scope::<MAX_WORKERS>::start();
     std::thread::scope(|scope| {
+        #[cfg(test)]
+        let mut slots = trace.as_mut().map(|t| t.slots());
         for batch in jobs.chunks_mut(chunk) {
+            #[cfg(test)]
+            let slot = slots.as_mut().map(|s| s.next().unwrap());
             // Thread pressure is not a simulation error; an unstarted batch
             // simply takes the ordinary serial path.
             let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                #[cfg(test)]
+                let timer = slot.map(|s| s.start());
                 for (id, input, path) in batch {
                     let mut car = g.cars[*id].clone();
                     let mut d = Dynamics::read(g, *id);
@@ -1239,9 +1248,17 @@ fn driver_paths(g: &Game, inputs: &[Input], trains: &[Pos]) -> Vec<Option<Path>>
                         path.push((car.clone(), d, *input));
                     }
                 }
+                #[cfg(test)]
+                if let Some(timer) = timer {
+                    timer.finish();
+                }
             });
         }
     });
+    #[cfg(test)]
+    if let Some(trace) = trace {
+        trace.finish();
+    }
     let mut paths = vec![None; g.cars.len()];
     for (id, _, path) in jobs {
         if !path.is_empty() {

@@ -802,6 +802,8 @@ mod publication_cpu;
 mod recovery;
 #[cfg(test)]
 mod sustained;
+#[cfg(test)]
+pub(crate) use sustained::workers;
 
 #[cfg(test)]
 fn run(
@@ -1028,10 +1030,14 @@ fn host_loop(
             continue;
         }
         #[cfg(test)]
+        let capture = samples.as_ref().map(|_| workers::Capture::start());
+        #[cfg(test)]
         let sim = sustained::Timer::start(samples.is_some());
         dirty |= advance_host(&mut game, &inputs);
         #[cfg(test)]
         let simulation = sim.elapsed();
+        #[cfg(test)]
+        let drivers = capture.and_then(workers::Capture::finish);
         #[cfg(test)]
         let mut checkpoint = None;
         // Commit before any peer can observe the mutation.
@@ -1064,6 +1070,7 @@ fn host_loop(
             log.push(sustained::Sample {
                 started: tick.started,
                 simulation,
+                drivers,
                 checkpoint,
                 work: tick.elapsed(),
                 late: tick.started.saturating_duration_since(next),

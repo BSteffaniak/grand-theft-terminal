@@ -1,6 +1,8 @@
 //! Opt-in wall-clock test: no virtual ticks or simulated clients bypassing TLS.
 use super::*;
 
+pub(crate) mod workers;
+
 pub(super) struct Timer {
     pub started: Instant,
     cpu: Option<u64>,
@@ -43,6 +45,7 @@ pub(super) struct Sample {
     pub started: Instant,
     pub work: Timing,
     pub simulation: Timing,
+    pub drivers: Option<workers::Summary>,
     pub checkpoint: Option<(Duration, crate::store::SavePhases)>,
     pub late: Duration,
 }
@@ -202,6 +205,7 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     let hz = samples.len() as f64 / (end - start).as_secs_f64();
     let [p95, p99, max] = report("work", samples.iter().map(|s| s.work));
     let [_, sim99, _] = report("simulation", samples.iter().map(|s| s.simulation));
+    workers::report(samples.iter().filter_map(|s| s.drivers));
     let late = samples.iter().map(|s| s.late).max().unwrap();
     let missed = samples
         .iter()
@@ -249,11 +253,15 @@ fn dispersed_simulation() {
     ];
     inputs[1].forward = 1.;
     let mut samples = Vec::new();
+    let mut drivers = Vec::new();
     for _ in 0..300 {
+        let capture = workers::Capture::start();
         let start = Timer::start(true);
         crate::advance(&mut game, &inputs);
         samples.push(start.elapsed());
+        drivers.extend(capture.finish());
     }
+    workers::report(drivers.into_iter());
     let [p95, p99, _] = report("advance", samples.iter().copied());
     eprintln!(
         "100 dispersed: total {:?}, p95 {:?}, p99 {:?}, hash {:016x}",
