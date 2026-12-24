@@ -49,6 +49,9 @@ impl Service {
     }
 
     pub(crate) fn report(&self, out: &mut impl Write) -> io::Result<()> {
+        // Read ticket stamps before the aggregates. Workers update the matching
+        // count before setting each OnceLock, so seeing a stamp also orders the
+        // count before our later load. The reverse skew is valid at shutdown.
         if let Some(log) = &self.lifecycle {
             log.report(out)?;
         }
@@ -129,24 +132,23 @@ impl<T> Output<T> {
             trace: Some((counts.clone(), queued)),
             life: life.clone(),
         });
-        let counter = if sent {
+        if sent {
+            counts.submitted.fetch_add(1, Relaxed);
             if let Some(row) = life {
                 row.admitted.store(true, Relaxed);
             }
-            &counts.submitted
         } else {
-            &counts.rejected
-        };
-        counter.fetch_add(1, Relaxed);
+            counts.rejected.fetch_add(1, Relaxed);
+        }
         sent
     }
 
     pub fn cancel(&self) {
         if let Some((c, _)) = &self.trace {
+            c.canceled.fetch_add(1, Relaxed);
             if let Some(row) = &self.life {
                 let _ = row.canceled.set(Instant::now());
             }
-            c.canceled.fetch_add(1, Relaxed);
         }
     }
 
@@ -155,12 +157,12 @@ impl<T> Output<T> {
             return build();
         };
         let start = Instant::now();
-        if let Some(row) = &self.life {
-            let _ = row.start.set(start);
-        }
         c.started.fetch_add(1, Release);
         c.delay_ns
             .fetch_add(start.duration_since(*queued).as_nanos() as u64, Release);
+        if let Some(row) = &self.life {
+            let _ = row.start.set(start);
+        }
         let result = build();
         let elapsed = start.elapsed();
         c.built.fetch_add(1, Release);
@@ -170,10 +172,10 @@ impl<T> Output<T> {
 
     pub fn published(&self) {
         if let Some((c, _)) = &self.trace {
+            c.published.fetch_add(1, Release);
             if let Some(row) = &self.life {
                 let _ = row.published.set(Instant::now());
             }
-            c.published.fetch_add(1, Release);
         }
     }
 }

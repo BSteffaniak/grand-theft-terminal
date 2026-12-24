@@ -416,6 +416,35 @@ mod tests {
     }
 
     #[test]
+    fn consumed_before_publication_stamp_still_counts_as_built() {
+        let service = crate::render::service::Service::with_far(std::time::Instant::now());
+        let (tx, rx) = sync_channel(1);
+        let survey = Survey::new((-2, 6));
+        service.collect(|| assert!(survey.submit(Some(&tx), Origin::Predicted)));
+        let Job::Side {
+            center,
+            side,
+            output,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        let slot = output.upgrade().unwrap();
+        slot.get_or_init(|| Arc::new(output.build(|| Built::new(center, side))));
+        survey.side(side);
+        // Simulate a worker preempted immediately after filling the mesh slot.
+        let mut snapshot = Vec::new();
+        service.report(&mut snapshot).unwrap();
+        let text = String::from_utf8(snapshot).unwrap();
+        let row = text.lines().next().unwrap();
+        assert!(row.contains(" start_us=") && row.contains(" consumed_us="));
+        assert!(!row.contains(" published_us="));
+        assert!(text.contains(" far_started=1 ") && text.contains(" far_built=1 "));
+        assert!(text.ends_with(" far_published=0\n"));
+        output.published();
+    }
+
+    #[test]
     fn promoted_tickets_keep_origin_through_rejection_retry_and_expiry() {
         let service = crate::render::service::Service::with_far(std::time::Instant::now());
         let (tx, rx) = sync_channel(1);

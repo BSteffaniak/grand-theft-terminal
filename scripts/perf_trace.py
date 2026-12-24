@@ -200,9 +200,17 @@ def validate_far(log, terrain):
                 or ('canceled_us' in row and ('start_us' in row or row.get('ready_unconsumed')))
                 or ('consumed_us' in row and 'fallback_us' in row)):
             raise error
+        if row.get('ready_unconsumed') and ('start_us' not in row or row['start_us'] > row['fallback_us']):
+            raise error
         for key in ('published_us', 'consumed_us'):
             if key in row and ('start_us' not in row or row[key] < row['start_us']):
                 raise error
+    # The slot can be read before the worker records publication. Each such
+    # observation still proves a build; count distinct tickets, not events.
+    built = sum('published_us' in row or 'consumed_us' in row or row.get('ready_unconsumed', False)
+                for row in tickets)
+    if built > terrain['far_built']:
+        raise error
     admitted = sum(row['admitted'] for row in tickets)
     if admitted > terrain['far_submitted'] or len(tickets) - admitted > terrain['far_rejected']:
         raise error

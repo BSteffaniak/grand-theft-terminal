@@ -129,6 +129,34 @@ class PtyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             read(late.replace('start_us=2', 'start_us=9'), summary, published)
 
+    def test_far_shutdown_allows_counter_lead_but_requires_build_evidence(self):
+        tick = 'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2'
+        prefix = 'GTT_TRACE far ticket=1 x=0 z=6 side=3 predicted=true admitted=true submit_us=0'
+        summary = 'GTT_TRACE far_summary omitted=0'
+        built = TERRAIN.replace('far_canceled=1', 'far_canceled=0').replace(
+            'far_started=0', 'far_started=1').replace('far_built=0', 'far_built=1')
+        ready = ' fallback_us=4 fallback_wall_us=2 ready_unconsumed=true'
+
+        def read(events, totals=built):
+            text = '\n'.join((tick, prefix + events, summary, totals)) + '\n'
+            return pty.parse_trace(io.BytesIO(text.encode()))
+
+        # Counters can advance after the corresponding ticket was sampled.
+        read('', TERRAIN)
+        read('', built.replace('far_built=1', 'far_built=0'))
+        read(' start_us=2', built.replace('far_published=0', 'far_published=1'))
+        for event in (' consumed_us=4', ready):
+            read(' start_us=4' + event)
+            read(' start_us=2 published_us=6' + event, built.replace('far_published=0', 'far_published=1'))
+            for invalid in (event, ' start_us=5' + event):
+                with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                    read(invalid)
+            with self.assertRaises(RuntimeError):
+                read(' start_us=2' + event, built.replace('far_built=1', 'far_built=0'))
+        for stamp in (' start_us=2', ' canceled_us=2', ' start_us=2 published_us=5'):
+            with self.subTest(stamp=stamp), self.assertRaises(RuntimeError):
+                read(stamp, TERRAIN.replace('far_canceled=1', 'far_canceled=0') if stamp == ' start_us=2' else built)
+
     def test_terrain_metadata_round_trip(self):
         tick = b'GTT_TRACE terminal tick=50 sample_us=0 tick_start_us=1 tick_end_us=2\n'
         run = {}
