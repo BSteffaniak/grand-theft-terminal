@@ -241,6 +241,20 @@ For the twelve-view 200×64-cell contact sheet, run `cargo test --release --lock
 
 The three explicit benchmarks are opt-in. The loopback test creates hundreds of local threads and sockets. `bench` measures fixed-step simulation, not terminal FPS or remote throughput. The journey checks exercise movement, missed connections, save/reload, public doorways, mountain driving and repeated service days. These scripted trips aren't a live playtest.
 
+### Comparing game and renderer performance
+
+Build four release variants with matching toolchains, features and fixtures: **A** baseline, **B** BMUX changes only, **C** game changes only, **D** both. Supply the actual executable paths in that order. Use fresh output directories and run the comparisons separately:
+
+```sh
+python3 -B scripts/perf_compare.py "$A_TEST" "$B_TEST" "$C_TEST" "$D_TEST" \
+  --out target/tour-comparison --rounds 4 --frames 60 --size 120x40 --mode both
+python3 -B scripts/perf_matrix.py "$A_CLI" "$B_CLI" "$C_CLI" "$D_CLI" \
+  --out target/pty-comparison
+python3 -B scripts/perf_matrix.py --report target/pty-comparison
+```
+
+The tour uses test executables and checks simulation and visual hashes. Compare cold frames separately from warm ones. The PTY matrix uses game executables and measures frame receipts, not physical display refresh. It runs four balanced rounds of idle and mixed input at 30 Hz. Compare both the number and fraction of late intervals: a faster build can deliver more frames and still record more late intervals. Mixed input is not sustained driving; use `scripts/perf_pty.py --help` for the live-drive fixture and trace options.
+
 ## Scope
 
 This is a playable build, not every feature in [the design](PLAN.md). Surveyed roads determine parcels and frontage across town and countryside. Look for Chinatown around (−260, 100), Old Town at (200, −130) and the Exchange at (410, 95). Downtown infill and numbered regional addresses follow the surveyed street frontages. Buildings include single-storey homes, a 56-floor tower and two single-level halls. Interiors, furnishings and roof terraces vary by address, but layouts repeat and not every roof is accessible. Look for people travelling in pairs, working at counters and taking breaks. Shops share some stock between players, not a citywide market simulation. Flood tides can divert ferries. Some decorative objects lack colliders. Ridge runs below street level between open cuts; the two other services remain above ground. Remote play uses pinned TLS/TCP with snapshot deltas, split-seat interest and interpolated remote views. See [private hosting](NET.md) for roster controls, `--pause-when-empty` and measured limits. Public hosting, WAN performance, universal keyboard pairing and cross-platform packaging have not been established. [LANES.md](LANES.md) is the development plan, not a record of passed acceptance gates.
