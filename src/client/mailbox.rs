@@ -32,6 +32,11 @@ pub(super) fn latest<T>() -> (Sender<T>, Receiver<T>) {
 }
 
 impl<T> Sender<T> {
+    pub fn close(&self) {
+        self.0.slots.lock().unwrap().closed = true;
+        self.0.ready.notify_one();
+    }
+
     pub fn invalidate(&self, tick: u64) {
         self.0.slots.lock().unwrap().invalid_before = tick;
     }
@@ -122,8 +127,7 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        self.0.slots.lock().unwrap().closed = true;
-        self.0.ready.notify_one();
+        self.close();
     }
 }
 

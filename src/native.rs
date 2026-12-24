@@ -482,10 +482,9 @@ impl App {
     fn finish_wait(&mut self) {
         // A close or paint error can now arrive inside an accepted wait. Finish
         // it outside the event loop before the normal final save, without sampling.
-        if let Some(mut pending) = self.phone_wait.take() {
-            while !pending.wait.advance_slice() {}
+        if let Some(pending) = self.phone_wait.take() {
             let step = pending.step;
-            if let Err(e) = pending.wait.commit(&mut self.session) {
+            if let Err(e) = pending.wait.finish(&mut self.session) {
                 self.error.get_or_insert(e);
             }
             self.perf.tick.finish(step);

@@ -734,6 +734,13 @@ impl PhoneWait {
         self.remaining == 0
     }
 
+    pub(crate) fn finish(mut self, session: &mut crate::Session) -> io::Result<()> {
+        while self.remaining != 0 {
+            self.advance_slice();
+        }
+        self.commit(session)
+    }
+
     pub(crate) fn commit(self, session: &mut crate::Session) -> io::Result<()> {
         debug_assert_eq!(self.remaining, 0);
         session.game = self.game;
@@ -850,31 +857,53 @@ impl InputDrain<'_> {
     }
 }
 
-// Stop taking events at the first shutdown signal, but never abandon a sample.
-// Return the service result separately so a completed tick is traced even on EOF.
-fn complete_wait(
-    session: &mut crate::Session,
-    mut wait: PhoneWait,
+// Close admission before any more simulation on shutdown. The presenter can
+// finish an in-flight write, but must not start a queued frame.
+fn service_wait<T>(
+    wait: &mut PhoneWait,
     publication: u64,
+    frames: &mailbox::Sender<T>,
     mut service: impl FnMut(u64, u64) -> io::Result<bool>,
-) -> (io::Result<bool>, io::Result<()>) {
-    let mut stop = Ok(false);
+) -> io::Result<bool> {
     while !wait.advance_slice() {
-        if matches!(stop, Ok(false)) {
-            // Only older publications are stale. The frame for this sample
-            // still has to pass the prepared presenter's admission check.
-            stop = service(publication + 1, publication);
+        // The outstanding publication must still pass prepared admission.
+        match service(publication + 1, publication) {
+            Ok(false) => (),
+            stop => {
+                frames.close();
+                return stop;
+            }
         }
     }
-    (stop, wait.commit(session))
+    Ok(false)
 }
 
-type Presenter<'a> = thread::ScopedJoinHandle<'a, io::Result<()>>;
+struct Presenter<'a> {
+    handle: thread::ScopedJoinHandle<'a, io::Result<()>>,
+    stopped_first: bool,
+}
 
-fn join_presenter(presenter: Presenter<'_>) -> io::Result<()> {
-    presenter
-        .join()
-        .map_err(|_| io::Error::other("presenter panicked"))?
+impl Presenter<'_> {
+    fn poll_wait(&mut self, poll: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+        if self.handle.is_finished() {
+            self.stopped_first = true;
+            return Ok(true);
+        }
+        poll()
+    }
+
+    fn finish(self, simulation: io::Result<()>) -> io::Result<()> {
+        let displayed = self
+            .handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("presenter panicked")));
+        // Defer the join, not the priority of an already observed failure.
+        if self.stopped_first {
+            displayed.and(simulation)
+        } else {
+            simulation.and(displayed)
+        }
+    }
 }
 
 fn drive(
@@ -882,7 +911,7 @@ fn drive(
     paced: bool,
     gate: Option<&std::sync::Mutex<()>>,
     mut frames: mailbox::Sender<Delivery>,
-    presenter: &mut Option<Presenter<'_>>,
+    presenter: &mut Presenter<'_>,
     perf: &mut Perf,
     mut trace: Option<&mut perf::Tail<perf::Simulation>>,
 ) -> io::Result<()> {
@@ -930,15 +959,12 @@ fn drive(
             session.step(inputs)?;
             Ok(false)
         } else {
-            let wait = PhoneWait::new(&session.game, remaining, inputs);
-            let (stop, committed) = complete_wait(session, wait, tick, |input, publication| {
-                if presenter.as_ref().is_some_and(Presenter::is_finished) {
-                    // Observe a writer error before a later commit error.
-                    return join_presenter(presenter.take().unwrap()).map(|()| true);
-                }
-                drain.poll(&mut desk, input, publication, true, &frames, perf)
+            let mut wait = PhoneWait::new(&session.game, remaining, inputs);
+            let stop = service_wait(&mut wait, tick, &frames, |input, publication| {
+                presenter
+                    .poll_wait(|| drain.poll(&mut desk, input, publication, true, &frames, perf))
             });
-            if let Err(error) = committed {
+            if let Err(error) = wait.finish(session) {
                 return stop.and(Err(error));
             }
             stop
@@ -965,8 +991,7 @@ fn drive(
         if now.saturating_duration_since(next) > STEP * 4 {
             next = now + STEP;
         }
-        if (remaining != 0 || next <= now) && presenter.as_ref().is_some_and(Presenter::is_finished)
-        {
+        if (remaining != 0 || next <= now) && presenter.handle.is_finished() {
             return Ok(());
         }
         if skip_snapshot(next, now, last_publish) {
@@ -1071,7 +1096,10 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 // Give input and publication the same latency class as drawing.
                 // A dedicated Darwin thread keeps the caller's scheduling policy
                 // intact even on error. Other platforms need no extra thread.
-                let mut presenter = Some(presenter);
+                let mut presenter = Presenter {
+                    handle: presenter,
+                    stopped_first: false,
+                };
                 let run = || {
                     drive(
                         &mut session,
@@ -1095,8 +1123,7 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                 .map_err(|_| io::Error::other("simulation panicked"))?;
                 #[cfg(not(target_os = "macos"))]
                 let simulation = run();
-                let displayed = presenter.map_or(Ok(()), join_presenter);
-                simulation.and(displayed)
+                presenter.finish(simulation)
             })
         });
     let shown = writer
@@ -2406,10 +2433,11 @@ mod tests {
 
     #[test]
     fn terminal_wait_parity_and_queued_taps_survive_until_next_sample() {
-        let (mut d, mut session, wait) = terminal_wait();
+        let (mut d, mut session, mut wait) = terminal_wait();
         let mut expected = session.game.clone();
         let mut polls = 0;
-        let (stop, committed) = complete_wait(&mut session, wait, 7, |tick, publication| {
+        let (tx, _rx) = mailbox::latest::<()>();
+        let stop = service_wait(&mut wait, 7, &tx, |tick, publication| {
             assert_eq!((tick, publication), (8, 7));
             polls += 1;
             if polls == 1 {
@@ -2422,8 +2450,9 @@ mod tests {
             }
             Ok(false)
         });
-        committed.unwrap();
         assert!(!stop.unwrap());
+        assert_eq!(wait.remaining, 0);
+        wait.finish(&mut session).unwrap();
         assert!(polls >= 450 / PhoneWait::MAX_STEPS);
         for _ in 0..450 {
             crate::advance(&mut expected, &[]);
@@ -2444,9 +2473,10 @@ mod tests {
 
     #[test]
     fn terminal_wait_focus_loss_clears_only_future_input() {
-        let (mut d, mut session, wait) = terminal_wait();
+        let (mut d, mut session, mut wait) = terminal_wait();
         let mut polls = 0;
-        let (stop, committed) = complete_wait(&mut session, wait, 7, |tick, _| {
+        let (tx, _rx) = mailbox::latest::<()>();
+        let stop = service_wait(&mut wait, 7, &tx, |tick, _| {
             polls += 1;
             if polls == 1 {
                 d.event(key(Key::Char('j')), Phase::Press, tick);
@@ -2455,8 +2485,9 @@ mod tests {
             }
             Ok(false)
         });
-        committed.unwrap();
         assert!(!stop.unwrap());
+        assert_eq!(wait.remaining, 0);
+        wait.finish(&mut session).unwrap();
         let input = d.camera_inputs(8, &session.game, &session.seats)[0];
         assert_eq!((input.forward, input.action), (0., '\0'));
         assert_eq!(session.game.tick, 451);
@@ -2477,18 +2508,60 @@ mod tests {
             }],
         );
         for failure in [None, Some(UnexpectedEof), Some(BrokenPipe)] {
-            let (_, mut session, wait) = terminal_wait();
+            let (_, mut session, mut wait) = terminal_wait();
+            let dir =
+                std::env::temp_dir().join(format!("gtt-wait-{}-{failure:?}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            session.saves = Some(crate::autosave::Autosave::new(dir.clone()).unwrap());
+            let (mut tx, mut rx) = mailbox::latest();
+            assert_eq!(tx.publish(6), Some(false));
             let mut polls = 0;
-            let (stop, committed) = complete_wait(&mut session, wait, 7, |_, _| {
+            let stop = service_wait(&mut wait, 7, &tx, |_, _| {
                 polls += 1;
                 failure.map_or(Ok(true), |kind| Err(io::Error::from(kind)))
             });
-            committed.unwrap();
             assert_eq!(stop.map_err(|e| e.kind()), failure.map_or(Ok(true), Err));
             assert_eq!(polls, 1);
+            // Check both presenter paths *before* the remaining slices run,
+            // while the sender still exists and a stale publication is queued.
+            assert!(wait.remaining > 0);
+            assert_eq!(session.game.tick, 0);
+            assert_eq!(rx.slot(Instant::now(), false), None);
+            assert_eq!(rx.next(None), None);
+            wait.finish(&mut session).unwrap();
             assert_eq!(crate::hash(&session.game), crate::hash(&expected));
             session.finish().unwrap();
+            let saved = crate::store::load(&dir).unwrap().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(saved.tick, 451);
+            assert_eq!(crate::hash(&saved), crate::hash(&expected));
         }
+    }
+
+    #[test]
+    fn terminal_wait_presenter_failure_precedes_later_error() {
+        thread::scope(|scope| {
+            let (_, mut session, mut wait) = terminal_wait();
+            let (mut tx, mut rx) = mailbox::latest();
+            tx.publish(6).unwrap();
+            let mut presenter = Presenter {
+                handle: scope.spawn(|| Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+                stopped_first: false,
+            };
+            while !presenter.handle.is_finished() {
+                thread::yield_now();
+            }
+            let stop = service_wait(&mut wait, 7, &tx, |_, _| {
+                presenter.poll_wait(|| panic!("polled after presenter exit"))
+            });
+            assert!(stop.unwrap());
+            assert!(wait.remaining > 0);
+            assert_eq!(rx.next(None), None);
+            wait.finish(&mut session).unwrap();
+            assert_eq!(session.game.tick, 451);
+            let result = presenter.finish(Err(io::Error::other("later error")));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        });
     }
 
     #[test]
