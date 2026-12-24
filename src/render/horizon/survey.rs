@@ -87,20 +87,33 @@ impl Job {
     }
 }
 
+#[cfg(test)]
+mod crossing;
+
+fn with_queue<T>(use_queue: impl FnOnce(Option<&SyncSender<Job>>) -> T) -> T {
+    #[cfg(test)]
+    if let Some(queue) = crossing::QUEUE.with_borrow(Clone::clone) {
+        return use_queue(Some(&queue));
+    }
+    use_queue(QUEUE.as_ref())
+}
+
 impl super::Horizon {
     /// Gate prediction before allocating a future survey or near-tile slot.
     pub(in crate::render) fn workers_enabled() -> bool {
-        QUEUE.is_some()
+        with_queue(|queue| queue.is_some())
     }
 
     pub(in crate::render) fn queue_near(key: (i32, i32), slot: &NearOutput) -> bool {
-        QUEUE.as_ref().is_some_and(|queue| {
-            queue
-                .try_send(Job::Near {
-                    key,
-                    output: Arc::downgrade(slot),
-                })
-                .is_ok()
+        with_queue(|queue| {
+            queue.is_some_and(|queue| {
+                queue
+                    .try_send(Job::Near {
+                        key,
+                        output: Arc::downgrade(slot),
+                    })
+                    .is_ok()
+            })
         })
     }
 }
@@ -159,7 +172,7 @@ impl Survey {
     }
 
     pub(super) fn schedule(&self) -> bool {
-        self.submit(QUEUE.as_ref())
+        with_queue(|queue| self.submit(queue))
     }
 
     fn submit(&self, queue: Option<&SyncSender<Job>>) -> bool {
