@@ -3,6 +3,7 @@
 //! snapshot age is completion (native: redraw request) through successful present.
 //! No per-event allocations, event payloads, or diagnostic I/O in live play.
 //! GTT_TRACE=1: last 2048 terminal ticks plus whole-run prepared work after restore.
+use crate::render::TerrainMisses;
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -333,7 +334,7 @@ pub(super) struct Paint {
     wall: Duration,
     #[cfg(target_os = "macos")]
     cpu_ns: u64,
-    terrain: crate::render::TerrainMisses,
+    terrain: TerrainMisses,
 }
 
 // Measure inside the callback: exclude terminal preparation, diff and I/O.
@@ -364,9 +365,35 @@ pub(super) struct Work {
     paint: Duration,
     #[cfg(target_os = "macos")]
     cpu_ns: u64,
-    near: u64,
-    far: u64,
-    misses: Duration,
+    terrain: TerrainMisses,
+}
+
+fn report_terrain(
+    out: &mut impl Write,
+    prefix: &str,
+    terrain: TerrainMisses,
+    less: TerrainMisses,
+) -> io::Result<()> {
+    write!(
+        out,
+        " {prefix}near_misses={} {prefix}far_misses={} {prefix}terrain_miss_us={}",
+        terrain.near.total() - less.near.total(),
+        terrain.far.total() - less.far.total(),
+        (terrain.wall - less.wall).as_micros()
+    )?;
+    for (name, all, sub) in [
+        ("near", terrain.near, less.near),
+        ("far", terrain.far, less.far),
+    ] {
+        write!(
+            out,
+            " {prefix}{name}_not_requested={} {prefix}{name}_pending={} {prefix}{name}_ready_unconsumed={}",
+            all.not_requested - sub.not_requested,
+            all.pending - sub.pending,
+            all.ready_unconsumed - sub.ready_unconsumed
+        )?;
+    }
+    Ok(())
 }
 
 impl Work {
@@ -378,23 +405,27 @@ impl Work {
         {
             self.cpu_ns += paint.cpu_ns;
         }
-        self.near += u64::from(paint.terrain.near);
-        self.far += u64::from(paint.terrain.far);
-        self.misses += paint.terrain.wall;
+        for (total, sample) in [
+            (&mut self.terrain.near, paint.terrain.near),
+            (&mut self.terrain.far, paint.terrain.far),
+        ] {
+            total.not_requested += sample.not_requested;
+            total.pending += sample.pending;
+            total.ready_unconsumed += sample.ready_unconsumed;
+        }
+        self.terrain.wall += paint.terrain.wall;
     }
 
     // Subtract before rounding so sub-microsecond samples accumulate.
     fn report(&self, out: &mut impl Write, prefix: &str, less: &Self) -> io::Result<()> {
         write!(
             out,
-            " {prefix}grids={} {prefix}prepare_wall_us={} {prefix}paint_wall_us={} {prefix}near_misses={} {prefix}far_misses={} {prefix}terrain_miss_us={}",
+            " {prefix}grids={} {prefix}prepare_wall_us={} {prefix}paint_wall_us={}",
             self.grids - less.grids,
             (self.prepare - less.prepare).as_micros(),
-            (self.paint - less.paint).as_micros(),
-            self.near - less.near,
-            self.far - less.far,
-            (self.misses - less.misses).as_micros()
+            (self.paint - less.paint).as_micros()
         )?;
+        report_terrain(out, prefix, self.terrain, less.terrain)?;
         #[cfg(target_os = "macos")]
         write!(
             out,
@@ -491,14 +522,8 @@ impl Trace {
                     )?;
                 }
                 if let Some(p) = &d.paint {
-                    write!(
-                        out,
-                        " paint_wall_us={} near_misses={} far_misses={} terrain_miss_us={}",
-                        p.wall.as_micros(),
-                        p.terrain.near,
-                        p.terrain.far,
-                        p.terrain.wall.as_micros()
-                    )?;
+                    write!(out, " paint_wall_us={}", p.wall.as_micros())?;
+                    report_terrain(out, "", p.terrain, TerrainMisses::default())?;
                     #[cfg(target_os = "macos")]
                     write!(out, " paint_cpu_us={}", p.cpu_ns / 1000)?;
                 }
@@ -583,6 +608,7 @@ impl<W: Write> Write for Meter<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::PredictionMisses;
 
     #[test]
     fn producer_totals_include_discarded_work_without_display_rows() {
@@ -592,9 +618,16 @@ mod tests {
             wall: Duration::from_nanos(1750),
             #[cfg(target_os = "macos")]
             cpu_ns: 1250,
-            terrain: crate::render::TerrainMisses {
-                near: 2,
-                far: 1,
+            terrain: TerrainMisses {
+                near: PredictionMisses {
+                    not_requested: 1,
+                    ready_unconsumed: 1,
+                    ..Default::default()
+                },
+                far: PredictionMisses {
+                    pending: 1,
+                    ..Default::default()
+                },
                 wall: Duration::from_nanos(750),
             },
         };
@@ -613,6 +646,9 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         assert!(text.starts_with("GTT_TRACE producer grids=3 prepare_wall_us=9 paint_wall_us=5 near_misses=6 far_misses=3 terrain_miss_us=2"));
         assert!(text.contains(" discarded_grids=2 discarded_prepare_wall_us=6 discarded_paint_wall_us=3 discarded_near_misses=4 discarded_far_misses=2 discarded_terrain_miss_us=1"));
+        assert!(text.contains(" near_not_requested=3 near_pending=0 near_ready_unconsumed=3"));
+        assert!(text.contains(" discarded_near_ready_unconsumed=2"));
+        assert!(text.contains(" discarded_far_pending=2"));
         assert_eq!(
             text.contains(" discarded_paint_cpu_us=2"),
             cfg!(target_os = "macos")

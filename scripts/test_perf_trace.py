@@ -117,6 +117,45 @@ class TraceTests(unittest.TestCase):
             self.assertEqual((event['paint_wall_us'], event['near_misses'], event['far_misses'],
                               event['terrain_miss_us']), (39000, 3, 1, 7000))
 
+    def test_prediction_readiness_partitions_misses_without_extra_displays(self):
+        a = frame(0, 0, 100) + ' presentation=0 done_ns=100000 interpolation_delay_us=0'
+        b = (frame(1, 100, 160100) + ' presentation=1 done_ns=160100000 interpolation_delay_us=0'
+             ' paint_wall_us=150000 near_misses=9 far_misses=4 terrain_miss_us=147918')
+        states = (' near_not_requested=5 near_pending=3 near_ready_unconsumed=1'
+                  ' far_not_requested=1 far_pending=3 far_ready_unconsumed=0')
+        legacy, = analyze(parse([a, b]))['events']
+        self.assertNotIn('near_pending', legacy)
+        for cpu in ('', ' paint_cpu_us=149000'):
+            event, = analyze(parse([a, b + states + cpu]))['events']
+            self.assertEqual(event['presentation'], 1)
+            self.assertEqual(event['in_gap_us'], legacy['in_gap_us'])
+            for token in states.split():
+                key, value = token.split('=')
+                self.assertEqual(event[key], int(value))
+        for bad in (states.rsplit(' ', 1)[0], states + ' near_pending=3',
+                    states.replace('=5', '=4'), states.replace('=0', '=1'),
+                    states.replace('=5', '=-5')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse([a, b + bad])
+
+    def test_prediction_producer_subsets_and_retained_work(self):
+        row = (frame(0, 0, 100) + ' prepared_us=45 presentation=0 done_ns=100000 interpolation_delay_us=0'
+               ' paint_wall_us=35 near_misses=0 far_misses=1 terrain_miss_us=2'
+               ' near_not_requested=0 near_pending=0 near_ready_unconsumed=0'
+               ' far_not_requested=0 far_pending=1 far_ready_unconsumed=0')
+        states = (' near_not_requested=1 near_pending=1 near_ready_unconsumed=0'
+                  ' far_not_requested=0 far_pending=1 far_ready_unconsumed=0')
+        discarded = states.replace(' far_pending=1', ' far_pending=0').replace(' ', ' discarded_')
+        summary = PRODUCER + states + discarded
+        metadata = {}
+        parse([row, summary], metadata=metadata)
+        self.assertEqual(metadata['gtt_producer']['discarded_near_pending'], 1)
+        for bad in (summary.rsplit(' ', 1)[0], summary.replace('discarded_near_pending=1', 'discarded_near_pending=0'),
+                    summary.replace('far_pending=1 far_ready_unconsumed=0', 'far_pending=0 far_ready_unconsumed=1'),
+                    summary.replace('near_pending=1 near_ready_unconsumed=0', 'near_pending=0 near_ready_unconsumed=1')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'producer'):
+                parse([row, bad])
+
     def test_paint_schema_and_bounds(self):
         row = frame(0, 0, 100) + ' prepared_us=60 presentation=0 done_ns=100000 interpolation_delay_us=0'
         paint = ' paint_wall_us=55 near_misses=1 far_misses=0 terrain_miss_us=25'

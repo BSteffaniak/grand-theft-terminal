@@ -26,7 +26,11 @@ Tick intervals may overlap rendering; they are not additional gap components.
 Optional paint_wall_us and macOS paint_cpu_us measure just the snapshot paint
 callback on its own thread, not encoding, output or worker CPU. near_misses
 and far_misses count synchronous tile and horizon-side builds; terrain_miss_us
-is their combined wall time within paint. These are whole-display observations,
+is their combined wall time within paint. Optional near_* and far_* counts
+partition those misses at fallback: not_requested means no live request
+(including rejected or cancelled work), pending means queued or in flight,
+and ready_unconsumed means published but not taken when sampled after the
+fallback decision. These are whole-display observations,
 not additional stages or proof that a thread was descheduled.
 
 Optional gtt_producer totals cover the WHOLE prepared run, including startup
@@ -47,6 +51,8 @@ DISPLAY = ('render_us', 'done_us', 'success')
 OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
 PRESENT = ('presentation', 'interpolation_delay_us', 'done_ns')
 PAINT = ('paint_wall_us', 'near_misses', 'far_misses', 'terrain_miss_us')
+STATES = ('not_requested', 'pending', 'ready_unconsumed')
+READINESS = tuple(f'{kind}_{state}' for kind in ('near', 'far') for state in STATES)
 CPU = ('paint_cpu_us',)
 MOTION = ('car', 'x_mm', 'z_mm', 'chase')
 BOOL = {'success', 'replaced_pending', 'chase'}
@@ -58,10 +64,17 @@ FIELDS = (set(SAMPLE), set(SAMPLE + PUBLISH), set(SAMPLE + PUBLISH + DISPLAY),
 # Keep the most inclusive schema last: perf_jitter also uses it for JSON keys.
 FIELDS += tuple(fields | {'prepared_us'} for fields in FIELDS if 'presentation' in fields)
 FIELDS += tuple(fields.union(extra) for fields in FIELDS if 'presentation' in fields
-                for extra in (PAINT, PAINT + CPU))
+                for extra in (PAINT, PAINT + CPU, PAINT + READINESS, PAINT + READINESS + CPU))
 
 
 WORK = ('grids', 'prepare_wall_us') + PAINT
+
+
+def valid_readiness(row):
+    # Schema checks guarantee the group is either absent or complete.
+    return READINESS[0] not in row or all(
+        sum(row[f'{kind}_{state}'] for state in STATES) == row[f'{kind}_misses']
+        for kind in ('near', 'far'))
 
 
 def validate_producer(work, rows):
@@ -69,11 +82,13 @@ def validate_producer(work, rows):
     if not isinstance(work, dict) or any(type(v) is not int or v < 0 for v in work.values()):
         raise error
     keys = WORK + CPU if 'paint_cpu_us' in work else WORK
+    if READINESS[0] in work:
+        keys += READINESS
     if work.keys() != {prefix + k for prefix in ('', 'discarded_') for k in keys}:
         raise error
     for prefix in ('', 'discarded_'):
         part = {k: work[prefix + k] for k in keys}
-        if (any(part[k] > work[k] for k in keys)
+        if (not valid_readiness(part) or any(part[k] > work[k] for k in keys)
                 or not part['terrain_miss_us'] <= part['paint_wall_us'] <= part['prepare_wall_us']
                 or (part['terrain_miss_us'] and not (part['near_misses'] or part['far_misses']))
                 or (not part['grids'] and any(part.values()))):
@@ -111,7 +126,7 @@ def validate_producer(work, rows):
 
     # Optional counters may be missing. Only a complete set gives an upper
     # bound: n separately floored durations can hide up to n-1 whole us.
-    for key in PAINT + CPU:
+    for key in PAINT + READINESS + CPU:
         if key not in attempted:
             continue
         values = [r[key] for r in retained if key in r]
@@ -176,7 +191,7 @@ def parse(lines, *, metadata=None):
             raise error
         if 'paint_wall_us' in row:
             end = row.get('prepared_us', row.get('output_start_us', row['done_us']))
-            if (row['paint_wall_us'] > end - row['render_us']
+            if (not valid_readiness(row) or row['paint_wall_us'] > end - row['render_us']
                     or row['terrain_miss_us'] > row['paint_wall_us']
                     or (row['terrain_miss_us'] and not (row['near_misses'] or row['far_misses']))):
                 raise error
@@ -332,7 +347,7 @@ def analyze(rows, run=None):
                      over_100ms=gap_ns > 100_000_000,
                      delivery_index=index, intervening_ticks=max(0, r['tick'] - prev['tick'] - 1),
                      frame_us={k: b-a for k, (a, b) in stages.items()}, in_gap_us=clipped,
-                     ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT + PAINT + CPU if k in r})
+                     ticks=ticks, **{k: r[k] for k in OUTPUT + PRESENT + PAINT + READINESS + CPU if k in r})
         if 'output' in stages:
             a, b = stages['output']
             event['render_to_output_wall_us'] = a - r['render_us']

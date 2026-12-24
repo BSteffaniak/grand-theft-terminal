@@ -59,9 +59,22 @@ fn marks(tile: i32) -> [f32; MARKS] {
 // Only synchronous fallbacks on the painting thread, never prediction work.
 // Cache hits do not touch the trace, and misses read no clocks outside it.
 #[derive(Clone, Copy, Default)]
+pub(crate) struct PredictionMisses {
+    pub not_requested: u64,
+    pub pending: u64,
+    pub ready_unconsumed: u64,
+}
+
+impl PredictionMisses {
+    pub(crate) fn total(self) -> u64 {
+        self.not_requested + self.pending + self.ready_unconsumed
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TerrainMisses {
-    pub near: u32,
-    pub far: u32,
+    pub near: PredictionMisses,
+    pub far: PredictionMisses,
     pub wall: std::time::Duration,
 }
 
@@ -75,14 +88,30 @@ pub(crate) fn trace_terrain(paint: impl FnOnce()) -> TerrainMisses {
     MISSES.take().unwrap()
 }
 
-fn terrain_miss<T>(counter: fn(&mut TerrainMisses) -> &mut u32, build: impl FnOnce() -> T) -> T {
+fn terrain_miss<T, V>(
+    counter: fn(&mut TerrainMisses) -> &mut PredictionMisses,
+    requested: bool,
+    ticket: Option<std::sync::Arc<std::sync::OnceLock<V>>>,
+    build: impl FnOnce() -> T,
+) -> T {
     let Some(mut misses) = MISSES.get() else {
+        drop(ticket);
         return build();
     };
+    // The decision is final. Sample publication without waiting or retrying,
+    // then release the ticket before building, just as on the untraced path.
+    let counts = counter(&mut misses);
+    if !requested {
+        counts.not_requested += 1;
+    } else if ticket.as_ref().is_some_and(|slot| slot.get().is_some()) {
+        counts.ready_unconsumed += 1;
+    } else {
+        counts.pending += 1;
+    }
+    drop(ticket);
     let start = std::time::Instant::now();
     let result = build();
     misses.wall += start.elapsed();
-    *counter(&mut misses) += 1;
     MISSES.set(Some(misses));
     result
 }
@@ -286,20 +315,23 @@ impl NearTile {
                 count_near(|c| c.peer += 1);
             }
             peer_mesh.unwrap_or_else(|| {
-                #[cfg(test)]
                 let requested = pending.is_some();
                 // Never wait for a worker. Taking the only owner also cancels a
                 // queued request; a late result cannot overwrite the fallback.
-                let ready = pending
-                    .and_then(|slot| std::sync::Arc::try_unwrap(slot).ok())
-                    .and_then(|slot| slot.into_inner());
+                let (ready, shared) = match pending.map(std::sync::Arc::try_unwrap) {
+                    Some(Ok(slot)) => (slot.into_inner(), None),
+                    Some(Err(slot)) => (None, Some(slot)),
+                    None => (None, None),
+                };
                 #[cfg(test)]
                 count_near(|c| match (ready.is_some(), requested) {
                     (true, _) => c.ready += 1,
                     (false, true) => c.pending += 1,
                     (false, false) => c.not_requested += 1,
                 });
-                let mesh = ready.unwrap_or_else(|| terrain_miss(|m| &mut m.near, || ground(x, z)));
+                let mesh = ready.unwrap_or_else(|| {
+                    terrain_miss(|m| &mut m.near, requested, shared, || ground(x, z))
+                });
                 Rc::new(Ground::new(mesh))
             })
         })
@@ -1678,6 +1710,21 @@ mod tests {
     }
 
     #[test]
+    fn shared_ready_near_slot_still_falls_back() {
+        let mut tiles = NearTiles(std::array::from_fn(|_| None));
+        let slot = NearOutput::default();
+        slot.set(Mesh::new()).unwrap();
+        let tile = tiles.entry(5, 2);
+        tile.pending = Some(slot.clone());
+        let misses = trace_terrain(|| {
+            assert_eq!(tile.resolve(|| None).source(), &ground(5, 2));
+        });
+        assert_eq!(misses.near.ready_unconsumed, 1);
+        assert_eq!(misses.near.total(), 1);
+        assert!(slot.get().is_some());
+    }
+
+    #[test]
     fn near_counts_classify_first_resolution_only() {
         let mut tiles = NearTiles(std::array::from_fn(|_| None));
         take_near_counts();
@@ -1701,11 +1748,14 @@ mod tests {
                 .entry(5, 3)
                 .resolve(|| Some(Rc::new(Ground::new(Mesh::new()))));
         });
-        assert_eq!((misses.near, misses.far), (2, 0));
+        assert_eq!((misses.near.total(), misses.far.total()), (2, 0));
+        assert_eq!(misses.near.not_requested, 1);
+        assert_eq!(misses.near.pending, 1);
         let warm = trace_terrain(|| {
             tiles.entry(5, 2).resolve(|| None);
         });
-        assert_eq!((warm.near, warm.far, warm.wall.as_nanos()), (0, 0, 0));
+        assert_eq!(warm.near.total() + warm.far.total(), 0);
+        assert!(warm.wall.is_zero());
         assert_eq!(
             take_near_counts(),
             NearCounts {

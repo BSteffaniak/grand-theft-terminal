@@ -224,10 +224,11 @@ impl Survey {
                 }
                 cell.set(counts);
             });
-            drop(pending);
             ready.unwrap_or_else(|| {
                 super::super::terrain_miss(
                     |m| &mut m.far,
+                    pending.is_some(),
+                    pending,
                     || Arc::new(Built::new(self.center, side)),
                 )
             })
@@ -350,9 +351,14 @@ mod tests {
         prepared.run();
         assert!(std::ptr::eq(&ticket.get().unwrap().mesh, survey.side(2)));
         // One prepared, one queued, two rejected. Draw before the late job.
-        for side in 0..4 {
-            assert!(*survey.side(side) == side_mesh(-2, 1, side));
-        }
+        let misses = crate::render::trace_terrain(|| {
+            for side in 0..4 {
+                assert!(*survey.side(side) == side_mesh(-2, 1, side));
+            }
+        });
+        assert_eq!(misses.far.total(), 3);
+        assert_eq!(misses.far.not_requested, 2);
+        assert_eq!(misses.far.pending, 1);
         let mesh = survey.side(3);
         last.run();
         assert!(std::ptr::eq(mesh, survey.side(3)));
