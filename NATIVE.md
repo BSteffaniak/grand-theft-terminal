@@ -16,6 +16,8 @@ For a manual check, move continuously past what would be the screen edge, switch
 
 Run `GTT_PERF=1 cargo run --release --locked --features native -- play --native` and exit normally. The `native_ui_wall` line reports count, mean and maximum time in microseconds for renderer initialization, resizing, scale changes, fresh presentations and exposure redraws. Operations with no samples are omitted. Presentation times include failed attempts and retries, not just successful frames. They measure how long the event loop spent in the call, not when pixels reached the screen. The CPU painter can work on the next frame during presentation, so do not add these durations to paint time.
 
+The same line breaks down CPU wall time within fresh and exposure attempts: `surface_acquire_us` for acquiring the surface texture, `previous_submission_wait_us` for waiting on the **previous** submission, `gpu_encode_submit_us` for encoding and submitting the current frame, and `gpu_validation_us` for resolving its validation scope. These are not GPU execution times. Only nonzero nanosecond samples count, so a failed acquisition can contribute without counting later phases, and sub-microsecond values can display as zero.
+
 ## Two local keyboards (backend dependent)
 
 Run `cargo run --release --locked --features native -- play --native --split`.

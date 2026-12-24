@@ -19,7 +19,7 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
-    fn add(&mut self, elapsed: Duration) {
+    pub(crate) fn add(&mut self, elapsed: Duration) {
         self.count += 1;
         self.total += elapsed;
         self.max = self.max.max(elapsed);

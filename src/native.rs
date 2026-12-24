@@ -17,7 +17,9 @@ use bmux_tui::{
     paint::PaintCx,
     presentation::{PreparedPresentation, PresentationState},
 };
-use bterm_native_renderer::{NativeRenderer, PhysicalSize, RenderError, RendererOptions};
+use bterm_native_renderer::{
+    FrameTelemetry, NativeRenderer, PhysicalSize, RenderError, RendererOptions,
+};
 use keys::Keyboards;
 use std::{
     future::Future,
@@ -139,9 +141,27 @@ struct UiWall {
     scale: Timing,
     fresh: Timing,
     exposure: Timing,
+    acquire: Timing,
+    previous_wait: Timing,
+    encode_submit: Timing,
+    validation: Timing,
 }
 
 impl UiWall {
+    fn record_phases(&mut self, sample: FrameTelemetry) {
+        for (time, ns) in [
+            (&mut self.acquire, sample.surface_acquire_ns),
+            (&mut self.previous_wait, sample.gpu_wait_ns),
+            (&mut self.encode_submit, sample.gpu_encode_submit_ns),
+            (&mut self.validation, sample.gpu_validation_ns),
+        ] {
+            // BMUX leaves unreached stages at zero, e.g. after acquisition fails.
+            if ns != 0 {
+                time.add(Duration::from_nanos(ns));
+            }
+        }
+    }
+
     fn report(&self, out: &mut impl Write) -> io::Result<()> {
         write!(out, "GTT_PERF native_ui_wall count/mean/max")?;
         for (name, time) in [
@@ -150,6 +170,10 @@ impl UiWall {
             ("scale", &self.scale),
             ("present_fresh", &self.fresh),
             ("present_exposure", &self.exposure),
+            ("surface_acquire", &self.acquire),
+            ("previous_submission_wait", &self.previous_wait),
+            ("gpu_encode_submit", &self.encode_submit),
+            ("gpu_validation", &self.validation),
         ] {
             time.report(out, name)?;
         }
@@ -445,22 +469,25 @@ impl App {
                 .map_err(io::Error::other)?;
             }
         } else {
-            self.renderer = Some(
-                measure(&mut self.frames.wall.init, self.perf.start(), || {
-                    wait(NativeRenderer::new(
-                        window.clone(),
-                        RendererOptions {
-                            size,
-                            scale_factor: window.scale_factor() as f32,
-                            ..Default::default()
-                        },
-                    ))
-                })
-                .map_err(io::Error::other)?,
-            );
+            let mut renderer = measure(&mut self.frames.wall.init, self.perf.start(), || {
+                wait(NativeRenderer::new(
+                    window.clone(),
+                    RendererOptions {
+                        size,
+                        scale_factor: window.scale_factor() as f32,
+                        ..Default::default()
+                    },
+                ))
+            })
+            .map_err(io::Error::other)?;
+            if self.perf.enabled {
+                renderer.set_telemetry_enabled(true);
+            }
+            self.renderer = Some(renderer);
         }
         let renderer = self.renderer.as_mut().unwrap();
-        self.frames.redraw(
+        let mut attempted = false;
+        let result = self.frames.redraw(
             &mut self.perf,
             renderer,
             |renderer, perf| {
@@ -485,6 +512,7 @@ impl App {
                     .map_err(|_| io::Error::other("native painter unavailable"))
             },
             |renderer, redraw| {
+                attempted = true;
                 window.pre_present_notify();
                 match redraw {
                     Redraw::Fresh(frame) => renderer.present_shared(frame.clone()),
@@ -492,7 +520,16 @@ impl App {
                 }
                 .map(|_| ())
             },
-        )
+        );
+        // BMUX updates its last sample even on failure, but not on dispatch-only
+        // redraws. Poll once per attempt, outside the wall and delivery timers.
+        if self.perf.enabled
+            && attempted
+            && let Some(sample) = renderer.last_frame_telemetry()
+        {
+            self.frames.wall.record_phases(sample);
+        }
+        result
     }
 
     fn handle(
@@ -895,6 +932,31 @@ mod tests {
             .unwrap();
         let (mean, max) = times.split_once('/').unwrap();
         assert!(mean.parse::<u128>().unwrap() <= max.parse::<u128>().unwrap());
+    }
+
+    #[test]
+    fn renderer_phases_report_independent_counts_and_microseconds() {
+        let mut wall = UiWall::default();
+        wall.record_phases(FrameTelemetry {
+            surface_acquire_ns: 1_500,
+            ..Default::default()
+        });
+        assert_eq!(
+            wall_report(&wall),
+            "GTT_PERF native_ui_wall count/mean/max surface_acquire_us=1/1/1\n"
+        );
+        wall.record_phases(FrameTelemetry {
+            surface_acquire_ns: 4_500,
+            gpu_wait_ns: 17_000,
+            gpu_encode_submit_ns: 8_000,
+            gpu_validation_ns: 500,
+            ..Default::default()
+        });
+        assert_eq!(
+            wall_report(&wall),
+            "GTT_PERF native_ui_wall count/mean/max surface_acquire_us=2/3/4 \
+            previous_submission_wait_us=1/17/17 gpu_encode_submit_us=1/8/8 gpu_validation_us=1/0/0\n"
+        );
     }
 
     #[test]
