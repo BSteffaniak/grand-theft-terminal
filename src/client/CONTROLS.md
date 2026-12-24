@@ -2,6 +2,12 @@
 
 Use **Tab** (seat 2: **Backspace**) for the live key list. Move forward/back to scroll it. **M** / **.** opens the map. Panels consume only their seat's movement; the world keeps running. **Esc** backs out for seat 1, **Delete** for seat 2. They cancel pending confirmation, close that seat's panel or release its pointer. Esc on an idle solo street quits. Use **Ctrl+C** to quit either layout. **X** / **N** cancels a job, not a panel.
 
+## Solo phone waits
+
+During a local solo wait, the terminal checks for input between batches of up to 64 simulation steps. Each batch targets 3 ms, but one step can take longer. The display stays on the last completed city state. Movement and actions entered during the wait apply after it finishes, not during the skipped time.
+
+Quitting stops new frames. The game finishes an accepted wait before saving, so closing during a long wait can take longer than usual.
+
 ## Terminal presentation
 
 Experimental: `GTT_PREPARE=1` with solo `GTT_PRESENT_HZ=60` or `120` allows one disposable preview to paint while the previous frame is being written. The terminal still computes damage only after a successful flush. Endpoint paints wait for output ownership. Traces include `prepared_us` for paint completion and `discarded=true` for consumed publications with no displayed frame. Use `scripts/perf_pty.py --prepare` to measure this path.
