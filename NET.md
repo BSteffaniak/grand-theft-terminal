@@ -120,6 +120,8 @@ GTT_TEST_SEATS=4 cargo test --release --locked --offline --no-default-features n
 
 Choose 4 (default), 16, 32, 64 or 100. Run serially. Each population runs four 60-second samples after admission, one real TLS client per seat. Compare a rainy night at Salt Exchange with one platform witness and widely spread drivers, moving lanes seeded at 27 m/s. Everyone turns, one driver applies throttle. This changes physics **and** spacing, not just interest distance. The host retains up to three ticks of scheduling debt to recover from transient stalls without skipping rules or changing the timestep. The test fails below 29.9 Hz or at work p95 ≥22 ms or p99 ≥33 ms. Work includes simulation, saves and snapshot preparation, not sleep, socket threads or presentation.
 
+Read `misses` as the sum of two disjoint counts. `work_alone_misses` counts ticks whose work exceeded one tick even without a late start. `lateness_only_misses` counts ticks whose work fit but whose start delay pushed completion past the deadline. A delayed start can reflect an earlier overrun or a late wake-up. Neither count changes the qualification thresholds. The five `work_tail` lines rank ticks by work duration, not by start delay. Each zero-based `sample_index` refers to the measured window; simulation, driver and checkpoint details on that line all belong to that tick. Do not add nested durations or subtract independently ranked percentiles.
+
 Historical measurements below predate v9 deltas and live moderation. Apple M4, macOS arm64, release headless tests on a shared machine. Cells are **Hz · p95/p99 ms**, one run each; bold misses a gate.
 
 | Seats | Platform impaired | Dispersed impaired | Platform clean | Dispersed clean |
