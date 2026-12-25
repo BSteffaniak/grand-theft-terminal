@@ -20,7 +20,10 @@ interpolation_delay_us is the nominal pose lag behind the source tick, not
 additional wall time. Endpoint and cut draws have zero delay. For paced traces,
 slot timings split deadline-to-render at publication (if later than the deadline)
 and mailbox return. Wake delay includes scheduling and any prior work, not just
-sleep. Each distribution ranks its own samples; never sum percentiles.
+sleep. For serial draws, also split that delay at previous completion. Skip the
+first measured frame and overlapping producers for this split: their previous
+output is unknown or can still be in flight. Each distribution ranks its own
+samples; never sum percentiles.
 """
 import argparse
 from collections import Counter
@@ -114,6 +117,15 @@ def slot_stats(frames):
             continue
         delay = row['interpolation_delay_us']
         groups.setdefault(delay, []).append(row)
+    serial = {}
+    for prev, row in zip(frames, frames[1:]):
+        if 'slot_wake_us' not in row or 'prepared_us' in row or 'prepared_us' in prev:
+            continue
+        ready = max(row['slot_deadline_us'], row['publish_us'])
+        free = max(ready, prev['done_us'])
+        if free > row['slot_wake_us']:
+            raise ValueError('serial mailbox returned before previous completion')
+        serial.setdefault(row['interpolation_delay_us'], []).append((free-ready, row['slot_wake_us']-free))
     result = {}
     for delay, rows in sorted(groups.items()):
         ready = [max(r['slot_deadline_us'], r['publish_us']) for r in rows]
@@ -123,6 +135,11 @@ def slot_stats(frames):
             wake_delay_us=distribution((r['slot_wake_us']-t)*US for t, r in zip(ready, rows)),
             after_wake_us=distribution((r['render_us']-r['slot_wake_us'])*US for r in rows),
             start_late_us=distribution((r['render_us']-r['slot_deadline_us'])*US for r in rows))
+        if pairs := serial.get(delay):
+            result[str(delay)]['serial'] = dict(
+                pairs=len(pairs), prior_busy=sum(busy > 0 for busy, _ in pairs),
+                prior_busy_us=distribution(busy*US for busy, _ in pairs),
+                residual_us=distribution(rest*US for _, rest in pairs))
     return result
 
 

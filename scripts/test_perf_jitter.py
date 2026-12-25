@@ -26,6 +26,25 @@ class JitterTests(unittest.TestCase):
         self.assertEqual(slots['16666']['wake_delay_us']['p50'], 10)
         self.assertEqual(report['events'][0]['slot_wake_us'], 140)
 
+    def test_serial_slot_splits_previous_work_but_not_overlapping_previews(self):
+        rows = perf_trace.parse([
+            frame(0, 0, 100) + ' presentation=0 done_ns=100000 interpolation_delay_us=0'
+            ' slot_deadline_us=1 slot_wake_us=5 slot_rebased=0',
+            frame(1, 50, 200, 140) + ' presentation=1 done_ns=200000 interpolation_delay_us=16666'
+            ' slot_deadline_us=80 slot_wake_us=130 slot_rebased=0'])
+        key = 'slots_by_interpolation_delay_us'
+        slots = analyze(rows)[key]
+        self.assertNotIn('serial', slots['0'])
+        serial = slots['16666']['serial']
+        self.assertEqual((serial['pairs'], serial['prior_busy']), (1, 1))
+        self.assertEqual(serial['prior_busy_us']['p50'], 20)
+        self.assertEqual(serial['residual_us']['p50'], 30)
+        rows[1]['slot_wake_us'] = 90
+        with self.assertRaisesRegex(ValueError, 'previous completion'):
+            analyze(rows)
+        rows[1]['prepared_us'] = 150
+        self.assertNotIn('serial', analyze(rows)[key]['16666'])
+
     def test_discarded_grid_was_taken_not_replaced(self):
         rows = perf_trace.parse([frame(0, 0, 100),
                                  sample(1, 200)+' publish_us=204 replaced_pending=false discarded=true',
