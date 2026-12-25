@@ -186,6 +186,8 @@ struct Frames<T> {
     pending: Option<(Instant, Instant)>,
     painting: Option<PaintTiming>,
     retries: u8,
+    requested: PhysicalSize,
+    configured: Option<PhysicalSize>,
     pending_scale: Option<f32>,
     retry: Option<T>,
     busy: bool,
@@ -201,6 +203,8 @@ impl<T> Default for Frames<T> {
             pending: None,
             painting: None,
             retries: 0,
+            requested: PhysicalSize::default(),
+            configured: None,
             pending_scale: None,
             retry: None,
             busy: false,
@@ -227,6 +231,20 @@ impl<T> Frames<T> {
         self.shown = None;
         self.dirty = true;
     }
+    // Resize events can arrive while painting; recheck the actual size at
+    // redraw too. Neither path should allocate a GPU target for a snapshot.
+    fn request_extent(&mut self, size: PhysicalSize) -> bool {
+        if self.requested == size {
+            return false;
+        }
+        self.requested = size;
+        if size.is_empty() {
+            // Even a restore to the old dimensions needs a new surface.
+            self.configured = None;
+        }
+        self.invalidate();
+        true
+    }
     // Completion wakes the host. Until then, don't query window geometry or
     // consume the last scale event. A minimized surface also defers scale.
     fn surface(
@@ -237,6 +255,7 @@ impl<T> Frames<T> {
             return None;
         }
         let size = measure();
+        self.request_extent(size);
         let scale = if size.is_empty() {
             None
         } else {
@@ -283,6 +302,7 @@ impl<T> Frames<T> {
         perf: &mut Perf,
         renderer: &mut R,
         dispatch: impl FnOnce(&R, &mut Perf) -> io::Result<()>,
+        resize: impl FnOnce(&mut R, PhysicalSize),
         present: impl FnOnce(&mut R, &Redraw<T>) -> Result<(), RenderError>,
     ) -> io::Result<()>
     where
@@ -307,6 +327,14 @@ impl<T> Frames<T> {
         }
         // Even a disconnected worker must not suppress the last completed frame.
         if let Some(redraw) = redraw {
+            // Only a surviving completion can need a new target. Configuration
+            // persists even if the subsequent surface acquisition needs a retry.
+            if !self.requested.is_empty() && self.configured != Some(self.requested) {
+                measure(&mut self.wall.resize, perf.start(), || {
+                    resize(renderer, self.requested)
+                });
+                self.configured = Some(self.requested);
+            }
             // Time every attempt, including retries and fatal errors. Only a
             // successful present contributes to the existing delivery metrics.
             let wall = match &redraw {
@@ -365,7 +393,6 @@ struct App {
     window: Option<Arc<Window>>,
     jobs: mpsc::SyncSender<Job>,
     frames: Frames<Frame>,
-    extent: PhysicalSize,
     occluded: bool,
     focused: bool,
     locked: bool,
@@ -387,7 +414,6 @@ impl App {
             renderer: None,
             jobs,
             frames: Frames::default(),
-            extent: PhysicalSize::default(),
             occluded: false,
             focused: false,
             locked: false,
@@ -528,6 +554,10 @@ impl App {
 
     fn invalidate(&mut self) {
         self.frames.invalidate();
+        self.wake_redraw();
+    }
+
+    fn wake_redraw(&self) {
         if !self.occluded
             && !self.frames.busy
             && let Some(window) = &self.window
@@ -568,18 +598,7 @@ impl App {
             return Ok(());
         };
         if size.is_empty() {
-            self.extent = size;
-            self.frames.invalidate();
             return Ok(());
-        }
-        if self.extent != size {
-            self.frames.invalidate();
-            self.extent = size;
-            if let Some(renderer) = &mut self.renderer {
-                measure(&mut self.frames.wall.resize, self.perf.start(), || {
-                    renderer.resize(size)
-                });
-            }
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(scale) = scale {
@@ -603,6 +622,7 @@ impl App {
             if self.perf.enabled {
                 renderer.set_telemetry_enabled(true);
             }
+            self.frames.configured = Some(size);
             self.renderer = Some(renderer);
         }
         let renderer = self.renderer.as_mut().unwrap();
@@ -631,6 +651,7 @@ impl App {
                     })
                     .map_err(|_| io::Error::other("native painter unavailable"))
             },
+            NativeRenderer::resize,
             |renderer, redraw| {
                 attempted = true;
                 window.pre_present_notify();
@@ -663,6 +684,9 @@ impl App {
             WindowEvent::Focused(focused) => self.focus(focused && !self.occluded),
             WindowEvent::Occluded(hidden) => {
                 self.occluded = hidden;
+                if hidden {
+                    self.frames.configured = None;
+                }
                 self.invalidate();
                 self.focus(!hidden && window.has_focus());
             }
@@ -674,11 +698,8 @@ impl App {
                 if size.is_empty() {
                     self.unlock();
                 }
-                if self.extent != size {
-                    if size.is_empty() {
-                        self.extent = size;
-                    }
-                    self.invalidate();
+                if self.frames.request_extent(size) {
+                    self.wake_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1132,6 +1153,7 @@ mod tests {
                     &mut perf,
                     &mut (),
                     |_, _| panic!("unexpected dispatch"),
+                    |_, _| panic!("unexpected resize"),
                     |_, redraw| {
                         if attempt == 0 {
                             assert_eq!(*redraw, Redraw::Fresh(1));
@@ -1241,6 +1263,7 @@ mod tests {
                         sent.set(true);
                         Ok(())
                     },
+                    |_, _| panic!("unexpected resize"),
                     |_, redraw| {
                         assert!(sent.get());
                         assert_eq!(*redraw, Redraw::Fresh(1));
@@ -1268,6 +1291,7 @@ mod tests {
                     &mut perf,
                     &mut (),
                     |_, _| panic!("extra paint"),
+                    |_, _| panic!("unexpected resize"),
                     |_, redraw| {
                         assert_eq!(*redraw, Redraw::Fresh(2));
                         Ok(())
@@ -1293,6 +1317,7 @@ mod tests {
                     &mut Perf::default(),
                     &mut (),
                     |_, _| Err(io::Error::other("disconnected")),
+                    |_, _| panic!("unexpected resize"),
                     |_, redraw| {
                         assert_eq!(*redraw, Redraw::Fresh(1));
                         if fatal {
@@ -1334,6 +1359,7 @@ mod tests {
                 &mut perf,
                 &mut (),
                 |_, _| panic!("retry repainted"),
+                |_, _| panic!("unexpected resize"),
                 |_, redraw| {
                     assert_eq!(*redraw, Redraw::Fresh(1));
                     Err(RenderError::Surface("lost".into()))
@@ -1423,6 +1449,107 @@ mod tests {
         frames.failed(fresh);
         assert!(frames.retry.is_none());
         assert!(frames.begin());
+    }
+
+    const A: PhysicalSize = PhysicalSize {
+        width: 800,
+        height: 600,
+    };
+
+    fn dispatch_only(frames: &mut Frames<PhysicalSize>, size: PhysicalSize) {
+        assert_eq!(frames.surface(|| size), Some((size, None)));
+        frames
+            .redraw(
+                &mut Perf::default(),
+                &mut (),
+                |_, _| Ok(()),
+                |_, _| panic!("resized before completion"),
+                |_, _| panic!("stale presentation"),
+            )
+            .unwrap();
+        assert!(frames.busy);
+    }
+
+    #[test]
+    fn resize_skips_obsolete_target_and_reuses_configuration_on_retry_and_exposure() {
+        let b = PhysicalSize { width: 900, ..A };
+        let c = PhysicalSize { width: 1000, ..A };
+        let mut frames = Frames {
+            requested: A,
+            configured: Some(A),
+            shown: Some(A),
+            ..Default::default()
+        };
+        dispatch_only(&mut frames, b);
+        assert!(frames.request_extent(c));
+        frames.complete(b);
+        dispatch_only(&mut frames, c);
+        assert_eq!(frames.configured, Some(A));
+        frames.complete(c);
+        let mut perf = Perf::default();
+        perf.enabled = true;
+        let mut resized = Vec::new();
+        for attempt in 0..3 {
+            frames
+                .redraw(
+                    &mut perf,
+                    &mut resized,
+                    |_, _| panic!("unexpected snapshot"),
+                    |log, size| log.push(size),
+                    |log, redraw| {
+                        assert_eq!(log.as_slice(), &[c]);
+                        if attempt == 2 {
+                            assert_eq!(*redraw, Redraw::Exposure(c));
+                        } else {
+                            assert_eq!(*redraw, Redraw::Fresh(c));
+                        }
+                        if attempt == 0 {
+                            Err(RenderError::Surface("lost".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(frames.configured, Some(c));
+        assert!(wall_report(&frames.wall).contains(" resize_us=1/"));
+    }
+
+    #[test]
+    fn zero_then_same_size_restore_requires_new_paint_and_one_resize() {
+        let mut frames = Frames {
+            requested: A,
+            configured: Some(A),
+            shown: Some(A),
+            ready: Some(A),
+            ..Default::default()
+        };
+        // Both events may arrive without an intervening redraw.
+        assert!(frames.request_extent(PhysicalSize::default()));
+        assert!(frames.request_extent(A));
+        assert!(frames.shown.is_none());
+        dispatch_only(&mut frames, A);
+        frames.complete(A);
+        frames.invalidate(); // focus changed before presentation
+        dispatch_only(&mut frames, A);
+        frames.complete(A);
+        let mut resized = None;
+        frames
+            .redraw(
+                &mut Perf::default(),
+                &mut resized,
+                |_, _| panic!("unexpected snapshot"),
+                |target, size| *target = Some(size),
+                |target, redraw| {
+                    assert_eq!(*target, Some(A));
+                    assert_eq!(*redraw, Redraw::Fresh(A));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(frames.shown, Some(A));
+        assert_eq!(resized, Some(A));
     }
 
     #[test]
