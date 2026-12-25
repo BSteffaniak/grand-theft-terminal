@@ -8,7 +8,7 @@ pub(super) struct Timer {
     cpu: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Timing {
     wall: Duration,
     cpu: Option<Duration>,
@@ -83,6 +83,26 @@ fn report(label: &str, timings: impl Iterator<Item = Timing> + Clone) -> [Durati
         );
     }
     wall
+}
+
+fn work_tail(samples: &[Sample]) -> impl Iterator<Item = (usize, &Sample)> {
+    let mut ranked: Vec<_> = samples.iter().enumerate().collect();
+    ranked.sort_by_key(|(_, s)| std::cmp::Reverse(s.work.wall));
+    ranked.into_iter().take(5)
+}
+
+fn miss_counts(samples: &[Sample]) -> (usize, usize) {
+    // A tick over budget even with an on-time start counts only as a work miss.
+    samples
+        .iter()
+        .filter(|s| s.late + s.work.wall > TICK)
+        .fold((0, 0), |(work, late), s| {
+            if s.work.wall > TICK {
+                (work + 1, late)
+            } else {
+                (work, late + 1)
+            }
+        })
 }
 
 fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Result<bool> {
@@ -207,10 +227,8 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     let [_, sim99, _] = report("simulation", samples.iter().map(|s| s.simulation));
     workers::report(samples.iter().filter_map(|s| s.drivers));
     let late = samples.iter().map(|s| s.late).max().unwrap();
-    let missed = samples
-        .iter()
-        .filter(|s| s.late + s.work.wall > TICK)
-        .count();
+    let (work_misses, late_misses) = miss_counts(&samples);
+    let missed = work_misses + late_misses;
     let saves: Vec<_> = samples.iter().filter_map(|s| s.checkpoint).collect();
     // Rank whole saves, not independent phase maxima. Total also includes close.
     let (slowest, phases) = saves.iter().max_by_key(|(wall, _)| *wall).unwrap();
@@ -219,7 +237,63 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
         samples.len(),
         saves.len(),
     );
+    eprintln!(
+        "n={n} dispersed={dispersed} impaired={impaired} work_alone_misses={work_misses} lateness_only_misses={late_misses}"
+    );
+    for (index, s) in work_tail(&samples) {
+        eprintln!(
+            "  work_tail sample_index={index} work={:.3?} simulation={:.3?} drivers={:.3?} checkpoint={:.3?} late={:.3?}",
+            s.work, s.simulation, s.drivers, s.checkpoint, s.late
+        );
+    }
     Ok(hz >= 29.9 && p95 < Duration::from_millis(22) && p99 < Duration::from_millis(33))
+}
+
+fn synthetic_sample(work: Duration, late: Duration) -> Sample {
+    Sample {
+        started: Instant::now(),
+        work: Timing {
+            wall: work,
+            cpu: None,
+        },
+        simulation: Timing {
+            wall: Duration::ZERO,
+            cpu: None,
+        },
+        drivers: None,
+        checkpoint: None,
+        late,
+    }
+}
+
+#[test]
+fn joined_tail_ranks_whole_samples_by_work() {
+    let ms = Duration::from_millis;
+    let mut samples = [1, 7, 3, 7, 5, 6].map(|w| synthetic_sample(ms(w), ms(10 - w)));
+    samples[3].simulation.wall = ms(4);
+    samples[3].checkpoint = Some((ms(2), Default::default()));
+    let tail: Vec<_> = work_tail(&samples).collect();
+    assert_eq!(
+        tail.iter().map(|t| t.0).collect::<Vec<_>>(),
+        [1, 3, 5, 4, 2]
+    );
+    assert!(tail[0].1.checkpoint.is_none());
+    assert_eq!(tail[1].1.simulation.wall, ms(4));
+    assert_eq!(tail[1].1.checkpoint.unwrap().0, ms(2));
+    assert_eq!(tail[2].1.late, ms(4));
+}
+
+#[test]
+fn joined_tail_splits_strict_deadline_misses() {
+    let ns = Duration::from_nanos(1);
+    let samples = [
+        synthetic_sample(TICK, Duration::ZERO),
+        synthetic_sample(TICK - ns, ns),
+        synthetic_sample(TICK, ns),
+        synthetic_sample(TICK + ns, ns),
+        synthetic_sample(TICK + ns, Duration::ZERO),
+    ];
+    assert_eq!(miss_counts(&samples), (2, 1));
 }
 
 #[test]

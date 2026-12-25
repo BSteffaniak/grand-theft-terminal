@@ -99,7 +99,7 @@ impl Running<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Worker {
     dispatch: Duration,
     timing: Timing,
@@ -115,7 +115,7 @@ impl Worker {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::net) struct Summary {
     wall: Duration,
     attempted: usize,
