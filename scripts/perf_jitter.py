@@ -21,9 +21,9 @@ additional wall time. Endpoint and cut draws have zero delay. For paced traces,
 slot timings split deadline-to-render at publication (if later than the deadline)
 and mailbox return. Wake delay includes scheduling and any prior work, not just
 sleep. For serial draws, also split that delay at previous completion. Skip the
-first measured frame and overlapping producers for this split: their previous
-output is unknown or can still be in flight. Each distribution ranks its own
-samples; never sum percentiles.
+first measured frame, overlapping producers and gaps with discarded work:
+previous output may still be in flight or intervening work may be untimed.
+Each distribution ranks its own samples; never sum percentiles.
 """
 import argparse
 from collections import Counter
@@ -110,7 +110,7 @@ def deliveries(rows, run=None):
     return frames, window, missing
 
 
-def slot_stats(frames):
+def slot_stats(frames, missing):
     groups = {}
     for row in frames:
         if 'slot_wake_us' not in row:
@@ -120,6 +120,8 @@ def slot_stats(frames):
     serial = {}
     for prev, row in zip(frames, frames[1:]):
         if 'slot_wake_us' not in row or 'prepared_us' in row or 'prepared_us' in prev:
+            continue
+        if any(missing.get(t) == 'discarded' for t in range(prev['tick'] + 1, row['tick'])):
             continue
         ready = max(row['slot_deadline_us'], row['publish_us'])
         free = max(ready, prev['done_us'])
@@ -202,7 +204,7 @@ def analyze(rows, run=None, events=False):
         result.update(first_presentation=frames[0]['presentation'], last_presentation=frames[-1]['presentation'],
                       interpolated_frames=sum(r['interpolation_delay_us'] > 0 for r in frames),
                       interpolation_delay_us=distribution(r['interpolation_delay_us']*US for r in frames))
-    if slots := slot_stats(frames):
+    if slots := slot_stats(frames, missing):
         result['slots_by_interpolation_delay_us'] = slots
     wire = sum(r['bytes'] for r in frames)
     distinct = len({r['tick'] for r in frames})

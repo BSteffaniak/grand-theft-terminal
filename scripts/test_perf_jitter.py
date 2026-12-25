@@ -45,6 +45,17 @@ class JitterTests(unittest.TestCase):
         rows[1]['prepared_us'] = 150
         self.assertNotIn('serial', analyze(rows)[key]['16666'])
 
+    def test_serial_residual_excludes_intervening_discarded_work(self):
+        rows = perf_trace.parse([
+            frame(0, 0, 100) + ' presentation=0 done_ns=100000 interpolation_delay_us=0'
+            ' slot_deadline_us=1 slot_wake_us=5 slot_rebased=0',
+            sample(1, 200)+' publish_us=204 replaced_pending=false discarded=true',
+            frame(2, 300, 400, 350) + ' presentation=1 done_ns=400000 interpolation_delay_us=0'
+            ' slot_deadline_us=310 slot_wake_us=340 slot_rebased=0'])
+        slots = analyze(rows)['slots_by_interpolation_delay_us']['0']
+        self.assertEqual(slots['frames'], 2)
+        self.assertNotIn('serial', slots)
+
     def test_discarded_grid_was_taken_not_replaced(self):
         rows = perf_trace.parse([frame(0, 0, 100),
                                  sample(1, 200)+' publish_us=204 replaced_pending=false discarded=true',
