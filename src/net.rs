@@ -925,7 +925,37 @@ fn advance_host(game: &mut Game, inputs: &[Input]) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
+mod authority;
+
+#[cfg(not(target_os = "macos"))]
+use run_authority as host_loop;
+
+#[cfg(target_os = "macos")]
 fn host_loop(
+    host: HostListener,
+    dir: &Path,
+    game: Game,
+    password: String,
+    cap: usize,
+    options: HostOptions,
+    #[cfg(test)] samples: Option<&mut Vec<sustained::Sample>>,
+) -> io::Result<()> {
+    authority::run(move || {
+        run_authority(
+            host,
+            dir,
+            game,
+            password,
+            cap,
+            options,
+            #[cfg(test)]
+            samples,
+        )
+    })
+}
+
+fn run_authority(
     host: HostListener,
     dir: &Path,
     mut game: Game,
@@ -989,6 +1019,8 @@ fn host_loop(
             let control = Arc::new(socket);
             let socket = control.clone();
             let handle = thread::Builder::new().spawn(move || {
+                #[cfg(target_os = "macos")]
+                authority::connection_worker();
                 let _ = worker(&socket, config, &token, tx);
             })?;
             workers.push((control, handle));
