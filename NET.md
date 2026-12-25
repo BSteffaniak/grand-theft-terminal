@@ -122,6 +122,14 @@ Choose 4 (default), 16, 32, 64 or 100. Run serially. Each population runs four 6
 
 Read `misses` as the sum of two disjoint counts. `work_alone_misses` counts ticks whose work exceeded one tick even without a late start. `lateness_only_misses` counts ticks whose work fit but whose start delay pushed completion past the deadline. A delayed start can reflect an earlier overrun or a late wake-up. Neither count changes the qualification thresholds. The five `work_tail` lines rank ticks by work duration, not by start delay. Each zero-based `sample_index` refers to the measured window; simulation, driver and checkpoint details on that line all belong to that tick. Do not add nested durations or subtract independently ranked percentiles.
 
+### macOS host scheduling
+
+On macOS the host runs the same fixed-step loop on a dedicated thread and waits for it to finish. The thread requests user-initiated scheduling; connection workers request default scheduling before TLS work. These are best-effort hints, not real-time guarantees. The calling thread keeps its own scheduling policy. Other platforms run the loop directly.
+
+In a 100-seat release headless loopback comparison on a heavily loaded 10-logical-CPU Mac, `970bd55` and the scheduling change (`cbca25d` before rebase) ran in ABBA then BAAB order at nice 15. Each run included all four 60-second scenarios above. All four candidate runs passed, versus zero of four baseline runs. Across equal observation windows, deadline misses fell from 2,190 to 58. The candidate's lowest rate was 29.983 Hz and worst work p99 was 23.222 ms. Minimum client frame counts did not improve in every case. The test already launched its baseline host on a separate thread, and client and host shared one machine. These numbers do not establish standalone server capacity, WAN latency or display cadence. The default remains 16 seats.
+
+### Historical measurements
+
 Historical measurements below predate v9 deltas and live moderation. Apple M4, macOS arm64, release headless tests on a shared machine. Cells are **Hz · p95/p99 ms**, one run each; bold misses a gate.
 
 | Seats | Platform impaired | Dispersed impaired | Platform clean | Dispersed clean |
