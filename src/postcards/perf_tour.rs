@@ -885,7 +885,12 @@ fn fixtures_reach_their_targets() {
 #[ignore = "moving near terrain paired CPU and exact parity"]
 fn moving_prepared() {
     let area = Rect::new(0, 0, 120, 40);
-    println!("arm,case,rep,frame,near_ns,terrain_ns,total_ns,retained_bytes");
+    use tour_cpu::near;
+    let mut report = String::from(concat!(
+        "arm,case,rep,frame,near_ns,terrain_ns,total_ns,retained_bytes,",
+        "build_ns,prepare_ns,prepared_draw_ns,direct_draw_ns,builds,prepared_draws,",
+        "direct_draws,hits,admissions,refusals,releases,empty_span_ns\n"
+    ));
     for (index, case) in [
         "downtown_drive",
         "highway_speed",
@@ -901,17 +906,22 @@ fn moving_prepared() {
         for rep in 0..4 {
             for arm in 0..2 {
                 let bypass = (rep + arm + index) % 2 == 0;
-                let (samples, wire, bytes) = std::thread::spawn(move || {
+                let (samples, wire, detail, overhead) = std::thread::spawn(move || {
                     render::prepared::BYPASS.set(bypass);
                     let mut wire = Vec::new();
+                    let mut detail = Vec::with_capacity(60);
+                    near::enable();
                     let samples = replay_observed(case, area, "solid", 60, true, false, |bytes| {
+                        detail.push((near::take_frame(), render::prepared::retained_bytes()));
                         wire.push(bytes.to_vec())
                     });
-                    (samples, wire, render::prepared::retained_bytes())
+                    let bytes = render::prepared::retained_bytes();
+                    assert_eq!(bytes == 0, bypass);
+                    (samples, wire, detail, near::empty_span_ns())
                 })
                 .join()
                 .unwrap();
-                assert_eq!(bytes == 0, bypass);
+                assert_eq!(detail.len(), samples.len());
                 let output = samples
                     .iter()
                     .map(|s| s.parity())
@@ -926,16 +936,32 @@ fn moving_prepared() {
                     reference = Some(output);
                 }
                 let label = if bypass { "direct" } else { "prepared" };
-                for (frame, s) in samples.iter().enumerate() {
+                let mut live = 0usize;
+                for (frame, (s, (d, bytes))) in samples.iter().zip(detail).enumerate() {
                     let cpu = s.cpu.unwrap();
-                    println!(
-                        "{label},{case},{rep},{frame},{},{},{},{bytes}",
-                        cpu.near,
-                        cpu.terrain,
-                        cpu.total()
+                    assert!(
+                        d.build_ns + d.prepare_ns + d.prepared_draw_ns + d.direct_draw_ns
+                            <= cpu.near
                     );
+                    assert_eq!(d.prepared_draws, d.hits + d.admissions);
+                    if bypass {
+                        assert_eq!(d.prepared_draws + d.refusals, 0);
+                    } else {
+                        assert_eq!(d.direct_draws, d.refusals);
+                    }
+                    live = (live + d.admissions).checked_sub(d.releases).unwrap();
+                    assert_eq!(live == 0, bytes == 0);
+                    writeln!(
+                        report,
+                        "{label},{case},{rep},{frame},{},{},{},{bytes},{},{},{},{},{},{},{},{},{},{},{},{overhead:.2}",
+                        cpu.near, cpu.terrain, cpu.total(),
+                        d.build_ns, d.prepare_ns, d.prepared_draw_ns, d.direct_draw_ns,
+                        d.builds, d.prepared_draws, d.direct_draws,
+                        d.hits, d.admissions, d.refusals, d.releases,
+                    ).unwrap();
                 }
             }
         }
     }
+    print!("{report}");
 }

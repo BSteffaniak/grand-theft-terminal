@@ -2,6 +2,9 @@
 use std::cell::Cell;
 
 #[cfg(target_os = "macos")]
+pub(crate) mod near;
+
+#[cfg(target_os = "macos")]
 fn now() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock_id: std::ffi::c_uint) -> u64;

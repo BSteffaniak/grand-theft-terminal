@@ -1,5 +1,7 @@
 //! One placement per resolved near tile, shared by overlapping seats. No second
 //! tile index: the last edge eviction also releases the prepared geometry.
+#[cfg(all(test, target_os = "macos"))]
+use super::tour_cpu::near;
 use super::{Affine, Environment, FrameBuffer, Instance, Mesh, Rasterizer, Vec3, View};
 use bmux_tui_components::raster3d::PreparedMesh;
 use std::{
@@ -40,8 +42,19 @@ impl Ground {
 
     fn prepared(&self) -> Option<&PreparedMesh> {
         if let Some(mesh) = self.placement.get() {
+            #[cfg(all(test, target_os = "macos"))]
+            near::count(|f| f.hits += 1);
             return Some(mesh);
         }
+        #[cfg(all(test, target_os = "macos"))]
+        let _prepare = near::span(|f, ns| {
+            f.prepare_ns += ns;
+            if self.placement.get().is_some() {
+                f.admissions += 1;
+            } else {
+                f.refusals += 1;
+            }
+        });
         // Ground is flat shaded. Check the position and face arrays before
         // allocating, then guard admission against the API's actual payload.
         let available = LIMIT - USED.get();
@@ -70,8 +83,18 @@ impl Ground {
         #[cfg(not(test))]
         let bypass = false;
         if !bypass && let Some(mesh) = self.prepared() {
+            #[cfg(all(test, target_os = "macos"))]
+            let _draw = near::span(|f, ns| {
+                f.prepared_draw_ns += ns;
+                f.prepared_draws += 1;
+            });
             raster.draw_prepared(frame, view, env, mesh, None);
         } else {
+            #[cfg(all(test, target_os = "macos"))]
+            let _draw = near::span(|f, ns| {
+                f.direct_draw_ns += ns;
+                f.direct_draws += 1;
+            });
             raster.draw(frame, view, env, &self.source, &Instance::IDENTITY);
         }
     }
@@ -81,6 +104,8 @@ impl Drop for Ground {
     fn drop(&mut self) {
         if let Some(mesh) = self.placement.get() {
             let bytes = size_of::<PreparedMesh>() + mesh.geometry_bytes();
+            #[cfg(all(test, target_os = "macos"))]
+            near::count(|f| f.releases += 1);
             let _ = USED.try_with(|used| used.set(used.get() - bytes));
         }
     }

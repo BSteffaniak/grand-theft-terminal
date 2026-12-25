@@ -337,7 +337,21 @@ impl NearTile {
                     (false, false) => c.not_requested += 1,
                 });
                 let mesh = ready.unwrap_or_else(|| {
-                    terrain_miss(|m| &mut m.near, requested, pending, None, || ground(x, z)).into()
+                    terrain_miss(
+                        |m| &mut m.near,
+                        requested,
+                        pending,
+                        None,
+                        || {
+                            #[cfg(all(test, target_os = "macos"))]
+                            let _build = tour_cpu::near::span(|f, ns| {
+                                f.build_ns += ns;
+                                f.builds += 1;
+                            });
+                            ground(x, z)
+                        },
+                    )
+                    .into()
                 });
                 Rc::new(Ground::new(mesh))
             })
