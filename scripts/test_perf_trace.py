@@ -31,6 +31,20 @@ TERRAIN = ('GTT_TRACE terrain workers=2 near_submitted=8 near_rejected=4 near_ca
 
 
 class TraceTests(unittest.TestCase):
+    def test_optional_slot_is_complete_and_precedes_render(self):
+        legacy = frame(0, 10, 100, render=30)
+        exact = legacy + ' presentation=0 done_ns=100000 interpolation_delay_us=0'
+        slot = ' slot_deadline_us=5 slot_wake_us=14 slot_rebased=0'
+        self.assertNotIn('slot_wake_us', parse([exact])[0])
+        self.assertEqual(parse([exact + slot])[0]['slot_wake_us'], 14)
+        parse([exact + ' slot_deadline_us=30 slot_wake_us=30 slot_rebased=1'])
+        for bad in (legacy + slot, exact + slot.rsplit(' ', 1)[0],
+                    exact + slot.replace('rebased=0', 'rebased=2'),
+                    exact + slot.replace('deadline_us=5', 'deadline_us=15'),
+                    exact + slot.replace('wake_us=14', 'wake_us=13'),
+                    exact + slot.replace('wake_us=14', 'wake_us=31')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse([bad])
     def test_terrain_is_optional_whole_run_service_not_a_receipt(self):
         tail = sample(3050, 0)
         for trailers in ([TERRAIN], [TERRAIN, PRODUCER]):

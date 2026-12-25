@@ -55,6 +55,7 @@ PUBLISH = ('publish_us', 'replaced_pending')
 DISPLAY = ('render_us', 'done_us', 'success')
 OUTPUT = ('output_start_us', 'output_end_us', 'write_total_us', 'flush_total_us', 'bytes')
 PRESENT = ('presentation', 'interpolation_delay_us', 'done_ns')
+SLOT = ('slot_deadline_us', 'slot_wake_us', 'slot_rebased')
 PAINT = ('paint_wall_us', 'near_misses', 'far_misses', 'terrain_miss_us')
 STATES = ('not_requested', 'pending', 'ready_unconsumed')
 READINESS = tuple(f'{kind}_{state}' for kind in ('near', 'far') for state in STATES)
@@ -71,6 +72,7 @@ FIELDS += tuple(fields | {'prepared_us'} for fields in FIELDS if 'presentation' 
 FIELDS += tuple(fields.union(extra) for fields in FIELDS if 'presentation' in fields
                 for extra in (PAINT, PAINT + CPU, PAINT + READINESS, PAINT + READINESS + CPU))
 
+FIELDS += tuple(fields.union(SLOT) for fields in FIELDS if 'presentation' in fields)
 
 WORK = ('grids', 'prepare_wall_us') + PAINT
 
@@ -287,6 +289,12 @@ def parse(lines, *, metadata=None):
                                   'render_us', 'prepared_us', 'output_start_us', 'output_end_us', 'done_us') if k in row]
         if times != sorted(times):
             raise error
+        # The slot may be scheduled before publication. The mailbox waits
+        # for the deadline and, when needed, the new snapshot before returning.
+        if 'slot_wake_us' in row:
+            earliest = max(row['slot_deadline_us'], row['publish_us'])
+            if row['slot_rebased'] not in (0, 1) or not earliest <= row['slot_wake_us'] <= row['render_us']:
+                raise error
         if 'paint_wall_us' in row:
             end = row.get('prepared_us', row.get('output_start_us', row['done_us']))
             if (not valid_readiness(row) or row['paint_wall_us'] > end - row['render_us']
