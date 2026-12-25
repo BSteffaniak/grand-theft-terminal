@@ -2,8 +2,109 @@
 //! offset into another road. Keep crossing proposals separate from motion:
 //! a legal landing is not evidence that a cart fits between two landings.
 use super::*;
+use std::collections::HashMap;
+
+#[cfg(test)]
+mod tests;
 
 type Point = (f32, f32);
+
+// The two surveys sample different points (mid-chord vs metre steps).
+// Index short runs of consecutive chords, not rounded sample coordinates.
+// Keep this scratch index local: TABLES need not imply a live verge graph.
+struct Survey {
+    chords: Vec<Chord>,
+    cells: HashMap<Bin, Vec<Run>>,
+}
+
+struct Chord {
+    x: f32,
+    z: f32,
+    dx: f32,
+    dz: f32,
+    inv: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    lo: Point,
+    hi: Point,
+    start: usize,
+    end: usize,
+}
+
+impl Survey {
+    fn new() -> Self {
+        let mut chords = Vec::new();
+        let mut cells = HashMap::<Bin, Vec<Run>>::new();
+        for (_, road) in road_routes() {
+            for start in (0..road.len().saturating_sub(1)).step_by(8) {
+                let points = &road[start..(start + 9).min(road.len())];
+                let mut lo = (points[0].x, points[0].z);
+                let mut hi = lo;
+                let first = chords.len();
+                for pair in points.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let (dx, dz) = (b.x - a.x, b.z - a.z);
+                    chords.push(Chord {
+                        x: a.x,
+                        z: a.z,
+                        dx,
+                        dz,
+                        inv: 1. / (dx * dx + dz * dz),
+                    });
+                    lo = (lo.0.min(b.x), lo.1.min(b.z));
+                    hi = (hi.0.max(b.x), hi.1.max(b.z));
+                }
+                // 9 m leaves a metre of slack around the fast path, including
+                // endpoint reconstruction and bin rounding at map scale.
+                let lo = (lo.0 - 9., lo.1 - 9.);
+                let hi = (hi.0 + 9., hi.1 + 9.);
+                let run = Run {
+                    lo,
+                    hi,
+                    start: first,
+                    end: chords.len(),
+                };
+                let (i, j) = bin(lo.0, lo.1);
+                let (u, v) = bin(hi.0, hi.1);
+                for ix in i..=u {
+                    for iz in j..=v {
+                        cells.entry((ix, iz)).or_default().push(run);
+                    }
+                }
+            }
+        }
+        Self { chords, cells }
+    }
+
+    fn distance(&self, x: f32, z: f32) -> f32 {
+        let mut best = 64_f32;
+        if let Some(runs) = self.cells.get(&bin(x, z)) {
+            for r in runs {
+                if x < r.lo.0 || z < r.lo.1 || x > r.hi.0 || z > r.hi.1 {
+                    continue;
+                }
+                // Match terrain::network::Link::nearest, including its f32
+                // operation order. Only the absolute distance is used here.
+                for c in &self.chords[r.start..r.end] {
+                    let (a, b) = (x - c.x, z - c.z);
+                    let t = ((a * c.dx + b * c.dz) * c.inv).clamp(0., 1.);
+                    let d = (a - t * c.dx).powi(2) + (b - t * c.dz).powi(2);
+                    if d < best {
+                        best = d;
+                    }
+                }
+            }
+        }
+        // Transition bisections can leave the shoulder. Never return a cap.
+        if best < 64. {
+            best.sqrt()
+        } else {
+            road_distance(x, z)
+        }
+    }
+}
 
 fn offset(p: Pos, dx: f32, dz: f32, side: f32) -> Point {
     let d = if terrain::downtown(p.x, p.z) {
@@ -17,6 +118,11 @@ fn offset(p: Pos, dx: f32, dz: f32, side: f32) -> Point {
 // Stop back from a merge or open cut until both verges are clear. A pair
 // of crossings also serves as an opposite-side bypass at a pinched verge.
 pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
+    let roads = Survey::new();
+    tables(|x, z| roads.distance(x, z))
+});
+
+fn tables(distance: impl Fn(f32, f32) -> f32) -> Vec<[Point; 2]> {
     // Site-specific crossings at the narrow ends of the common, the
     // Station Row cutting and the junction with Chinatown Gate.
     let mut out = vec![
@@ -26,11 +132,11 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
         [(-48., 221.), (-52., 235.)],
         [(-204., 209.), (-200., 194.)],
     ];
-    let mut centres: Vec<_> = footways::FORKS
-        .iter()
-        .chain(footways::OUTER.iter())
-        .map(|&[(x, z), (u, v)]| Pos::new((x + u) * 0.5, 0., (z + v) * 0.5))
-        .collect();
+    let mut centres = HashMap::<Bin, Vec<Pos>>::new();
+    for &[(x, z), (u, v)] in footways::FORKS.iter().chain(&*footways::OUTER) {
+        let c = Pos::new((x + u) * 0.5, 0., (z + v) * 0.5);
+        centres.entry(bin(c.x, c.z)).or_default().push(c);
+    }
     for (name, road) in road_routes() {
         let mut previous = None;
         for pair in road.windows(2) {
@@ -42,67 +148,75 @@ pub(super) static TABLES: LazyLock<Vec<[Point; 2]>> = LazyLock::new(|| {
             let (dx, dz) = ((b.x - a.x) / len, (b.z - a.z) / len);
             let p = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
             let ends = [-1., 1.].map(|side| offset(p, dx, dz, side));
-            let free = ends.iter().all(|&(x, z)| {
-                road_distance(x, z) >= if terrain::downtown(x, z) { 7.39 } else { 6.96 }
-            }) && (-8..=8)
-                .all(|i| !crate::transit::trench(p.x + dz * i as f32, p.z - dx * i as f32));
+            let free = ends
+                .iter()
+                .all(|&(x, z)| distance(x, z) >= if terrain::downtown(x, z) { 7.39 } else { 6.96 })
+                && (-8..=8)
+                    .all(|i| !crate::transit::trench(p.x + dz * i as f32, p.z - dx * i as f32));
             let here = free.then_some((p, ends));
             // Avoid the Station Row platform throat and Basalt saddle.
             if let Some(old) = previous
                 && let (None, Some((q, line))) | (Some((q, line)), None) = (old, here)
                 && q.dist(Pos::new(-16., 0., -10.)) > 4.
                 && q.dist(Pos::new(-1185., 0., 1515.)) > 42.
-                && centres.iter().all(|&c| c.dist(q) > 7.)
+                && bins(q.x, q.z, 7., 7.)
+                    .filter_map(|b| centres.get(&b))
+                    .flatten()
+                    .all(|&c| c.dist(q) > 7.)
             {
-                // Cross Ridge on the flat station apron or under the high
-                // spans, not under the low ends of the viaduct. Move Kiln's
-                // crossing north of the descending deck.
-                let line = if (q.x, q.z) == (71.25, 0.) {
-                    [(48., 7.55), (48., -7.55)]
-                } else if (q.x, q.z) == (88.75, 0.) {
-                    [(134., 7.55), (134., -7.55)]
-                } else if (q.x, q.z) == (375.125, 0.) {
-                    [(334., 7.55), (334., -7.55)]
-                } else if q.dist(Pos::new(392., 0., 9.5)) < 1. {
-                    [(383.3, 22.), (398.4, 22.9)]
-                } else if q.dist(Pos::new(-4950., 0., -3721.)) < 1. {
-                    let [(x, z), (u, v)] = line;
-                    let shift = |(a, b)| (a + (v - z) * 0.5, b + (x - u) * 0.5);
-                    [shift((x, z)), shift((u, v))]
-                } else if name == "Petrel Garden Row" && q.x > 3700. {
-                    // The last block runs along the steep fairway wall.
-                    // Cross on the same approach, back where the bank is
-                    // wide enough for both shoulders, not down the wall.
-                    let pair = road.windows(2).find(|p| p[0].x >= 3628.).unwrap();
-                    let (a, b) = (pair[0], pair[1]);
-                    let p = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
-                    [-1., 1.].map(|side| {
-                        offset(p, (b.x - a.x) / a.dist(b), (b.z - a.z) / a.dist(b), side)
-                    })
-                } else {
-                    line
-                };
-                centres.push(q);
-                out.push(line);
+                centres.entry(bin(q.x, q.z)).or_default().push(q);
+                out.push(adjusted(name, road, q, line));
             }
             previous = Some(here);
         }
     }
     out
-});
+}
+
+fn adjusted(name: &str, road: &[Pos], q: Pos, line: [Point; 2]) -> [Point; 2] {
+    // Cross Ridge on the flat station apron or under the high
+    // spans, not under the low ends of the viaduct. Move Kiln's
+    // crossing north of the descending deck.
+    if (q.x, q.z) == (71.25, 0.) {
+        [(48., 7.55), (48., -7.55)]
+    } else if (q.x, q.z) == (88.75, 0.) {
+        [(134., 7.55), (134., -7.55)]
+    } else if (q.x, q.z) == (375.125, 0.) {
+        [(334., 7.55), (334., -7.55)]
+    } else if q.dist(Pos::new(392., 0., 9.5)) < 1. {
+        [(383.3, 22.), (398.4, 22.9)]
+    } else if q.dist(Pos::new(-4950., 0., -3721.)) < 1. {
+        let [(x, z), (u, v)] = line;
+        let shift = |(a, b)| (a + (v - z) * 0.5, b + (x - u) * 0.5);
+        [shift((x, z)), shift((u, v))]
+    } else if name == "Petrel Garden Row" && q.x > 3700. {
+        // The last block runs along the steep fairway wall.
+        // Cross on the same approach, back where the bank is
+        // wide enough for both shoulders, not down the wall.
+        let pair = road.windows(2).find(|p| p[0].x >= 3628.).unwrap();
+        let (a, b) = (pair[0], pair[1]);
+        let p = Pos::new((a.x + b.x) * 0.5, 0., (a.z + b.z) * 0.5);
+        [-1., 1.].map(|side| offset(p, (b.x - a.x) / a.dist(b), (b.z - a.z) / a.dist(b), side))
+    } else {
+        line
+    }
+}
 
 // Index both shoulders and both ends of every marked arm. Chord midpoints
 // leave holes right at acute corners, so also sample between the stakes.
 #[derive(Default)]
 struct Network {
     nodes: Vec<Pos>,
-    index: BTreeMap<Bin, Vec<usize>>,
+    index: HashMap<Bin, Vec<usize>>,
 }
 impl Network {
     fn insert(&mut self, (x, z): Point) {
         let ids = self.index.entry(bin(x, z)).or_default();
         let p = Pos::new(x, 0., z);
-        if !ids.iter().any(|&i| self.nodes[i].dist(p) < 0.45) {
+        if !ids.iter().any(|&i| {
+            let q = self.nodes[i];
+            (q.x - x).abs() < 0.45 && (q.z - z).abs() < 0.45 && q.dist(p) < 0.45
+        }) {
             ids.push(self.nodes.len());
             self.nodes.push(p);
         }
@@ -125,21 +239,41 @@ static VERGES: LazyLock<Network> = LazyLock::new(|| {
 fn survey_verges(workers: usize) -> Network {
     // Resolve crossing lazies and the road network on the initializing thread.
     // Workers only probe terrain and cuts, never walks, ground or VERGES.
+    let tables = &*TABLES;
+    let roads = Survey::new();
+    verges(workers, tables, |x, z| roads.distance(x, z))
+}
+
+fn verges(
+    workers: usize,
+    tables: &[[Point; 2]],
+    distance: impl Fn(f32, f32) -> f32 + Sync,
+) -> Network {
     let mut net = Network::default();
-    for &ends in TABLES
+    proposals(workers, tables, distance, |p| net.insert(p));
+    net
+}
+
+fn proposals(
+    workers: usize,
+    tables: &[[Point; 2]],
+    distance: impl Fn(f32, f32) -> f32 + Sync,
+    mut insert: impl FnMut(Point),
+) {
+    for &ends in tables
         .iter()
         .chain(&*footways::FORKS)
         .chain(&*footways::OUTER)
     {
-        for (x, z) in ends {
-            net.insert((x, z));
+        for p in ends {
+            insert(p);
         }
     }
     if workers == 1 {
         for (_, road) in road_routes() {
-            survey_road(road, |point| net.insert(point));
+            survey_road(road, &distance, &mut insert);
         }
-        return net;
+        return;
     }
 
     // Roads vary in length. Claim a whole road (including both shoulders'
@@ -149,7 +283,7 @@ fn survey_verges(workers: usize) -> Network {
     let work = || loop {
         let job = jobs.lock().unwrap().next();
         let Some((road, points)) = job else { break };
-        survey_road(road, |point| points.push(point));
+        survey_road(road, &distance, |point| points.push(point));
     };
     std::thread::scope(|scope| {
         for _ in 1..workers {
@@ -166,13 +300,12 @@ fn survey_verges(workers: usize) -> Network {
     // First point within 45 cm wins; node IDs also break route ties.
     for (_, points) in roads {
         for point in points {
-            net.insert(point);
+            insert(point);
         }
     }
-    net
 }
 
-fn survey_road(road: &[Pos], mut emit: impl FnMut(Point)) {
+fn survey_road(road: &[Pos], probe: impl Fn(f32, f32) -> f32, mut emit: impl FnMut(Point)) {
     let mut last: [Option<(f32, f32, bool)>; 2] = [None; 2];
     for pair in road.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -189,7 +322,7 @@ fn survey_road(road: &[Pos], mut emit: impl FnMut(Point)) {
                     emit((p.x + side * dz * 7., p.z - side * dx * 7.));
                 }
                 let target = if terrain::downtown(x, z) { 7.55 } else { 7. };
-                let distance = road_distance(x, z);
+                let distance = probe(x, z);
                 let open = distance > target - 0.025;
                 if let Some((u, v, other)) = *old
                     && other != open
@@ -198,9 +331,7 @@ fn survey_road(road: &[Pos], mut emit: impl FnMut(Point)) {
                     let mut b = 1.;
                     for _ in 0..9 {
                         let t = (a + b) * 0.5;
-                        if (road_distance(x + t * (u - x), z + t * (v - z)) > target - 0.025)
-                            == open
-                        {
+                        if (probe(x + t * (u - x), z + t * (v - z)) > target - 0.025) == open {
                             a = t;
                         } else {
                             b = t;
