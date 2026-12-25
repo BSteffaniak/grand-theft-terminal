@@ -117,7 +117,7 @@ impl Worker {
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::net) struct Summary {
-    wall: Duration,
+    pub(super) wall: Duration,
     attempted: usize,
     completed: usize,
     total_cpu: Option<Duration>,
@@ -180,6 +180,21 @@ fn worker(dispatch: u64, wall: u64, cpu: Option<u64>) -> Worker {
             cpu: cpu.map(Duration::from_nanos),
         },
     }
+}
+
+#[test]
+fn driver_overlap_requires_scope_wall_strictly_over_tick() {
+    use super::{TICK, miss_counts, synthetic_sample};
+
+    let over = TICK + Duration::from_nanos(1);
+    let mut samples = [TICK, over].map(|wall| {
+        let mut sample = synthetic_sample(over, Duration::ZERO);
+        sample.drivers = Some(summarize(wall, &[]));
+        sample
+    });
+    assert_eq!(miss_counts(&samples).work_driver_over_tick, 1);
+    samples[1].drivers = None;
+    assert_eq!(miss_counts(&samples).work_driver_over_tick, 0);
 }
 
 #[test]

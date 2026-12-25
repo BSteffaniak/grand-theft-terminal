@@ -91,18 +91,45 @@ fn work_tail(samples: &[Sample]) -> impl Iterator<Item = (usize, &Sample)> {
     ranked.into_iter().take(5)
 }
 
-fn miss_counts(samples: &[Sample]) -> (usize, usize) {
-    // A tick over budget even with an on-time start counts only as a work miss.
-    samples
-        .iter()
-        .filter(|s| s.late + s.work.wall > TICK)
-        .fold((0, 0), |(work, late), s| {
-            if s.work.wall > TICK {
-                (work + 1, late)
-            } else {
-                (work, late + 1)
+#[derive(Default)]
+struct MissCounts {
+    work: usize,
+    late: usize,
+    work_checkpoint: usize,
+    work_fits_without_checkpoint: usize,
+    work_deadline_fits_without_checkpoint: usize,
+    late_checkpoint: usize,
+    late_deadline_fits_without_checkpoint: usize,
+    work_driver_over_tick: usize,
+}
+
+fn miss_counts(samples: &[Sample]) -> MissCounts {
+    let mut counts = MissCounts::default();
+    for s in samples {
+        let work = s.work.wall;
+        // A tick over budget even with an on-time start counts only as a work miss.
+        if work > TICK {
+            counts.work += 1;
+            if s.drivers.is_some_and(|d| d.wall > TICK) {
+                counts.work_driver_over_tick += 1;
             }
-        })
+            if let Some((wall, _)) = s.checkpoint {
+                counts.work_checkpoint += 1;
+                let remaining = work - wall;
+                counts.work_fits_without_checkpoint += usize::from(remaining <= TICK);
+                counts.work_deadline_fits_without_checkpoint +=
+                    usize::from(s.late + remaining <= TICK);
+            }
+        } else if s.late + work > TICK {
+            counts.late += 1;
+            if let Some((wall, _)) = s.checkpoint {
+                counts.late_checkpoint += 1;
+                counts.late_deadline_fits_without_checkpoint +=
+                    usize::from(s.late + work - wall <= TICK);
+            }
+        }
+    }
+    counts
 }
 
 fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Result<bool> {
@@ -227,7 +254,8 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     let [_, sim99, _] = report("simulation", samples.iter().map(|s| s.simulation));
     workers::report(samples.iter().filter_map(|s| s.drivers));
     let late = samples.iter().map(|s| s.late).max().unwrap();
-    let (work_misses, late_misses) = miss_counts(&samples);
+    let counts = miss_counts(&samples);
+    let (work_misses, late_misses) = (counts.work, counts.late);
     let missed = work_misses + late_misses;
     let saves: Vec<_> = samples.iter().filter_map(|s| s.checkpoint).collect();
     // Rank whole saves, not independent phase maxima. Total also includes close.
@@ -239,6 +267,15 @@ fn measure(n: usize, dispersed: bool, impaired: bool, seconds: u64) -> io::Resul
     );
     eprintln!(
         "n={n} dispersed={dispersed} impaired={impaired} work_alone_misses={work_misses} lateness_only_misses={late_misses}"
+    );
+    eprintln!(
+        "n={n} dispersed={dispersed} impaired={impaired} miss_overlap work_alone_checkpoint={} work_alone_work_fits_without_checkpoint={} work_alone_deadline_fits_without_checkpoint={} lateness_only_checkpoint={} lateness_only_deadline_fits_without_checkpoint={} work_alone_driver_over_tick={}",
+        counts.work_checkpoint,
+        counts.work_fits_without_checkpoint,
+        counts.work_deadline_fits_without_checkpoint,
+        counts.late_checkpoint,
+        counts.late_deadline_fits_without_checkpoint,
+        counts.work_driver_over_tick,
     );
     for (index, s) in work_tail(&samples) {
         eprintln!(
@@ -293,7 +330,35 @@ fn joined_tail_splits_strict_deadline_misses() {
         synthetic_sample(TICK + ns, ns),
         synthetic_sample(TICK + ns, Duration::ZERO),
     ];
-    assert_eq!(miss_counts(&samples), (2, 1));
+    let counts = miss_counts(&samples);
+    assert_eq!((counts.work, counts.late), (2, 1));
+}
+
+#[test]
+fn checkpoint_overlap_includes_misses_outside_the_work_tail() {
+    let ns = Duration::from_nanos(1);
+    let saved = |work, late| {
+        let mut sample = synthetic_sample(work, late);
+        sample.checkpoint = Some((ns, Default::default()));
+        sample
+    };
+    let samples = [
+        synthetic_sample(TICK + ns, Duration::ZERO),
+        saved(TICK + ns, Duration::ZERO), // work and deadline fit exactly
+        saved(TICK + ns, ns),             // only work fits
+        saved(TICK + ns + ns, Duration::ZERO), // neither fits
+        saved(TICK, Duration::ZERO),      // not a miss
+        saved(TICK - ns, ns + ns),        // deadline fits exactly
+        saved(TICK - ns, ns + ns + ns),   // still one ns late
+        synthetic_sample(TICK - ns, ns + ns),
+    ];
+    let counts = miss_counts(&samples);
+    assert_eq!((counts.work, counts.late), (4, 3));
+    assert_eq!(counts.work_checkpoint, 3);
+    assert_eq!(counts.work_fits_without_checkpoint, 2);
+    assert_eq!(counts.work_deadline_fits_without_checkpoint, 1);
+    assert_eq!(counts.late_checkpoint, 2);
+    assert_eq!(counts.late_deadline_fits_without_checkpoint, 1);
 }
 
 #[test]

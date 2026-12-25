@@ -122,6 +122,8 @@ Choose 4 (default), 16, 32, 64 or 100. Run serially. Each population runs four 6
 
 Read `misses` as the sum of two disjoint counts. `work_alone_misses` counts ticks whose work exceeded one tick even without a late start. `lateness_only_misses` counts ticks whose work fit but whose start delay pushed completion past the deadline. A delayed start can reflect an earlier overrun or a late wake-up. Neither count changes the qualification thresholds. The five `work_tail` lines rank ticks by work duration, not by start delay. Each zero-based `sample_index` refers to the measured window; simulation, driver and checkpoint details on that line all belong to that tick. Do not add nested durations or subtract independently ranked percentiles.
 
+`miss_overlap` covers the entire measured window, not just the five slowest ticks. For each miss class it counts ticks with checkpoints and how many would meet the deadline after subtracting checkpoint wall while keeping the recorded start delay. For work-alone misses it also counts work that would fit ignoring start delay, and separately counts driver scope wall strictly over one tick, with or without a checkpoint. These counts can overlap. Subtraction is arithmetic, not evidence of causation or a new gate.
+
 ### macOS host scheduling
 
 On macOS the host runs the same fixed-step loop on a dedicated thread and waits for it to finish. The thread requests user-initiated scheduling; connection workers request default scheduling before TLS work. These are best-effort hints, not real-time guarantees. The calling thread keeps its own scheduling policy. Other platforms run the loop directly.
