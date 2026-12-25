@@ -1,6 +1,6 @@
 //! Terminal-only resampling. The two endpoints are completed publications, never
 //! predictions. The presenter exclusively owns the delivery during a preview.
-use super::{CameraMode, Delivery, Floor, Game, Panel, Pos, STEP, Snapshot, mailbox};
+use super::{CameraMode, Delivery, Floor, Game, Panel, Pos, STEP, Snapshot, mailbox, perf};
 use crate::model::{Car, Look};
 use std::{
     f32::consts::{PI, TAU},
@@ -20,13 +20,15 @@ pub(super) fn rate(value: Option<&str>) -> Option<u32> {
 pub(super) fn source(
     rx: mailbox::Receiver<Delivery>,
     slots: Option<u32>,
+    tracing: bool,
 ) -> impl FnMut(Option<Delivery>) -> Option<Delivery> {
-    source_with_clock(rx, slots, Instant::now)
+    source_with_clock(rx, slots, tracing, Instant::now)
 }
 
 fn source_with_clock(
     mut rx: mailbox::Receiver<Delivery>,
     slots: Option<u32>,
+    tracing: bool,
     now: impl Fn() -> Instant,
 ) -> impl FnMut(Option<Delivery>) -> Option<Delivery> {
     let mut deadline = now();
@@ -41,11 +43,21 @@ fn source_with_clock(
         let period = STEP / count;
         // Once the endpoint was shown, sleep until the next real publication.
         // A newer publication always supersedes unfinished intermediate work.
-        let incoming = rx.slot(deadline, prior.is_none())?;
+        let mut incoming = rx.slot(deadline, prior.is_none())?;
         let now = now();
         // Keep the clock anchored through small timer errors. Rebase on
         // starvation or a slow write rather than bunching draws together.
-        deadline = if now.saturating_duration_since(deadline) >= period / 2 {
+        let rebased = now.saturating_duration_since(deadline) >= period / 2;
+        if tracing && let Some(selected) = incoming.as_mut().or(finished.as_mut()) {
+            // Stamp the selected delivery before any early return (including
+            // cuts), replacing the previous stamp on a repeated preview.
+            selected.slot = Some(perf::Slot {
+                deadline,
+                wake: now,
+                rebased,
+            });
+        }
+        deadline = if rebased {
             now + period
         } else {
             deadline + period

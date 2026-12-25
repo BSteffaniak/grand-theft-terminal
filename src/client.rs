@@ -524,6 +524,7 @@ impl Snapshot {
 
 #[cfg_attr(test, derive(Clone))]
 struct Delivery {
+    slot: Option<perf::Slot>,
     // Remaining quarter-ticks behind the published endpoint (zero for cuts).
     lag_quarters: u8,
     tick: u64,
@@ -625,6 +626,7 @@ fn present(
         };
         if let (Some((tail, output)), Some(render)) = (&mut trace, render) {
             tail.push(perf::Display {
+                slot: delivery.slot,
                 paint: measured,
                 tick: delivery.tick,
                 presentation,
@@ -1008,6 +1010,7 @@ fn drive(
             row.publish = last_publish;
         }
         let published = frames.publish(Delivery {
+            slot: None,
             lag_quarters: 0,
             tick: frame_tick,
             frame,
@@ -1065,7 +1068,7 @@ pub fn run(mut session: crate::Session) -> io::Result<()> {
                             display_trace,
                         );
                     }
-                    let next = interpolate::source(rx, rate);
+                    let next = interpolate::source(rx, rate, display_trace.is_some());
                     if display_perf.enabled || display_trace.is_some() {
                         let mut output = perf::Output::default();
                         let timing = std::cell::Cell::default();
@@ -2058,6 +2061,7 @@ mod tests {
             seats,
             |_| {
                 frames.next().map(|frame| Delivery {
+                    slot: None,
                     lag_quarters: 0,
                     tick: 0,
                     frame,
@@ -2232,7 +2236,7 @@ mod tests {
             // Drop both senders on a producer panic before joining the worker.
             let (mut tx, release) = (tx, release);
             let presenter = scope.spawn(|| {
-                let mut source = interpolate::source(rx, Some(4));
+                let mut source = interpolate::source(rx, Some(4), false);
                 super::present(
                     &mut gate,
                     &[0],
@@ -2284,6 +2288,7 @@ mod tests {
                     tx.publish(Delivery {
                         tick,
                         frame,
+                        slot: None,
                         lag_quarters: 0,
                         sampled: None,
                         ready: Some(Instant::now()),
@@ -2312,6 +2317,7 @@ mod tests {
         }
         let (mut tx, mut rx) = mailbox::latest();
         let make = || Delivery {
+            slot: None,
             lag_quarters: 0,
             tick: 0,
             frame: Snapshot {

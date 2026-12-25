@@ -438,7 +438,15 @@ impl Work {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub deadline: Instant,
+    pub wake: Instant,
+    pub rebased: bool,
+}
+
 pub(super) struct Display {
+    pub slot: Option<Slot>,
     pub paint: Option<Paint>,
     pub motion: Option<Motion>,
     pub presentation: u64,
@@ -519,6 +527,15 @@ impl Trace {
                 };
                 let io = d.output;
                 write!(out, " render_us={}", us(d.render))?;
+                if let Some(slot) = d.slot {
+                    write!(
+                        out,
+                        " slot_deadline_us={} slot_wake_us={} slot_rebased={}",
+                        us(slot.deadline),
+                        us(slot.wake),
+                        u8::from(slot.rebased)
+                    )?;
+                }
                 if let Some(prepared) = d.prepared {
                     write!(out, " prepared_us={}", us(prepared))?;
                 }
@@ -691,6 +708,7 @@ mod tests {
                     prepared: None,
                     motion: None,
                     presentation: tick / 2,
+                    slot: None,
                     lag_quarters: 0,
                     tick,
                     render: sample + Duration::from_micros(4),
@@ -716,6 +734,7 @@ mod tests {
         assert!(trailer.starts_with("GTT_TRACE terrain workers="));
         assert_eq!(trailer.lines().count(), 1);
         assert!(!trailer.contains("presentation="));
+        assert!(!text.contains(" slot_"));
         assert_eq!(text.matches("render_us=").count(), 1);
         assert!(text.lines().next().unwrap().contains("tick=2 sample_us=20"));
         let row = text.lines().nth(1).unwrap();
@@ -742,6 +761,11 @@ mod tests {
         for (presentation, lag_quarters) in [(0, 3), (1, 1), (2, 0)] {
             let render = origin + Duration::from_micros(presentation);
             trace.display.push(Display {
+                slot: Some(Slot {
+                    deadline: origin,
+                    wake: render - Duration::from_nanos(100 * presentation),
+                    rebased: presentation == 2,
+                }),
                 paint: None,
                 prepared: None,
                 motion: Some(Motion {
@@ -772,6 +796,9 @@ mod tests {
                 .count(),
             3
         );
+        assert_eq!(text.matches(" slot_deadline_us=").count(), 3);
+        assert!(text.contains("render_us=1 slot_deadline_us=0 slot_wake_us=0 slot_rebased=0"));
+        assert!(text.contains("render_us=2 slot_deadline_us=0 slot_wake_us=1 slot_rebased=1"));
         assert!(text.contains("bytes=10 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=0 interpolation_delay_us=25000 done_ns=700"));
         assert!(text.contains("bytes=11 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=1 interpolation_delay_us=8333 done_ns=1700"));
         assert!(text.contains("bytes=12 car=2 x_mm=-1250 z_mm=132000 chase=true presentation=2 interpolation_delay_us=0 done_ns=2700"));

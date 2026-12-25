@@ -5,6 +5,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 fn delivery(tick: u64) -> Delivery {
     Delivery {
         tick,
+        slot: None,
         lag_quarters: 0,
         ready: Some(Instant::now()),
         sampled: None,
@@ -134,6 +135,7 @@ fn paints_during_block_and_drops_superseded_preview_before_epoch_repaint() {
         scope.spawn(move || {
             produce(rx, 2, &[0], send, recv, true, |g| {
                 assert!(g.paint.is_some());
+                assert!(g.slot.unwrap().wake <= g.render);
                 ready.send((g.tick, g.lag)).unwrap()
             })
         });

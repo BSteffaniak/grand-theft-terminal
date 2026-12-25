@@ -25,6 +25,7 @@ struct Grid {
     lag: u8,
     sampled: Option<Instant>,
     ready: Instant,
+    slot: Option<perf::Slot>,
     render: Instant,
     prepared: Instant,
     paint: Option<perf::Paint>,
@@ -48,7 +49,7 @@ fn produce(
 ) {
     #[cfg(target_os = "macos")]
     crate::render::scheduling::interactive();
-    let mut next = interpolate::source(rx, Some(slots));
+    let mut next = interpolate::source(rx, Some(slots), tracing);
     let mut finished = None;
     while let Some(mut d) = next(finished.take()) {
         let size = d.frame.size;
@@ -90,6 +91,7 @@ fn produce(
             prepared: Instant::now(),
             render,
             ready: d.ready.expect("paced publication"),
+            slot: d.slot,
             sampled: d.sampled,
             tick: d.tick,
             lag: d.lag_quarters,
@@ -207,6 +209,7 @@ impl Writer<'_> {
                     tail.attempted.add(g.prepared - g.render, paint);
                 }
                 tail.push(perf::Display {
+                    slot: g.slot,
                     paint: g.paint,
                     motion: g.motion,
                     presentation,

@@ -5,6 +5,7 @@ use std::{cell::Cell, time::Duration};
 
 fn frame(tick: u64, ready: Instant) -> Delivery {
     Delivery {
+        slot: None,
         lag_quarters: 0,
         tick,
         ready: Some(ready),
@@ -39,10 +40,11 @@ fn only_explicit_rates_enable_subframes() {
     assert_eq!(rate(Some("60")), Some(2));
     assert_eq!(rate(Some("120")), Some(4));
     let (mut tx, rx) = mailbox::latest();
-    let mut next = source(rx, None);
+    let mut next = source(rx, None, true);
     let now = Instant::now();
     assert_eq!(tx.publish(frame(10, now)), Some(false));
     let first = next(None).unwrap();
+    assert!(first.slot.is_none());
     assert_eq!(tx.publish(frame(11, now + STEP)), Some(false));
     assert_eq!(next(Some(first)).unwrap().tick, 11);
     assert_eq!(tx.spare().unwrap().tick, 10);
@@ -57,7 +59,7 @@ fn two_publications_produce_real_subframes_without_advancing_ticks() {
         let t = Instant::now() - Duration::from_secs(1);
         let clock = Cell::new(t);
         let (mut tx, rx) = mailbox::latest();
-        let mut next = source_with_clock(rx, Some(count), || clock.get());
+        let mut next = source_with_clock(rx, Some(count), true, || clock.get());
         let mut a = frame(0, t);
         a.frame.game.players[0].car = Some(0);
         a.frame.game.cars[0].yaw = TAU - 0.2;
@@ -102,6 +104,17 @@ fn two_publications_produce_real_subframes_without_advancing_ticks() {
         for slot in 1..=count {
             clock.set(t + STEP + (STEP / count) * (slot - 1));
             let d = next(done).unwrap();
+            let stamp = d.slot.unwrap();
+            assert_eq!(stamp.wake, clock.get());
+            assert_eq!(stamp.rebased, slot == 1);
+            assert_eq!(
+                stamp.deadline,
+                if slot == 1 {
+                    t + STEP / count
+                } else {
+                    clock.get()
+                }
+            );
             assert_eq!(storage(&d), original);
             let g = &d.frame.game;
             if slot == count {
@@ -142,11 +155,37 @@ fn two_publications_produce_real_subframes_without_advancing_ticks() {
 }
 
 #[test]
+fn cuts_record_the_waited_deadline_and_only_rebase_at_half_a_period() {
+    let t = Instant::now() - Duration::from_secs(1);
+    let period = STEP / 4;
+    let clock = Cell::new(t);
+    let (mut tx, rx) = mailbox::latest();
+    let mut next = source_with_clock(rx, Some(4), true, || clock.get());
+    let mut done = None;
+    for (tick, deadline, late, rebased) in [
+        (0, t, period / 2 - Duration::from_nanos(1), false),
+        (2, t + period, period / 2, true),
+        (4, t + period * 2 + period / 2, Duration::ZERO, false),
+    ] {
+        clock.set(deadline + late);
+        tx.publish(frame(tick, clock.get())).unwrap();
+        let cut = next(done).unwrap();
+        assert_eq!(cut.lag_quarters, 0);
+        let slot = cut.slot.unwrap();
+        assert_eq!(
+            (slot.deadline, slot.wake, slot.rebased),
+            (deadline, clock.get(), rebased)
+        );
+        done = Some(cut);
+    }
+}
+
+#[test]
 fn late_slots_skip_and_new_publications_supersede_scratch() {
     let t = Instant::now() - Duration::from_secs(10);
     let clock = Cell::new(t);
     let (mut tx, rx) = mailbox::latest();
-    let mut next = source_with_clock(rx, Some(4), || clock.get());
+    let mut next = source_with_clock(rx, Some(4), false, || clock.get());
     let publish = |tick| {
         let mut d = frame(tick, t + STEP * tick as u32);
         d.frame.game.cars[0].pos.z = tick as f32;
@@ -157,6 +196,7 @@ fn late_slots_skip_and_new_publications_supersede_scratch() {
     assert_eq!(tx.publish(publish(1)), Some(false));
     clock.set(t + STEP + STEP / 2);
     let partial = next(first).unwrap();
+    assert!(partial.slot.is_none());
     assert_eq!(partial.frame.game.cars[0].pos.z, 0.75);
     assert_eq!(tx.publish(publish(2)), Some(false));
     clock.set(t + STEP * 2);
@@ -191,7 +231,7 @@ fn publication_at_last_slot_keeps_pacing_until_the_new_endpoint() {
         let t = Instant::now() - Duration::from_secs(10);
         let clock = Cell::new(t);
         let (mut tx, rx) = mailbox::latest();
-        let mut next = source_with_clock(rx, Some(count), || clock.get());
+        let mut next = source_with_clock(rx, Some(count), false, || clock.get());
         let period = STEP / count;
         tx.publish(frame(0, t)).unwrap();
         let mut done = next(None);
@@ -229,7 +269,7 @@ fn interrupted_preview_cuts_both_seats_on_replay_entry() {
     let t = Instant::now() - Duration::from_secs(10);
     let clock = Cell::new(t);
     let (mut tx, rx) = mailbox::latest();
-    let mut next = source_with_clock(rx, Some(4), || clock.get());
+    let mut next = source_with_clock(rx, Some(4), false, || clock.get());
     tx.publish(frame(0, t)).unwrap();
     let first = next(None);
     clock.set(t + STEP);
@@ -287,7 +327,7 @@ fn solo_photo_samples_only_moving_controls_and_restores_the_endpoint() {
     let t = Instant::now() - Duration::from_secs(1);
     let clock = Cell::new(t);
     let (mut tx, rx) = mailbox::latest();
-    let mut next = source_with_clock(rx, Some(4), || clock.get());
+    let mut next = source_with_clock(rx, Some(4), false, || clock.get());
     let mut a = frame(0, t);
     let mut b = frame(1, t + STEP);
     for f in [&mut a, &mut b] {
