@@ -45,8 +45,8 @@ fn face(m: &mut Mesh, p: [Vec3; 3], light: u8) {
 fn loft(rings: Vec<Vec<Vec3>>) -> Mesh {
     let mut m = Mesh::new();
     let n = rings[0].len();
-    // The rasterizer transforms every vertex per instance. Share the side
-    // and top stations, but keep the darker base separate at the seam.
+    // Share all stations. A face override darkens the base before tint and
+    // lighting without transforming a second copy of the bottom ring.
     let white = Color::Rgb(255, 255, 255).rgb().unwrap();
     let shadow = Color::Rgb(185, 185, 185).rgb().unwrap();
     let ids: Vec<_> = rings
@@ -65,9 +65,9 @@ fn loft(rings: Vec<Vec<Vec3>>) -> Mesh {
         }
     }
     let top = &ids[ids.len() - n..];
-    let base: Vec<_> = rings[0].iter().map(|&v| m.push_vertex(v, shadow)).collect();
+    let base = &ids[..n];
     for i in 1..n - 1 {
-        assert!(m.push_triangle([base[0], base[i + 1], base[i]], None));
+        assert!(m.push_triangle([base[0], base[i + 1], base[i]], Some(shadow)));
         assert!(m.push_triangle([top[0], top[i], top[i + 1]], None));
     }
     m
@@ -374,14 +374,17 @@ mod tests {
             face(&mut m, [base[0], base[i + 1], base[i]], 185);
             face(&mut m, [top[0], top[i], top[i + 1]], 255);
         }
-        assert_eq!(indexed.vertices().len(), n * (rings.len() + 1));
+        assert_eq!(indexed.vertices().len(), n * rings.len());
+        assert_eq!(indexed.bounds(), m.bounds());
         assert_eq!(indexed.triangles().len(), m.triangles().len());
         for (a, b) in indexed.triangles().iter().zip(m.triangles()) {
-            assert_eq!(a.color, b.color);
-            assert_eq!(
-                a.indices.map(|i| indexed.vertices()[i as usize]),
-                b.indices.map(|i| m.vertices()[i as usize])
-            );
+            for (i, j) in a.indices.into_iter().zip(b.indices) {
+                let actual = &indexed.vertices()[i as usize];
+                let expected = &m.vertices()[j as usize];
+                assert_eq!(actual.position, expected.position);
+                assert_eq!(actual.normal, expected.normal);
+                assert_eq!(a.color.unwrap_or(actual.color), expected.color);
+            }
         }
     }
 
