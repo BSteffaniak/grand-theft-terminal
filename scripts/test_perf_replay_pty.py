@@ -97,6 +97,68 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(b['gap_ns'], b['first_byte_gap_ns'] + b['drain_ns'])
         self.assert_closed(opened)
 
+    def test_chunk_bounds_before_open(self):
+        with patch.object(os, 'openpty') as opened:
+            for cap in (0, -1, True, 1.5, replay.CHUNK + 1):
+                with self.subTest(cap=cap), self.assertRaisesRegex(ValueError, 'write chunk'):
+                    replay.replay(self.path, write_chunk=cap)
+            opened.assert_not_called()
+
+    def test_chunk_preserves_stream_and_frame_grid(self):
+        write = os.write
+        for cap in (None, replay.CHUNK, 2):
+            sent = bytearray()
+
+            def record(fd, chunk):
+                self.assertLessEqual(len(chunk), cap or replay.CHUNK)
+                n = write(fd, chunk)
+                sent.extend(chunk[:n])
+                return n
+
+            with self.subTest(cap=cap), patch.object(os, 'write', record):
+                report = replay.replay(self.path, hz=120, write_chunk=cap)
+                self.assertEqual(sent, self.raw.read_bytes())
+                self.assertNotIn('secret', json.dumps(report))
+                self.assertEqual(report.get('write_chunk'), cap)
+                for i, frame in enumerate(report['frames']):
+                    self.assertEqual(frame['due_ns'], i * replay.NS // 120)
+                    self.assertGreaterEqual(frame['lateness_ns'], 0)
+                    if cap is None:
+                        self.assertNotIn('write_chunk', report)
+                        self.assertNotIn('syscall_ns', frame)
+                    else:
+                        self.assertGreaterEqual(frame['write_calls'] * cap, len(FRAME))
+
+    def test_writer_accounting_includes_retries(self):
+        self.capture(FRAME)
+        select, write = replay.select.select, os.write
+        now = attempts = waits = 0
+
+        def ready(readers, writers, errors, timeout):
+            nonlocal now, waits
+            if writers:
+                waits += 1
+                now += 5
+                if waits == 1:
+                    return [], [], []
+            return select(readers, writers, errors, timeout)
+
+        def retry(fd, chunk):
+            nonlocal now, attempts
+            attempts += 1
+            now += (3, 17, 4)[attempts - 1]
+            if attempts == 1:
+                raise BlockingIOError()
+            return write(fd, chunk[:1] if attempts == 2 else chunk)
+
+        with patch.object(replay, 'monotonic_ns', lambda: now), \
+                patch.object(replay.select, 'select', ready), patch.object(os, 'write', retry):
+            frame, = replay.replay(self.path, write_chunk=replay.CHUNK)['frames']
+        self.assertEqual((frame['select_calls'], frame['select_ns'], frame['max_select_ns']), (4, 20, 5))
+        self.assertEqual((frame['write_calls'], frame['syscall_ns'], frame['max_syscall_ns']), (3, 24, 17))
+        self.assertEqual((frame['would_block'], frame['short_writes']), (1, 1))
+        self.assertEqual((frame['write_ns'], frame['outside_ns']), (44, 0))
+
     def assert_closed(self, opened):
         for fd in opened:
             with self.assertRaises(OSError) as error:

@@ -3,6 +3,14 @@
 
     python3 scripts/perf_replay_pty.py captures/01-A/run.json --hz 60
 
+Compare the same capture with --write-chunk 65536 (normal cap) and e.g.
+--write-chunk 4096. Explicit caps enable fixed-size per-frame counters.
+They limit requests, not successful write sizes. select_ns and syscall_ns
+sum wall time around writer select and os.write respectively, including
+retries. outside_ns is the rest of write_ns (including instrumentation).
+Compare max_syscall_ns with these totals and release lateness. Scheduling
+and GIL delays can also occur inside either call; this is not kernel CPU time.
+
 Only numeric diagnostics and labels go to stdout, never captured bytes. Replay
 all bytes, including setup and restoration. Release each synchronized update
 on an absolute grid, not at the original receipt time; send intervening bytes
@@ -140,7 +148,10 @@ def drain(master, data, origin, deadline, stop):
     return reads
 
 
-def replay(path, hz=30, timeout=120):
+def replay(path, hz=30, timeout=120, *, write_chunk=None):
+    if write_chunk is not None and (type(write_chunk) is not int or not 1 <= write_chunk <= CHUNK):
+        raise ValueError(f'write chunk must be between 1 and {CHUNK} bytes')
+    cap = write_chunk or CHUNK
     if hz not in perf_pty.RATES or not 0 < timeout <= 600:
         raise ValueError('invalid replay rate or timeout')
     data, frames = load(path)
@@ -171,15 +182,40 @@ def replay(path, hz=30, timeout=120):
                     delay = max(0, origin + due - monotonic_ns()) / NS
                     if stop.wait(min(delay, remaining(deadline))):
                         raise errors[0]
+                timed = write_chunk is not None and index is not None
+                if timed:
+                    selects = select_ns = max_select_ns = 0
+                    calls = syscall_ns = max_syscall_ns = blocked = short = 0
                 start = monotonic_ns() - origin
                 while pos < end:
                     if stop.is_set():
                         raise errors[0]
-                    if not select.select([], [slave], [], min(.05, remaining(deadline)))[1]:
+                    wait = min(.05, remaining(deadline))
+                    if timed:
+                        before = monotonic_ns()
+                    ready = select.select([], [slave], [], wait)[1]
+                    if timed:
+                        elapsed = monotonic_ns() - before
+                        selects += 1
+                        select_ns += elapsed
+                        max_select_ns = max(max_select_ns, elapsed)
+                    if not ready:
                         continue
+                    chunk = view[pos:min(end, pos + cap)]
+                    if timed:
+                        before = monotonic_ns()
                     try:
-                        n = os.write(slave, view[pos:min(end, pos + CHUNK)])
+                        n = os.write(slave, chunk)
                     except BlockingIOError:
+                        n = None
+                    if timed:
+                        elapsed = monotonic_ns() - before
+                        calls += 1
+                        syscall_ns += elapsed
+                        max_syscall_ns = max(max_syscall_ns, elapsed)
+                        blocked += n is None
+                        short += n is not None and n < len(chunk)
+                    if n is None:
                         continue
                     if not n:
                         raise RuntimeError('private PTY write made no progress')
@@ -188,6 +224,12 @@ def replay(path, hz=30, timeout=120):
                     done = monotonic_ns() - origin
                     writes.append(dict(due_ns=due, write_start_ns=start, write_done_ns=done,
                                        lateness_ns=start - due, write_ns=done - start))
+                    if timed:
+                        writes[-1].update(select_calls=selects, select_ns=select_ns,
+                                          max_select_ns=max_select_ns, write_calls=calls,
+                                          syscall_ns=syscall_ns, max_syscall_ns=max_syscall_ns,
+                                          would_block=blocked, short_writes=short,
+                                          outside_ns=done - start - select_ns - syscall_ns)
             # Keep the slave open until the last byte is drained: closing it
             # immediately after write can discard buffered output on BSD.
             thread.join(remaining(deadline))
@@ -205,9 +247,12 @@ def replay(path, hz=30, timeout=120):
             os.close(master)
     if not reads or reads[-1][0] != pos or pos != len(data):
         raise RuntimeError('incomplete private PTY replay')
-    return dict(diagnostic='private-pty-only', hz=hz, total_pty_bytes=pos,
-                received_bytes=reads[-1][0], read_count=len(reads),
-                frames=[w | r for w, r in zip(writes, receipts(frames, reads), strict=True)])
+    result = dict(diagnostic='private-pty-only', hz=hz, total_pty_bytes=pos,
+                  received_bytes=reads[-1][0], read_count=len(reads),
+                  frames=[w | r for w, r in zip(writes, receipts(frames, reads), strict=True)])
+    if write_chunk is not None:
+        result['write_chunk'] = write_chunk
+    return result
 
 
 def main():
@@ -215,9 +260,11 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('--hz', type=int, choices=perf_pty.RATES, default=30)
     parser.add_argument('--timeout', type=float, default=120, help='replay seconds (max 600)')
+    parser.add_argument('--write-chunk', type=int, metavar='BYTES',
+                        help=f'cap each write (1..{CHUNK}) and time writer calls')
     args = parser.parse_args()
     try:
-        result = replay(args.capture, args.hz, args.timeout)
+        result = replay(args.capture, args.hz, args.timeout, write_chunk=args.write_chunk)
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         parser.error(str(exc))
     json.dump(result, sys.stdout)
