@@ -241,7 +241,7 @@ fn survey_verges(workers: usize) -> Network {
     // Workers only probe terrain and cuts, never walks, ground or VERGES.
     let tables = &*TABLES;
     let roads = Survey::new();
-    verges(workers, tables, |x, z| roads.distance(x, z))
+    verges(workers, tables, move |x, z| roads.distance(x, z))
 }
 
 fn verges(
@@ -297,6 +297,8 @@ fn proposals(
         }
         work();
     });
+    // Release the scratch road index before the permanent graph grows.
+    drop(distance);
     // First point within 45 cm wins; node IDs also break route ties.
     for (_, points) in roads {
         for point in points {
