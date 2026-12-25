@@ -9,6 +9,23 @@ else:
 
 
 class JitterTests(unittest.TestCase):
+    def test_slot_breakdown_uses_the_later_of_deadline_and_publication(self):
+        rows = perf_trace.parse([
+            frame(0, 10, 100, 30) + ' presentation=0 done_ns=100000 interpolation_delay_us=0'
+            ' slot_deadline_us=5 slot_wake_us=20 slot_rebased=1',
+            frame(1, 110, 200, 150) + ' presentation=1 done_ns=200000 interpolation_delay_us=16666'
+            ' slot_deadline_us=130 slot_wake_us=140 slot_rebased=0'])
+        report = analyze(rows, events=True)
+        slots = report['slots_by_interpolation_delay_us']
+        self.assertEqual(slots['0']['rebases'], 1)
+        self.assertEqual(slots['0']['publication_wait_us']['p50'], 9)
+        self.assertEqual(slots['0']['wake_delay_us']['p50'], 6)
+        self.assertEqual(slots['0']['after_wake_us']['p50'], 10)
+        self.assertEqual(slots['0']['start_late_us']['p50'], 25)
+        self.assertEqual(slots['16666']['publication_wait_us']['p50'], 0)
+        self.assertEqual(slots['16666']['wake_delay_us']['p50'], 10)
+        self.assertEqual(report['events'][0]['slot_wake_us'], 140)
+
     def test_discarded_grid_was_taken_not_replaced(self):
         rows = perf_trace.parse([frame(0, 0, 100),
                                  sample(1, 200)+' publish_us=204 replaced_pending=false discarded=true',

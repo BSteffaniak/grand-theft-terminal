@@ -17,7 +17,10 @@ source sample; input age includes that hold. Span rates count deliveries
 after the first over first-to-last time, unlike whole-window PTY throughput.
 Use run.json for matched data. Presentation is zero-based from launch;
 interpolation_delay_us is the nominal pose lag behind the source tick, not
-additional wall time. Endpoint and cut draws have zero delay.
+additional wall time. Endpoint and cut draws have zero delay. For paced traces,
+slot timings split deadline-to-render at publication (if later than the deadline)
+and mailbox return. Wake delay includes scheduling and any prior work, not just
+sleep. Each distribution ranks its own samples; never sum percentiles.
 """
 import argparse
 from collections import Counter
@@ -104,6 +107,25 @@ def deliveries(rows, run=None):
     return frames, window, missing
 
 
+def slot_stats(frames):
+    groups = {}
+    for row in frames:
+        if 'slot_wake_us' not in row:
+            continue
+        delay = row['interpolation_delay_us']
+        groups.setdefault(delay, []).append(row)
+    result = {}
+    for delay, rows in sorted(groups.items()):
+        ready = [max(r['slot_deadline_us'], r['publish_us']) for r in rows]
+        result[str(delay)] = dict(
+            frames=len(rows), rebases=sum(r['slot_rebased'] for r in rows),
+            publication_wait_us=distribution((t-r['slot_deadline_us'])*US for t, r in zip(ready, rows)),
+            wake_delay_us=distribution((r['slot_wake_us']-t)*US for t, r in zip(ready, rows)),
+            after_wake_us=distribution((r['render_us']-r['slot_wake_us'])*US for r in rows),
+            start_late_us=distribution((r['render_us']-r['slot_deadline_us'])*US for r in rows))
+    return result
+
+
 def analyze(rows, run=None, events=False):
     frames, window, missing = deliveries(rows, run)
     clocks = {'done': [], 'sample': [], 'publish': [], 'render': [], 'output_start': [], 'output_end': []}
@@ -145,7 +167,7 @@ def analyze(rows, run=None, events=False):
                        for k, x, y in zip(NAMES, STAGES[:-1], STAGES[1:])}
             clipped['before_sample'] = max(0, b['sample_us']-a['done_us'])
             details.append(dict(delivery_index=i+1, previous_tick=a['tick'], tick=b['tick'],
-                                **{k: b[k] for k in perf_trace.PRESENT if k in b},
+                                **{k: b[k] for k in perf_trace.PRESENT + perf_trace.SLOT if k in b},
                                 repeated=a['tick'] == b['tick'], bytes=b['bytes'],
                                 missing={t: missing[t] for t in skipped}, dominant=leaders,
                                 gaps_us={k: v[-1]/US for k, v in clocks.items()},
@@ -163,6 +185,8 @@ def analyze(rows, run=None, events=False):
         result.update(first_presentation=frames[0]['presentation'], last_presentation=frames[-1]['presentation'],
                       interpolated_frames=sum(r['interpolation_delay_us'] > 0 for r in frames),
                       interpolation_delay_us=distribution(r['interpolation_delay_us']*US for r in frames))
+    if slots := slot_stats(frames):
+        result['slots_by_interpolation_delay_us'] = slots
     wire = sum(r['bytes'] for r in frames)
     distinct = len({r['tick'] for r in frames})
     result.update(delivered_ticks=distinct, repeated_frames=len(frames)-distinct,
