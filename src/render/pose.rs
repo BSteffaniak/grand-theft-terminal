@@ -104,7 +104,7 @@ struct Sample {
     pos: Pos,
     airborne: bool,
     speed: f32,
-    seated: bool,
+    car: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +143,7 @@ impl Motion {
             pos: p.pos,
             airborne: p.gait.airborne,
             speed: p.vertical_speed,
-            seated: p.car.is_some(),
+            car: p.car,
         };
         let Some(old) = self.sample.replace(now) else {
             return;
@@ -160,8 +160,14 @@ impl Motion {
         // The replicated slide/roll already owns the entire landing pose.
         if now.airborne || crate::people::ground_action(p) {
             self.action = None;
-        } else if now.seated != old.seated {
-            let (foot, seat) = if now.seated {
+        } else if now.car != old.car {
+            // A direct seat transfer has no observed foot pose. Never carry
+            // the previous car's door animation across the cut.
+            if now.car.is_some() && old.car.is_some() {
+                self.action = None;
+                return;
+            }
+            let (foot, seat) = if now.car.is_some() {
                 (old.pos, now.pos)
             } else {
                 (now.pos, old.pos)
@@ -171,7 +177,7 @@ impl Motion {
                 Action::Door {
                     foot,
                     seat,
-                    entering: now.seated,
+                    entering: now.car.is_some(),
                 },
             ));
         } else if old.airborne {
@@ -650,6 +656,26 @@ mod tests {
         p.vertical_speed = 0.;
         assert!(draw(17, &p).unwrap().y < standing.y);
         assert_eq!(draw(27, &p), Some(standing));
+    }
+
+    #[test]
+    fn switching_cars_cancels_the_previous_door_pose() {
+        for tick in [2, 3] {
+            let mut motion = Motion::default();
+            let mut p = Player::default();
+            let mut blocks = Vec::new();
+            motion.animate(1, &p, 0, &mut blocks, 0);
+            p.car = Some(0);
+            p.pos.x += 1.;
+            motion.animate(2, &p, 0, &mut blocks, 0);
+            assert!(matches!(motion.action, Some((2, Action::Door { .. }))));
+            blocks.clear();
+            p.car = Some(1);
+            p.pos.x += 1.;
+            motion.animate(tick, &p, 0, &mut blocks, 0);
+            assert!(motion.action.is_none());
+            assert!(blocks.is_empty());
+        }
     }
 
     #[test]
