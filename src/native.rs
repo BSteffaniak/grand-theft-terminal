@@ -238,10 +238,9 @@ impl<T> Frames<T> {
             return false;
         }
         self.requested = size;
-        if size.is_empty() {
-            // Even a restore to the old dimensions needs a new surface.
-            self.configured = None;
-        }
+        // Even A → B → A can discard the window contents. Invalidate BMUX's
+        // retained output on the next presentation, not at each resize event.
+        self.configured = None;
         self.invalidate();
         true
     }
@@ -1484,7 +1483,7 @@ mod tests {
         assert!(frames.request_extent(c));
         frames.complete(b);
         dispatch_only(&mut frames, c);
-        assert_eq!(frames.configured, Some(A));
+        assert_eq!(frames.configured, None);
         frames.complete(c);
         let mut perf = Perf::default();
         perf.enabled = true;
@@ -1517,7 +1516,13 @@ mod tests {
     }
 
     #[test]
-    fn zero_then_same_size_restore_requires_new_paint_and_one_resize() {
+    fn returning_to_the_same_extent_reconfigures_before_presenting() {
+        for intermediate in [PhysicalSize::default(), PhysicalSize { width: 900, ..A }] {
+            check_restore(intermediate);
+        }
+    }
+
+    fn check_restore(intermediate: PhysicalSize) {
         let mut frames = Frames {
             requested: A,
             configured: Some(A),
@@ -1525,9 +1530,14 @@ mod tests {
             ready: Some(A),
             ..Default::default()
         };
-        // Both events may arrive without an intervening redraw.
-        assert!(frames.request_extent(PhysicalSize::default()));
-        assert!(frames.request_extent(A));
+        if intermediate.is_empty() {
+            assert!(frames.request_extent(intermediate));
+            assert!(frames.request_extent(A));
+        } else {
+            dispatch_only(&mut frames, intermediate);
+            assert!(frames.request_extent(A));
+            frames.complete(intermediate);
+        }
         assert!(frames.shown.is_none());
         dispatch_only(&mut frames, A);
         frames.complete(A);
