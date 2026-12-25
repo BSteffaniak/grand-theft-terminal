@@ -389,6 +389,69 @@ mod tests {
     }
 
     #[test]
+    fn clipped_loft_underside_matches_duplicated_base() {
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_components::{raster3d::DirectionalLight, world::Camera};
+
+        // Looking down -Z from below, the near plane cuts off the front tip.
+        let base = [
+            Vec3::new(0., 0.4, -1.),
+            Vec3::new(0.8, 0.4, -3.),
+            Vec3::new(-0.8, 0.4, -3.),
+        ];
+        let top = base.map(|p| p + Vec3::new(0., 0.2, 0.));
+        let shared = loft(vec![base.to_vec(), top.to_vec()]);
+        let mut original = Mesh::new();
+        let white = Color::Rgb(255, 255, 255).rgb().unwrap();
+        let lower = base.map(|p| original.push_vertex(p, white));
+        let upper = top.map(|p| original.push_vertex(p, white));
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            assert!(original.push_triangle([lower[i], lower[j], upper[j]], None));
+            assert!(original.push_triangle([lower[i], upper[j], upper[i]], None));
+        }
+        face(&mut original, [base[0], base[2], base[1]], 185);
+        assert!(original.push_triangle(upper, None));
+
+        let camera = Camera::new(Vec3::ZERO, -Vec3::Z).clip(1.5, 10.);
+        let view = View::new(&camera, Rect::new(0, 0, 64, 32).size(), 2.).unwrap();
+        let env = Environment {
+            ambient: 0.25,
+            light: DirectionalLight {
+                direction: Vec3::Y,
+                color: Color::Rgb(255, 170, 85).rgb().unwrap(),
+            },
+            ..Environment::DEFAULT
+        };
+        let instance = Instance::IDENTITY.tinted(Color::Rgb(204, 153, 102).rgb().unwrap());
+        let render = |mesh| {
+            let mut frame = FrameBuffer::new();
+            let mut raster = Rasterizer::new();
+            raster.begin(&mut frame, &view, &env);
+            raster.draw(&mut frame, &view, &env, mesh, &instance);
+            assert!(raster.stats().triangles_clipped > 0);
+            raster.finish(&mut frame, &env);
+            frame
+        };
+        let expected = render(&original);
+        let actual = render(&shared);
+        let underside = Color::Rgb(148, 83, 37).rgb();
+        let mut visible = false;
+        for y in 0..actual.pixels().height {
+            for x in 0..actual.pixels().width {
+                let depth = actual.depth(x, y);
+                visible |= depth.is_some() && actual.pixel(x, y) == underside;
+                assert_eq!(
+                    depth.map(f64::to_bits),
+                    expected.depth(x, y).map(f64::to_bits)
+                );
+                assert_eq!(actual.pixel(x, y), expected.pixel(x, y));
+            }
+        }
+        assert!(visible);
+    }
+
+    #[test]
     fn distant_people_cut_polygon_cost_without_losing_joints() {
         let cost = |near| {
             let mut parts = Vec::new();
