@@ -1,4 +1,5 @@
 //! Seat-local perspective raster. Only presentation state survives between paints.
+use crate::stage::{Stage, tag};
 use crate::{
     env,
     model::{Block, Game, Look, Player, Pos},
@@ -12,7 +13,7 @@ use bmux_tui::{
 use bmux_tui_components::{
     raster3d::{
         Affine, ColorHold, DirectionalLight, Environment, Fog, FrameBuffer, Instance, Material,
-        Mesh, PointLight, Rasterizer, View,
+        Mesh, MeshRef, PointLight, View,
     },
     world::Vec3,
 };
@@ -42,6 +43,7 @@ mod director;
 pub use director::CameraMode;
 mod checkpoint;
 mod horizon;
+mod library;
 mod lighting;
 mod paving;
 pub(crate) mod prepared;
@@ -596,10 +598,10 @@ struct Pass {
     director: director::Director,
     motion: pose::Motion,
     frame: FrameBuffer,
-    raster: Rasterizer,
-    cube: Mesh,
-    wheel: Mesh,
-    glow: Mesh,
+    raster: Stage,
+    cube: MeshRef,
+    wheel: MeshRef,
+    glow: MeshRef,
     horizon: horizon::Horizon,
     last_pose: Option<(u64, Pos)>,
     tiles: NearTiles,
@@ -608,6 +610,7 @@ struct Pass {
     scanline: Vec<bmux_tui::paint::SizedCell<'static>>,
     image_key: Option<bmux_tui::image::ImageKey>,
     hold: ColorHold,
+    library: Option<library::Library>,
     lights: Vec<PointLight>,
     surfaces: reflections::Surfaces,
     #[cfg(test)]
@@ -668,10 +671,13 @@ impl Default for Pass {
             director: director::Director::default(),
             motion: pose::Motion::default(),
             frame: FrameBuffer::new(),
-            raster: Rasterizer::new(),
-            glow: cube.clone().with_material(Material::DEFAULT.emissive(0.83)),
-            cube,
-            wheel: pose::wheel(),
+            raster: Stage::default(),
+            glow: cube
+                .clone()
+                .with_material(Material::DEFAULT.emissive(0.83))
+                .into(),
+            cube: cube.into(),
+            wheel: pose::wheel().into(),
             horizon: horizon::Horizon::default(),
             last_pose: None,
             tiles: NearTiles(std::array::from_fn(|_| None)),
@@ -680,6 +686,7 @@ impl Default for Pass {
             scanline: Vec::new(),
             image_key: None,
             hold: ColorHold::new(4),
+            library: None,
             lights: Vec::new(),
             surfaces: reflections::Surfaces::default(),
             #[cfg(test)]
@@ -1039,7 +1046,12 @@ fn draw_pass<const SUBFRAME: bool>(
                 .chain(after.iter())
                 .find_map(|other| other.tiles.mesh(x, z).cloned())
         };
-        if pass.frame.cells() != area.size() || !glyph {
+        let library = pass.raster.renderer.is_library();
+        let shown = match &pass.library {
+            Some(library) => library.cells,
+            None => pass.frame.cells(),
+        };
+        if shown != area.size() || !glyph {
             pass.bands.clear();
         }
         #[cfg(test)]
@@ -1116,16 +1128,18 @@ fn draw_pass<const SUBFRAME: bool>(
             #[cfg(test)]
             tour_cpu::lap(|t, ns| t.terrain += ns);
         };
-        if !matches!(plan, checkpoint::Plan::Resume(_)) {
+        if library || !matches!(plan, checkpoint::Plan::Resume(_)) {
             terrain(pass);
         }
         // Include the puddle tops in the ground depth snapshot. Foreground
         // silhouettes and raised glints drawn later occlude the reflection.
         if !indoor {
+            pass.raster.tag = tag::GROUND;
             for b in blocks.iter().filter(|b| reflections::plate(b)) {
                 crate::mesh::emit(b, &mut pass.raster, &mut pass.frame, &view, &environment);
             }
         }
+        pass.raster.tag = 0;
         pass.surfaces.prepare(&blocks, &pass.frame, indoor);
         // Keep the prefix in the live frame when nothing follows it. Paint
         // reads that frame but must still advance color holds and glyph bands.
@@ -1135,12 +1149,14 @@ fn draw_pass<const SUBFRAME: bool>(
             };
             if matches!(plan, checkpoint::Plan::Draw) {
                 draw(pass, &blocks);
-                if indoor && pass.lights.is_empty() && environment.fog == Fog::None {
+                if !library && indoor && pass.lights.is_empty() && environment.fog == Fog::None {
                     pass.checkpoint.retain_complete(blocks.len());
                 }
             } else {
                 let mut cache = std::mem::take(&mut pass.checkpoint);
-                if !cache.replay(pass, plan, &blocks, &mut draw) {
+                if library {
+                    cache.record(pass, plan, &blocks, &mut draw);
+                } else if !cache.replay(pass, plan, &blocks, &mut draw) {
                     terrain(pass);
                     draw(pass, &blocks);
                 }
@@ -1164,7 +1180,20 @@ fn draw_pass<const SUBFRAME: bool>(
                 bmux_tui::image::ImageKey::new(format!("port-meridian/view/{seat}"))
             });
         }
-        pass.paint(cx, area, &view, glyph, weather, night_sun);
+        if library {
+            let shot = library::Shot {
+                area,
+                view: &view,
+                environment: &environment,
+                glyph,
+                weather,
+                night_sun,
+                preview: SUBFRAME,
+            };
+            pass.paint_library(cx, &shot, seat);
+        } else {
+            pass.paint(cx, area, &view, glyph, weather, night_sun);
+        }
         #[cfg(test)]
         {
             pass.conversion = start.elapsed();
@@ -1173,6 +1202,7 @@ fn draw_pass<const SUBFRAME: bool>(
     });
 }
 
+#[derive(Clone, Copy)]
 struct Weather {
     zenith: u32,
     horizon: u32,
@@ -1359,6 +1389,7 @@ impl Pass {
         let reflection_view = reflections::ReflectionView {
             lens,
             frame,
+            ground: None,
             lights: &self.lights,
             weather: &weather,
         };
@@ -1665,7 +1696,7 @@ mod tests {
                     .unwrap();
                     let mut draw = |reject| {
                         let mut frame = FrameBuffer::new();
-                        let mut raster = Rasterizer::new();
+                        let mut raster = bmux_tui_components::raster3d::Rasterizer::new();
                         raster.begin(&mut frame, &view, &env);
                         for mesh in &tiles {
                             let (min, max) = mesh.bounds().unwrap();
@@ -2259,6 +2290,7 @@ mod tests {
 
     #[test]
     fn picture_hold_matches_direct_centers_before_rain() {
+        crate::stage::classic_only();
         let area = Rect::new(0, 0, 7, 3);
         let camera = bmux_tui_components::world::Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.));
         let mut pass = Pass {
@@ -2363,6 +2395,7 @@ mod tests {
 
     #[test]
     fn horizon_peaks_reach_the_bmux_depth_buffer() {
+        crate::stage::classic_only();
         let area = Rect::new(0, 0, 120, 40);
         let mut g = crate::fresh(1);
         g.tick = 170100;
@@ -2606,6 +2639,7 @@ mod tests {
 
     #[test]
     fn camera_modes_draw_distinct_street_views_in_both_styles() {
+        crate::stage::classic_only();
         use CameraMode::*;
         let mut g = crate::fresh(1);
         g.tick = 170100;
@@ -2652,6 +2686,7 @@ mod tests {
 
     #[test]
     fn banked_van_can_be_orbited_in_both_styles() {
+        crate::stage::classic_only();
         let mut game = crate::fresh(1);
         let p = &mut game.players[0];
         p.pos = Pos::new(3., 0., 42.);

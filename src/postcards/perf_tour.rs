@@ -514,6 +514,58 @@ fn picture_parity_controls() {
     assert_ne!(original, digest(6, area, true));
 }
 
+/// The library draws on the CPU what the classic renderer does, bit for bit: cells, glyphs and
+/// pictures, by day and night, indoors, in the storm and on a split screen. (`world_tour` shows
+/// it for every place: run it with both and compare parity.tsv.)
+#[test]
+fn the_library_draws_the_classic_picture() {
+    use crate::stage::{CHOSEN, Renderer};
+    let drawn = |renderer, case: &'static str, mode: &'static str| {
+        std::thread::spawn(move || {
+            CHOSEN.set(Some(renderer));
+            let area = Rect::new(0, 0, 96, 32);
+            let mut game = fixture(case);
+            let mut buffer = Buffer::empty(area);
+            let mut frames = Vec::new();
+            for frame in 0..4 {
+                let inputs = controls(case, frame, game.players.len());
+                crate::advance(&mut game, &inputs);
+                if mode == "picture" {
+                    let picture = picture_frame(&mut buffer, &game, case, frame);
+                    frames.extend(picture.images().iter().map(|image| {
+                        let ImageContribution::Present(p) = image else {
+                            panic!("{case}: no picture")
+                        };
+                        let ImagePayload::Pixels { bytes, format, .. } = &p.payload else {
+                            panic!("{case}: no pixels")
+                        };
+                        let pixels = bytes.chunks_exact(format.bytes_per_pixel());
+                        pixels.flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>()
+                    }));
+                } else {
+                    buffer.reset(area);
+                    let mut target = Frame::new(&mut buffer);
+                    let mut cx = PaintCx::new(&mut target);
+                    paint_frame(&mut cx, area, &game, case, frame, mode == "glyph");
+                    drop(target);
+                    frames.push(visual(&buffer).to_le_bytes().to_vec());
+                }
+            }
+            frames
+        })
+        .join()
+        .unwrap()
+    };
+    for case in ["downtown_drive", "interior", "sea", "storm", "split_near"] {
+        for mode in ["solid", "glyph", "picture"] {
+            let [classic, library] =
+                [Renderer::Classic, Renderer::Cpu].map(|r| drawn(r, case, mode));
+            assert!(!classic.is_empty());
+            assert!(classic == library, "{case}, {mode}");
+        }
+    }
+}
+
 #[test]
 fn picture_camera_keeps_unclipped_destination() {
     let area = Rect::new(0, 0, 81, 24);

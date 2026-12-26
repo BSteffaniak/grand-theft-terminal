@@ -29,6 +29,8 @@ mod recreation;
 #[cfg(feature = "client")]
 mod render;
 mod scene;
+#[cfg(feature = "client")]
+mod stage;
 mod store;
 mod transit;
 mod world;
@@ -374,6 +376,10 @@ fn bench(ticks: u64, n: usize, dispersed: bool) {
 }
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "client")]
+    if let Err(unknown) = stage::Renderer::from_env() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, unknown));
+    }
     let cmd = args.first().map(String::as_str).unwrap_or("play");
     let arg = |i: usize| {
         args.get(i)

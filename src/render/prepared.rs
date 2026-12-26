@@ -2,8 +2,9 @@
 //! tile index: the last edge eviction also releases the prepared geometry.
 #[cfg(all(test, target_os = "macos"))]
 use super::tour_cpu::near;
-use super::{Affine, Environment, FrameBuffer, Instance, Mesh, Rasterizer, Vec3, View};
-use bmux_tui_components::raster3d::PreparedMesh;
+use super::{Affine, Environment, FrameBuffer, Mesh, Vec3, View};
+use crate::stage::{self, Ground as Piece, Stage};
+use bmux_tui_components::raster3d::{Part, PreparedMesh};
 use std::{
     cell::{Cell, OnceCell},
     sync::Arc,
@@ -21,6 +22,8 @@ thread_local! {
 pub(super) struct Ground {
     source: Arc<Mesh>,
     placement: OnceCell<Box<PreparedMesh>>,
+    // For `bmux_raster3d`, which prepares and limits its own.
+    part: OnceCell<Part>,
 }
 
 impl Ground {
@@ -28,6 +31,7 @@ impl Ground {
         Self {
             source: mesh.into(),
             placement: OnceCell::new(),
+            part: OnceCell::new(),
         }
     }
 
@@ -73,11 +77,15 @@ impl Ground {
 
     pub(super) fn draw(
         &self,
-        raster: &mut Rasterizer,
+        raster: &mut Stage,
         frame: &mut FrameBuffer,
         view: &View,
         env: &Environment,
     ) {
+        if raster.renderer.is_library() {
+            let part = self.part.get_or_init(|| stage::ground(&self.source));
+            return raster.draw_ground(frame, view, env, Piece::Part(part));
+        }
         #[cfg(test)]
         let bypass = BYPASS.get();
         #[cfg(not(test))]
@@ -88,14 +96,14 @@ impl Ground {
                 f.prepared_draw_ns += ns;
                 f.prepared_draws += 1;
             });
-            raster.draw_prepared(frame, view, env, mesh, None);
+            raster.draw_ground(frame, view, env, Piece::Prepared(mesh));
         } else {
             #[cfg(all(test, target_os = "macos"))]
             let _draw = near::span(|f, ns| {
                 f.direct_draw_ns += ns;
                 f.direct_draws += 1;
             });
-            raster.draw(frame, view, env, &self.source, &Instance::IDENTITY);
+            raster.draw_ground(frame, view, env, Piece::Mesh(&self.source));
         }
     }
 }
@@ -163,8 +171,9 @@ mod tests {
 
     #[test]
     fn moving_ground_is_exact_with_relighting_resize_and_refusal() {
+        crate::stage::classic_only();
         let tile = Ground::new(ground(0, 0));
-        let mut raster = Rasterizer::new();
+        let mut raster = Stage::default();
         let mut direct = FrameBuffer::new();
         let mut actual = FrameBuffer::new();
         let mut covered = false;
@@ -190,7 +199,7 @@ mod tests {
             };
             env.light.direction.x = t - 8.;
             raster.begin(&mut direct, &view, &env);
-            raster.draw(&mut direct, &view, &env, &tile.source, &Instance::IDENTITY);
+            raster.draw_ground(&mut direct, &view, &env, Piece::Mesh(&tile.source));
             let stats = raster.stats();
             if step == 0 {
                 USED.set(LIMIT);

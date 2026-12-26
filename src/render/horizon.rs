@@ -1,9 +1,9 @@
 //! Survey-backed terrain beyond the detailed street tiles. Square rings share
 //! vertices across changes in resolution, including the exact paving perimeter.
 use super::{
-    Environment, FrameBuffer, Instance, Mesh, Pos, Rasterizer, Vec3, View, marks, mix, point, rgb,
-    smooth, world,
+    Environment, FrameBuffer, Mesh, Pos, Vec3, View, marks, mix, point, rgb, smooth, world,
 };
+use crate::stage::{Ground, Stage};
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -191,7 +191,7 @@ impl Horizon {
 
     pub(super) fn draw(
         &self,
-        raster: &mut Rasterizer,
+        raster: &mut Stage,
         frame: &mut FrameBuffer,
         view: &View,
         env: &Environment,
@@ -208,7 +208,12 @@ impl Horizon {
             if let Some((a, b)) = mesh.bounds()
                 && view.box_visible(a, b)
             {
-                raster.draw(frame, view, env, mesh, &Instance::IDENTITY);
+                let ground = if raster.renderer.is_library() {
+                    Ground::Part(survey.part(side))
+                } else {
+                    Ground::Mesh(mesh)
+                };
+                raster.draw_ground(frame, view, env, ground);
             }
         }
     }
@@ -375,7 +380,7 @@ mod tests {
             let eye = point(Pos::new(20., 12., 20.));
             let camera = Camera::new(eye, eye.add_scaled(Vec3::Z, direction)).clip(0.08, FAR);
             let view = View::new(&camera, Rect::new(0, 0, 80, 24).size(), 2.).unwrap();
-            let mut raster = Rasterizer::new();
+            let mut raster = Stage::default();
             let mut frame = FrameBuffer::new();
             let env = Environment::default();
             raster.begin(&mut frame, &view, &env);
@@ -675,7 +680,7 @@ mod tests {
         use std::time::Instant;
         let cells = Size::new(120, 40);
         let env = Environment::default();
-        let mut raster = Rasterizer::default();
+        let mut raster = Stage::default();
         let mut frame = FrameBuffer::for_cells(cells);
         let mut horizon = Horizon::default();
         let mut warm = Vec::new();

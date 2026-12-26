@@ -201,9 +201,12 @@ fn bisector_preserves_edges_but_not_directional_paint() {
 mod seams {
     use super::*;
     use crate::render::{
-        DirectionalLight, Environment, Fog, FrameBuffer, Instance, Rasterizer, Rect, View, ground,
+        DirectionalLight, Environment, Fog, FrameBuffer, Instance, Rect, View, ground,
     };
-    use bmux_tui_components::world::{Camera, Vec3};
+    use bmux_tui_components::{
+        raster3d::Rasterizer,
+        world::{Camera, Vec3},
+    };
 
     // Meridian crosses z=40 between two junctions. Check the actual triangle
     // edges, not the presence of unused vertices in the tile's survey grid.

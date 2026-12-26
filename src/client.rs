@@ -2994,7 +2994,9 @@ mod tests {
                 let ImageContribution::Present(p) = image else {
                     panic!()
                 };
-                assert_eq!(p.key.as_str(), format!("port-meridian/view/{}", 1 - local));
+                // The library numbers the views of one renderer: "/1-0".
+                let key = p.key.as_str().trim_end_matches("-0");
+                assert_eq!(key, format!("port-meridian/view/{}", 1 - local));
                 assert_eq!(p.destination, Rect::new(r.x, 1, r.width, 37));
                 assert_eq!(p.clip, p.destination);
                 let (_, map) = frame.occlusions()[local];

@@ -2,6 +2,7 @@
 //! doors, actors and props are not. Learn an ordered subsequence, not just
 //! a prefix: even the entire skyline comes *after* the live actors.
 use super::{Block, Environment, FrameBuffer, Pos, View};
+use bmux_tui_components::raster3d::Part;
 
 const MAX_BLOCKS: usize = 16_384;
 
@@ -42,6 +43,8 @@ pub(super) struct Checkpoint {
     // Only a fully covered, pre-fog layer is independent of the clear RGB.
     covered: bool,
     pixels: Pixels,
+    /// The stable blocks for `bmux_raster3d`, which keeps their pixels itself.
+    room: Part,
 }
 
 // A complete, unlit draw leaves the pre-lighting checkpoint in Pass::frame.
@@ -293,6 +296,34 @@ impl Checkpoint {
         true
     }
 
+    /// [`Self::replay`] for `bmux_raster3d`: the stable blocks as a part, then the others. Of
+    /// a live and a stable surface at exactly one depth the stable one shows.
+    pub(super) fn record(
+        &mut self,
+        pass: &mut super::Pass,
+        plan: Plan,
+        blocks: &[Block],
+        mut draw: impl FnMut(&mut super::Pass, &[Block]),
+    ) {
+        let end = match plan {
+            Plan::Capture(end) => {
+                draw(pass, &self.stable);
+                self.room = pass.raster.take_part();
+                self.pixels = Pixels::InFrame;
+                end
+            }
+            Plan::Resume(end) => end,
+            Plan::Draw => unreachable!(),
+        };
+        pass.raster.parts.push(self.room.clone());
+        draw(pass, &self.live);
+        draw(pass, &blocks[end..]);
+        #[cfg(test)]
+        if matches!(plan, Plan::Resume(_)) {
+            self.hits += 1;
+        }
+    }
+
     // A complete first draw can seed the checkpoint without a speculative
     // snapshot. Never treat a capped or partially matched prefix as complete.
     pub(super) fn retain_complete(&mut self, count: usize) {
@@ -324,6 +355,7 @@ mod tests {
 
     #[test]
     fn changed_horizon_clears_uncovered_samples_like_a_fresh_draw() {
+        crate::stage::classic_only();
         use super::super::{Pass, rgb};
         let view = View::new(
             &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
@@ -357,6 +389,7 @@ mod tests {
 
     #[test]
     fn covered_layer_survives_sky_but_relights_once_and_skips_zero_write_probes() {
+        crate::stage::classic_only();
         use super::super::{Pass, Rotations, rgb};
         let view = View::new(
             &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),
@@ -448,6 +481,7 @@ mod tests {
 
     #[test]
     fn live_insertions_keep_the_backdrop_but_ties_require_original_order() {
+        crate::stage::classic_only();
         use super::super::{Pass, Rotations};
         let view = View::new(
             &Camera::new(Vec3::ZERO, Vec3::new(0., 0., -1.)),

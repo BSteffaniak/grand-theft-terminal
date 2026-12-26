@@ -550,6 +550,7 @@ mod tests {
 
     #[test]
     fn wet_approach_against_metered_pre_lift() {
+        crate::stage::classic_only();
         let mut g = crate::fresh(2);
         g.tick = 1_801_000;
         // The already-metered Meridian junction has no dim lower cells;

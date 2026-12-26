@@ -1,16 +1,19 @@
 //! Shared unit meshes. Profiles run bottom to top; azimuth starts at BMUX +Z
 //! (the rear of a vehicle). Instance scale, suspension and pitch stay in pose.
-use crate::model::{Block, Shape};
+use crate::{
+    model::{Block, Shape},
+    stage::Stage,
+};
 use bmux_tui::style::Color;
 use bmux_tui_components::{
-    raster3d::{Environment, FrameBuffer, Instance, Material, Mesh, Rasterizer, View},
+    raster3d::{Environment, FrameBuffer, Instance, Material, Mesh, MeshRef, View},
     world::Vec3,
 };
 use std::{f64::consts::TAU, sync::OnceLock};
 
 pub fn emit(
     b: &Block,
-    raster: &mut Rasterizer,
+    raster: &mut Stage,
     frame: &mut FrameBuffer,
     view: &View,
     environment: &Environment,
@@ -31,10 +34,10 @@ pub fn emit(
     );
     true
 }
-fn cached(shape: Shape) -> &'static Mesh {
-    static CACHE: [OnceLock<Mesh>; Shape::DistantLimb as usize + 1] =
+fn cached(shape: Shape) -> &'static MeshRef {
+    static CACHE: [OnceLock<MeshRef>; Shape::DistantLimb as usize + 1] =
         [const { OnceLock::new() }; Shape::DistantLimb as usize + 1];
-    CACHE[shape as usize].get_or_init(|| build(shape))
+    CACHE[shape as usize].get_or_init(|| build(shape).into())
 }
 fn face(m: &mut Mesh, p: [Vec3; 3], light: u8) {
     let c = Color::Rgb(light, light, light).rgb().unwrap();
@@ -345,6 +348,7 @@ fn build(shape: Shape) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bmux_tui_components::raster3d::Rasterizer;
     #[test]
     fn shared_stations_keep_ordered_triangle_vertices_and_colors() {
         let n = 8;

@@ -100,9 +100,12 @@ impl Surfaces {
             if depth > 36. || self.pools.is_empty() {
                 return color;
             }
-            let index = usize::from(pixel[1]) * usize::from(view.frame.pixels().width)
-                + usize::from(pixel[0]);
-            if self.ground[index] != depth {
+            let exposed = view.ground.unwrap_or_else(|| {
+                let index = usize::from(pixel[1]) * usize::from(view.frame.pixels().width)
+                    + usize::from(pixel[0]);
+                self.ground[index] == depth
+            });
+            if !exposed {
                 return color;
             }
             // Exposed puddles anchor broken patches of wet pavement. Never
@@ -200,6 +203,8 @@ fn streaks(
 pub(super) struct ReflectionView<'a> {
     pub lens: &'a Lens,
     pub frame: &'a FrameBuffer,
+    /// Whether the pixel shows the ground, where the caller knows.
+    pub ground: Option<bool>,
     pub lights: &'a [PointLight],
     pub weather: &'a Weather,
 }

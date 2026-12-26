@@ -8,6 +8,8 @@ use crate::render::{
         far::{Life, Origin, Request},
     },
 };
+use crate::stage;
+use bmux_tui_components::raster3d::Part;
 use std::cell::Cell;
 use std::{
     cell::{OnceCell, RefCell},
@@ -36,6 +38,8 @@ pub(super) struct Survey {
 
 struct Built {
     mesh: Mesh,
+    /// The mesh for `bmux_raster3d`, shared by all seats as this is.
+    part: OnceLock<Part>,
     #[cfg(test)]
     elapsed: std::time::Duration,
 }
@@ -46,6 +50,7 @@ impl Built {
         let start = std::time::Instant::now();
         Self {
             mesh: side_mesh(x, z, side),
+            part: OnceLock::new(),
             #[cfg(test)]
             elapsed: start.elapsed(),
         }
@@ -248,6 +253,16 @@ impl Survey {
     }
 
     pub(super) fn side(&self, side: usize) -> &Mesh {
+        &self.built(side).mesh
+    }
+
+    /// [`Self::side`] for `bmux_raster3d`.
+    pub(super) fn part(&self, side: usize) -> &Part {
+        let built = self.built(side);
+        built.part.get_or_init(|| stage::ground(&built.mesh))
+    }
+
+    fn built(&self, side: usize) -> &Built {
         // Only the presenter writes resolved. Poll the worker once and drop
         // the ticket before building locally: queued work then expires and
         // an already-running worker can neither block nor replace our mesh.
@@ -290,7 +305,7 @@ impl Survey {
         if !self.counted[side].replace(true) {
             super::SURVEY_TIME.set(super::SURVEY_TIME.get() + built.elapsed);
         }
-        &built.mesh
+        built
     }
 }
 
