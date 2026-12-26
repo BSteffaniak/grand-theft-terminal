@@ -56,6 +56,7 @@ pub(crate) mod service;
 mod sky;
 #[cfg(test)]
 pub(crate) mod tour_cpu;
+mod twin;
 #[cfg(test)]
 use pose::camera;
 
@@ -632,6 +633,11 @@ impl Pass {
             if !indoor && !visible_block(view, b) {
                 continue;
             }
+            self.raster.tag = if !indoor && reflections::tide(b) {
+                tag::OPEN_WATER
+            } else {
+                0
+            };
             if crate::mesh::emit(b, &mut self.raster, &mut self.frame, view, environment) {
                 continue;
             }
@@ -699,6 +705,18 @@ impl Default for Pass {
 thread_local! {
     static NEAR_BUDGET: std::cell::Cell<(u64, u8)> = const { std::cell::Cell::new((0, 2)) };
 }
+/// Say on stderr what drew each seat's view and why, as `bmux_raster3d` chose it.
+#[cfg(feature = "native")]
+pub(crate) fn report() {
+    PASSES.with_borrow(|passes| {
+        for (seat, pass) in passes.iter().enumerate() {
+            if let Some(report) = pass.library.as_ref().and_then(|l| l.report()) {
+                eprintln!("GTT_PERF view of seat {}\n{report}", seat + 1);
+            }
+        }
+    });
+}
+
 thread_local! {static PASSES:RefCell<Vec<Pass>>=const {RefCell::new(Vec::new())};}
 
 // Roof tests use the actual overlapping deck segments and station canopies,

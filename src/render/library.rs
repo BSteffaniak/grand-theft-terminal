@@ -1,6 +1,7 @@
 //! A view drawn by `bmux_raster3d`: the same draws as the classic renderer's, with GTT's night,
 //! puddles, haze, sky and rain as an effect over the pixels, and GTT's own cells made of them.
 use super::*;
+use crate::stage::Renderer;
 use bmux_raster3d::{Backend, CellEncoding, DisplayCapabilities, Effect, Output, Raster3d};
 use bmux_tui::capabilities::TerminalGraphics;
 
@@ -29,23 +30,37 @@ fn raw(c: bmux_raster3d::Rgb) -> u32 {
 }
 
 impl Library {
-    fn new(scale: u16, seat: usize) -> Self {
-        let builder = Raster3d::builder()
-            .backend(Backend::CPU)
+    #[cfg(feature = "native")]
+    pub(super) fn report(&self) -> Option<bmux_raster3d::Report> {
+        self.raster.report()
+    }
+
+    fn new(renderer: Renderer, scale: u16, seat: usize, shown: bool) -> Self {
+        let mut builder = Raster3d::builder()
             .key(format!("port-meridian/view/{seat}"))
             .cell_aspect(2.)
             .keep_pixels(true);
+        if renderer == Renderer::Cpu {
+            builder = builder.backend(Backend::CPU);
+        }
         let builder = if scale > 1 {
-            // GTT has already decided for pixels, and how many.
-            let graphics = TerminalGraphics {
-                presenter: true,
-                ..DisplayCapabilities::TRUE_COLOR.graphics
-            };
-            builder
+            let builder = builder
                 .output(Output::Presenter)
                 .density([scale, 2 * scale])
                 .cells_from_image(true)
-                .display(DisplayCapabilities::TRUE_COLOR.graphics(graphics))
+                // Only GTT's own window samples textures; nobody sees the cells below.
+                .cells_under_textures(false);
+            if renderer == Renderer::Auto && shown {
+                // What the window says of itself, its GPU included.
+                builder
+            } else {
+                // GTT has already decided for pixels, and how many.
+                let graphics = TerminalGraphics {
+                    presenter: true,
+                    ..DisplayCapabilities::TRUE_COLOR.graphics
+                };
+                builder.display(DisplayCapabilities::TRUE_COLOR.graphics(graphics))
+            }
         } else {
             builder.output(Output::Cells(CellEncoding::HalfBlocks))
         };
@@ -73,11 +88,12 @@ impl Pass {
             self.bands.resize(w * usize::from(area.height), 0);
         }
         let scale = view.pixels().width / area.width;
+        let renderer = self.raster.renderer;
         let mut library = self
             .library
             .take()
             .filter(|library| library.scale == scale)
-            .unwrap_or_else(|| Library::new(scale, seat));
+            .unwrap_or_else(|| Library::new(renderer, scale, seat, cx.display().is_some()));
         library.cells = area.size();
 
         let [east, south] = weather.front.wind;
@@ -143,9 +159,12 @@ impl Pass {
         self.library = Some(library);
     }
 
-    /// Everything between the lit scene and the picture.
+    /// Everything between the lit scene and the picture, for the CPU and, where a GPU may draw,
+    /// as a shader.
     fn shading(&mut self, shot: &Shot<'_>, rain: Rain) -> Effect {
         let (weather, night_sun) = (shot.weather, shot.night_sun);
+        let on_cpu = self.raster.renderer == Renderer::Cpu;
+        let data = (!on_cpu).then(|| twin::data(shot, &self.surfaces, &self.lights, &rain));
         let surfaces = Arc::new(std::mem::take(&mut self.surfaces));
         let reflective = surfaces.active();
         let lights: Arc<[PointLight]> = self.lights.as_slice().into();
@@ -222,11 +241,15 @@ impl Pass {
             }
             rgb(color).rgb().unwrap()
         };
-        if !reflective && !rains {
+        if on_cpu && !reflective && !rains {
             // Nothing is read but the pixel, which saves a pass over the frame.
             return Effect::pixel(move |pixel| shade(pixel, None));
         }
-        Effect::view(move |pixel, scene| shade(pixel, Some(scene)))
+        let effect = Effect::view(move |pixel, scene| shade(pixel, Some(scene)));
+        match data {
+            Some(data) => effect.wgsl(twin::source(), data),
+            None => effect,
+        }
     }
 }
 

@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["client"]
-native = ["client", "dep:bterm_native_renderer", "dep:winit"]
+native = ["client", "bmux_raster3d/gpu", "bmux_raster3d/user-config", "dep:bterm_native_renderer", "dep:winit"]
 client = ["dep:bmux_tui", "dep:bmux_tui_components", "dep:bmux_raster3d", "dep:bmux_keyboard", "dep:bmux_tui_runtime"]
 
 [dependencies]

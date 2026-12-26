@@ -17,6 +17,7 @@ Or run `./target/release/gtt` after building. Use `play --world .gtt/another` fo
 
 - `classic` (default): GTT's own renderer, on one thread.
 - `raster3d`: BMUX's `bmux_raster3d` on the CPU, on several threads for large pictures. The same picture bit for bit.
+- `raster3d-auto`: the same, on the GPU where that is better. Only builds with `--features native` can use one; they follow your BMUX settings (`[rendering]`, `BMUX_RENDER_RASTER3D_BACKEND=cpu|gpu|auto`, `BMUX_RENDER_RASTER3D_ADAPTER=NAME`). A few pixels may differ from the CPU's, mostly where two surfaces lie in one plane. In the native window, `GTT_PERF=1` says on exit what drew the views, and why.
 
 For low-core machines, set `GTT_TERRAIN_WORKERS=1` to limit background terrain generation to one worker, or `GTT_TERRAIN_WORKERS=0` to build the same terrain on demand without a worker queue. The default is one fewer than the available CPUs, capped at four. Larger settings cannot exceed that default. All views share the pool, which starts on the first outdoor view.
 

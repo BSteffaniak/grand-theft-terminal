@@ -14,6 +14,9 @@ pub enum Renderer {
     Classic,
     /// `raster3d`: the library on the CPU. The same picture bit for bit.
     Cpu,
+    /// `raster3d-auto`: the library decides, by the user's bmux settings (`BMUX_RENDER_*`,
+    /// `[rendering]`) if it is built with them. A GPU's picture is not the same to the last bit.
+    Auto,
 }
 
 impl Renderer {
@@ -26,7 +29,10 @@ impl Renderer {
         match name {
             None | Some("" | "classic") => Ok(Self::Classic),
             Some("raster3d") => Ok(Self::Cpu),
-            Some(other) => Err(format!("GTT_RENDER={other}: expected classic or raster3d")),
+            Some("raster3d-auto") => Ok(Self::Auto),
+            Some(other) => Err(format!(
+                "GTT_RENDER={other}: expected classic, raster3d or raster3d-auto"
+            )),
         }
     }
 
@@ -62,6 +68,7 @@ pub fn classic_only() {
 /// What a pixel shows, as far as the shading asks.
 pub mod tag {
     pub const GROUND: u32 = 1;
+    pub const OPEN_WATER: u32 = 2;
 }
 
 /// `mesh`, a piece of ground in world coordinates, as what stays from frame to frame.
@@ -179,5 +186,6 @@ pub enum Ground<'g> {
 fn renderers_are_named_and_a_wrong_name_is_refused() {
     assert_eq!(Renderer::parse(None), Ok(Renderer::Classic));
     assert_eq!(Renderer::parse(Some("raster3d")), Ok(Renderer::Cpu));
+    assert_eq!(Renderer::parse(Some("raster3d-auto")), Ok(Renderer::Auto));
     assert!(Renderer::parse(Some("gpu")).is_err());
 }

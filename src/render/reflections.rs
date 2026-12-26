@@ -5,6 +5,11 @@ use super::{Block, FrameBuffer, PointLight, Vec3, Weather, mix, smooth};
 use crate::model::Pos;
 use bmux_tui_components::world::Lens;
 
+/// An open tidal surface.
+pub(super) fn tide(b: &Block) -> bool {
+    b.color == 0x287784 && b.size.y == 0.1 && b.size.z >= 20.
+}
+
 pub(super) fn plate(b: &Block) -> bool {
     b.color == 0x68859a && b.size.y == 0.016 && b.shape == crate::model::Shape::Bevel
 }
@@ -30,7 +35,7 @@ impl Surfaces {
             return;
         }
         for b in blocks {
-            if b.color == 0x287784 && b.size.y == 0.1 && b.size.z >= 20. {
+            if tide(b) {
                 self.water.push(*b);
             } else if plate(b) {
                 self.pools.push(Pool {
@@ -52,6 +57,33 @@ impl Surfaces {
     }
     pub(super) fn active(&self) -> bool {
         !self.water.is_empty() || !self.pools.is_empty()
+    }
+
+    /// Water planes (the middle of the top and half the size) and the pools that reach any
+    /// pavement near enough to be wet, with their strength, as offsets from the eye.
+    pub(super) fn offsets(&self, view: &super::View) -> (Vec<[[f32; 4]; 2]>, Vec<[f32; 4]>) {
+        let lens = view.lens();
+        let eye = lens.camera.eye;
+        let to = |pos: Pos, up: f64| {
+            let [x, y, z] = [pos.x, pos.y, -pos.z].map(f64::from);
+            [x - eye.x, y + up - eye.y, z - eye.z].map(|v| v as f32)
+        };
+        // `shade` looks for water within 2 m of the datum only.
+        let tidal = |b: &&Block| (b.pos.y + 0.05).abs() < 2.;
+        let water = self.water.iter().filter(tidal).map(|b| {
+            let [x, y, z] = to(b.pos, 0.05);
+            [[x, y, z, 0.], [b.size.x * 0.5, 0., b.size.z * 0.5, 0.]]
+        });
+        // The longest ray, to the farthest corner; and a pool ends at sqrt(32).
+        let pixels = view.pixels();
+        let dx = lens.cx.max(f64::from(pixels.width) - lens.cx) / lens.fx;
+        let dy = lens.cy.max(f64::from(pixels.height) - lens.cy) / lens.fy;
+        let reach = (36. * (1. + dx * dx + dy * dy).sqrt() + 6.) as f32;
+        let pools = self.pools.iter().filter_map(|pool| {
+            let [x, y, z] = to(pool.pos, 0.);
+            (x.hypot(z) <= reach).then_some([x, y, z, pool.strength])
+        });
+        (water.collect(), pools.collect())
     }
 
     fn wetness(&self, x: f32, y: f32, z: f32) -> f32 {

@@ -105,6 +105,9 @@ fn paint(rx: mpsc::Receiver<Job>, send: impl Fn(Option<Frame>) -> bool) -> io::R
                 break;
             }
         }
+        if std::env::var_os("GTT_PERF").is_some_and(|v| v == "1") {
+            crate::render::report();
+        }
         Ok(())
     }))
     .unwrap_or(Err("native painter panicked"));
