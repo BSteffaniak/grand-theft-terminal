@@ -9,13 +9,14 @@ use std::sync::OnceLock;
 /// Who draws a view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Renderer {
-    /// `classic`: GTT's own passes over a [`Rasterizer`], on one thread.
-    #[default]
+    /// `classic`: GTT's own passes over a [`Rasterizer`], on one thread. The way back.
     Classic,
     /// `raster3d`: the library on the CPU. The same picture bit for bit.
     Cpu,
     /// `raster3d-auto`: the library decides, by the user's bmux settings (`BMUX_RENDER_*`,
     /// `[rendering]`) if it is built with them. A GPU's picture is not the same to the last bit.
+    /// With a single core for the process it is [`Self::Classic`]: see [`Self::on`].
+    #[default]
     Auto,
 }
 
@@ -27,9 +28,9 @@ impl Renderer {
 
     fn parse(name: Option<&str>) -> Result<Self, String> {
         match name {
-            None | Some("" | "classic") => Ok(Self::Classic),
+            None | Some("" | "raster3d-auto") => Ok(Self::Auto),
             Some("raster3d") => Ok(Self::Cpu),
-            Some("raster3d-auto") => Ok(Self::Auto),
+            Some("classic") => Ok(Self::Classic),
             Some(other) => Err(format!(
                 "GTT_RENDER={other}: expected classic, raster3d or raster3d-auto"
             )),
@@ -43,7 +44,20 @@ impl Renderer {
             return renderer;
         }
         static RENDERER: OnceLock<Renderer> = OnceLock::new();
-        *RENDERER.get_or_init(|| Self::from_env().unwrap_or_default())
+        *RENDERER.get_or_init(|| {
+            // What this process may use, by affinity and cgroup quota, not what the machine has.
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            Self::from_env().unwrap_or_default().on(cores)
+        })
+    }
+
+    /// Who draws with this many cores. The library is faster from two on; on one, the tour of
+    /// the world took it 11 to 14 % longer in cells and 29 % in pictures.
+    fn on(self, cores: usize) -> Self {
+        match self {
+            Self::Auto if cores < 2 => Self::Classic,
+            chosen => chosen,
+        }
     }
 
     /// Whether the library draws.
@@ -183,9 +197,15 @@ pub enum Ground<'g> {
 }
 
 #[test]
-fn renderers_are_named_and_a_wrong_name_is_refused() {
-    assert_eq!(Renderer::parse(None), Ok(Renderer::Classic));
-    assert_eq!(Renderer::parse(Some("raster3d")), Ok(Renderer::Cpu));
-    assert_eq!(Renderer::parse(Some("raster3d-auto")), Ok(Renderer::Auto));
-    assert!(Renderer::parse(Some("gpu")).is_err());
+fn the_library_draws_unless_told_otherwise_or_alone_on_one_core() {
+    let on = |name, cores| Renderer::parse(name).map(|r| r.on(cores));
+    for unset in [None, Some(""), Some("raster3d-auto")] {
+        assert_eq!(on(unset, 1), Ok(Renderer::Classic));
+        assert_eq!(on(unset, 2), Ok(Renderer::Auto));
+    }
+    for cores in [1, 8] {
+        assert_eq!(on(Some("classic"), cores), Ok(Renderer::Classic));
+        assert_eq!(on(Some("raster3d"), cores), Ok(Renderer::Cpu));
+    }
+    assert!(on(Some("gpu"), 8).is_err());
 }

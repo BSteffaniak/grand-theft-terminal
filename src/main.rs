@@ -520,7 +520,7 @@ fn main() -> io::Result<()> {
         }
         "help" | "--help" | "-h" => {
             println!(
-                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server|host [HOST:PORT] [--world DIR] [--pvp] [--pause-when-empty] [--locked-roster]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]"
+                "Grand Theft Terminal • Port Meridian\n  gtt play [--split] [--native] [--world DIR]\n  gtt server|host [HOST:PORT] [--world DIR] [--pvp] [--pause-when-empty] [--locked-roster]\n  gtt join [HOST:PORT] [--split]\n  gtt backup|restore FILE [--world DIR]\n  gtt verify-world | bench [TICKS] [SEATS] [--spread]\n\n  GTT_RENDER=raster3d-auto|raster3d|classic chooses who draws the city (default: raster3d-auto)"
             );
             Ok(())
         }
