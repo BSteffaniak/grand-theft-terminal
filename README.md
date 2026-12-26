@@ -4,7 +4,7 @@ An original, playable Rust city sandbox for the BMUX terminal. Start on the sixt
 
 ## Play
 
-This checkout currently expects the BMUX repository at `../bmux` (tested with `a8c243ca8`). Use a recent Rust toolchain (tested with 1.99.1) and a true-color terminal. Prefer 120×40 or larger, especially for split-screen. Cargo uses the checked-in lockfile; the sibling BMUX workspace must be present even when resolving a server-only build. On macOS the project uses the system SDK linker.
+This checkout currently expects the BMUX repository at `../bmux` (tested with `88ffa3214`). Use a recent Rust toolchain (tested with 1.99.1) and a true-color terminal. Prefer 120×40 or larger, especially for split-screen. Cargo uses the checked-in lockfile; the sibling BMUX workspace must be present even when resolving a server-only build. On macOS the project uses the system SDK linker.
 
 ```sh
 cargo run --release --locked -- play

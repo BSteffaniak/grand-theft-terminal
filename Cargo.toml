@@ -9,7 +9,7 @@ native = ["client", "dep:bterm_native_renderer", "dep:winit"]
 client = ["dep:bmux_tui", "dep:bmux_tui_components", "dep:bmux_keyboard", "dep:bmux_tui_runtime"]
 
 [dependencies]
-bterm_native_renderer = { path = "../bmux/packages/bterm-native-renderer", optional = true }
+bterm_native_renderer = { path = "../bmux/packages/bterm-native-renderer", features = ["winit"], optional = true }
 winit = { version = "0.30", optional = true }
 bmux_tui = { path = "../bmux/packages/tui", features = ["terminal-io"], optional = true }
 bmux_tui_components = { path = "../bmux/packages/tui-components", features = ["raster3d"], optional = true }

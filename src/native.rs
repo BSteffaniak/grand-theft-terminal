@@ -608,7 +608,7 @@ impl App {
             }
         } else {
             let mut renderer = measure(&mut self.frames.wall.init, self.perf.start(), || {
-                wait(NativeRenderer::new(
+                wait(NativeRenderer::for_window(
                     window.clone(),
                     RendererOptions {
                         size,
@@ -653,7 +653,6 @@ impl App {
             NativeRenderer::resize,
             |renderer, redraw| {
                 attempted = true;
-                window.pre_present_notify();
                 match redraw {
                     Redraw::Fresh(frame) => renderer.present_shared(frame.clone()),
                     Redraw::Exposure(frame) => renderer.present_exposure(frame.clone()),

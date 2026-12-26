@@ -19,12 +19,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -246,7 +240,6 @@ dependencies = [
 name = "bmux_client"
 version = "0.0.1-alpha.5"
 dependencies = [
- "bmux_attach_image_protocol",
  "bmux_attach_layout_protocol",
  "bmux_codec",
  "bmux_config",
@@ -258,6 +251,9 @@ dependencies = [
  "switchy_async",
  "switchy_error_derive",
  "switchy_log",
+ "switchy_random",
+ "switchy_thread",
+ "switchy_time",
  "switchy_uuid",
 ]
 
@@ -293,8 +289,11 @@ dependencies = [
  "libc",
  "serde",
  "switchy",
+ "switchy_env",
  "switchy_error_derive",
+ "switchy_fs",
  "switchy_log",
+ "switchy_uuid",
 ]
 
 [[package]]
@@ -325,6 +324,13 @@ name = "bmux_cpu_dispatch"
 version = "0.0.1-alpha.5"
 
 [[package]]
+name = "bmux_decode_pool"
+version = "0.0.1-alpha.5"
+dependencies = [
+ "switchy_thread",
+]
+
+[[package]]
 name = "bmux_error"
 version = "0.0.1-alpha.5"
 
@@ -334,6 +340,10 @@ version = "0.0.1-alpha.5"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "bmux_fingerprint"
+version = "0.0.1-alpha.5"
 
 [[package]]
 name = "bmux_fonts"
@@ -358,20 +368,38 @@ dependencies = [
 [[package]]
 name = "bmux_gif"
 version = "0.0.1-alpha.5"
+dependencies = [
+ "switchy_thread",
+]
+
+[[package]]
+name = "bmux_gpu"
+version = "0.0.1-alpha.5"
+dependencies = [
+ "bmux_render_policy",
+ "switchy_async",
+ "switchy_digest",
+ "switchy_error_derive",
+ "switchy_log",
+ "wgpu",
+]
 
 [[package]]
 name = "bmux_image"
 version = "0.0.1-alpha.5"
 dependencies = [
  "bmux_attach_image_protocol",
+ "bmux_cpu_dispatch",
+ "bmux_fingerprint",
+ "bmux_gif",
  "bmux_ipc",
  "bmux_raster",
  "bmux_tui",
  "libc",
  "memchr",
- "png",
  "serde",
  "switchy_deflate",
+ "switchy_thread",
  "switchy_uuid",
  "windows-sys 0.61.2",
 ]
@@ -389,6 +417,7 @@ dependencies = [
  "serde_json",
  "switchy_async",
  "switchy_error_derive",
+ "switchy_time",
  "switchy_uuid",
 ]
 
@@ -416,6 +445,7 @@ version = "0.0.1-alpha.5"
 dependencies = [
  "serde",
  "serde_json",
+ "switchy_time",
 ]
 
 [[package]]
@@ -437,10 +467,13 @@ dependencies = [
  "serde_json",
  "switchy_async",
  "switchy_digest",
+ "switchy_env",
  "switchy_error_derive",
  "switchy_fs",
  "switchy_log",
  "switchy_regex",
+ "switchy_thread",
+ "switchy_time",
  "switchy_uuid",
  "windows-sys 0.61.2",
 ]
@@ -466,8 +499,12 @@ dependencies = [
  "serde",
  "serde_json",
  "switchy_async",
+ "switchy_env",
  "switchy_error_derive",
  "switchy_log",
+ "switchy_thread",
+ "switchy_time",
+ "switchy_udp",
  "switchy_uuid",
  "tracing-core",
 ]
@@ -508,8 +545,11 @@ dependencies = [
  "serde_json",
  "switchy_async",
  "switchy_error_derive",
+ "switchy_fs",
  "switchy_log",
  "switchy_random",
+ "switchy_thread",
+ "switchy_time",
  "switchy_uuid",
 ]
 
@@ -535,6 +575,7 @@ dependencies = [
 name = "bmux_raster"
 version = "0.0.1-alpha.5"
 dependencies = [
+ "bmux_cpu_dispatch",
  "bmux_gif",
  "libm",
  "switchy_deflate",
@@ -639,6 +680,8 @@ version = "0.0.1-alpha.5"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_color",
+ "bmux_cpu_dispatch",
+ "bmux_fingerprint",
  "bmux_keyboard",
  "bmux_plugin_ident",
  "bmux_plugin_schema",
@@ -661,11 +704,14 @@ name = "bmux_tui_components"
 version = "0.0.1-alpha.5"
 dependencies = [
  "bmux_color",
+ "bmux_cpu_dispatch",
  "bmux_keyboard",
+ "bmux_render_policy",
  "bmux_tui",
  "libm",
  "serde",
  "serde_json",
+ "switchy_thread",
  "web-time",
 ]
 
@@ -694,16 +740,22 @@ version = "0.0.1-alpha.5"
 name = "bterm_native_renderer"
 version = "0.0.1-alpha.5"
 dependencies = [
+ "bmux_cpu_dispatch",
+ "bmux_decode_pool",
  "bmux_fonts",
  "bmux_frontend_runtime",
+ "bmux_gpu",
  "bmux_perf_telemetry",
  "bmux_raster",
+ "bmux_render_policy",
  "bmux_tui",
  "bytemuck",
+ "memmap2",
  "swash",
  "switchy_async",
  "switchy_error_derive",
  "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -857,15 +909,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,7 +991,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -973,30 +1016,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "fdeflate"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
-dependencies = [
- "simd-adler32",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
-name = "flate2"
-version = "1.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
-dependencies = [
- "crc32fast",
- "miniz_oxide 0.9.1",
- "zlib-rs",
-]
 
 [[package]]
 name = "flume"
@@ -1308,7 +1331,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 [[package]]
 name = "hyperchad_docs_config"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 
 [[package]]
 name = "indexmap"
@@ -1513,26 +1536,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
-
-[[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
 ]
 
 [[package]]
@@ -2047,19 +2050,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "png"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
-dependencies = [
- "bitflags 2.13.2",
- "crc32fast",
- "fdeflate",
- "flate2",
- "miniz_oxide 0.8.9",
-]
-
-[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2288,7 +2278,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2301,7 +2291,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2444,12 +2434,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
 name = "simd_cesu8"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2590,7 +2574,7 @@ dependencies = [
 [[package]]
 name = "switchy"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "switchy_async",
  "switchy_fs",
@@ -2599,7 +2583,7 @@ dependencies = [
 [[package]]
 name = "switchy_async"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "flume",
  "futures",
@@ -2607,6 +2591,7 @@ dependencies = [
  "switchy_async_macros",
  "switchy_error_derive",
  "switchy_log",
+ "switchy_pty",
  "switchy_time",
  "tokio",
  "tokio-util",
@@ -2616,7 +2601,7 @@ dependencies = [
 [[package]]
 name = "switchy_async_macros"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "switchy_macro_toolkit",
 ]
@@ -2624,17 +2609,26 @@ dependencies = [
 [[package]]
 name = "switchy_deflate"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 
 [[package]]
 name = "switchy_digest"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+
+[[package]]
+name = "switchy_env"
+version = "0.6.0"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+dependencies = [
+ "log",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "switchy_error_derive"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "switchy_macro_toolkit",
 ]
@@ -2642,12 +2636,13 @@ dependencies = [
 [[package]]
 name = "switchy_fs"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "libc",
  "rustix 1.1.6",
  "switchy_async",
  "switchy_random",
+ "switchy_thread",
  "switchy_time",
  "windows-sys 0.61.2",
 ]
@@ -2655,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "switchy_log"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "log",
  "tracing-core",
@@ -2664,31 +2659,66 @@ dependencies = [
 [[package]]
 name = "switchy_macro_toolkit"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+
+[[package]]
+name = "switchy_pty"
+version = "0.6.0"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "switchy_random"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "libm",
  "switchy_log",
+ "switchy_simulation",
 ]
 
 [[package]]
 name = "switchy_regex"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+
+[[package]]
+name = "switchy_simulation"
+version = "0.6.0"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+
+[[package]]
+name = "switchy_thread"
+version = "0.6.0"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+dependencies = [
+ "switchy_time",
+]
 
 [[package]]
 name = "switchy_time"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+dependencies = [
+ "switchy_random",
+ "switchy_simulation",
+]
+
+[[package]]
+name = "switchy_udp"
+version = "0.6.0"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
+dependencies = [
+ "switchy_async",
+]
 
 [[package]]
 name = "switchy_uuid"
 version = "0.6.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#0338d5706270d58e0ea7bbcfadce44a368f2a26e"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#12bca7bca6988ad5b8b02a0d30fa03d86222a12f"
 dependencies = [
  "serde",
  "switchy_random",
@@ -3337,7 +3367,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3446,15 +3476,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]
@@ -3717,12 +3738,6 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zmij"
